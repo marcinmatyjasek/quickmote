@@ -192,13 +192,25 @@ public struct PipeFrameDecoder: Sendable {
         buffer.count - readOffset
     }
 
+    /// Appends raw bytes from an `UnsafeRawBufferPointer` directly into the internal stream buffer
+    /// without an intermediate `Data` copy, returning all complete decoded messages available.
+    public mutating func append(_ bytes: UnsafeRawBufferPointer) throws -> [PipeMessage] {
+        if let baseAddress = bytes.baseAddress, !bytes.isEmpty {
+            buffer.append(baseAddress.assumingMemoryBound(to: UInt8.self), count: bytes.count)
+        }
+        return try drainDecodedMessages()
+    }
+
     /// Appends an arbitrary chunk of bytes from the stream and returns all complete
     /// decoded messages available.
     public mutating func append(_ data: Data) throws -> [PipeMessage] {
         if !data.isEmpty {
             buffer.append(data)
         }
+        return try drainDecodedMessages()
+    }
 
+    private mutating func drainDecodedMessages() throws -> [PipeMessage] {
         var messages: [PipeMessage] = []
 
         while bufferedByteCount >= PipeProtocolConstants.headerByteCount {

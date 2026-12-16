@@ -1,8 +1,8 @@
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    fragment_encoded_packet, parse_video_datagram, ProtocolError, TrafficClass,
-    VideoDatagramHeader, FLAG_HAS_PARAM_SETS, FLAG_KEYFRAME, VIDEO_DATAGRAM_CHANNEL,
-    VIDEO_DATAGRAM_HEADER_LEN,
+    fragment_encoded_packet, fragment_encoded_packet_with_fec, parse_video_datagram, ProtocolError,
+    TrafficClass, VideoDatagramHeader, FLAG_FEC_PARITY, FLAG_HAS_PARAM_SETS, FLAG_KEYFRAME,
+    VIDEO_DATAGRAM_CHANNEL, VIDEO_DATAGRAM_HEADER_LEN,
 };
 
 fn sample_h264_idr_with_param_sets(seq: u64, extra_bytes: usize) -> EncodedPacket {
@@ -208,5 +208,134 @@ fn parse_video_datagram_validates_channel_length_indices_and_payload_len() {
             declared: 100,
             actual: 99
         })
+    ));
+}
+
+#[test]
+fn fragment_with_fec_emits_zero_one_or_two_parity_datagrams_within_mtu() {
+    let max_datagram_bytes = 600;
+
+    // 1-fragment frame: no FEC parity emitted.
+    let single = sample_p_frame(1, 200);
+    let single_dgrams = fragment_encoded_packet_with_fec(&single, max_datagram_bytes).unwrap();
+    assert_eq!(single_dgrams.len(), 1);
+    let (hdr, slice) = parse_video_datagram(&single_dgrams[0]).unwrap();
+    assert!(!hdr.is_fec_parity());
+    assert_eq!(hdr.frag_idx, 0);
+    assert_eq!(hdr.frag_count, 1);
+    assert_eq!(slice, single.payload.as_slice());
+
+    // 3-fragment frame (2..6): 3 data fragments + 1 XOR parity datagram.
+    let medium = sample_h264_idr_with_param_sets(2, 1_300);
+    let med_dgrams = fragment_encoded_packet_with_fec(&medium, max_datagram_bytes).unwrap();
+    assert_eq!(med_dgrams.len(), 4);
+    for (idx, dgram) in med_dgrams.iter().enumerate() {
+        assert!(dgram.len() <= max_datagram_bytes);
+        let (h, payload) = parse_video_datagram(dgram).unwrap();
+        assert_eq!(h.frame_seq, 2);
+        assert_eq!(h.frag_count, 3);
+        assert!(h.is_keyframe());
+        assert!(h.has_param_sets());
+        if idx < 3 {
+            assert!(!h.is_fec_parity());
+            assert_eq!(h.frag_idx, idx as u16);
+        } else {
+            assert!(h.is_fec_parity());
+            assert_eq!(h.frag_idx, 0);
+            assert_eq!(
+                h.flags,
+                FLAG_KEYFRAME | FLAG_HAS_PARAM_SETS | FLAG_FEC_PARITY
+            );
+            assert!(payload.len() >= 3);
+        }
+    }
+
+    // 10-fragment frame (>= 6): 10 data fragments + 2 interleaved XOR parity datagrams.
+    let large = sample_h264_idr_with_param_sets(3, 5_100);
+    let large_dgrams = fragment_encoded_packet_with_fec(&large, max_datagram_bytes).unwrap();
+    assert_eq!(large_dgrams.len(), 12);
+    for (idx, dgram) in large_dgrams.iter().enumerate() {
+        assert!(dgram.len() <= max_datagram_bytes);
+        let (h, payload) = parse_video_datagram(dgram).unwrap();
+        assert_eq!(h.frame_seq, 3);
+        assert_eq!(h.frag_count, 10);
+        if idx < 10 {
+            assert!(!h.is_fec_parity());
+            assert_eq!(h.frag_idx, idx as u16);
+        } else {
+            assert!(h.is_fec_parity());
+            assert_eq!(h.frag_idx, (idx - 10) as u16);
+            assert!(payload.len() >= 3);
+        }
+    }
+}
+
+#[test]
+fn fragment_with_fec_and_parse_validate_fec_bounds() {
+    let valid = sample_p_frame(4, 128);
+    assert!(matches!(
+        fragment_encoded_packet_with_fec(&valid, VIDEO_DATAGRAM_HEADER_LEN + 2),
+        Err(ProtocolError::InvalidMaxDatagramSize {
+            min_required,
+            ..
+        }) if min_required == VIDEO_DATAGRAM_HEADER_LEN + 3
+    ));
+
+    let mut empty = sample_p_frame(4, 16);
+    empty.payload.clear();
+    assert!(matches!(
+        fragment_encoded_packet_with_fec(&empty, 1_200),
+        Err(ProtocolError::EmptyPayload)
+    ));
+
+    // Build a valid 3-fragment FEC parity datagram and mutate invalid combinations.
+    let dgrams = fragment_encoded_packet_with_fec(&sample_p_frame(5, 1_300), 600).unwrap();
+    let parity = dgrams.last().unwrap().clone();
+
+    // frag_count < 2 for parity must fail.
+    let mut count_one = parity.clone();
+    count_one[11] = 0;
+    count_one[12] = 1;
+    assert!(matches!(
+        parse_video_datagram(&count_one),
+        Err(ProtocolError::InvalidFragmentIndex {
+            frag_idx: 0,
+            frag_count: 1
+        })
+    ));
+
+    // frag_idx == 1 when frag_count == 3 (< 6) must fail (only 1 parity packet allowed).
+    let mut bad_idx_small = parity.clone();
+    bad_idx_small[9] = 0;
+    bad_idx_small[10] = 1;
+    assert!(matches!(
+        parse_video_datagram(&bad_idx_small),
+        Err(ProtocolError::InvalidFragmentIndex {
+            frag_idx: 1,
+            frag_count: 3
+        })
+    ));
+
+    // frag_idx == 2 when frag_count == 10 (>= 6) must fail (only 2 parity packets allowed).
+    let mut bad_idx_large = parity.clone();
+    bad_idx_large[9] = 0;
+    bad_idx_large[10] = 2;
+    bad_idx_large[11] = 0;
+    bad_idx_large[12] = 10;
+    assert!(matches!(
+        parse_video_datagram(&bad_idx_large),
+        Err(ProtocolError::InvalidFragmentIndex {
+            frag_idx: 2,
+            frag_count: 10
+        })
+    ));
+
+    // Parity payload shorter than 3 bytes (only 2-byte xor_len, 0 bytes of data) must fail.
+    let mut short_parity = parity[..VIDEO_DATAGRAM_HEADER_LEN + 2].to_vec();
+    short_parity[46] = 0;
+    short_parity[47] = 2;
+    assert!(matches!(
+        parse_video_datagram(&short_parity),
+        Err(ProtocolError::TruncatedFrame { .. })
     ));
 }

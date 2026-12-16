@@ -386,6 +386,15 @@ name = "quickmote-capture"
 version = "0.1.0"
 
 [[package]]
+name = "quickmote-input"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "quickmote-capture",
+ "quickmote-protocol",
+]
+
+[[package]]
 name = "quickmote-m1-bench"
 version = "0.1.0"
 dependencies = [
@@ -399,6 +408,7 @@ name = "quickmote-m2"
 version = "0.1.0"
 dependencies = [
  "quickmote-capture",
+ "quickmote-input",
  "quickmote-media",
  "quickmote-probe",
  "quickmote-protocol",
@@ -431,6 +441,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sha2",
+ "socket2",
  "tokio",
 ]
 

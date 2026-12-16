@@ -4,7 +4,7 @@
 use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use quickmote_media::{Codec, DecodedFrame, EncodedPacket, PixelFormat, VideoDimensions};
@@ -79,6 +79,12 @@ pub struct ViewerTelemetry {
     pub render_p50_ms: f64,
     /// Human-readable session status text displayed in the viewer HUD.
     pub status_text: String,
+    /// Optional flag indicating whether M3 remote input forwarding is active.
+    pub input_enabled: Option<bool>,
+    /// Optional cumulative count of remote input events forwarded to the host.
+    pub input_events_sent: Option<u64>,
+    /// Optional median click-to-display latency in milliseconds.
+    pub click_to_display_p50_ms: Option<f64>,
 }
 
 impl ViewerTelemetry {
@@ -86,7 +92,7 @@ impl ViewerTelemetry {
     /// `apps/macos-viewer`'s `TelemetrySnapshot` schema.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(320);
+        let mut out = String::with_capacity(384);
         out.push('{');
         let _ = write!(out, "\"width\":{},", self.width);
         let _ = write!(out, "\"height\":{},", self.height);
@@ -131,6 +137,19 @@ impl ViewerTelemetry {
             format_json_f64(self.render_p50_ms)
         );
         let _ = write!(out, "\"status_text\":{}", json_quote(&self.status_text));
+        if let Some(enabled) = self.input_enabled {
+            let _ = write!(out, ",\"input_enabled\":{enabled}");
+        }
+        if let Some(sent) = self.input_events_sent {
+            let _ = write!(out, ",\"input_events_sent\":{sent}");
+        }
+        if let Some(click_p50) = self.click_to_display_p50_ms {
+            let _ = write!(
+                out,
+                ",\"click_to_display_p50_ms\":{}",
+                format_json_f64(click_p50)
+            );
+        }
         out.push('}');
         out
     }
@@ -283,6 +302,7 @@ impl FrameSink for HeadlessBenchSink {
 /// compatible with `apps/macos-viewer/Sources/QuickmoteViewerCore/PipeProtocol.swift`.
 pub struct PipeViewerSink<W: Write + Send> {
     writer: W,
+    scratch: Vec<u8>,
     frames_written: u64,
     telemetry_written: u64,
     finished: bool,
@@ -304,6 +324,7 @@ impl<W: Write + Send> PipeViewerSink<W> {
     pub const fn new(writer: W) -> Self {
         Self {
             writer,
+            scratch: Vec::new(),
             frames_written: 0,
             telemetry_written: 0,
             finished: false,
@@ -366,18 +387,27 @@ impl<W: Write + Send> PipeViewerSink<W> {
             0u32
         };
 
-        let mut header = [0u8; 8 + PIPE_H264_SUBHEADER_BYTES];
-        header[0..4].copy_from_slice(PIPE_MAGIC_H264);
-        header[4..8].copy_from_slice(&payload_len.to_be_bytes());
-        header[8..16].copy_from_slice(&packet.sequence.to_be_bytes());
-        header[16..20].copy_from_slice(&dimensions.width.to_be_bytes());
-        header[20..24].copy_from_slice(&dimensions.height.to_be_bytes());
-        header[24..28].copy_from_slice(&flags.to_be_bytes());
-        header[28..36].copy_from_slice(&packet.capture_duration_us().to_be_bytes());
-        header[36..44].copy_from_slice(&packet.encode_duration_us().to_be_bytes());
+        let total_len = 8 + PIPE_H264_SUBHEADER_BYTES + packet.payload.len();
+        self.scratch.clear();
+        if self.scratch.capacity() < total_len {
+            self.scratch.reserve(total_len - self.scratch.capacity());
+        }
+        self.scratch.extend_from_slice(PIPE_MAGIC_H264);
+        self.scratch.extend_from_slice(&payload_len.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.sequence.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&dimensions.width.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&dimensions.height.to_be_bytes());
+        self.scratch.extend_from_slice(&flags.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.capture_duration_us().to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.encode_duration_us().to_be_bytes());
+        self.scratch.extend_from_slice(&packet.payload);
 
-        self.writer.write_all(&header)?;
-        self.writer.write_all(&packet.payload)?;
+        self.writer.write_all(&self.scratch)?;
         self.writer.flush()?;
 
         self.frames_written = self.frames_written.saturating_add(1);
@@ -541,6 +571,7 @@ pub fn resolve_viewer_binary(explicit: Option<&Path>) -> Result<PathBuf, M2Error
 /// `QM2F` / `QM2H` / `QM2M` / `QM2E` packets into its standard input via [`PipeViewerSink`].
 pub struct MacOsWindowSink {
     pipe: Option<PipeViewerSink<ChildStdin>>,
+    input_stdout: Option<ChildStdout>,
     child: Option<Child>,
 }
 
@@ -548,6 +579,7 @@ impl fmt::Debug for MacOsWindowSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MacOsWindowSink")
             .field("pipe_open", &self.pipe.is_some())
+            .field("input_stdout_available", &self.input_stdout.is_some())
             .field("child_active", &self.child.is_some())
             .finish()
     }
@@ -556,28 +588,105 @@ impl fmt::Debug for MacOsWindowSink {
 impl MacOsWindowSink {
     /// Resolves and spawns `QuickmoteViewer` with `--lang <lang>` and attaches its `stdin` pipe.
     ///
+    /// Delegates to [`Self::spawn_with_input`] with remote input capture disabled so existing M2
+    /// callers remain unchanged.
+    ///
     /// # Errors
     ///
     /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
     /// does not provide a writable stdin pipe.
     pub fn spawn(viewer_bin: Option<&Path>, lang: &str) -> Result<Self, M2Error> {
+        Self::spawn_with_input(lang, None, viewer_bin, false, "auto-translate")
+    }
+
+    /// Resolves and spawns `QuickmoteViewer` with optional M3 remote input capture over `stdout`
+    /// (`QM3P` / `QM3I`).
+    ///
+    /// When `enable_input` is `true`, passes `--enable-input` and `--input-mode <input_mode>` and
+    /// configures `Stdio::piped()` on child `stdout` (retrieved via [`Self::take_input_stdout`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not expose the expected stdin/stdout pipes.
+    pub fn spawn_with_input(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+    ) -> Result<Self, M2Error> {
+        Self::spawn_with_input_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            false,
+        )
+    }
+
+    /// Resolves and spawns `QuickmoteViewer` with optional M3 remote input capture (`QM3P`/`QM3I`)
+    /// and optional native multitouch touchpad passthrough (`QM3T`, `--touchpad-passthrough`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not expose the expected stdin/stdout pipes.
+    pub fn spawn_with_input_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        touchpad_passthrough: bool,
+    ) -> Result<Self, M2Error> {
         let binary = resolve_viewer_binary(viewer_bin)?;
-        let mut child = Command::new(&binary)
-            .args(["--lang", lang])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+        let mut cmd = Command::new(&binary);
+        cmd.args(["--lang", lang]);
+        if let Some(title) = window_title {
+            if !title.is_empty() {
+                cmd.args(["--title", title]);
+            }
+        }
+        if enable_input {
+            cmd.arg("--enable-input");
+            cmd.args(["--input-mode", input_mode]);
+            if touchpad_passthrough {
+                cmd.arg("--touchpad-passthrough");
+            }
+            cmd.stdout(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::inherit());
+        }
+        cmd.stdin(Stdio::piped()).stderr(Stdio::inherit());
+
+        let mut child = cmd
             .spawn()
             .map_err(|err| M2Error::Sink(format!("failed to spawn QuickmoteViewer: {err}")))?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
             M2Error::Sink("failed to acquire QuickmoteViewer stdin pipe".to_string())
         })?;
+        let input_stdout = if enable_input {
+            Some(child.stdout.take().ok_or_else(|| {
+                M2Error::Sink("failed to acquire QuickmoteViewer stdout input pipe".to_string())
+            })?)
+        } else {
+            None
+        };
 
         Ok(Self {
             pipe: Some(PipeViewerSink::new(stdin)),
+            input_stdout,
             child: Some(child),
         })
+    }
+
+    /// Takes ownership of the piped `QuickmoteViewer` standard output carrying `QM3P`/`QM3I`
+    /// remote input frames when spawned with `enable_input = true`.
+    pub fn take_input_stdout(&mut self) -> Option<ChildStdout> {
+        self.input_stdout.take()
     }
 
     /// Writes a compressed H.264 Annex-B Access Unit (`QM2H`) directly to `QuickmoteViewer`'s

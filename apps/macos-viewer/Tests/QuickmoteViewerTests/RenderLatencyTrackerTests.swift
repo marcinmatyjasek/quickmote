@@ -61,4 +61,57 @@ final class RenderLatencyTrackerTests: XCTestCase {
         XCTAssertEqual(stats.p50Ms, 0.6, accuracy: 0.0001)
         XCTAssertEqual(stats.maxMs, 1.0, accuracy: 0.0001)
     }
+
+    func testRingBufferWraparoundComputesExactPercentilesAfterExceedingMaxSamples() throws {
+        var tracker = RenderLatencyTracker(maxSamples: 20)
+
+        // Fill more than 3 full rotations with large outliers so writeIndex wraps multiple times.
+        for i in 0..<65 {
+            tracker.record(durationUs: UInt64(50_000 + i * 100))
+        }
+
+        // Write 20 final samples (100..2000 us in scrambled order) overwriting the full ring.
+        let finalWindow: [UInt64] = [
+            1500, 100, 1900, 400, 2000,
+            700, 200, 1100, 800, 500,
+            1600, 300, 1200, 900, 600,
+            1700, 1300, 1800, 1000, 1400,
+        ]
+        for us in finalWindow {
+            tracker.record(durationUs: us)
+        }
+
+        let stats = try XCTUnwrap(tracker.stats())
+        XCTAssertEqual(stats.renderedFrameCount, 85)
+        XCTAssertEqual(stats.sampleCount, 20)
+        XCTAssertEqual(stats.minMs, 0.1, accuracy: 0.0001)
+        XCTAssertEqual(stats.p50Ms, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(stats.p95Ms, 1.9, accuracy: 0.0001)
+        XCTAssertEqual(stats.maxMs, 2.0, accuracy: 0.0001)
+
+        // Verify partial wraparound replaces only the oldest entry (1500 us) with 50 us.
+        tracker.record(durationUs: 50)
+        let afterOneMore = try XCTUnwrap(tracker.stats())
+        XCTAssertEqual(afterOneMore.renderedFrameCount, 86)
+        XCTAssertEqual(afterOneMore.sampleCount, 20)
+        XCTAssertEqual(afterOneMore.minMs, 0.05, accuracy: 0.0001)
+        // Sorted window is now: 50, 100, 200, ..., 1000 (idx 10), ..., 1400, 1600, 1700, 1800, 1900 (idx 18), 2000
+        // p50 rank = ceil(0.50 * 20) = 10 -> index 9 -> 900 us = 0.9 ms
+        // p95 rank = ceil(0.95 * 20) = 19 -> index 18 -> 1900 us = 1.9 ms
+        XCTAssertEqual(afterOneMore.p50Ms, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(afterOneMore.p95Ms, 1.9, accuracy: 0.0001)
+        XCTAssertEqual(afterOneMore.maxMs, 2.0, accuracy: 0.0001)
+
+        // Edge case: maxSamples == 1 always retains only the latest sample.
+        var singleSlot = RenderLatencyTracker(maxSamples: 1)
+        singleSlot.record(durationUs: 9_999)
+        singleSlot.record(durationUs: 420)
+        let singleStats = try XCTUnwrap(singleSlot.stats())
+        XCTAssertEqual(singleStats.renderedFrameCount, 2)
+        XCTAssertEqual(singleStats.sampleCount, 1)
+        XCTAssertEqual(singleStats.minMs, 0.42, accuracy: 0.0001)
+        XCTAssertEqual(singleStats.p50Ms, 0.42, accuracy: 0.0001)
+        XCTAssertEqual(singleStats.p95Ms, 0.42, accuracy: 0.0001)
+        XCTAssertEqual(singleStats.maxMs, 0.42, accuracy: 0.0001)
+    }
 }

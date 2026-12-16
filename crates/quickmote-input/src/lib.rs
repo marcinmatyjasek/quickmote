@@ -1,0 +1,35 @@
+//! macOS-to-Linux input translation, Polish diacritics, Wayland RemoteDesktop host injection,
+//! and click-to-display latency measurement for Quickmote Milestone M3.
+
+#![warn(missing_docs)]
+
+pub mod error;
+pub mod injector;
+pub mod keymap;
+pub mod latency;
+pub mod uinput_touchpad;
+pub mod wayland_input;
+
+pub use error::InputError;
+pub use injector::{
+    FakeInputInjector, InputBackendKind, InputInjector, NoopInputInjector, RecordedInputAction,
+};
+pub use keymap::{
+    char_to_xkb_keysym, evdev, is_polish_diacritic, mac, mac_keycode_to_evdev,
+    polish_char_from_option, CustomShortcutRule, InputTranslator, KeyMappingMode,
+    LocalShortcutAction, LocalShortcutBinding, LocalShortcutConfig, MacKeyInput,
+};
+pub use latency::{
+    sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, LatencyPercentilesMs,
+    MvpLatencyTargetCheck, PixelRegion, RegionColorDetector, RgbColor, MVP_P50_TARGET_MS,
+    MVP_P95_TARGET_MS, MVP_P99_TARGET_MS,
+};
+pub use uinput_touchpad::{
+    RawInputEvent, TouchpadSlotState, UinputTouchpad, TOUCHPAD_HEIGHT_UNITS,
+    TOUCHPAD_RESOLUTION_PER_MM, TOUCHPAD_WIDTH_UNITS,
+};
+pub use wayland_input::{
+    format_bridge_command, normalized_to_pixel, parse_bridge_error_line, parse_bridge_ready_line,
+    unicode_text_to_bridge_commands, BridgeCommand, BridgeReadyInfo, WaylandInputBackendPreference,
+    WaylandInputConfig, WaylandRemoteDesktopInjector,
+};

@@ -197,7 +197,9 @@ def main():
     signal.signal(signal.SIGINT, handle_term)
 
     def run_gstreamer_and_wait(node_id, pw_fd, ready_line):
-        caps = f"video/x-raw,format={gst_format},width={width},height={height},framerate={fps}/1"
+        # Omit fixed framerate + videorate so damage-driven Wayland PipeWire frames emit
+        # immediately with zero 1-frame hold latency and no synthetic duplicate bursts.
+        caps = f"video/x-raw,format={gst_format},width={width},height={height}"
         gst_cmd = ["gst-launch-1.0", "-q", "pipewiresrc"]
         pass_fds = ()
         if pw_fd is not None:
@@ -212,8 +214,8 @@ def main():
             "n-threads=4",
             "!",
             "videoscale",
-            "!",
-            "videorate",
+            "n-threads=4",
+            "method=bilinear",
             "!",
             caps,
             "!",
@@ -839,7 +841,8 @@ pub fn wayland_gstreamer_pipeline_args(
             ));
         }
     }
-    let (caps, _) = build_wayland_gstreamer_caps(width, height, fps, pixel_format)?;
+    let (_, gst_format) = build_wayland_gstreamer_caps(width, height, fps, pixel_format)?;
+    let caps = format!("video/x-raw,format={gst_format},width={width},height={height}");
 
     let mut args = vec!["-q".to_string(), "pipewiresrc".to_string()];
     if let Some(fd) = pw_fd {
@@ -853,8 +856,8 @@ pub fn wayland_gstreamer_pipeline_args(
         "n-threads=4".to_string(),
         "!".to_string(),
         "videoscale".to_string(),
-        "!".to_string(),
-        "videorate".to_string(),
+        "n-threads=4".to_string(),
+        "method=bilinear".to_string(),
         "!".to_string(),
         caps,
         "!".to_string(),

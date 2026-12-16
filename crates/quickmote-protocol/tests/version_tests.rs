@@ -46,6 +46,8 @@ fn feature_flags_bitmask_operations() {
         FeatureFlags::INPUT_CONTROL,
         FeatureFlags::CLIPBOARD_TEXT,
         FeatureFlags::FILE_TRANSFER,
+        FeatureFlags::VIDEO_FEC,
+        FeatureFlags::TOUCHPAD_MULTITOUCH,
     ];
 
     // Every defined feature flag must occupy a distinct single bit.
@@ -216,4 +218,49 @@ fn negotiate_reports_no_common_codec() {
         }
     );
     assert!(err.to_string().to_lowercase().contains("codec"));
+}
+
+#[test]
+fn touchpad_multitouch_feature_flag_negotiates_via_intersection() {
+    assert_eq!(FeatureFlags::TOUCHPAD_MULTITOUCH.bits(), 1 << 9);
+    assert_ne!(
+        FeatureFlags::TOUCHPAD_MULTITOUCH.bits(),
+        FeatureFlags::VIDEO_FEC.bits()
+    );
+
+    let both_client = offer(
+        (1, 0),
+        (1, 0),
+        FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::INPUT_CONTROL)
+            .union(FeatureFlags::TOUCHPAD_MULTITOUCH),
+        vec![Codec::H264],
+    );
+    let both_host = offer(
+        (1, 0),
+        (1, 0),
+        FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::INPUT_CONTROL)
+            .union(FeatureFlags::TOUCHPAD_MULTITOUCH),
+        vec![Codec::H264],
+    );
+    let session = negotiate_session(&both_client, &both_host).expect("negotiation should succeed");
+    assert!(session
+        .active_features
+        .contains(FeatureFlags::TOUCHPAD_MULTITOUCH));
+
+    let legacy_host = offer(
+        (1, 0),
+        (1, 0),
+        FeatureFlags::VIDEO_H264.union(FeatureFlags::INPUT_CONTROL),
+        vec![Codec::H264],
+    );
+    let legacy_session =
+        negotiate_session(&both_client, &legacy_host).expect("negotiation should succeed");
+    assert!(!legacy_session
+        .active_features
+        .contains(FeatureFlags::TOUCHPAD_MULTITOUCH));
+    assert!(legacy_session
+        .active_features
+        .contains(FeatureFlags::INPUT_CONTROL));
 }

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import XCTest
 @testable import QuickmoteViewerCore
@@ -77,6 +78,42 @@ final class VideoToolboxDecoderTests: XCTestCase {
 
         XCTAssertTrue(AnnexBNalParser.parseNalUnits(Data()).isEmpty)
         XCTAssertTrue(AnnexBNalParser.parseNalUnits(Data([0x01, 0x02, 0x03])).isEmpty)
+    }
+
+    func testScanNalSlicesMatchesParseNalUnitsAcrossStartCodesAndEdgeCases() {
+        var stream = Data()
+        // Leading garbage before first start code
+        stream.append(contentsOf: [0xDE, 0xAD])
+        // 4-byte start code + AUD (type 9)
+        stream.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x09, 0x10])
+        // Extra leading zero before 4-byte start code (00 00 00 00 01) + SPS (contains 00 00 03)
+        stream.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x01])
+        stream.append(contentsOf: Self.sampleSps)
+        // Consecutive empty start codes
+        stream.append(contentsOf: [0x00, 0x00, 0x01])
+        // 3-byte start code + SEI (type 6)
+        stream.append(contentsOf: [0x00, 0x00, 0x01, 0x06, 0x05, 0x02, 0xAA, 0xBB, 0x80])
+        // 4-byte start code + PPS
+        stream.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        stream.append(contentsOf: Self.samplePps)
+        // 3-byte start code + IDR
+        stream.append(contentsOf: [0x00, 0x00, 0x01])
+        stream.append(contentsOf: Self.sampleIdr)
+        // Trailing start code with no payload
+        stream.append(contentsOf: [0x00, 0x00, 0x01])
+
+        let expectedNals = AnnexBNalParser.parseNalUnits(stream)
+        let slices = AnnexBNalParser.scanNalSlices(stream)
+
+        XCTAssertEqual(slices.count, expectedNals.count)
+        for (slice, expectedNal) in zip(slices, expectedNals) {
+            let slicedData = stream.subdata(in: slice.offset..<(slice.offset + slice.length))
+            XCTAssertEqual(slicedData, expectedNal)
+            XCTAssertEqual(slice.nalType, AnnexBNalParser.nalUnitType(expectedNal))
+        }
+
+        XCTAssertTrue(AnnexBNalParser.scanNalSlices(Data()).isEmpty)
+        XCTAssertTrue(AnnexBNalParser.scanNalSlices(Data([0x01, 0x02, 0x03])).isEmpty)
     }
 
     func testBuildAvccSampleDataPrefixesEachNalWith4ByteBigEndianLength() {
@@ -165,6 +202,173 @@ final class VideoToolboxDecoderTests: XCTestCase {
         XCTAssertEqual(decodedRecovery.sequence, 4)
         XCTAssertEqual(decodedRecovery.image.width, 64)
         XCTAssertEqual(decodedRecovery.image.height, 64)
+    }
+
+    func testVideoToolboxDecoderDecodeSurfaceReturnsIOSurfaceBackedPixelBufferForIdrAndPFrame() throws {
+        let decoder = VideoToolboxH264Decoder()
+        defer { decoder.invalidate() }
+
+        let earlyPFrame = H264FramePacket(
+            sequence: 10,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 1_000,
+            encodeUs: 1_200,
+            annexBData: makePSliceAnnexB()
+        )
+        XCTAssertNil(try decoder.decodeSurface(earlyPFrame))
+
+        let keyframe = H264FramePacket(
+            sequence: 11,
+            width: 64,
+            height: 64,
+            isKeyframe: true,
+            captureUs: 17_667,
+            encodeUs: 17_900,
+            annexBData: makeKeyframeAnnexB()
+        )
+        let idrSurface = try XCTUnwrap(try decoder.decodeSurface(keyframe))
+        XCTAssertEqual(idrSurface.sequence, 11)
+        XCTAssertEqual(idrSurface.width, 64)
+        XCTAssertEqual(idrSurface.height, 64)
+        XCTAssertEqual(CVPixelBufferGetWidth(idrSurface.pixelBuffer), 64)
+        XCTAssertEqual(CVPixelBufferGetHeight(idrSurface.pixelBuffer), 64)
+        XCTAssertEqual(
+            CVPixelBufferGetPixelFormatType(idrSurface.pixelBuffer),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        XCTAssertNotNil(idrSurface.ioSurfaceObject)
+        XCTAssertGreaterThanOrEqual(idrSurface.decodeDurationUs, 1)
+
+        // Lazy CGImage fallback should also produce the expected solid-blue 64x64 frame.
+        let fallbackImage = try XCTUnwrap(idrSurface.makeCGImage())
+        XCTAssertEqual(fallbackImage.width, 64)
+        XCTAssertEqual(fallbackImage.height, 64)
+        let centerRgba = try sampleCenterPixelRGBA(from: fallbackImage)
+        XCTAssertLessThan(centerRgba.r, 40)
+        XCTAssertLessThan(centerRgba.g, 40)
+        XCTAssertGreaterThan(centerRgba.b, 200)
+
+        let deltaFrame = H264FramePacket(
+            sequence: 12,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 34_333,
+            encodeUs: 34_500,
+            annexBData: makePSliceAnnexB()
+        )
+        let deltaSurface = try XCTUnwrap(try decoder.decodeSurface(deltaFrame))
+        XCTAssertEqual(deltaSurface.sequence, 12)
+        XCTAssertEqual(deltaSurface.width, 64)
+        XCTAssertEqual(deltaSurface.height, 64)
+        XCTAssertEqual(
+            CVPixelBufferGetPixelFormatType(deltaSurface.pixelBuffer),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        XCTAssertNotNil(deltaSurface.ioSurfaceObject)
+        XCTAssertGreaterThanOrEqual(deltaSurface.decodeDurationUs, 1)
+    }
+
+    func testDecodeSurfaceHandlesMultiNalFramesWithAudSeiMixedStartCodesAndRepeatedParameterSets() throws {
+        let decoder = VideoToolboxH264Decoder()
+        defer { decoder.invalidate() }
+
+        // Build an Annex-B keyframe containing AUD (type 9), SEI (type 6), SPS (type 7),
+        // PPS (type 8), and IDR (type 5) with mixed 3-byte and 4-byte start codes.
+        var richKeyframeAnnexB = Data()
+        richKeyframeAnnexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x09, 0x10]) // AUD
+        richKeyframeAnnexB.append(contentsOf: [0x00, 0x00, 0x01, 0x06, 0x05, 0x01, 0xFF, 0x80]) // SEI
+        richKeyframeAnnexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        richKeyframeAnnexB.append(contentsOf: Self.sampleSps)
+        richKeyframeAnnexB.append(contentsOf: [0x00, 0x00, 0x01])
+        richKeyframeAnnexB.append(contentsOf: Self.samplePps)
+        richKeyframeAnnexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+        richKeyframeAnnexB.append(contentsOf: Self.sampleIdr)
+
+        let idrPacket1 = H264FramePacket(
+            sequence: 20,
+            width: 64,
+            height: 64,
+            isKeyframe: true,
+            captureUs: 1_000,
+            encodeUs: 1_200,
+            annexBData: richKeyframeAnnexB
+        )
+        let surface1 = try XCTUnwrap(try decoder.decodeSurface(idrPacket1))
+        XCTAssertEqual(
+            CVPixelBufferGetPixelFormatType(surface1.pixelBuffer),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        XCTAssertNotNil(surface1.ioSurfaceObject)
+        let image1 = try XCTUnwrap(surface1.makeCGImage())
+        let rgba1 = try sampleCenterPixelRGBA(from: image1)
+        XCTAssertLessThan(rgba1.r, 40)
+        XCTAssertLessThan(rgba1.g, 40)
+        XCTAssertGreaterThan(rgba1.b, 200)
+
+        // Second IDR with identical SPS/PPS should reuse cached parameter sets without copying
+        // or rebuilding the decompression session.
+        let idrPacket2 = H264FramePacket(
+            sequence: 21,
+            width: 64,
+            height: 64,
+            isKeyframe: true,
+            captureUs: 17_667,
+            encodeUs: 17_900,
+            annexBData: richKeyframeAnnexB
+        )
+        let surface2 = try XCTUnwrap(try decoder.decodeSurface(idrPacket2))
+        XCTAssertEqual(surface2.sequence, 21)
+        XCTAssertEqual(
+            CVPixelBufferGetPixelFormatType(surface2.pixelBuffer),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        XCTAssertNotNil(surface2.ioSurfaceObject)
+
+        // Follow-up P-frame prefixed with AUD + SEI and using a 3-byte start code for the P-slice.
+        var richPFrameAnnexB = Data()
+        richPFrameAnnexB.append(contentsOf: [0x00, 0x00, 0x01, 0x09, 0x30]) // AUD
+        richPFrameAnnexB.append(contentsOf: [0x00, 0x00, 0x00, 0x01, 0x06, 0x00, 0x80]) // SEI
+        richPFrameAnnexB.append(contentsOf: [0x00, 0x00, 0x01])
+        richPFrameAnnexB.append(contentsOf: Self.samplePSlice)
+
+        let pPacket = H264FramePacket(
+            sequence: 22,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 34_333,
+            encodeUs: 34_500,
+            annexBData: richPFrameAnnexB
+        )
+        let surface3 = try XCTUnwrap(try decoder.decodeSurface(pPacket))
+        XCTAssertEqual(surface3.sequence, 22)
+        XCTAssertEqual(surface3.width, 64)
+        XCTAssertEqual(surface3.height, 64)
+        XCTAssertEqual(
+            CVPixelBufferGetPixelFormatType(surface3.pixelBuffer),
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        )
+        XCTAssertNotNil(surface3.ioSurfaceObject)
+        let image3 = try XCTUnwrap(surface3.makeCGImage())
+        let rgba3 = try sampleCenterPixelRGBA(from: image3)
+        XCTAssertLessThan(rgba3.r, 40)
+        XCTAssertLessThan(rgba3.g, 40)
+        XCTAssertGreaterThan(rgba3.b, 200)
+
+        // Non-VCL-only packet (AUD + SEI only) must return nil without error.
+        let nonVclOnly = H264FramePacket(
+            sequence: 23,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 51_000,
+            encodeUs: 51_200,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x01, 0x06, 0x00, 0x80])
+        )
+        XCTAssertNil(try decoder.decodeSurface(nonVclOnly))
     }
 
     private func sampleCenterPixelRGBA(from image: CGImage) throws -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {

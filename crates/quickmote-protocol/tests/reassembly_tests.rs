@@ -1,6 +1,7 @@
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    fragment_encoded_packet, DropReason, FrameReassembler, FrameReassemblerConfig, ProtocolError,
+    fragment_encoded_packet, fragment_encoded_packet_with_fec, DropReason, FrameReassembler,
+    FrameReassemblerConfig, ProtocolError,
 };
 
 fn make_idr(sequence: u64, size: usize) -> EncodedPacket {
@@ -377,4 +378,298 @@ fn default_config_uses_wifi_jitter_tolerant_bounds() {
     let cfg = FrameReassemblerConfig::default();
     assert_eq!(cfg.max_inflight_frames, 16);
     assert_eq!(cfg.max_frame_age_us, 250_000);
+}
+
+#[test]
+fn low_latency_config_sets_tight_interactive_bounds() {
+    let cfg = FrameReassemblerConfig::low_latency();
+    assert_eq!(cfg.max_inflight_frames, 8);
+    assert_eq!(cfg.max_frame_age_us, 60_000);
+}
+
+#[test]
+fn has_inflight_and_next_expiry_delay_track_earliest_pending_frame() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(0), None);
+
+    // Complete single-fragment IDR delivers immediately, leaving nothing in flight.
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 5_000).unwrap();
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(5_000), None);
+
+    // Incomplete frame 2 arrives at t=10_000 (expires at 70_000), followed by frame 3 at t=25_000.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p2[0], 10_000).unwrap();
+    assert!(reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(10_000), Some(60_000));
+    assert_eq!(reassembler.next_expiry_delay_us(25_000), Some(45_000));
+
+    reassembler.push_datagram(&p3[0], 25_000).unwrap();
+    assert!(reassembler.has_inflight());
+    // Earliest frame is still frame 2 (expires at 70_000).
+    assert_eq!(reassembler.next_expiry_delay_us(50_000), Some(20_000));
+    assert_eq!(reassembler.next_expiry_delay_us(70_000), Some(0));
+    assert_eq!(reassembler.next_expiry_delay_us(95_000), Some(0));
+
+    // Expiring stale frames empties the in-flight map.
+    let expired = reassembler.expire_stale(70_000);
+    assert!(expired.request_keyframe);
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(70_000), None);
+}
+
+#[test]
+fn awaiting_keyframe_retries_keyframe_request_after_cooldown_if_recovery_idr_is_lost() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+
+    // Initial P-frame while awaiting keyframe triggers first KeyframeRequest at t=10_000.
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 300), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&p1[0], 10_000).unwrap();
+    assert!(out1.request_keyframe);
+    assert_eq!(out1.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+
+    // Within 250ms cooldown (t=200_000), subsequent P-frames do not spam KeyframeRequest.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 300), 1_200).unwrap();
+    let out2 = reassembler.push_datagram(&p2[0], 200_000).unwrap();
+    assert!(!out2.request_keyframe);
+
+    // Once 250ms cooldown elapses without an IDR (t=260_000), KeyframeRequest retries automatically.
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    let out3 = reassembler.push_datagram(&p3[0], 260_000).unwrap();
+    assert!(out3.request_keyframe);
+    assert_eq!(out3.dropped, vec![(3, DropReason::AwaitingKeyframe)]);
+}
+
+#[test]
+fn fec_recovers_single_lost_middle_or_last_shorter_fragment_on_three_fragment_frame() {
+    let max_dgram = 600;
+    // Choose payload size so fragment 2 is strictly shorter than fragments 0 and 1.
+    // max_chunk_bytes = 600 - 48 - 2 = 550 -> 550 + 550 + 137 = 1237 bytes (3 fragments + 1 parity).
+    let idr = make_idr(1, 1_237);
+    let idr_dgrams = fragment_encoded_packet_with_fec(&idr, max_dgram).unwrap();
+    assert_eq!(idr_dgrams.len(), 4);
+
+    // Case 1: middle fragment (idx 1) is lost on the wire.
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    let out0 = reassembler.push_datagram(&idr_dgrams[0], 1_000).unwrap();
+    assert!(out0.ready_frames.is_empty());
+    let out2 = reassembler.push_datagram(&idr_dgrams[2], 1_100).unwrap();
+    assert!(out2.ready_frames.is_empty());
+    let out_parity = reassembler.push_datagram(&idr_dgrams[3], 1_200).unwrap();
+    assert!(out_parity.dropped.is_empty());
+    assert!(!out_parity.request_keyframe);
+    assert_eq!(out_parity.ready_frames.len(), 1);
+    assert_eq!(out_parity.ready_frames[0].sequence, 1);
+    assert!(out_parity.ready_frames[0].is_keyframe);
+    assert!(out_parity.ready_frames[0].has_param_sets);
+    assert_eq!(out_parity.ready_frames[0].payload, idr.payload);
+
+    // Case 2: last shorter fragment (idx 2) is lost on the wire on a subsequent P-frame.
+    let p2 = make_p_frame(2, 1_237);
+    let p2_dgrams = fragment_encoded_packet_with_fec(&p2, max_dgram).unwrap();
+    assert_eq!(p2_dgrams.len(), 4);
+
+    assert!(reassembler
+        .push_datagram(&p2_dgrams[0], 17_000)
+        .unwrap()
+        .ready_frames
+        .is_empty());
+    // Also test out-of-order arrival where parity arrives before fragment 1.
+    assert!(reassembler
+        .push_datagram(&p2_dgrams[3], 17_100)
+        .unwrap()
+        .ready_frames
+        .is_empty());
+    let out_p2 = reassembler.push_datagram(&p2_dgrams[1], 17_200).unwrap();
+    assert!(out_p2.dropped.is_empty());
+    assert!(!out_p2.request_keyframe);
+    assert_eq!(out_p2.ready_frames.len(), 1);
+    assert_eq!(out_p2.ready_frames[0].sequence, 2);
+    assert_eq!(out_p2.ready_frames[0].payload, p2.payload);
+}
+
+#[test]
+fn fec_recovers_two_consecutive_lost_fragments_on_ten_fragment_frame() {
+    let max_dgram = 600;
+    // max_chunk_bytes = 550 -> 9 * 550 + 213 = 5163 bytes (10 data fragments + 2 parity datagrams).
+    let idr = make_idr(10, 5_163);
+    let dgrams = fragment_encoded_packet_with_fec(&idr, max_dgram).unwrap();
+    assert_eq!(dgrams.len(), 12);
+
+    // Case 1: drop consecutive middle fragments 4 (even) and 5 (odd).
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    let mut recovered_frame = None;
+    for (idx, dgram) in dgrams.iter().enumerate() {
+        if idx == 4 || idx == 5 {
+            continue;
+        }
+        let out = reassembler
+            .push_datagram(dgram, 10_000 + (idx as u64) * 50)
+            .unwrap();
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        if let Some(frame) = out.ready_frames.into_iter().next() {
+            recovered_frame = Some(frame);
+        }
+    }
+    let frame = recovered_frame.expect("even + odd parity must recover fragments 4 and 5");
+    assert_eq!(frame.sequence, 10);
+    assert!(frame.is_keyframe);
+    assert_eq!(frame.payload, idr.payload);
+
+    // Case 2: drop consecutive tail fragments 8 (even) and 9 (shorter odd last fragment).
+    let p11 = make_p_frame(11, 5_163);
+    let p11_dgrams = fragment_encoded_packet_with_fec(&p11, max_dgram).unwrap();
+    assert_eq!(p11_dgrams.len(), 12);
+
+    let mut recovered_p11 = None;
+    for (idx, dgram) in p11_dgrams.iter().enumerate() {
+        if idx == 8 || idx == 9 {
+            continue;
+        }
+        let out = reassembler
+            .push_datagram(dgram, 26_000 + (idx as u64) * 50)
+            .unwrap();
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        if let Some(frame) = out.ready_frames.into_iter().next() {
+            recovered_p11 = Some(frame);
+        }
+    }
+    let frame11 = recovered_p11.expect("even + odd parity must recover tail fragments 8 and 9");
+    assert_eq!(frame11.sequence, 11);
+    assert_eq!(frame11.payload, p11.payload);
+}
+
+#[test]
+fn fec_lossless_delivery_ignores_trailing_parity_without_reporting_drops() {
+    let max_dgram = 600;
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+
+    // Parity packet for a P-frame while awaiting keyframe is silently ignored (no drops).
+    let early_p = make_p_frame(1, 1_300);
+    let early_p_dgrams = fragment_encoded_packet_with_fec(&early_p, max_dgram).unwrap();
+    let out_early_parity = reassembler
+        .push_datagram(early_p_dgrams.last().unwrap(), 500)
+        .unwrap();
+    assert!(out_early_parity.ready_frames.is_empty());
+    assert!(out_early_parity.dropped.is_empty());
+    assert!(!out_early_parity.request_keyframe);
+
+    // Lossless 10-fragment IDR delivers on the 10th data fragment; both trailing parity packets
+    // must be ignored silently with zero reported drops.
+    let idr = make_idr(2, 5_163);
+    let dgrams = fragment_encoded_packet_with_fec(&idr, max_dgram).unwrap();
+    assert_eq!(dgrams.len(), 12);
+
+    for (idx, dgram) in dgrams[..10].iter().enumerate() {
+        let out = reassembler
+            .push_datagram(dgram, 1_000 + (idx as u64) * 50)
+            .unwrap();
+        assert!(out.dropped.is_empty());
+        if idx < 9 {
+            assert!(out.ready_frames.is_empty());
+        } else {
+            assert_eq!(out.ready_frames.len(), 1);
+            assert_eq!(out.ready_frames[0].payload, idr.payload);
+        }
+    }
+
+    for (p_idx, parity) in dgrams[10..].iter().enumerate() {
+        let out = reassembler
+            .push_datagram(parity, 2_000 + (p_idx as u64) * 50)
+            .unwrap();
+        assert!(out.ready_frames.is_empty());
+        assert!(
+            out.dropped.is_empty(),
+            "trailing unused parity packet must not report drops, got {:?}",
+            out.dropped
+        );
+        assert!(!out.request_keyframe);
+    }
+}
+
+#[test]
+fn fec_unrecoverable_two_even_fragment_loss_expires_and_requests_keyframe() {
+    let max_dgram = 600;
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 60_000,
+    });
+
+    let idr1 = make_idr(1, 300);
+    let idr1_dgrams = fragment_encoded_packet_with_fec(&idr1, max_dgram).unwrap();
+    assert_eq!(
+        reassembler
+            .push_datagram(&idr1_dgrams[0], 1_000)
+            .unwrap()
+            .ready_frames
+            .len(),
+        1
+    );
+
+    // 10-fragment P-frame loses TWO even fragments (idx 2 and idx 4) -> unrecoverable.
+    let p2 = make_p_frame(2, 5_163);
+    let p2_dgrams = fragment_encoded_packet_with_fec(&p2, max_dgram).unwrap();
+    assert_eq!(p2_dgrams.len(), 12);
+
+    for (idx, dgram) in p2_dgrams.iter().enumerate() {
+        if idx == 2 || idx == 4 {
+            continue;
+        }
+        let out = reassembler
+            .push_datagram(dgram, 10_000 + (idx as u64) * 50)
+            .unwrap();
+        assert!(out.ready_frames.is_empty());
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+    }
+
+    let expired = reassembler.expire_stale(70_000);
+    assert!(expired.ready_frames.is_empty());
+    assert_eq!(expired.dropped, vec![(2, DropReason::IncompleteFrame)]);
+    assert!(expired.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+}
+
+#[test]
+fn fec_parity_completing_fresh_idr_triggers_stale_gop_jump_without_keyframe_request() {
+    let max_dgram = 600;
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 60_000,
+    });
+
+    let idr1 = make_idr(1, 300);
+    reassembler
+        .push_datagram(
+            &fragment_encoded_packet_with_fec(&idr1, max_dgram).unwrap()[0],
+            1_000,
+        )
+        .unwrap();
+
+    // Incomplete P-frame 2 arrives at t=10_000 (would expire at t=70_000).
+    let p2 = make_p_frame(2, 1_300);
+    let p2_dgrams = fragment_encoded_packet_with_fec(&p2, max_dgram).unwrap();
+    reassembler.push_datagram(&p2_dgrams[0], 10_000).unwrap();
+
+    // Fresh 3-fragment IDR 3 arrives partially at t=65_000 (missing fragment 1).
+    let idr3 = make_idr(3, 1_237);
+    let idr3_dgrams = fragment_encoded_packet_with_fec(&idr3, max_dgram).unwrap();
+    assert_eq!(idr3_dgrams.len(), 4);
+    reassembler.push_datagram(&idr3_dgrams[0], 65_000).unwrap();
+    reassembler.push_datagram(&idr3_dgrams[2], 66_000).unwrap();
+
+    // At t=75_000, frame 2 is past max_frame_age_us, but parity packet immediately completes IDR 3
+    // (still fresh: 75_000 - 65_000 = 10_000 < 60_000) -> StaleGopJump without KeyframeRequest!
+    let out = reassembler.push_datagram(&idr3_dgrams[3], 75_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert!(!out.request_keyframe);
+    assert_eq!(out.dropped, vec![(2, DropReason::StaleGopJump)]);
+    assert_eq!(out.ready_frames.len(), 1);
+    assert_eq!(out.ready_frames[0].sequence, 3);
+    assert_eq!(out.ready_frames[0].payload, idr3.payload);
 }

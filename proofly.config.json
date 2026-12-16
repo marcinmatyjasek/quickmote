@@ -101,6 +101,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "M2 Verification Log"
+    },
+    "m3-verify": {
+      "description": "Verify M3 input protocol/keymap/QUIC TDD suites, native macOS SwiftUI input capture, live click-to-display loopback benchmark, M3 docs, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m3-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M3 Verification Log"
     }
   },
   "gates": {
@@ -115,7 +123,8 @@
         "m0-verify": { "mode": "blocking" },
         "m1-verify": { "mode": "blocking" },
         "m1-ubuntu-live": { "mode": "warning" },
-        "m2-verify": { "mode": "blocking" }
+        "m2-verify": { "mode": "blocking" },
+        "m3-verify": { "mode": "blocking" }
       }
     }
   }

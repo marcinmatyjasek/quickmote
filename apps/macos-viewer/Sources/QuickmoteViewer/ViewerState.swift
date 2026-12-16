@@ -12,27 +12,67 @@ enum StreamPhase: Equatable {
     case error(String)
 }
 
+/// Sendable wrapper for `CALayer.contents` (either a zero-copy `IOSurface` or a `CGImage`)
+/// that keeps any backing `CVPixelBuffer` retained while displayed on screen to prevent
+/// premature `CVPixelBufferPool` recycling.
+struct PresentedFrameContents: @unchecked Sendable {
+    let contents: Any
+    let width: UInt32
+    let height: UInt32
+    private let retainedPixelBuffer: AnyObject?
+
+    init(
+        contents: Any,
+        width: UInt32,
+        height: UInt32,
+        retainedPixelBuffer: AnyObject? = nil
+    ) {
+        self.contents = contents
+        self.width = width
+        self.height = height
+        self.retainedPixelBuffer = retainedPixelBuffer
+    }
+}
+
 /// Main-actor observable view model connecting the background stdin pipe reader
-/// to the SwiftUI window, high-performance video surface, and diagnostics HUD.
+/// and stdout input pipe writer to the SwiftUI window, video surface, and diagnostics HUD.
 @MainActor
 final class ViewerState: ObservableObject {
     @Published var language: ViewerLanguage
     @Published var hudVisible: Bool
+    @Published var inputEnabled: Bool
+    @Published var inputCaptureActive: Bool
+    @Published private(set) var inputEventsEmitted: UInt64 = 0
     @Published private(set) var streamPhase: StreamPhase = .waiting
-    @Published private(set) var currentImage: CGImage?
-    @Published private(set) var currentFrameSequence: UInt64 = 0
+    @Published private(set) var hasActiveFrame: Bool = false
     @Published private(set) var currentResolution: (width: UInt32, height: UInt32)?
     @Published private(set) var telemetry: TelemetrySnapshot?
     @Published private(set) var renderStats: RenderLatencyStats?
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
 
-    let customTitle: String?
-    var onRequestClose: (() -> Void)?
+    /// Latest presented frame kept outside `@Published` so steady-state 60/120 FPS frames
+    /// render directly onto `CALayer.contents` without re-evaluating SwiftUI.
+    private(set) var lastPresentedFrame: PresentedFrameContents?
+    private(set) var lastPresentedSequence: UInt64 = 0
 
+    let customTitle: String?
+    let inputModeLabel: String
+    let touchpadPassthroughEnabled: Bool
+    var localShortcuts: LocalShortcutProfile = .default
+    var onRequestClose: (() -> Void)?
+    var onToggleFullscreen: (() -> Void)?
+    var onTrackpadTouches: (([RawTrackpadTouch]) -> Void)?
+    var onInputCaptureDeactivated: (() -> Void)?
+
+    private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()
+    private let inputWriter: InputPipeWriter?
     private var latencyTracker = RenderLatencyTracker()
     private var lastStatsPublishNs: UInt64 = 0
+    private var pendingCoalescedFrames: UInt64 = 0
+    private var rawInputEventsEmitted: UInt64 = 0
+    private var lastPointerCountPublishNs: UInt64 = 0
     private var readerStarted = false
     private let stopFlag = AtomicFlag()
     private let readerQueue = DispatchQueue(
@@ -55,6 +95,11 @@ final class ViewerState: ObservableObject {
         self.language = options.language
         self.hudVisible = options.hudVisible
         self.customTitle = options.windowTitle
+        self.inputEnabled = options.enableInput
+        self.inputCaptureActive = options.enableInput
+        self.inputModeLabel = options.inputModeLabel
+        self.touchpadPassthroughEnabled = options.touchpadPassthrough
+        self.inputWriter = options.enableInput ? InputPipeWriter(fileDescriptor: STDOUT_FILENO) : nil
     }
 
     func toggleHud() {
@@ -65,9 +110,140 @@ final class ViewerState: ObservableObject {
         language = (language == .en) ? .pl : .en
     }
 
+    func toggleInputCapture() {
+        guard inputEnabled else { return }
+        if inputCaptureActive {
+            inputCaptureActive = false
+            onInputCaptureDeactivated?()
+            emitReleaseAll()
+        } else {
+            inputCaptureActive = true
+        }
+    }
+
+    func requestToggleFullscreen() {
+        onToggleFullscreen?()
+    }
+
     func requestClose() {
+        emitReleaseAll()
         stopPipeReader()
         onRequestClose?()
+    }
+
+    // MARK: - M3 Input Emission (stdout QM3P / QM3I)
+
+    func emitPointerMove(xNorm: UInt16, yNorm: UInt16) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueuePointer(.pointer(xNorm: xNorm, yNorm: yNorm, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if rawInputEventsEmitted == 1 || (nowNs &- lastPointerCountPublishNs) >= 100_000_000 {
+            lastPointerCountPublishNs = nowNs
+            inputEventsEmitted = rawInputEventsEmitted
+        }
+    }
+
+    func emitMouseButton(
+        button: InputMouseButton,
+        state: InputButtonState,
+        xNorm: UInt16,
+        yNorm: UInt16
+    ) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(
+            .mouseButton(
+                button: button,
+                state: state,
+                xNorm: xNorm,
+                yNorm: yNorm,
+                clientTsUs: ts
+            )
+        )
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitMouseScroll(dx120: Int32, dy120: Int32) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard dx120 != 0 || dy120 != 0 else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.mouseScroll(dx120: dx120, dy120: dy120, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitKeyEvent(
+        macKeycode: UInt16,
+        state: InputKeyState,
+        modifiers: InputModifiers,
+        characters: String?
+    ) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(
+            .key(
+                macKeycode: macKeycode,
+                state: state,
+                modifiers: modifiers,
+                characters: characters,
+                clientTsUs: ts
+            )
+        )
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitUnicodeText(_ text: String) {
+        guard inputEnabled, inputCaptureActive, !text.isEmpty, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.unicodeText(text: text, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitReleaseAll() {
+        guard inputEnabled, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.releaseAll(clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitTouchpadFrame(contacts: [TouchpadContact]) {
+        guard inputEnabled, touchpadPassthroughEnabled, let writer = inputWriter else { return }
+        if !contacts.isEmpty && !inputCaptureActive {
+            return
+        }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.touchpadFrame(contacts: contacts, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if contacts.isEmpty || rawInputEventsEmitted == 1 || (nowNs &- lastPointerCountPublishNs) >= 100_000_000 {
+            lastPointerCountPublishNs = nowNs
+            inputEventsEmitted = rawInputEventsEmitted
+        }
+    }
+
+    private static func monotonicTimestampUs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000
+    }
+
+    // MARK: - Video Surface Attachment, Render Stats & Stdin Pipe Reader
+
+    func attachVideoView(_ view: VideoLayerNSView) {
+        videoView = view
+        guard let frame = lastPresentedFrame else { return }
+        view.present(frame: frame, sequence: lastPresentedSequence) { [weak self] durationUs in
+            // Defer @Published stats refresh out of SwiftUI's makeNSView pass.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.recordRenderCommit(durationUs: durationUs)
+                }
+            }
+        }
     }
 
     func recordRenderCommit(durationUs: UInt64) {
@@ -77,6 +253,13 @@ final class ViewerState: ObservableObject {
         if latencyTracker.renderedFrameCount == 1 || (nowNs &- lastStatsPublishNs) >= 100_000_000 {
             lastStatsPublishNs = nowNs
             renderStats = latencyTracker.stats()
+            syncCoalescedFrames()
+        }
+    }
+
+    private func syncCoalescedFrames() {
+        if coalescedFrames != pendingCoalescedFrames {
+            coalescedFrames = pendingCoalescedFrames
         }
     }
 
@@ -102,22 +285,26 @@ final class ViewerState: ObservableObject {
                 }
 
                 if bytesRead > 0 {
-                    let chunk = Data(readBuffer[0..<bytesRead])
                     do {
-                        let messages = try decoder.append(chunk)
+                        let messages = try readBuffer.withUnsafeBytes { rawBuf -> [PipeMessage] in
+                            let slice = UnsafeRawBufferPointer(start: rawBuf.baseAddress, count: bytesRead)
+                            return try decoder.append(slice)
+                        }
                         for message in messages {
                             switch message {
                             case .frame(let packet):
                                 let result = mailbox.store(packet)
                                 if result.needsSchedule {
-                                    Task { @MainActor [weak self] in
-                                        self?.drainLatestFrame()
+                                    DispatchQueue.main.async { [weak self] in
+                                        MainActor.assumeIsolated {
+                                            self?.drainLatestFrame()
+                                        }
                                     }
                                 }
                             case .h264Frame(let packet):
-                                let decoded: DecodedVideoImage?
+                                let decoded: DecodedVideoSurface?
                                 do {
-                                    decoded = try vtDecoder.decode(packet)
+                                    decoded = try vtDecoder.decodeSurface(packet)
                                 } catch VideoToolboxDecoderError.decodeFailed {
                                     // Recover cleanly on the next IDR if an upstream frame was lost.
                                     vtDecoder.resetKeyframeState()
@@ -138,29 +325,41 @@ final class ViewerState: ObservableObject {
 
                                     let result = mailbox.store(decoded)
                                     if result.needsSchedule || statsSnapshot != nil {
-                                        Task { @MainActor [weak self] in
-                                            if let statsSnapshot {
-                                                self?.localDecodeStats = statsSnapshot
-                                            }
-                                            if result.needsSchedule {
-                                                self?.drainLatestFrame()
+                                        DispatchQueue.main.async { [weak self] in
+                                            MainActor.assumeIsolated {
+                                                guard let self else { return }
+                                                if let statsSnapshot {
+                                                    self.localDecodeStats = statsSnapshot
+                                                }
+                                                if result.needsSchedule {
+                                                    self.drainLatestFrame()
+                                                }
                                             }
                                         }
                                     }
                                 }
                             case .telemetry(let snapshot):
-                                Task { @MainActor [weak self] in
-                                    self?.telemetry = snapshot
+                                DispatchQueue.main.async { [weak self] in
+                                    MainActor.assumeIsolated {
+                                        guard let self else { return }
+                                        if self.telemetry != snapshot {
+                                            self.telemetry = snapshot
+                                        }
+                                    }
                                 }
                             case .endOfStream:
                                 let finalDecodeStats = decodeLatencyTracker.stats()
                                 stopFlag.set()
-                                Task { @MainActor [weak self] in
-                                    if let finalDecodeStats {
-                                        self?.localDecodeStats = finalDecodeStats
+                                DispatchQueue.main.async { [weak self] in
+                                    MainActor.assumeIsolated {
+                                        guard let self else { return }
+                                        if let finalDecodeStats {
+                                            self.localDecodeStats = finalDecodeStats
+                                        }
+                                        self.drainLatestFrame()
+                                        self.syncCoalescedFrames()
+                                        self.streamPhase = .ended
                                     }
-                                    self?.drainLatestFrame()
-                                    self?.streamPhase = .ended
                                 }
                                 return
                             }
@@ -168,23 +367,29 @@ final class ViewerState: ObservableObject {
                     } catch {
                         let message = String(describing: error)
                         stopFlag.set()
-                        Task { @MainActor [weak self] in
-                            self?.streamPhase = .error(message)
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                self?.streamPhase = .error(message)
+                            }
                         }
                         return
                     }
                 } else if bytesRead == 0 {
                     // Graceful EOF on stdin.
                     let finalDecodeStats = decodeLatencyTracker.stats()
-                    Task { @MainActor [weak self] in
-                        if let finalDecodeStats {
-                            self?.localDecodeStats = finalDecodeStats
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if let finalDecodeStats {
+                                self.localDecodeStats = finalDecodeStats
+                            }
+                            self.drainLatestFrame()
+                            self.syncCoalescedFrames()
+                            if case .error = self.streamPhase {
+                                return
+                            }
+                            self.streamPhase = .ended
                         }
-                        self?.drainLatestFrame()
-                        if let self, case .error = self.streamPhase {
-                            return
-                        }
-                        self?.streamPhase = .ended
                     }
                     return
                 } else {
@@ -192,8 +397,10 @@ final class ViewerState: ObservableObject {
                         continue
                     }
                     let errMsg = String(cString: strerror(errno))
-                    Task { @MainActor [weak self] in
-                        self?.streamPhase = .error(errMsg)
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.streamPhase = .error(errMsg)
+                        }
                     }
                     return
                 }
@@ -207,21 +414,183 @@ final class ViewerState: ObservableObject {
 
     private func drainLatestFrame() {
         guard let entry = mailbox.takeLatest() else { return }
-        coalescedFrames = mailbox.totalCoalescedFrames
+        pendingCoalescedFrames = mailbox.totalCoalescedFrames
 
-        guard let cgImage = entry.resolveCGImage() else {
+        guard let layerContents = entry.resolveLayerContents() else {
             return
         }
 
-        currentImage = cgImage
-        currentFrameSequence = entry.sequence
-        currentResolution = (entry.width, entry.height)
-        if case .waiting = streamPhase {
-            streamPhase = .streaming
-        } else if case .ended = streamPhase {
-            // Keep ended status if final frame drained alongside EOF/QM2E.
+        let retainedPixelBuffer: AnyObject?
+        if case .decodedSurface(let surface) = entry {
+            retainedPixelBuffer = surface.pixelBuffer
         } else {
+            retainedPixelBuffer = nil
+        }
+
+        let presented = PresentedFrameContents(
+            contents: layerContents,
+            width: entry.width,
+            height: entry.height,
+            retainedPixelBuffer: retainedPixelBuffer
+        )
+        let sequence = entry.sequence
+        lastPresentedFrame = presented
+        lastPresentedSequence = sequence
+
+        // Direct Core Animation hot path: bypass SwiftUI diffing on steady-state frames.
+        videoView?.present(frame: presented, sequence: sequence) { durationUs in
+            recordRenderCommit(durationUs: durationUs)
+        }
+
+        // Only update @Published SwiftUI state when UI-visible transitions occur.
+        if !hasActiveFrame {
+            hasActiveFrame = true
+        }
+        if currentResolution?.width != entry.width || currentResolution?.height != entry.height {
+            currentResolution = (entry.width, entry.height)
+        }
+        if case .ended = streamPhase {
+            // Keep ended status if final frame drained alongside EOF/QM2E.
+        } else if streamPhase != .streaming {
             streamPhase = .streaming
+        }
+    }
+}
+
+/// Thread-safe serial stdout writer for `QM3P` / `QM3I` input frames.
+///
+/// Coalesces consecutive pointer-move frames under backpressure (latest-wins) while
+/// preserving strict ordering ahead of discrete input events (clicks, keys, scrolls, release_all).
+final class InputPipeWriter: @unchecked Sendable {
+    private let fileDescriptor: Int32
+    private let lock = NSLock()
+    private let writerQueue = DispatchQueue(
+        label: "quickmote.viewer.stdout-input-writer",
+        qos: .userInteractive
+    )
+    private var discreteQueue: [InputPipeMessage] = []
+    private var pendingPointer: InputPipeMessage?
+    private var drainScheduled = false
+    private var isClosed = false
+
+    init(fileDescriptor: Int32 = STDOUT_FILENO) {
+        self.fileDescriptor = fileDescriptor
+        // Prevent SIGPIPE from terminating the viewer if the parent closes stdout.
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }
+
+    func enqueuePointer(_ message: InputPipeMessage) {
+        let shouldSchedule: Bool
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        pendingPointer = message
+        shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            scheduleDrain()
+        }
+    }
+
+    func enqueueDiscrete(_ message: InputPipeMessage) {
+        let shouldSchedule: Bool
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        // Flush any queued latest pointer move before this discrete event to preserve ordering.
+        if let pointer = pendingPointer {
+            discreteQueue.append(pointer)
+            pendingPointer = nil
+        }
+        discreteQueue.append(message)
+        shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            scheduleDrain()
+        }
+    }
+
+    private func scheduleDrain() {
+        writerQueue.async { [weak self] in
+            self?.drainLoop()
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let nextMessage: InputPipeMessage?
+            lock.lock()
+            if isClosed {
+                discreteQueue.removeAll(keepingCapacity: false)
+                pendingPointer = nil
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            if !discreteQueue.isEmpty {
+                nextMessage = discreteQueue.removeFirst()
+            } else if let pointer = pendingPointer {
+                pendingPointer = nil
+                nextMessage = pointer
+            } else {
+                drainScheduled = false
+                nextMessage = nil
+            }
+            lock.unlock()
+
+            guard let message = nextMessage else {
+                return
+            }
+
+            guard let wireBytes = try? InputPipeEncoder.encode(message) else {
+                continue
+            }
+
+            if !writeAll(wireBytes) {
+                lock.lock()
+                isClosed = true
+                discreteQueue.removeAll(keepingCapacity: false)
+                pendingPointer = nil
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+        }
+    }
+
+    private func writeAll(_ data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.baseAddress else { return true }
+            var totalWritten = 0
+            let totalCount = rawBuffer.count
+
+            while totalWritten < totalCount {
+                let ptr = baseAddress.advanced(by: totalWritten)
+                let written = Darwin.write(fileDescriptor, ptr, totalCount - totalWritten)
+                if written > 0 {
+                    totalWritten += written
+                } else if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                } else {
+                    return false
+                }
+            }
+            return true
         }
     }
 }

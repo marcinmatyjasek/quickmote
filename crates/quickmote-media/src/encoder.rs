@@ -4,9 +4,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::h264::{contains_keyframe, AnnexBAccessUnitSplitter};
 use crate::negotiate::HostEncoderCapabilities;
@@ -41,6 +41,16 @@ pub trait VideoEncoder {
     ///
     /// Returns an error if the encoder fails while flushing or shutting down.
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError>;
+
+    /// Requests that the encoder emit an IDR keyframe with inline parameter sets on the next
+    /// [`encode`](Self::encode) call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] if the underlying encoder fails to reset or schedule a keyframe.
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        Ok(())
+    }
 }
 
 /// Validates that an incoming [`RawFrame`] matches the configured dimensions and pixel format.
@@ -93,6 +103,7 @@ pub struct FakeVideoEncoder {
     config: EncoderConfig,
     frames_encoded: u64,
     simulated_encode_us: u64,
+    force_next_keyframe: bool,
 }
 
 impl FakeVideoEncoder {
@@ -107,6 +118,7 @@ impl FakeVideoEncoder {
             config,
             frames_encoded: 0,
             simulated_encode_us: 1_000,
+            force_next_keyframe: false,
         })
     }
 
@@ -132,7 +144,8 @@ impl VideoEncoder for FakeVideoEncoder {
         validate_frame_against_config(frame, &self.config)?;
 
         let interval = u64::from(self.config.keyframe_interval);
-        let is_keyframe = self.frames_encoded.is_multiple_of(interval);
+        let is_keyframe = self.force_next_keyframe || self.frames_encoded.is_multiple_of(interval);
+        self.force_next_keyframe = false;
         self.frames_encoded = self.frames_encoded.saturating_add(1);
 
         let seq_bytes = frame.sequence.to_be_bytes();
@@ -166,6 +179,11 @@ impl VideoEncoder for FakeVideoEncoder {
 
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
         Ok(Vec::new())
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        self.force_next_keyframe = true;
+        Ok(())
     }
 }
 
@@ -481,22 +499,28 @@ struct PendingFrame {
     encode_start_instant: Instant,
 }
 
-struct StampedAccessUnit {
-    payload: Vec<u8>,
-    done_instant: Instant,
+const ENCODE_FIRST_CHUNK_WAIT: Duration = Duration::from_millis(16);
+const AU_IDLE_FLUSH_WAIT: Duration = Duration::from_millis(2);
+
+struct RawStdoutChunk {
+    bytes: Vec<u8>,
+    received_at: Instant,
 }
 
 /// Hardware or software H.264 encoder backed by a streaming `ffmpeg` child process.
 ///
 /// Raw frames are written to `ffmpeg`'s stdin pipe while a dedicated background reader thread
-/// parses Annex-B Access Units from stdout using [`AnnexBAccessUnitSplitter`] to avoid OS pipe
-/// deadlocks and capture real per-packet encode completion timestamps.
+/// streams stdout chunks into [`AnnexBAccessUnitSplitter`]. Low-latency idle Access-Unit flushing
+/// emits completed single-slice frames within ~2 ms of encoder output instead of stalling until
+/// the next frame's start code arrives.
 pub struct FfmpegH264Encoder {
     backend: EncoderBackendKind,
     config: EncoderConfig,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    au_rx: Receiver<Result<StampedAccessUnit, String>>,
+    chunk_rx: Receiver<Result<RawStdoutChunk, String>>,
+    splitter: AnnexBAccessUnitSplitter,
+    last_chunk_instant: Option<Instant>,
     stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<String>>,
     pending_frames: VecDeque<PendingFrame>,
@@ -555,37 +579,26 @@ impl FfmpegH264Encoder {
                 message: "failed to acquire ffmpeg stderr pipe".to_string(),
             })?;
 
-        let (au_tx, au_rx) = mpsc::channel();
+        let (chunk_tx, chunk_rx) = mpsc::channel();
         let stdout_thread = thread::spawn(move || {
-            let mut splitter = AnnexBAccessUnitSplitter::new();
             let mut buf = [0u8; 65_536];
             loop {
                 match stdout.read(&mut buf) {
-                    Ok(0) => {
-                        if let Some(final_au) = splitter.flush() {
-                            let _ = au_tx.send(Ok(StampedAccessUnit {
-                                payload: final_au,
-                                done_instant: Instant::now(),
-                            }));
-                        }
-                        break;
-                    }
+                    Ok(0) => break,
                     Ok(n) => {
-                        let done_instant = Instant::now();
-                        for au in splitter.push(&buf[..n]) {
-                            if au_tx
-                                .send(Ok(StampedAccessUnit {
-                                    payload: au,
-                                    done_instant,
-                                }))
-                                .is_err()
-                            {
-                                return;
-                            }
+                        let received_at = Instant::now();
+                        if chunk_tx
+                            .send(Ok(RawStdoutChunk {
+                                bytes: buf[..n].to_vec(),
+                                received_at,
+                            }))
+                            .is_err()
+                        {
+                            return;
                         }
                     }
                     Err(err) => {
-                        let _ = au_tx.send(Err(err.to_string()));
+                        let _ = chunk_tx.send(Err(err.to_string()));
                         break;
                     }
                 }
@@ -603,7 +616,9 @@ impl FfmpegH264Encoder {
             config,
             child: Some(child),
             stdin: Some(stdin),
-            au_rx,
+            chunk_rx,
+            splitter: AnnexBAccessUnitSplitter::new(),
+            last_chunk_instant: None,
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
             pending_frames: VecDeque::new(),
@@ -612,13 +627,23 @@ impl FfmpegH264Encoder {
         })
     }
 
-    fn drain_ready_packets(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
+    fn ingest_chunk(&mut self, chunk: RawStdoutChunk, packets: &mut Vec<EncodedPacket>) {
+        self.last_chunk_instant = Some(chunk.received_at);
+        for au in self.splitter.push(&chunk.bytes) {
+            packets.push(self.build_packet(au, chunk.received_at));
+        }
+    }
+
+    fn drain_ready_packets(
+        &mut self,
+        wait_for_frame: bool,
+    ) -> Result<Vec<EncodedPacket>, MediaError> {
         let mut packets = Vec::new();
+
+        // First ingest any stdout chunks already buffered in the channel.
         loop {
-            match self.au_rx.try_recv() {
-                Ok(Ok(au)) => {
-                    packets.push(self.build_packet(au));
-                }
+            match self.chunk_rx.try_recv() {
+                Ok(Ok(chunk)) => self.ingest_chunk(chunk, &mut packets),
                 Ok(Err(err)) => {
                     return Err(MediaError::Io {
                         message: format!("failed reading ffmpeg stdout: {err}"),
@@ -627,10 +652,58 @@ impl FfmpegH264Encoder {
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+
+        if !wait_for_frame {
+            return Ok(packets);
+        }
+
+        let wait_deadline = Instant::now() + ENCODE_FIRST_CHUNK_WAIT;
+        while packets.is_empty() {
+            let timeout = if self.splitter.has_pending_vcl_frame() {
+                AU_IDLE_FLUSH_WAIT
+            } else {
+                let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                remaining
+            };
+
+            match self.chunk_rx.recv_timeout(timeout) {
+                Ok(Ok(chunk)) => self.ingest_chunk(chunk, &mut packets),
+                Ok(Err(err)) => {
+                    return Err(MediaError::Io {
+                        message: format!("failed reading ffmpeg stdout: {err}"),
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(au) = self.splitter.flush_idle_access_unit() {
+                        let done = self.last_chunk_instant.unwrap_or_else(Instant::now);
+                        packets.push(self.build_packet(au, done));
+                    }
+                    break;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        // Drain any remaining chunks that arrived immediately after the first packet.
+        loop {
+            match self.chunk_rx.try_recv() {
+                Ok(Ok(chunk)) => self.ingest_chunk(chunk, &mut packets),
+                Ok(Err(err)) => {
+                    return Err(MediaError::Io {
+                        message: format!("failed reading ffmpeg stdout: {err}"),
+                    });
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+
         Ok(packets)
     }
 
-    fn build_packet(&mut self, au: StampedAccessUnit) -> EncodedPacket {
+    fn build_packet(&mut self, payload: Vec<u8>, done_instant: Instant) -> EncodedPacket {
         let meta = self
             .pending_frames
             .pop_front()
@@ -639,18 +712,18 @@ impl FfmpegH264Encoder {
                 sequence: 0,
                 capture_start_us: 0,
                 capture_done_us: 0,
-                encode_start_instant: au.done_instant,
+                encode_start_instant: done_instant,
             });
 
         let measured_encode_us = u64::try_from(
-            au.done_instant
+            done_instant
                 .saturating_duration_since(meta.encode_start_instant)
                 .as_micros(),
         )
         .unwrap_or(u64::MAX);
         let encode_start_us = meta.capture_done_us;
         let encode_done_us = encode_start_us.saturating_add(measured_encode_us);
-        let is_keyframe = contains_keyframe(&au.payload);
+        let is_keyframe = contains_keyframe(&payload);
 
         EncodedPacket {
             sequence: meta.sequence,
@@ -661,7 +734,7 @@ impl FfmpegH264Encoder {
             capture_done_us: meta.capture_done_us,
             encode_start_us,
             encode_done_us,
-            payload: au.payload,
+            payload,
         }
     }
 
@@ -713,6 +786,20 @@ impl FfmpegH264Encoder {
             message: format!("failed writing frame {sequence} to ffmpeg stdin: {write_err}"),
         }
     }
+
+    fn shutdown_process(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn compact_ffmpeg_stderr(stderr_text: &str) -> String {
@@ -761,7 +848,7 @@ impl VideoEncoder for FfmpegH264Encoder {
         self.pending_frames.push_back(pending);
         self.last_submitted = Some(pending);
 
-        self.drain_ready_packets()
+        self.drain_ready_packets(true)
     }
 
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
@@ -777,7 +864,11 @@ impl VideoEncoder for FfmpegH264Encoder {
             let _ = handle.join();
         }
 
-        let packets = self.drain_ready_packets()?;
+        let mut packets = self.drain_ready_packets(false)?;
+        if let Some(final_au) = self.splitter.flush() {
+            let done = self.last_chunk_instant.unwrap_or_else(Instant::now);
+            packets.push(self.build_packet(final_au, done));
+        }
 
         let stderr_text = self
             .stderr_thread
@@ -806,20 +897,25 @@ impl VideoEncoder for FfmpegH264Encoder {
 
         Ok(packets)
     }
+
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.shutdown_process();
+        self.pending_frames.clear();
+        self.last_submitted = None;
+        self.last_chunk_instant = None;
+        self.splitter = AnnexBAccessUnitSplitter::new();
+
+        let fresh = Self::new(self.backend, self.config.clone())?;
+        *self = fresh;
+        Ok(())
+    }
 }
 
 impl Drop for FfmpegH264Encoder {
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_process();
     }
 }

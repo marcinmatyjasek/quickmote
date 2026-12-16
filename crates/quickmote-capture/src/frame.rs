@@ -150,6 +150,8 @@ pub enum CaptureError {
     RestoreTokenRejected(String),
     /// Required capture backend (portal, PipeWire, X11 display, etc.) is unavailable.
     BackendUnavailable(String),
+    /// Requested capture source is not supported on the current operating system or platform.
+    UnsupportedPlatform(String),
     /// Capture source reached its configured frame limit or was stopped.
     EndOfStream,
     /// Underlying filesystem or process I/O error.
@@ -170,6 +172,7 @@ impl fmt::Display for CaptureError {
                 write!(f, "portal restore_token rejected or expired: {msg}")
             }
             Self::BackendUnavailable(msg) => write!(f, "capture backend unavailable: {msg}"),
+            Self::UnsupportedPlatform(msg) => write!(f, "unsupported capture platform: {msg}"),
             Self::EndOfStream => write!(f, "capture source reached end of stream"),
             Self::Io(msg) => write!(f, "capture I/O error: {msg}"),
         }

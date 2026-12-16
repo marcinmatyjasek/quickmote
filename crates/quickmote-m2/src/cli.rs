@@ -107,6 +107,50 @@ pub enum PortalSourceChoice {
     Virtual,
 }
 
+/// Host remote input injector selection for `--input`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputInjectorChoice {
+    /// Automatic host selection (Wayland RemoteDesktop on Linux with fake fallback; fake on macOS).
+    Auto,
+    /// Require live Linux Wayland RemoteDesktop injection (`mutter` / `portal`).
+    Wayland,
+    /// Deterministic in-memory recording injector for benchmarks and tests.
+    Fake,
+    /// Disable host input control completely and omit `FeatureFlags::INPUT_CONTROL`.
+    None,
+}
+
+/// Wayland RemoteDesktop D-Bus backend preference for `--input-backend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputBackendChoice {
+    /// Try GNOME `org.gnome.Mutter.RemoteDesktop` first, falling back to XDG Desktop Portal.
+    Auto,
+    /// Require direct GNOME `org.gnome.Mutter.RemoteDesktop`.
+    Mutter,
+    /// Require `org.freedesktop.portal.RemoteDesktop`.
+    Portal,
+}
+
+/// Client keyboard mapping mode for `--input-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputModeChoice {
+    /// Automatically remap standard macOS Command shortcuts to Linux Ctrl and Polish diacritics to Unicode text.
+    AutoTranslate,
+    /// Forward macOS keycodes 1:1 to physical Linux evdev keycodes without shortcut remapping.
+    Physical,
+}
+
+impl InputModeChoice {
+    /// Returns the canonical lowercase CLI identifier (`"auto-translate"` or `"physical"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoTranslate => "auto-translate",
+            Self::Physical => "physical",
+        }
+    }
+}
+
 /// Parsed options for the `host` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCliConfig {
@@ -138,6 +182,10 @@ pub struct HostCliConfig {
     pub frames: u64,
     /// Pace synthetic frame generation to real-time `fps` intervals (default: `false`).
     pub pace_realtime: bool,
+    /// Host remote input injector selection (default: [`InputInjectorChoice::Auto`]).
+    pub input: InputInjectorChoice,
+    /// Wayland RemoteDesktop D-Bus backend preference (default: [`InputBackendChoice::Auto`]).
+    pub input_backend: InputBackendChoice,
     /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
     pub output_format: OutputFormat,
 }
@@ -161,6 +209,10 @@ pub struct ClientCliConfig {
     pub lang: ViewerLang,
     /// Maximum frames to render (`0` = continue until the host ends the stream or Ctrl+C).
     pub max_frames: u64,
+    /// Whether M3 remote mouse and keyboard input forwarding is enabled (default: `true`).
+    pub enable_input: bool,
+    /// Keyboard translation strategy used when forwarding macOS key events (default: [`InputModeChoice::AutoTranslate`]).
+    pub input_mode: InputModeChoice,
     /// Output format for the final client session report (default: [`OutputFormat::Text`]).
     pub output_format: OutputFormat,
 }
@@ -204,8 +256,62 @@ impl Default for LoopbackBenchConfig {
     }
 }
 
+/// Parsed options for the `click-latency-bench` subcommand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickLatencyBenchConfig {
+    /// Frame width in pixels (default: `1280`).
+    pub width: u32,
+    /// Frame height in pixels (default: `720`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Number of click-to-display latency probes to execute (default: `20`).
+    pub clicks: u32,
+    /// Video encoder backend selection for loopback mode (default: [`EncoderChoice::Auto`]).
+    pub encoder: EncoderChoice,
+    /// Video decoder backend selection (default: [`DecoderChoice::Auto`]).
+    pub decoder: DecoderChoice,
+    /// Target average encoding bitrate in kilobits per second (default: `6000`).
+    pub bitrate_kbps: u32,
+    /// Per-click visual response timeout in milliseconds (default: `1000`).
+    pub timeout_ms: u64,
+    /// Euclidean RGB color-distance threshold for detecting a box color flip (default: `80.0`).
+    pub color_threshold: f64,
+    /// Pace synthetic frame capture at real-time `fps` intervals in loopback mode (default: `false`).
+    pub pace_realtime: bool,
+    /// Optional remote host QUIC socket address for live click-to-display measurement.
+    pub connect: Option<SocketAddr>,
+    /// Pinned SHA-256 TLS fingerprint of the remote host (required when `--connect` is specified).
+    pub fingerprint: Option<CertificateFingerprint>,
+    /// Permit loopback addresses when `--connect` is set (default: `false`).
+    pub allow_loopback: bool,
+    /// Output format for the click-latency benchmark report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for ClickLatencyBenchConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            clicks: 20,
+            encoder: EncoderChoice::Auto,
+            decoder: DecoderChoice::Auto,
+            bitrate_kbps: 6000,
+            timeout_ms: 1000,
+            color_threshold: 80.0,
+            pace_realtime: false,
+            connect: None,
+            fingerprint: None,
+            allow_loopback: false,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
 /// Parsed top-level CLI action for `quickmote-m2`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
     /// Print usage help and exit with status `0`.
     Help,
@@ -217,20 +323,23 @@ pub enum CliAction {
     Client(ClientCliConfig),
     /// Run an end-to-end local QUIC loopback capture -> encode -> transport -> decode -> render benchmark.
     LoopbackBench(LoopbackBenchConfig),
+    /// Run a real-clock click-to-display latency benchmark over QUIC loopback or against a live remote host.
+    ClickLatencyBench(ClickLatencyBenchConfig),
 }
 
 /// Returns formatted CLI help text.
 #[must_use]
 pub fn help_text() -> &'static str {
-    "quickmote-m2 - Milestone M2 QUIC video host streamer, macOS viewer bridge, and loopback benchmark\n\
+    "quickmote-m2 - Quickmote QUIC video host streamer, macOS viewer bridge, input control, and latency benchmarks\n\
 \n\
 USAGE:\n\
     quickmote-m2 <SUBCOMMAND> [OPTIONS]\n\
 \n\
 SUBCOMMANDS:\n\
-    host              Start a QUIC H.264 video streaming host\n\
-    client            Connect to a Quickmote QUIC host and decode/render video\n\
-    loopback-bench    Run an in-process QUIC loopback video benchmark\n\
+    host                 Start a QUIC H.264 video streaming host with optional M3 remote input injection\n\
+    client               Connect to a Quickmote QUIC host and decode/render video with optional M3 input\n\
+    loopback-bench       Run an in-process QUIC loopback video benchmark\n\
+    click-latency-bench  Measure real-clock click-to-display latency over QUIC loopback or a live remote host\n\
 \n\
 HOST OPTIONS:\n\
     --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
@@ -246,6 +355,8 @@ HOST OPTIONS:\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --input <auto|wayland|fake|none>                 Remote input injector (default: auto)\n\
+    --input-backend <auto|mutter|portal>             Wayland RemoteDesktop D-Bus backend (default: auto)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 CLIENT OPTIONS:\n\
@@ -257,6 +368,8 @@ CLIENT OPTIONS:\n\
     --viewer-bin <path>                              Explicit path to QuickmoteViewer executable\n\
     --lang <en|pl>                                   Viewer UI language (default: en)\n\
     --max-frames <u64>                               Stop after N rendered frames (default: 0 = until stream ends)\n\
+    --input | --no-input                             Enable or disable M3 remote input forwarding (default: --input)\n\
+    --input-mode <auto-translate|physical>           Keyboard mapping mode (default: auto-translate)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 LOOPBACK-BENCH OPTIONS:\n\
@@ -268,6 +381,22 @@ LOOPBACK-BENCH OPTIONS:\n\
     --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
     --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
+CLICK-LATENCY-BENCH OPTIONS:\n\
+    --width <u32>                                    Frame width (default: 1280)\n\
+    --height <u32>                                   Frame height (default: 720)\n\
+    --fps <u32>                                      Target FPS (default: 60)\n\
+    --clicks <u32>                                   Number of click latency probes (default: 20)\n\
+    --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend for loopback (default: auto)\n\
+    --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
+    --bitrate-kbps <u32>                             Target bitrate in kbps (default: 6000)\n\
+    --timeout-ms <u64>                               Per-click detection timeout in ms (default: 1000)\n\
+    --color-threshold <f64>                          Euclidean RGB change threshold (default: 80.0)\n\
+    --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --connect <ip:port>                              Connect to a live remote host running click-latency-target.py\n\
+    --fingerprint <hex>                              Pinned TLS SHA-256 fingerprint (required with --connect)\n\
+    --allow-loopback                                 Permit loopback target address with --connect\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 GLOBAL OPTIONS:\n\
@@ -290,7 +419,7 @@ pub fn version_text() -> String {
 pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
     let Some(first) = args.first().map(String::as_str) else {
         return Err(M2Error::Cli(
-            "missing subcommand (`host`, `client`, or `loopback-bench`; run with `--help`)"
+            "missing subcommand (`host`, `client`, `loopback-bench`, or `click-latency-bench`; run with `--help`)"
                 .to_string(),
         ));
     };
@@ -301,8 +430,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
         "host" => parse_host_args(&args[1..]),
         "client" => parse_client_args(&args[1..]),
         "loopback-bench" => parse_loopback_bench_args(&args[1..]),
+        "click-latency-bench" => parse_click_latency_bench_args(&args[1..]),
         unknown => Err(M2Error::Cli(format!(
-            "unrecognized subcommand `{unknown}` (expected `host`, `client`, or `loopback-bench`; run with `--help`)"
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, or `click-latency-bench`; run with `--help`)"
         ))),
     }
 }
@@ -322,6 +452,8 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut bitrate_kbps = 12_000u32;
     let mut frames = 0u64;
     let mut pace_realtime = false;
+    let mut input = InputInjectorChoice::Auto;
+    let mut input_backend = InputBackendChoice::Auto;
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -405,6 +537,33 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                 frames = parse_u64(val, "--frames")?;
             }
             "--pace-realtime" => pace_realtime = true,
+            "--input" => {
+                let val = next_value(args, &mut idx, "--input")?;
+                input = match val {
+                    "auto" => InputInjectorChoice::Auto,
+                    "wayland" => InputInjectorChoice::Wayland,
+                    "fake" => InputInjectorChoice::Fake,
+                    "none" => InputInjectorChoice::None,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--input` value `{other}` (expected auto|wayland|fake|none)"
+                        )));
+                    }
+                };
+            }
+            "--input-backend" => {
+                let val = next_value(args, &mut idx, "--input-backend")?;
+                input_backend = match val {
+                    "auto" => InputBackendChoice::Auto,
+                    "mutter" => InputBackendChoice::Mutter,
+                    "portal" => InputBackendChoice::Portal,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--input-backend` value `{other}` (expected auto|mutter|portal)"
+                        )));
+                    }
+                };
+            }
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -435,6 +594,8 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         bitrate_kbps,
         frames,
         pace_realtime,
+        input,
+        input_backend,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }
@@ -448,6 +609,8 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut viewer_bin: Option<PathBuf> = None;
     let mut lang = ViewerLang::En;
     let mut max_frames = 0u64;
+    let mut selected_input: Option<bool> = None;
+    let mut input_mode = InputModeChoice::AutoTranslate;
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -507,6 +670,20 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                 let val = next_value(args, &mut idx, "--max-frames")?;
                 max_frames = parse_u64(val, "--max-frames")?;
             }
+            "--input" => select_bool_flag(&mut selected_input, true, "--input", "--no-input")?,
+            "--no-input" => select_bool_flag(&mut selected_input, false, "--input", "--no-input")?,
+            "--input-mode" => {
+                let val = next_value(args, &mut idx, "--input-mode")?;
+                input_mode = match val {
+                    "auto-translate" => InputModeChoice::AutoTranslate,
+                    "physical" => InputModeChoice::Physical,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--input-mode` value `{other}` (expected auto-translate|physical)"
+                        )));
+                    }
+                };
+            }
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -531,6 +708,8 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
         viewer_bin,
         lang,
         max_frames,
+        enable_input: selected_input.unwrap_or(true),
+        input_mode,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }
@@ -586,6 +765,85 @@ fn parse_loopback_bench_args(args: &[String]) -> Result<CliAction, M2Error> {
 
     cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
     Ok(CliAction::LoopbackBench(cfg))
+}
+
+fn parse_click_latency_bench_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = ClickLatencyBenchConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                cfg.width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                cfg.height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                cfg.fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--clicks" => {
+                let val = next_value(args, &mut idx, "--clicks")?;
+                cfg.clicks = parse_positive_u32(val, "--clicks")?;
+            }
+            "--encoder" => {
+                let val = next_value(args, &mut idx, "--encoder")?;
+                cfg.encoder = parse_encoder_choice(val)?;
+            }
+            "--decoder" => {
+                let val = next_value(args, &mut idx, "--decoder")?;
+                cfg.decoder = parse_decoder_choice(val)?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                cfg.bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--timeout-ms" => {
+                let val = next_value(args, &mut idx, "--timeout-ms")?;
+                cfg.timeout_ms = parse_positive_u64(val, "--timeout-ms")?;
+            }
+            "--color-threshold" => {
+                let val = next_value(args, &mut idx, "--color-threshold")?;
+                cfg.color_threshold = parse_positive_f64(val, "--color-threshold")?;
+            }
+            "--pace-realtime" => cfg.pace_realtime = true,
+            "--connect" => {
+                let val = next_value(args, &mut idx, "--connect")?;
+                cfg.connect = Some(parse_socket_addr(val, "--connect")?);
+            }
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                let parsed = CertificateFingerprint::parse_hex(val)
+                    .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint` value: {err}")))?;
+                cfg.fingerprint = Some(parsed);
+            }
+            "--allow-loopback" => cfg.allow_loopback = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `click-latency-bench` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    if cfg.connect.is_some() && cfg.fingerprint.is_none() {
+        return Err(M2Error::Cli(
+            "`click-latency-bench` with `--connect <ip:port>` requires `--fingerprint <sha256>`"
+                .to_string(),
+        ));
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::ClickLatencyBench(cfg))
 }
 
 fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, M2Error> {
@@ -647,6 +905,37 @@ fn parse_positive_u64(val: &str, flag: &str) -> Result<u64, M2Error> {
         return Err(M2Error::Cli(format!("`{flag}` must be greater than zero")));
     }
     Ok(parsed)
+}
+
+fn parse_positive_f64(val: &str, flag: &str) -> Result<f64, M2Error> {
+    let parsed = val.parse::<f64>().map_err(|_| {
+        M2Error::Cli(format!(
+            "invalid floating-point number `{val}` for `{flag}`"
+        ))
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(M2Error::Cli(format!(
+            "`{flag}` must be a finite number greater than zero"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn select_bool_flag(
+    slot: &mut Option<bool>,
+    value: bool,
+    true_flag: &str,
+    false_flag: &str,
+) -> Result<(), M2Error> {
+    if let Some(existing) = *slot {
+        if existing != value {
+            return Err(M2Error::Cli(format!(
+                "cannot specify both `{true_flag}` and `{false_flag}`"
+            )));
+        }
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 fn select_format(slot: &mut Option<OutputFormat>, next: OutputFormat) -> Result<(), M2Error> {

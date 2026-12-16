@@ -5,9 +5,12 @@ use std::process::ExitCode;
 
 use quickmote_m2::cli::{help_text, parse_args, version_text, CliAction, OutputFormat};
 use quickmote_m2::format::{
-    render_host_report_json, render_host_report_text, render_m2_report_json, render_m2_report_text,
+    format_click_latency_report, render_host_report_json, render_host_report_text,
+    render_m2_report_json, render_m2_report_text,
 };
-use quickmote_m2::runner::{run_client_cli, run_host_cli, run_loopback_bench};
+use quickmote_m2::runner::{
+    run_click_latency_bench, run_client_cli, run_host_cli, run_loopback_bench,
+};
 use quickmote_probe::sanitize::sanitize_text;
 use tokio::sync::watch;
 
@@ -81,6 +84,17 @@ async fn main() -> ExitCode {
                     OutputFormat::Text => render_m2_report_text(&report),
                     OutputFormat::Json => render_m2_report_json(&report),
                 };
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::ClickLatencyBench(config) => match run_click_latency_bench(&config).await {
+            Ok(report) => {
+                let rendered = format_click_latency_report(&report, config.output_format);
                 print!("{rendered}");
                 ExitCode::SUCCESS
             }

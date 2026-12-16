@@ -9,15 +9,17 @@ use std::time::{Duration, Instant};
 
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    fragment_encoded_packet, negotiate_session, ControlMessage, DropReason, FrameReassembler,
+    classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
+    negotiate_session, ControlMessage, DatagramChannel, DropReason, FeatureFlags, FrameReassembler,
     FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
     NegotiationOffer, ReassembledFrame, TrafficClass,
 };
 
 use crate::error::TransportError;
+use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
-    build_transport_config, read_control_message, write_control_message, ControlStreamReader,
-    TAILSCALE_SAFE_DATAGRAM_BYTES,
+    bind_tuned_udp_socket, build_transport_config, read_control_message, write_control_message,
+    ControlStreamReader, TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use crate::tailscale::{validate_socket_addr, NetworkPolicy};
 use crate::tls::{
@@ -27,8 +29,8 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 6;
-const PACED_BURST_DELAY: Duration = Duration::from_micros(200);
+const PACED_BURST_FRAGMENTS: usize = 16;
+const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(500);
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +160,13 @@ impl QuicVideoServer {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
         server_config.transport_config(Arc::new(build_transport_config()));
 
-        let endpoint = quinn::Endpoint::server(server_config, addr)?;
+        let udp_socket = bind_tuned_udp_socket(addr)?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            udp_socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
 
         Ok(Self {
             endpoint,
@@ -279,6 +287,7 @@ impl QuicVideoServer {
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
             negotiated,
+            input_receiver_taken: false,
         })
     }
 
@@ -294,6 +303,7 @@ pub struct HostVideoSession {
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
     negotiated: NegotiatedSession,
+    input_receiver_taken: bool,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -310,6 +320,36 @@ impl HostVideoSession {
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
         &self.negotiated
+    }
+
+    /// Returns `true` when [`FeatureFlags::INPUT_CONTROL`] was negotiated for this session.
+    #[must_use]
+    pub const fn input_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::INPUT_CONTROL)
+    }
+
+    /// Takes exclusive ownership of the host-side [`HostInputReceiver`] for this session.
+    ///
+    /// Taking the receiver allows remote input handling to run concurrently with video streaming
+    /// and `SessionControl` message processing on a separate Tokio task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InputDisabled`] if [`FeatureFlags::INPUT_CONTROL`] was not
+    /// negotiated, or [`TransportError::InputStream`] if the input receiver was already taken.
+    pub fn take_input_receiver(&mut self) -> Result<HostInputReceiver, TransportError> {
+        if !self.input_enabled() {
+            return Err(TransportError::InputDisabled);
+        }
+        if self.input_receiver_taken {
+            return Err(TransportError::InputStream(
+                "host input receiver was already taken".to_string(),
+            ));
+        }
+        self.input_receiver_taken = true;
+        Ok(HostInputReceiver::new(self.connection.clone(), true))
     }
 
     /// Returns the remote peer's socket address.
@@ -353,12 +393,12 @@ impl HostVideoSession {
     }
 
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
-    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments in paced bursts over unreliable
-    /// QUIC datagrams.
+    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Small frames (`<= 6` fragments) are transmitted immediately with zero sleep overhead. Larger
-    /// frames (such as keyframes) are sent in bursts of 6 fragments separated by 200 µs micro-paces
-    /// to avoid overflowing Wi-Fi and WireGuard transmit queues.
+    /// Small frames (`<= 16` fragments — the common P-frame case) transmit immediately with zero
+    /// added delay. Large multi-fragment bursts (such as IDR keyframes or scene cuts) micro-pace
+    /// every 16 fragments by 500 microseconds so WireGuard/Wi-Fi TX queues do not drop tail
+    /// datagrams on instantaneous multi-gigabit bursts.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -378,7 +418,7 @@ impl HostVideoSession {
                 .map_err(|err| TransportError::Datagram(err.to_string()))?;
             let sent = idx + 1;
             if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
-                tokio::time::sleep(PACED_BURST_DELAY).await;
+                tokio::time::sleep(LARGE_FRAME_PACING_INTERVAL).await;
             }
         }
         Ok(count)
@@ -398,7 +438,16 @@ impl HostVideoSession {
             })?
             .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
 
-        fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
+        if self
+            .negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
+        {
+            fragment_encoded_packet_with_fec(packet, max_datagram_bytes)
+                .map_err(TransportError::from)
+        } else {
+            fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
+        }
     }
 
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
@@ -492,6 +541,7 @@ pub struct ClientVideoSession {
     ready_frames: VecDeque<ReassembledFrame>,
     started_at: Instant,
     pending_end_reason: Option<String>,
+    input_sender_taken: bool,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -527,7 +577,13 @@ impl ClientVideoSession {
         client_config.transport_config(Arc::new(build_transport_config()));
 
         let bind_addr = client_bind_addr_for(remote);
-        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+        let udp_socket = bind_tuned_udp_socket(bind_addr)?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp_socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         endpoint.set_default_client_config(client_config);
 
         let connecting = endpoint
@@ -577,6 +633,7 @@ impl ClientVideoSession {
                 ready_frames: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
+                input_sender_taken: false,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -612,6 +669,36 @@ impl ClientVideoSession {
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
         &self.negotiated
+    }
+
+    /// Returns `true` when [`FeatureFlags::INPUT_CONTROL`] was negotiated for this session.
+    #[must_use]
+    pub const fn input_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::INPUT_CONTROL)
+    }
+
+    /// Takes exclusive ownership of the client-side [`ClientInputSender`] for this session.
+    ///
+    /// Taking the sender allows remote input transmission to run concurrently with video frame
+    /// reception on a separate Tokio task while preventing duplicate `InputEvents` streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InputDisabled`] if [`FeatureFlags::INPUT_CONTROL`] was not
+    /// negotiated, or [`TransportError::InputStream`] if the input sender was already taken.
+    pub fn take_input_sender(&mut self) -> Result<ClientInputSender, TransportError> {
+        if !self.input_enabled() {
+            return Err(TransportError::InputDisabled);
+        }
+        if self.input_sender_taken {
+            return Err(TransportError::InputStream(
+                "client input sender was already taken".to_string(),
+            ));
+        }
+        self.input_sender_taken = true;
+        Ok(ClientInputSender::new(self.connection.clone(), true))
     }
 
     /// Returns the host's active video stream parameters advertised in `Welcome`.
@@ -725,12 +812,23 @@ impl ClientVideoSession {
         let mut keyframe_requested = false;
 
         loop {
+            let expiry_sleep = self
+                .reassembler
+                .next_expiry_delay_us(self.elapsed_us())
+                .map(|delay_us| tokio::time::sleep(Duration::from_micros(delay_us.max(1_000))));
+
             tokio::select! {
                 biased;
 
                 datagram_res = self.connection.read_datagram() => {
                     match datagram_res {
                         Ok(bytes) => {
+                            if matches!(
+                                classify_datagram_channel(&bytes),
+                                Ok(DatagramChannel::PointerPosition)
+                            ) {
+                                continue;
+                            }
                             datagrams_received += 1;
                             bytes_received += bytes.len();
                             let now_us = self.elapsed_us();
@@ -827,6 +925,26 @@ impl ClientVideoSession {
                             return Ok(ClientRecvEvent::Ended { reason });
                         }
                         Err(err) => return Err(err),
+                    }
+                }
+
+                () = async {
+                    if let Some(sleep) = expiry_sleep {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let output = self.reassembler.expire_stale(self.elapsed_us());
+                    dropped.extend(output.dropped);
+                    if output.request_keyframe {
+                        keyframe_requested = true;
+                        let last_good = self.reassembler.last_delivered_sequence();
+                        self.send_keyframe_request(
+                            KeyframeRequestReason::PacketLoss,
+                            last_good,
+                        )
+                        .await?;
                     }
                 }
             }

@@ -6,12 +6,15 @@ import Foundation
 public enum RenderedFrameEntry: Sendable {
     case rawFrame(VideoFramePacket)
     case decodedImage(DecodedVideoImage)
+    case decodedSurface(DecodedVideoSurface)
 
     public var sequence: UInt64 {
         switch self {
         case .rawFrame(let packet):
             return packet.sequence
         case .decodedImage(let decoded):
+            return decoded.sequence
+        case .decodedSurface(let decoded):
             return decoded.sequence
         }
     }
@@ -22,6 +25,8 @@ public enum RenderedFrameEntry: Sendable {
             return packet.width
         case .decodedImage(let decoded):
             return decoded.width
+        case .decodedSurface(let decoded):
+            return decoded.width
         }
     }
 
@@ -31,6 +36,21 @@ public enum RenderedFrameEntry: Sendable {
             return packet.height
         case .decodedImage(let decoded):
             return decoded.height
+        case .decodedSurface(let decoded):
+            return decoded.height
+        }
+    }
+
+    /// Returns a `CALayer.contents`-compatible object (`IOSurface` for zero-copy
+    /// VideoToolbox surfaces, or `CGImage` for pre-decoded/raw frames).
+    public func resolveLayerContents() -> Any? {
+        switch self {
+        case .rawFrame(let packet):
+            return packet.makeCGImage()
+        case .decodedImage(let decoded):
+            return decoded.image
+        case .decodedSurface(let decoded):
+            return decoded.ioSurfaceObject ?? decoded.makeCGImage()
         }
     }
 
@@ -42,6 +62,8 @@ public enum RenderedFrameEntry: Sendable {
             return packet.makeCGImage()
         case .decodedImage(let decoded):
             return decoded.image
+        case .decodedSurface(let decoded):
+            return decoded.makeCGImage()
         }
     }
 }
@@ -91,6 +113,11 @@ public final class LatestFrameMailbox: @unchecked Sendable {
     /// Replaces any unconsumed frame with an already-decoded `DecodedVideoImage`.
     public func store(_ decoded: DecodedVideoImage) -> StoreResult {
         store(.decodedImage(decoded))
+    }
+
+    /// Replaces any unconsumed frame with a zero-copy `DecodedVideoSurface`.
+    public func store(_ decoded: DecodedVideoSurface) -> StoreResult {
+        store(.decodedSurface(decoded))
     }
 
     /// Consumes and returns the latest pending frame entry, or `nil` if none is waiting.

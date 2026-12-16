@@ -6,6 +6,7 @@ public enum CliParseError: Error, Equatable, CustomStringConvertible, Sendable {
     case missingValue(String)
     case invalidLanguage(String)
     case invalidHudMode(String)
+    case invalidInputMode(String)
     case unexpectedArgument(String)
 
     public var description: String {
@@ -18,6 +19,8 @@ public enum CliParseError: Error, Equatable, CustomStringConvertible, Sendable {
             return "Invalid language '\(value)'. Expected 'en' or 'pl'."
         case .invalidHudMode(let value):
             return "Invalid HUD mode '\(value)'. Expected 'on' or 'off'."
+        case .invalidInputMode(let value):
+            return "Invalid input mode '\(value)'. Expected 'auto-translate' or 'physical'."
         case .unexpectedArgument(let arg):
             return "Unexpected positional argument: \(arg)"
         }
@@ -31,6 +34,9 @@ public struct ViewerCliOptions: Equatable, Sendable {
     public var language: ViewerLanguage
     public var windowTitle: String?
     public var hudVisible: Bool
+    public var enableInput: Bool
+    public var inputModeLabel: String
+    public var touchpadPassthrough: Bool
     public var selfTest: Bool
     public var showHelp: Bool
     public var showVersion: Bool
@@ -39,6 +45,9 @@ public struct ViewerCliOptions: Equatable, Sendable {
         language: ViewerLanguage = .en,
         windowTitle: String? = nil,
         hudVisible: Bool = true,
+        enableInput: Bool = false,
+        inputModeLabel: String = "auto-translate",
+        touchpadPassthrough: Bool = false,
         selfTest: Bool = false,
         showHelp: Bool = false,
         showVersion: Bool = false
@@ -46,6 +55,9 @@ public struct ViewerCliOptions: Equatable, Sendable {
         self.language = language
         self.windowTitle = windowTitle
         self.hudVisible = hudVisible
+        self.enableInput = enableInput
+        self.inputModeLabel = inputModeLabel
+        self.touchpadPassthrough = touchpadPassthrough
         self.selfTest = selfTest
         self.showHelp = showHelp
         self.showVersion = showVersion
@@ -58,12 +70,16 @@ public struct ViewerCliOptions: Equatable, Sendable {
       QuickmoteViewer [OPTIONS]
 
     OPTIONS:
-      --lang <en|pl>      UI language (default: en)
-      --title <string>    Custom window title
-      --hud <on|off>      Initial diagnostics HUD visibility (default: on)
-      --self-test         Run headless binary protocol, CGImage, localization, and latency self-test
-      -h, --help          Show this help message and exit
-      -V, --version       Show version information and exit
+      --lang <en|pl>                        UI language (default: en)
+      --title <string>                      Custom window title
+      --hud <on|off>                        Initial diagnostics HUD visibility (default: on)
+      --enable-input                        Enable mouse and keyboard capture over stdout (QM3P/QM3I/QM3T)
+      --input-mode <auto-translate|physical>
+                                            Input mapping mode label (default: auto-translate)
+      --touchpad-passthrough                Enable native multitouch trackpad passthrough over stdout (QM3T)
+      --self-test                           Run headless binary protocol, CGImage, localization, and latency self-test
+      -h, --help                            Show this help message and exit
+      -V, --version                         Show version information and exit
     """
 
     /// Parses command-line arguments (excluding `argv[0]`).
@@ -117,6 +133,27 @@ public struct ViewerCliOptions: Equatable, Sendable {
                 default:
                     throw CliParseError.invalidHudMode(raw)
                 }
+
+            case "--enable-input":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.enableInput = true
+
+            case "--input-mode":
+                let raw = try nextValue().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                switch raw {
+                case "auto-translate", "physical":
+                    options.inputModeLabel = raw
+                default:
+                    throw CliParseError.invalidInputMode(raw)
+                }
+
+            case "--touchpad-passthrough":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.touchpadPassthrough = true
 
             case "--self-test":
                 if inlineValue != nil {

@@ -18,16 +18,38 @@ struct ViewerWindowView: View {
 
             // Live video canvas
             VideoSurfaceView(
-                image: state.currentImage,
-                sequence: state.currentFrameSequence,
-                onRenderCommit: { durationUs in
-                    state.recordRenderCommit(durationUs: durationUs)
+                inputEnabled: state.inputEnabled && state.inputCaptureActive,
+                touchpadPassthrough: state.touchpadPassthroughEnabled,
+                hideLocalCursor: state.inputEnabled
+                    && state.inputCaptureActive
+                    && !hoveringToolbar
+                    && state.hasActiveFrame,
+                videoResolution: state.currentResolution,
+                onAttachView: { view in
+                    state.attachVideoView(view)
+                },
+                onPointerMove: { xNorm, yNorm in
+                    state.emitPointerMove(xNorm: xNorm, yNorm: yNorm)
+                },
+                onMouseButton: { button, buttonState, xNorm, yNorm in
+                    state.emitMouseButton(
+                        button: button,
+                        state: buttonState,
+                        xNorm: xNorm,
+                        yNorm: yNorm
+                    )
+                },
+                onMouseScroll: { dx120, dy120 in
+                    state.emitMouseScroll(dx120: dx120, dy120: dy120)
+                },
+                onTouchpadTouches: { touches in
+                    state.onTrackpadTouches?(touches)
                 }
             )
             .ignoresSafeArea()
 
             // Empty / waiting / error placeholder when no video frame is displayed yet
-            if state.currentImage == nil {
+            if !state.hasActiveFrame {
                 placeholderView(strings: strings)
             }
 
@@ -42,7 +64,11 @@ struct ViewerWindowView: View {
                             renderStats: state.renderStats,
                             localDecodeStats: state.localDecodeStats,
                             coalescedFrames: state.coalescedFrames,
-                            streamPhase: state.streamPhase
+                            streamPhase: state.streamPhase,
+                            inputEnabled: state.inputEnabled,
+                            inputCaptureActive: state.inputCaptureActive,
+                            inputEventsEmitted: state.inputEventsEmitted,
+                            inputModeLabel: state.inputModeLabel
                         )
                         Spacer()
                     }
@@ -96,7 +122,7 @@ struct ViewerWindowView: View {
     }
 
     private var shouldShowToolbar: Bool {
-        if hoveringToolbar || state.currentImage == nil {
+        if hoveringToolbar || !state.hasActiveFrame {
             return true
         }
         if case .ended = state.streamPhase {
@@ -114,6 +140,20 @@ struct ViewerWindowView: View {
             statusBadge(strings: strings)
 
             Spacer()
+
+            if state.inputEnabled {
+                Button(action: { state.toggleInputCapture() }) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(state.inputCaptureActive ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(state.inputCaptureActive ? strings.releaseKeyboard : strings.captureKeyboard)
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
             Button(action: { state.toggleLanguage() }) {
                 Text(state.language == .en ? "EN" : "PL")
@@ -229,7 +269,7 @@ struct ViewerWindowView: View {
     }
 }
 
-/// Translucent diagnostics HUD displaying all M2 metrics in English or Polish.
+/// Translucent diagnostics HUD displaying all M2/M3 metrics in English or Polish.
 private struct DiagnosticsHudCard: View {
     let strings: LocalizedStrings
     let telemetry: TelemetrySnapshot?
@@ -238,6 +278,10 @@ private struct DiagnosticsHudCard: View {
     let localDecodeStats: RenderLatencyStats?
     let coalescedFrames: UInt64
     let streamPhase: StreamPhase
+    let inputEnabled: Bool
+    let inputCaptureActive: Bool
+    let inputEventsEmitted: UInt64
+    let inputModeLabel: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -247,6 +291,10 @@ private struct DiagnosticsHudCard: View {
                 .padding(.bottom, 2)
 
             metricRow(strings.status, formattedStatus)
+            metricRow(strings.inputControl, formattedInputControl)
+            if let clickP50 = telemetry?.clickToDisplayP50Ms {
+                metricRow(strings.clickToDisplayLatency, formattedMs(clickP50))
+            }
             metricRow(strings.resolution, formattedResolution)
             metricRow(strings.frameRate, formattedFps)
             metricRow(strings.codec, telemetry?.codec ?? "—")
@@ -266,12 +314,18 @@ private struct DiagnosticsHudCard: View {
                 .background(Color.white.opacity(0.2))
                 .padding(.vertical, 2)
 
-            Text(strings.toggleDiagnosticsHint)
-                .font(.system(size: 10))
-                .foregroundColor(.white.opacity(0.65))
+            if inputEnabled && inputCaptureActive {
+                Text(strings.releaseCaptureHint)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.65))
+            } else {
+                Text(strings.toggleDiagnosticsHint)
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.65))
+            }
         }
         .padding(12)
-        .frame(width: 310, alignment: .leading)
+        .frame(width: 320, alignment: .leading)
         .background(Color.black.opacity(0.72))
         .cornerRadius(10)
         .overlay(
@@ -291,6 +345,18 @@ private struct DiagnosticsHudCard: View {
                 .foregroundColor(.white)
                 .lineLimit(1)
         }
+    }
+
+    private var formattedInputControl: String {
+        guard inputEnabled else {
+            return strings.inputDisabled
+        }
+        let stateLabel = inputCaptureActive ? strings.inputActive : strings.inputReleased
+        let eventCount = max(inputEventsEmitted, telemetry?.inputEventsSent ?? 0)
+        if eventCount > 0 {
+            return "\(stateLabel) (\(inputModeLabel), \(eventCount))"
+        }
+        return "\(stateLabel) (\(inputModeLabel))"
     }
 
     private var formattedStatus: String {

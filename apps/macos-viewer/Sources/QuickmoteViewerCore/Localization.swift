@@ -39,6 +39,14 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let showDiagnostics: String
     public let hideDiagnostics: String
     public let close: String
+    public let inputControl: String
+    public let inputActive: String
+    public let inputReleased: String
+    public let inputDisabled: String
+    public let clickToDisplayLatency: String
+    public let releaseCaptureHint: String
+    public let captureKeyboard: String
+    public let releaseKeyboard: String
 
     public init(
         windowTitle: String,
@@ -66,7 +74,15 @@ public struct LocalizedStrings: Equatable, Sendable {
         toggleDiagnosticsHint: String,
         showDiagnostics: String,
         hideDiagnostics: String,
-        close: String
+        close: String,
+        inputControl: String,
+        inputActive: String,
+        inputReleased: String,
+        inputDisabled: String,
+        clickToDisplayLatency: String,
+        releaseCaptureHint: String,
+        captureKeyboard: String,
+        releaseKeyboard: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
@@ -94,6 +110,14 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.showDiagnostics = showDiagnostics
         self.hideDiagnostics = hideDiagnostics
         self.close = close
+        self.inputControl = inputControl
+        self.inputActive = inputActive
+        self.inputReleased = inputReleased
+        self.inputDisabled = inputDisabled
+        self.clickToDisplayLatency = clickToDisplayLatency
+        self.releaseCaptureHint = releaseCaptureHint
+        self.captureKeyboard = captureKeyboard
+        self.releaseKeyboard = releaseKeyboard
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -135,7 +159,15 @@ public struct LocalizedStrings: Equatable, Sendable {
         toggleDiagnosticsHint: "Press D to toggle diagnostics",
         showDiagnostics: "Show Diagnostics (D)",
         hideDiagnostics: "Hide Diagnostics (D)",
-        close: "Close"
+        close: "Close",
+        inputControl: "Input control",
+        inputActive: "Active",
+        inputReleased: "Released",
+        inputDisabled: "Disabled (view-only)",
+        clickToDisplayLatency: "Click-to-display (p50)",
+        releaseCaptureHint: "Ctrl+Option+D: diagnostics · Ctrl+Option+Esc: release keyboard",
+        captureKeyboard: "Capture Keyboard",
+        releaseKeyboard: "Release Keyboard"
     )
 
     public static let polish = LocalizedStrings(
@@ -164,6 +196,14 @@ public struct LocalizedStrings: Equatable, Sendable {
         toggleDiagnosticsHint: "Naciśnij D, aby przełączyć diagnostykę",
         showDiagnostics: "Pokaż diagnostykę (D)",
         hideDiagnostics: "Ukryj diagnostykę (D)",
-        close: "Zamknij"
+        close: "Zamknij",
+        inputControl: "Sterowanie wejściem",
+        inputActive: "Aktywne",
+        inputReleased: "Zwolnione",
+        inputDisabled: "Wyłączone (tylko podgląd)",
+        clickToDisplayLatency: "Opóźnienie klik→obraz (p50)",
+        releaseCaptureHint: "Ctrl+Option+D: diagnostyka · Ctrl+Option+Esc: zwolnij klawiaturę",
+        captureKeyboard: "Przechwyć klawiaturę",
+        releaseKeyboard: "Zwolnij klawiaturę"
     )
 }

@@ -29,6 +29,10 @@ pub enum TransportError {
     QuicConnection(String),
     /// Reliable `SessionControl` stream I/O or protocol state error.
     ControlStream(String),
+    /// Remote input control was not negotiated for this session.
+    InputDisabled,
+    /// Reliable `InputEvents` stream I/O or protocol state error.
+    InputStream(String),
     /// Sending or receiving an unreliable QUIC datagram failed.
     Datagram(String),
     /// Wire protocol framing, parsing, fragmentation, or reassembly failed.
@@ -68,6 +72,13 @@ impl fmt::Display for TransportError {
             Self::QuicConnect(msg) => write!(f, "QUIC connect failed: {msg}"),
             Self::QuicConnection(msg) => write!(f, "QUIC connection error: {msg}"),
             Self::ControlStream(msg) => write!(f, "control stream error: {msg}"),
+            Self::InputDisabled => {
+                write!(
+                    f,
+                    "remote input control was not negotiated for this session"
+                )
+            }
+            Self::InputStream(msg) => write!(f, "input stream error: {msg}"),
             Self::Datagram(msg) => write!(f, "QUIC datagram error: {msg}"),
             Self::Protocol(err) => write!(f, "protocol error: {err}"),
             Self::VersionMismatch { message, .. } => write!(f, "{message}"),

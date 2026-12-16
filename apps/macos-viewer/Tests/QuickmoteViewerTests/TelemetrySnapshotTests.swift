@@ -63,5 +63,45 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertEqual(snapshot.fps, 30.0)
         XCTAssertNil(snapshot.hardwareAccelerated)
         XCTAssertEqual(snapshot.statusText, "Connecting...")
+        XCTAssertNil(snapshot.inputEnabled)
+        XCTAssertNil(snapshot.inputEventsSent)
+        XCTAssertNil(snapshot.clickToDisplayP50Ms)
+    }
+
+    func testDecodesM3InputTelemetryFieldsAndPreservesM2BackwardsCompatibility() throws {
+        // Legacy M2 JSON without M3 fields must still decode with nil M3 fields.
+        let m2Json = """
+        {
+          "width": 1280,
+          "height": 720,
+          "fps": 60.0,
+          "status_text": "Streaming"
+        }
+        """
+        let m2Snapshot = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(m2Json.utf8))
+        XCTAssertEqual(m2Snapshot.width, 1280)
+        XCTAssertNil(m2Snapshot.inputEnabled)
+        XCTAssertNil(m2Snapshot.inputEventsSent)
+        XCTAssertNil(m2Snapshot.clickToDisplayP50Ms)
+
+        // Full M3 JSON with input telemetry fields.
+        let m3Json = """
+        {
+          "width": 1920,
+          "height": 1080,
+          "fps": 60.0,
+          "input_enabled": true,
+          "input_events_sent": 421,
+          "click_to_display_p50_ms": 14.25
+        }
+        """
+        let m3Snapshot = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(m3Json.utf8))
+        XCTAssertEqual(m3Snapshot.inputEnabled, true)
+        XCTAssertEqual(m3Snapshot.inputEventsSent, 421)
+        XCTAssertEqual(m3Snapshot.clickToDisplayP50Ms, 14.25)
+
+        let encoded = try JSONEncoder().encode(m3Snapshot)
+        let roundTripped = try JSONDecoder().decode(TelemetrySnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, m3Snapshot)
     }
 }

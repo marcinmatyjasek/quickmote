@@ -26,31 +26,38 @@ public struct RenderLatencyStats: Codable, Equatable, Sendable {
     }
 }
 
-/// Tracks render commit durations in microseconds over a bounded rolling window.
+/// Tracks render commit durations in microseconds over a bounded rolling window
+/// using an O(1) circular ring buffer.
 public struct RenderLatencyTracker: Sendable {
     public let maxSamples: Int
     public private(set) var renderedFrameCount: UInt64 = 0
-    private var samplesUs: [UInt64] = []
+    private var buffer: [UInt64] = []
+    private var writeIndex: Int = 0
 
     public init(maxSamples: Int = 1_000) {
         self.maxSamples = max(1, maxSamples)
-        self.samplesUs.reserveCapacity(min(self.maxSamples, 1_024))
+        self.buffer.reserveCapacity(min(self.maxSamples, 1_024))
     }
 
     public mutating func record(durationUs: UInt64) {
         renderedFrameCount &+= 1
-        if samplesUs.count >= maxSamples {
-            samplesUs.removeFirst()
+        if buffer.count < maxSamples {
+            buffer.append(durationUs)
+        } else {
+            buffer[writeIndex] = durationUs
         }
-        samplesUs.append(durationUs)
+        writeIndex += 1
+        if writeIndex >= maxSamples {
+            writeIndex = 0
+        }
     }
 
     public func stats() -> RenderLatencyStats? {
-        guard !samplesUs.isEmpty else {
+        guard !buffer.isEmpty else {
             return nil
         }
 
-        let sorted = samplesUs.sorted()
+        let sorted = buffer.sorted()
         let count = sorted.count
 
         let minUs = sorted[0]

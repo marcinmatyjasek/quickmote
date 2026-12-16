@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Dispatch
 import Foundation
 
@@ -205,9 +206,12 @@ public enum SelfTestRunner {
                     rawVerifiedCount += 1
 
                 case .h264Frame(let packet):
-                    guard let decodedImage = try vtDecoder.decode(packet),
-                          decodedImage.image.width == Int(packet.width),
-                          decodedImage.image.height == Int(packet.height)
+                    guard let decodedSurface = try vtDecoder.decodeSurface(packet),
+                          decodedSurface.width == packet.width,
+                          decodedSurface.height == packet.height,
+                          decodedSurface.ioSurfaceObject != nil,
+                          CVPixelBufferGetPixelFormatType(decodedSurface.pixelBuffer)
+                            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                     else {
                         return SelfTestReport(
                             status: "FAIL",
@@ -219,7 +223,7 @@ public enum SelfTestRunner {
                             error: "VideoToolbox H.264 decode failed for frame \(packet.sequence)"
                         )
                     }
-                    decodeTracker.record(durationUs: decodedImage.decodeDurationUs)
+                    decodeTracker.record(durationUs: decodedSurface.decodeDurationUs)
                     h264VerifiedCount += 1
 
                 case .telemetry, .endOfStream:

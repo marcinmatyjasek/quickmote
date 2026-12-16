@@ -17,6 +17,9 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var decodeP50Ms: Double?
     public var renderP50Ms: Double?
     public var statusText: String?
+    public var inputEnabled: Bool?
+    public var inputEventsSent: UInt64?
+    public var clickToDisplayP50Ms: Double?
 
     public enum CodingKeys: String, CodingKey {
         case width
@@ -34,6 +37,9 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case decodeP50Ms = "decode_p50_ms"
         case renderP50Ms = "render_p50_ms"
         case statusText = "status_text"
+        case inputEnabled = "input_enabled"
+        case inputEventsSent = "input_events_sent"
+        case clickToDisplayP50Ms = "click_to_display_p50_ms"
     }
 
     public init(
@@ -51,7 +57,10 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         encodeP50Ms: Double? = nil,
         decodeP50Ms: Double? = nil,
         renderP50Ms: Double? = nil,
-        statusText: String? = nil
+        statusText: String? = nil,
+        inputEnabled: Bool? = nil,
+        inputEventsSent: UInt64? = nil,
+        clickToDisplayP50Ms: Double? = nil
     ) {
         self.width = width
         self.height = height
@@ -68,5 +77,8 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.decodeP50Ms = decodeP50Ms
         self.renderP50Ms = renderP50Ms
         self.statusText = statusText
+        self.inputEnabled = inputEnabled
+        self.inputEventsSent = inputEventsSent
+        self.clickToDisplayP50Ms = clickToDisplayP50Ms
     }
 }
