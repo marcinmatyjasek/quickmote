@@ -50,34 +50,48 @@ mod native_videotoolbox_wiring {
             assert_eq!(decoder.backend(), DecoderBackendKind::VideoToolbox);
             assert!(decoder.is_hardware());
 
-            // In-process VideoToolbox encodes and decodes a single frame synchronously with zero
-            // multi-frame FFmpeg subprocess pipe delay.
-            let frame = generate_text_sharpness_test_frame(640, 360, 0, 0).expect("test frame");
-            let started = Instant::now();
-            let packets = built
+            // Cold frame 0 warms up the VideoToolbox hardware session; it must still complete
+            // synchronously 1-in/1-out with zero multi-frame pipe buffering.
+            let frame0 = generate_text_sharpness_test_frame(640, 360, 0, 0).expect("test frame 0");
+            let packets0 = built
                 .encoder
-                .encode(&frame)
-                .expect("single-frame encode should succeed");
+                .encode(&frame0)
+                .expect("frame 0 encode should succeed");
             assert_eq!(
-                packets.len(),
+                packets0.len(),
                 1,
                 "in-process VideoToolbox must emit 1 packet immediately without buffering"
             );
-            assert!(packets[0].is_keyframe, "first frame must be a keyframe");
+            assert!(packets0[0].is_keyframe, "first frame must be a keyframe");
 
-            let decoded = decoder
-                .decode(&packets[0])
-                .expect("single-frame decode should succeed");
-            let round_trip_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            let decoded0 = decoder
+                .decode(&packets0[0])
+                .expect("frame 0 decode should succeed");
             assert_eq!(
-                decoded.len(),
+                decoded0.len(),
                 1,
                 "in-process VideoToolbox must decode 1 frame immediately without pipe delay"
             );
-            assert_eq!(decoded[0].dimensions, dims);
+            assert_eq!(decoded0[0].dimensions, dims);
+
+            // Warm steady-state frame 1 verifies low-latency synchronous round-trip without
+            // cold hardware-session initialization jitter under parallel test load.
+            let frame1 = generate_text_sharpness_test_frame(640, 360, 1, 16).expect("test frame 1");
+            let started = Instant::now();
+            let packets1 = built
+                .encoder
+                .encode(&frame1)
+                .expect("frame 1 encode should succeed");
+            assert_eq!(packets1.len(), 1);
+            let decoded1 = decoder
+                .decode(&packets1[0])
+                .expect("frame 1 decode should succeed");
+            let round_trip_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(decoded1.len(), 1);
+            assert_eq!(decoded1[0].dimensions, dims);
             assert!(
-                round_trip_ms < 150.0,
-                "single-frame in-process VT round-trip unexpectedly slow: {round_trip_ms:.2} ms"
+                round_trip_ms < 100.0,
+                "warm steady-state in-process VT round-trip unexpectedly slow: {round_trip_ms:.2} ms"
             );
         }
     }
