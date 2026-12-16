@@ -34,6 +34,8 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var window: NSWindow?
     private var keyMonitor: Any?
     private var titleCancellable: AnyCancellable?
+    private var resolutionCancellable: AnyCancellable?
+    private var lastAutoSizedResolution: (width: UInt32, height: UInt32)?
     private var pressedModifierKeyCodes: Set<UInt16> = []
     private var swallowedShortcutKeyCodes: Set<UInt16> = []
     private var gestureTranslator = TrackpadGestureTranslator()
@@ -87,6 +89,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self else { return }
             self.window?.title = self.state.effectiveWindowTitle
         }
+        resolutionCancellable = state.$currentResolution.sink { [weak self] resolution in
+            guard let self, let resolution else { return }
+            self.fitWindowToStreamResolution(width: resolution.width, height: resolution.height)
+        }
 
         installKeyboardMonitor()
         if state.inputEnabled && state.touchpadPassthroughEnabled {
@@ -130,6 +136,54 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func toggleInputCaptureAction() {
         state.toggleInputCapture()
+    }
+
+    /// Resizes the viewer window cleanly to match the incoming video stream's aspect ratio and
+    /// physical pixel dimensions (scaled for Retina `backingScaleFactor`, clamped to the active
+    /// display's `visibleFrame`) whenever stream resolution changes.
+    private func fitWindowToStreamResolution(width: UInt32, height: UInt32) {
+        guard width > 0, height > 0, let window else { return }
+        if let prev = lastAutoSizedResolution, prev.width == width, prev.height == height {
+            return
+        }
+        lastAutoSizedResolution = (width, height)
+
+        // Never override size when the user already switched to macOS Full Screen.
+        if window.styleMask.contains(.fullScreen) {
+            return
+        }
+
+        let visible = (window.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let scale = max(1.0, window.backingScaleFactor)
+
+        let idealContentWidth = CGFloat(width) / scale
+        let idealContentHeight = CGFloat(height) / scale
+
+        // Account for the title bar chrome when computing maximum content dimensions.
+        let frameDelta = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 800, height: 600))
+        let chromeWidth = max(0, frameDelta.width - 800)
+        let chromeHeight = max(0, frameDelta.height - 600)
+        let maxContentWidth = max(640, visible.width - chromeWidth)
+        let maxContentHeight = max(360, visible.height - chromeHeight)
+
+        let fitScale = min(
+            1.0,
+            maxContentWidth / max(1.0, idealContentWidth),
+            maxContentHeight / max(1.0, idealContentHeight)
+        )
+        let targetContentSize = NSSize(
+            width: max(640, floor(idealContentWidth * fitScale)),
+            height: max(360, floor(idealContentHeight * fitScale))
+        )
+        let targetFrame = window.frameRect(
+            forContentRect: NSRect(origin: .zero, size: targetContentSize)
+        )
+        let centeredOrigin = NSPoint(
+            x: floor(visible.minX + (visible.width - targetFrame.width) / 2.0),
+            y: floor(visible.minY + (visible.height - targetFrame.height) / 2.0)
+        )
+        window.setFrame(NSRect(origin: centeredOrigin, size: targetFrame.size), display: true)
     }
 
     private func releaseTrackedKeys() {

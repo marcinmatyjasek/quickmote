@@ -283,7 +283,7 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
 
 
 def build_pipeline_for_encoder(
-    kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+    kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size, prefer_src_size=False
 ):
     pipeline = Gst.Pipeline.new(f"quickmote-direct-{kind}")
     if pipeline is None:
@@ -299,6 +299,11 @@ def build_pipeline_for_encoder(
     set_prop_if_supported(src, "do-timestamp", True)
 
     elements = [src]
+    src_caps_str = (
+        f"video/x-raw,width={width},height={height};video/x-raw"
+        if prefer_src_size
+        else "video/x-raw"
+    )
 
     if kind == "nvenc-cuda":
         src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
@@ -306,7 +311,7 @@ def build_pipeline_for_encoder(
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
         if src_caps is None or upload is None or raw_caps is None:
             raise RuntimeError("failed to create CUDA upload/caps elements")
-        src_caps.set_property("caps", Gst.Caps.from_string("video/x-raw"))
+        src_caps.set_property("caps", Gst.Caps.from_string(src_caps_str))
 
         cuda_ops = []
         if has_element("cudaconvertscale"):
@@ -334,6 +339,13 @@ def build_pipeline_for_encoder(
         configure_nvh264enc(enc, bitrate_kbps, gop_size)
         elements.extend([src_caps, upload, *cuda_ops, raw_caps, enc])
     else:
+        if prefer_src_size:
+            src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
+            if src_caps is None:
+                raise RuntimeError("failed to create source capsfilter element")
+            src_caps.set_property("caps", Gst.Caps.from_string(src_caps_str))
+            elements.append(src_caps)
+
         vconv = Gst.ElementFactory.make("videoconvert", "vconv")
         vscale = Gst.ElementFactory.make("videoscale", "vscale")
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
@@ -428,7 +440,7 @@ def build_pipeline_for_encoder(
 
 
 def start_best_pipeline(
-    candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+    candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size, prefer_src_size=False
 ):
     errors = []
     total = len(candidates)
@@ -436,7 +448,14 @@ def start_best_pipeline(
         pipeline = None
         try:
             pipeline, src, enc, sink = build_pipeline_for_encoder(
-                kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+                kind,
+                node_id,
+                pw_fd,
+                width,
+                height,
+                bitrate_kbps,
+                gop_size,
+                prefer_src_size=prefer_src_size,
             )
             ret = pipeline.set_state(Gst.State.PLAYING)
             if ret == Gst.StateChangeReturn.FAILURE:
@@ -662,6 +681,7 @@ def main():
                         height,
                         bitrate_kbps,
                         gop_size,
+                        prefer_src_size=(types_mask == 4),
                     )
                 except Exception as exc:
                     if not ready_sent:
