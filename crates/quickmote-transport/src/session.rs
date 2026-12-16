@@ -18,8 +18,8 @@ use quickmote_protocol::{
 use crate::error::TransportError;
 use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
-    bind_tuned_udp_socket, build_transport_config, read_control_message, write_control_message,
-    ControlStreamReader, TAILSCALE_SAFE_DATAGRAM_BYTES,
+    bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
+    write_control_message, ControlStreamReader, TransportTimeouts, TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use crate::tailscale::{validate_socket_addr, NetworkPolicy};
 use crate::tls::{
@@ -146,19 +146,36 @@ impl QuicVideoServer {
     ///
     /// Must be called from within a Tokio runtime context.
     ///
+    /// Binds a new QUIC server endpoint on `addr` using [`TransportTimeouts::default`].
+    ///
     /// # Errors
     ///
     /// Returns [`TransportError::DisallowedAddress`] if `addr` violates `config.network_policy`,
     /// [`TransportError::Tls`] if ephemeral identity or TLS configuration fails, or
     /// [`TransportError::Io`] if the UDP socket cannot be bound.
     pub fn bind(addr: SocketAddr, config: HostStreamConfig) -> Result<Self, TransportError> {
+        Self::bind_with_timeouts(addr, config, TransportTimeouts::default())
+    }
+
+    /// Binds a new QUIC server endpoint on `addr` with explicit [`TransportTimeouts`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `addr` violates `config.network_policy`,
+    /// [`TransportError::Tls`] if ephemeral identity or TLS configuration fails, or
+    /// [`TransportError::Io`] if the UDP socket cannot be bound.
+    pub fn bind_with_timeouts(
+        addr: SocketAddr,
+        config: HostStreamConfig,
+        timeouts: TransportTimeouts,
+    ) -> Result<Self, TransportError> {
         validate_socket_addr(addr, config.network_policy)?;
 
         let identity = EphemeralIdentity::generate(QUICKMOTE_SERVER_NAME)?;
         let fingerprint = identity.fingerprint();
         let server_crypto = build_server_crypto_config(&identity)?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
-        server_config.transport_config(Arc::new(build_transport_config()));
+        server_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
 
         let udp_socket = bind_tuned_udp_socket(addr)?;
         let endpoint = quinn::Endpoint::new(
@@ -387,7 +404,7 @@ impl HostVideoSession {
         for fragment in fragments {
             self.connection
                 .send_datagram(fragment.into())
-                .map_err(|err| TransportError::Datagram(err.to_string()))?;
+                .map_err(map_send_datagram_error)?;
         }
         Ok(count)
     }
@@ -404,8 +421,9 @@ impl HostVideoSession {
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
-    /// [`TransportError::Protocol`] if the packet cannot be fragmented.
+    /// Returns [`TransportError::QuicConnection`] / [`TransportError::SessionEnded`] if the QUIC
+    /// connection was lost, [`TransportError::Datagram`] if datagrams are unavailable or a single
+    /// datagram exceeds MTU, or [`TransportError::Protocol`] if the packet cannot be fragmented.
     pub async fn send_video_packet_paced(
         &self,
         packet: &EncodedPacket,
@@ -415,7 +433,7 @@ impl HostVideoSession {
         for (idx, fragment) in fragments.into_iter().enumerate() {
             self.connection
                 .send_datagram(fragment.into())
-                .map_err(|err| TransportError::Datagram(err.to_string()))?;
+                .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
             if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
                 tokio::time::sleep(LARGE_FRAME_PACING_INTERVAL).await;
@@ -570,11 +588,31 @@ impl ClientVideoSession {
         remote: SocketAddr,
         config: ClientConnectConfig,
     ) -> Result<Self, TransportError> {
+        Self::connect_with_timeouts(remote, config, TransportTimeouts::default()).await
+    }
+
+    /// Connects to a Quickmote QUIC host at `remote` with explicit [`TransportTimeouts`],
+    /// enforces `config.network_policy` and `config.trust_policy`, and completes the
+    /// `Hello`/`Welcome` handshake.
+    ///
+    /// Must be called from within a Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `remote` violates `config.network_policy`,
+    /// [`TransportError::Tls`] or [`TransportError::QuicConnect`] if QUIC/TLS connection fails,
+    /// [`TransportError::VersionMismatch`] if the host rejects the offered protocol version range,
+    /// or [`TransportError::ControlStream`] / [`TransportError::SessionEnded`] on handshake failure.
+    pub async fn connect_with_timeouts(
+        remote: SocketAddr,
+        config: ClientConnectConfig,
+        timeouts: TransportTimeouts,
+    ) -> Result<Self, TransportError> {
         validate_socket_addr(remote, config.network_policy)?;
 
         let client_crypto = build_client_crypto_config(config.trust_policy)?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
-        client_config.transport_config(Arc::new(build_transport_config()));
+        client_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
 
         let bind_addr = client_bind_addr_for(remote);
         let udp_socket = bind_tuned_udp_socket(bind_addr)?;
@@ -980,6 +1018,28 @@ impl ClientVideoSession {
 
     fn elapsed_us(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+fn map_send_datagram_error(err: quinn::SendDatagramError) -> TransportError {
+    match err {
+        quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(
+            close,
+        )) => {
+            let text = String::from_utf8_lossy(&close.reason);
+            if text.is_empty() {
+                TransportError::SessionEnded("connection closed by peer".to_string())
+            } else {
+                TransportError::SessionEnded(text.into_owned())
+            }
+        }
+        quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::LocallyClosed) => {
+            TransportError::SessionEnded("connection closed locally".to_string())
+        }
+        quinn::SendDatagramError::ConnectionLost(other) => {
+            TransportError::QuicConnection(other.to_string())
+        }
+        other => TransportError::Datagram(other.to_string()),
     }
 }
 

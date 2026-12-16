@@ -375,3 +375,65 @@ fn click_latency_bench_subcommand_parses_loopback_remote_and_validation_rules() 
         Err(M2Error::Cli(_))
     ));
 }
+
+#[test]
+fn host_and_client_parse_idle_timeout_secs_defaults_zero_and_custom() {
+    let default_host = parse_args(&s(&["host", "--bind", "127.0.0.1:4433"])).unwrap();
+    let CliAction::Host(host_cfg) = default_host else {
+        panic!("expected CliAction::Host");
+    };
+    assert_eq!(host_cfg.idle_timeout_secs, 120);
+
+    let unlimited_host = parse_args(&s(&[
+        "host",
+        "--bind",
+        "127.0.0.1:4433",
+        "--idle-timeout-secs",
+        "0",
+    ]))
+    .unwrap();
+    let CliAction::Host(host_unlimited_cfg) = unlimited_host else {
+        panic!("expected CliAction::Host");
+    };
+    assert_eq!(host_unlimited_cfg.idle_timeout_secs, 0);
+
+    let default_client = parse_args(&s(&["client", "--connect", "127.0.0.1:4433"])).unwrap();
+    let CliAction::Client(client_cfg) = default_client else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(client_cfg.idle_timeout_secs, 120);
+
+    let custom_client = parse_args(&s(&[
+        "client",
+        "--connect",
+        "127.0.0.1:4433",
+        "--idle-timeout-secs",
+        "300",
+    ]))
+    .unwrap();
+    let CliAction::Client(client_custom_cfg) = custom_client else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(client_custom_cfg.idle_timeout_secs, 300);
+
+    assert!(matches!(
+        parse_args(&s(&[
+            "host",
+            "--bind",
+            "127.0.0.1:4433",
+            "--idle-timeout-secs",
+            "abc",
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+    assert!(matches!(
+        parse_args(&s(&[
+            "client",
+            "--connect",
+            "127.0.0.1:4433",
+            "--idle-timeout-secs",
+            "-5",
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+}

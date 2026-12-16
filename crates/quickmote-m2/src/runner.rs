@@ -39,7 +39,7 @@ use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
     ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
     HostStreamConfig, HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer,
-    TransportError, TrustPolicy, VideoStreamParams,
+    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -750,6 +750,30 @@ struct LiveCaptureSlot {
     error: Option<M2Error>,
 }
 
+const MAX_RUNTIME_WARNINGS: usize = 8;
+
+fn push_runtime_warning(warnings: &mut Vec<String>, msg: &str) {
+    if warnings.len() < MAX_RUNTIME_WARNINGS {
+        warnings.push(sanitize_text(msg));
+    }
+}
+
+fn is_expected_session_end_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "stream complete" | "max frames reached" | "client interrupted" | "client closed"
+    )
+}
+
+fn format_idle_timeout_label(idle_timeout_secs: u64) -> String {
+    if idle_timeout_secs == 0 {
+        "unlimited".to_string()
+    } else {
+        format!("{idle_timeout_secs}s")
+    }
+}
+
 fn maybe_apply_keyframe_request(
     encoder: &mut dyn VideoEncoder,
     keyframe_requested: &AtomicBool,
@@ -1049,7 +1073,24 @@ pub async fn run_host_stream_with_input(
                                 frames_sent = frames_sent.saturating_add(1);
                                 datagrams_sent = datagrams_sent.saturating_add(dgrams as u64);
                             }
-                            Err(_) => {
+                            Err(err) if !err.is_connection_lost() => {
+                                push_runtime_warning(
+                                    &mut warnings,
+                                    &format!(
+                                        "Transient video datagram send error (skipping frame): {err}"
+                                    ),
+                                );
+                                keyframe_requested.store(true, Ordering::Release);
+                            }
+                            Err(err) => {
+                                let clean = sanitize_text(&err.to_string());
+                                eprintln!("Host session ended (video transport): {clean}");
+                                if !matches!(err, TransportError::SessionEnded(_)) {
+                                    push_runtime_warning(
+                                        &mut warnings,
+                                        &format!("Host video transport ended: {clean}"),
+                                    );
+                                }
                                 client_ended = true;
                                 stop_flag.store(true, Ordering::Relaxed);
                                 break;
@@ -1071,13 +1112,28 @@ pub async fn run_host_stream_with_input(
                         keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         keyframe_requested.store(true, Ordering::Release);
                     }
-                    Ok(HostControlEvent::SessionEnded { .. })
-                    | Err(TransportError::SessionEnded(_) | TransportError::ControlStream(_)) => {
+                    Ok(HostControlEvent::SessionEnded { reason }) => {
+                        let clean = sanitize_text(&reason);
+                        eprintln!("Host session ended by client: {clean}");
+                        if !is_expected_session_end_reason(&clean) {
+                            push_runtime_warning(
+                                &mut warnings,
+                                &format!("Client ended session: {clean}"),
+                            );
+                        }
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let clean = sanitize_text(&err.to_string());
+                        eprintln!("Host session ended (control stream): {clean}");
+                        if !matches!(err, TransportError::SessionEnded(_)) {
+                            push_runtime_warning(
+                                &mut warnings,
+                                &format!("Host control stream ended: {clean}"),
+                            );
+                        }
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
@@ -1631,6 +1687,7 @@ struct ConsumerWorkerContext {
     done: Arc<Notify>,
     input_enabled: Option<bool>,
     input_events_sent: Option<Arc<AtomicU64>>,
+    end_reason: Arc<Mutex<Option<String>>>,
 }
 
 struct RollingRateWindow {
@@ -1868,13 +1925,26 @@ fn run_client_consumer_worker(
     if run_error.is_none() {
         let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
+        let final_status = {
+            let reason_opt = ctx
+                .end_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match reason_opt {
+                Some(reason) if !is_expected_session_end_reason(&reason) => {
+                    format!("Stream ended ({reason})")
+                }
+                _ => "Stream ended".to_string(),
+            }
+        };
         let final_telemetry = build_viewer_telemetry(
             &ctx.video_params,
             ctx.codec,
             ctx.decoder_backend,
             &ctx.network_path,
             &summary,
-            "Stream ended",
+            &final_status,
             (
                 ctx.input_enabled,
                 ctx.input_events_sent
@@ -1951,6 +2021,7 @@ async fn run_client_stream_inner(
     let cancel_consumer = Arc::new(AtomicBool::new(false));
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
+    let end_reason = Arc::new(Mutex::new(None::<String>));
 
     let worker_ctx = ConsumerWorkerContext {
         decode_stage,
@@ -1967,6 +2038,7 @@ async fn run_client_stream_inner(
         done: Arc::clone(&consumer_done),
         input_enabled,
         input_events_sent,
+        end_reason: Arc::clone(&end_reason),
     };
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
 
@@ -2104,7 +2176,21 @@ async fn run_client_stream_inner(
                             break;
                         }
                     }
-                    Ok(ClientRecvEvent::Ended { .. }) => break,
+                    Ok(ClientRecvEvent::Ended { reason }) => {
+                        let clean = sanitize_text(&reason);
+                        *end_reason
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(clean.clone());
+                        if !is_expected_session_end_reason(&clean) {
+                            eprintln!("Client session ended: {clean}");
+                            push_runtime_warning(
+                                &mut warnings,
+                                &format!("Session ended: {clean}"),
+                            );
+                        }
+                        break;
+                    }
                     Err(err) => {
                         recv_error = Some(M2Error::Transport(err));
                         break;
@@ -2548,7 +2634,39 @@ pub async fn run_host_encoded_stream_with_input(
                                 frames_sent = frames_sent.saturating_add(1);
                                 datagrams_sent = datagrams_sent.saturating_add(dgrams as u64);
                             }
-                            Err(_) => {
+                            Err(err) if !err.is_connection_lost() => {
+                                push_runtime_warning(
+                                    &mut warnings,
+                                    &format!(
+                                        "Transient video datagram send error (skipping frame): {err}"
+                                    ),
+                                );
+                                if let Some(trigger) = direct_keyframe_trigger.as_ref() {
+                                    let now = Instant::now();
+                                    let should_force = last_direct_keyframe.is_none_or(|prev| {
+                                        now.saturating_duration_since(prev)
+                                            >= Duration::from_millis(200)
+                                    });
+                                    if should_force {
+                                        last_direct_keyframe = Some(now);
+                                        let trigger_fn = Arc::clone(trigger);
+                                        drop(tokio::task::spawn_blocking(move || {
+                                            let _ = trigger_fn();
+                                        }));
+                                    }
+                                } else {
+                                    keyframe_requested.store(true, Ordering::Release);
+                                }
+                            }
+                            Err(err) => {
+                                let clean = sanitize_text(&err.to_string());
+                                eprintln!("Host session ended (video transport): {clean}");
+                                if !matches!(err, TransportError::SessionEnded(_)) {
+                                    push_runtime_warning(
+                                        &mut warnings,
+                                        &format!("Host video transport ended: {clean}"),
+                                    );
+                                }
                                 client_ended = true;
                                 stop_flag.store(true, Ordering::Relaxed);
                                 break;
@@ -2584,13 +2702,28 @@ pub async fn run_host_encoded_stream_with_input(
                             keyframe_requested.store(true, Ordering::Release);
                         }
                     }
-                    Ok(HostControlEvent::SessionEnded { .. })
-                    | Err(TransportError::SessionEnded(_) | TransportError::ControlStream(_)) => {
+                    Ok(HostControlEvent::SessionEnded { reason }) => {
+                        let clean = sanitize_text(&reason);
+                        eprintln!("Host session ended by client: {clean}");
+                        if !is_expected_session_end_reason(&clean) {
+                            push_runtime_warning(
+                                &mut warnings,
+                                &format!("Client ended session: {clean}"),
+                            );
+                        }
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let clean = sanitize_text(&err.to_string());
+                        eprintln!("Host session ended (control stream): {clean}");
+                        if !matches!(err, TransportError::SessionEnded(_)) {
+                            push_runtime_warning(
+                                &mut warnings,
+                                &format!("Host control stream ended: {clean}"),
+                            );
+                        }
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
@@ -2826,13 +2959,15 @@ pub async fn run_host_cli(
     let offer_input = config.input != InputInjectorChoice::None;
     let offer_touchpad = offer_input && injector.supports_touchpad_multitouch();
 
-    let server = QuicVideoServer::bind(
+    let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
+    let server = QuicVideoServer::bind_with_timeouts(
         config.bind,
         HostStreamConfig {
             offer: negotiation_offer_with_touchpad(offer_input, offer_touchpad),
             video: video_params.clone(),
             network_policy,
         },
+        timeouts,
     )?;
 
     let bound_port = server.local_addr()?.port();
@@ -2842,7 +2977,10 @@ pub async fn run_host_cli(
     } else {
         "fallback-gestures"
     };
-    eprintln!("Quickmote M2 host ready ({pipeline_label}, touchpad={touchpad_label})");
+    let idle_label = format_idle_timeout_label(config.idle_timeout_secs);
+    eprintln!(
+        "Quickmote M2 host ready ({pipeline_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
+    );
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
@@ -2914,7 +3052,8 @@ pub async fn run_client_cli(
         None => TrustPolicy::PrototypeTrustOnFirstUse,
     };
 
-    let mut session = ClientVideoSession::connect(
+    let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
+    let mut session = ClientVideoSession::connect_with_timeouts(
         config.connect,
         ClientConnectConfig {
             offer: negotiation_offer(config.enable_input),
@@ -2925,6 +3064,7 @@ pub async fn run_client_cli(
             trust_policy,
             reassembler: FrameReassemblerConfig::low_latency(),
         },
+        timeouts,
     )
     .await?;
 

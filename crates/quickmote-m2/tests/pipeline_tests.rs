@@ -1211,3 +1211,71 @@ async fn host_encoded_stream_streams_h264_and_handles_direct_keyframe_trigger() 
         "direct stop_trigger must be invoked on session shutdown"
     );
 }
+
+#[tokio::test]
+async fn client_stream_surfaces_unexpected_disconnect_reason_in_warnings() {
+    let offer = quickmote_m2::default_negotiation_offer();
+    let video = VideoStreamParams {
+        width: 640,
+        height: 360,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    let (mut host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 640,
+                preferred_height: 360,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let host_task = tokio::spawn(async move {
+        // Reply to initial client RTT ping before ending with a diagnostic reason.
+        let _ = host_session.handle_control_once().await;
+        let _ = host_session.send_session_end("host pipeline error").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host_session.close();
+    });
+
+    let dims = quickmote_media::VideoDimensions::new(640, 360).expect("valid dims");
+    let decoder = quickmote_m2::build_decoder(DecoderChoice::Fake, dims).expect("fake decoder");
+    let sink = Box::new(quickmote_m2::HeadlessBenchSink::new());
+
+    let report = run_client_stream(client_session, decoder, sink, "client", 0, Vec::new(), None)
+        .await
+        .expect("client stream completes cleanly with warning");
+
+    host_task.await.expect("host task done");
+    server.close();
+
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("host pipeline error")),
+        "expected unexpected disconnect reason in client warnings, got: {:?}",
+        report.warnings
+    );
+}

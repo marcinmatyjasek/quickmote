@@ -1278,3 +1278,103 @@ async fn video_fec_negotiation_and_streaming_over_tuned_udp_quic_endpoints() {
     client.close();
     host_task.await.expect("host task completed cleanly");
 }
+
+#[test]
+fn transport_timeouts_defaults_and_zero_disable_idle_timeout() {
+    let default_timeouts = quickmote_transport::TransportTimeouts::default();
+    assert_eq!(
+        default_timeouts.keep_alive_interval,
+        Some(quickmote_transport::DEFAULT_KEEP_ALIVE_INTERVAL)
+    );
+    assert_eq!(
+        default_timeouts.max_idle_timeout,
+        Some(quickmote_transport::DEFAULT_MAX_IDLE_TIMEOUT)
+    );
+    assert_eq!(
+        quickmote_transport::DEFAULT_MAX_IDLE_TIMEOUT,
+        Duration::from_secs(120)
+    );
+
+    let unlimited = quickmote_transport::TransportTimeouts::with_idle_timeout_secs(0);
+    assert_eq!(
+        unlimited.keep_alive_interval,
+        Some(quickmote_transport::DEFAULT_KEEP_ALIVE_INTERVAL)
+    );
+    assert_eq!(unlimited.max_idle_timeout, None);
+
+    let custom = quickmote_transport::TransportTimeouts::with_idle_timeout_secs(300);
+    assert_eq!(custom.max_idle_timeout, Some(Duration::from_secs(300)));
+}
+
+#[test]
+fn transport_error_distinguishes_connection_loss_from_transient_datagram_errors() {
+    assert!(TransportError::QuicConnection("timed out".to_string()).is_connection_lost());
+    assert!(TransportError::SessionEnded("peer closed".to_string()).is_connection_lost());
+    assert!(TransportError::ControlStream("reset".to_string()).is_connection_lost());
+    assert!(!TransportError::Datagram("datagram too large".to_string()).is_connection_lost());
+    assert!(
+        !TransportError::Protocol(quickmote_protocol::ProtocolError::EmptyPayload)
+            .is_connection_lost()
+    );
+}
+
+#[tokio::test]
+async fn quic_session_supports_unlimited_idle_timeout_config() {
+    let timeouts = quickmote_transport::TransportTimeouts::with_idle_timeout_secs(0);
+    let server = QuicVideoServer::bind_with_timeouts(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: VideoStreamParams {
+                width: 640,
+                height: 360,
+                fps: 60,
+                encoder_backend: EncoderBackendKind::Fake,
+                hardware_accelerated: false,
+            },
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+        timeouts,
+    )
+    .expect("bind server with unlimited idle timeout");
+
+    let addr = server.local_addr().expect("local addr");
+    let fp = server.fingerprint();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept host session");
+        let _ = host.handle_control_once().await.expect("handle ping");
+        let _ = host.handle_control_once().await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect_with_timeouts(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 640,
+            preferred_height: 360,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+        timeouts,
+    )
+    .await
+    .expect("connect client with unlimited idle timeout");
+
+    let rtt = client.ping_rtt(7).await.expect("ping ok");
+    assert!(rtt < Duration::from_secs(5));
+    client.close();
+    host_task.await.expect("host task done");
+}

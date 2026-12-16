@@ -505,6 +505,11 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("DELTA_UNIT"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("alignment=au"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("encoder_unavailable"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("acquire_idle_inhibit"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("release_idle_inhibit"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("org.gnome.SessionManager"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("WARN keyframe_request_failed"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("reacquire_mutter"));
     assert!(!WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("videorate"));
 
     let mut child = Command::new("python3")
@@ -530,5 +535,28 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
         output.status.success(),
         "embedded Python bridge script failed ast.parse: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn classify_unexpected_bridge_eof_surfaces_gst_errors_and_nonzero_exits() {
+    let clean =
+        quickmote_capture::classify_unexpected_bridge_eof(Some(0), "READY backend=mutter\n");
+    assert_eq!(clean, CaptureError::EndOfStream);
+
+    let gst_err = quickmote_capture::classify_unexpected_bridge_eof(
+        Some(0),
+        "READY backend=mutter\nGST_ERROR nvenc session lost\n",
+    );
+    assert!(
+        matches!(gst_err, CaptureError::Io(ref msg) if msg.contains("GST_ERROR nvenc session lost")),
+        "expected CaptureError::Io with GST_ERROR detail, got {gst_err:?}"
+    );
+
+    let nonzero =
+        quickmote_capture::classify_unexpected_bridge_eof(Some(1), "WARN stream_interrupted\n");
+    assert!(
+        matches!(nonzero, CaptureError::Io(ref msg) if msg.contains("exit_code=1")),
+        "expected CaptureError::Io on non-zero exit, got {nonzero:?}"
     );
 }

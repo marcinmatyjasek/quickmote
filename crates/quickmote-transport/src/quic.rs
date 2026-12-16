@@ -25,8 +25,52 @@ pub const TAILSCALE_SAFE_DATAGRAM_BYTES: usize = 1150;
 
 const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const UDP_SOCKET_BUFFER_CANDIDATES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
-const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default QUIC keep-alive ping interval keeping NAT and Tailscale paths warm indefinitely.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default QUIC maximum idle timeout before declaring an unresponsive peer unreachable (`120` s).
+///
+/// While the peer acknowledges keep-alive pings every [`DEFAULT_KEEP_ALIVE_INTERVAL`], an active
+/// session stays open indefinitely even on a completely static desktop. Only sustained packet
+/// non-delivery (e.g., a crashed host or lost network) triggers idle expiry.
+pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Configurable QUIC keep-alive and idle-disconnect timeouts for Quickmote sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportTimeouts {
+    /// Interval between automatic QUIC `PING` keep-alive frames (`None` disables keep-alives).
+    pub keep_alive_interval: Option<Duration>,
+    /// Maximum time without any acknowledged packet before closing the connection (`None` disables
+    /// QUIC idle timeout completely while keep-alives continue probing peer reachability).
+    pub max_idle_timeout: Option<Duration>,
+}
+
+impl Default for TransportTimeouts {
+    fn default() -> Self {
+        Self {
+            keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
+            max_idle_timeout: Some(DEFAULT_MAX_IDLE_TIMEOUT),
+        }
+    }
+}
+
+impl TransportTimeouts {
+    /// Builds [`TransportTimeouts`] using [`DEFAULT_KEEP_ALIVE_INTERVAL`] and an explicit idle
+    /// timeout in seconds (`0` disables the QUIC idle timeout).
+    #[must_use]
+    pub const fn with_idle_timeout_secs(idle_timeout_secs: u64) -> Self {
+        let max_idle_timeout = if idle_timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(idle_timeout_secs))
+        };
+        Self {
+            keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
+            max_idle_timeout,
+        }
+    }
+}
 
 /// Creates and binds a non-blocking UDP socket on `addr` with best-effort OS-level send and
 /// receive socket buffer sizing.
@@ -57,21 +101,37 @@ pub fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, Tr
 
 /// Builds the default Quickmote [`quinn::TransportConfig`].
 ///
-/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB send and receive buffers, pins the
-/// QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled for Tailscale WireGuard
-/// compatibility, selects BBR congestion control for smooth pacing over Wi-Fi jitter, and sets a
-/// 5-second keep-alive interval with a 30-second maximum idle timeout.
+/// Uses [`TransportTimeouts::default`] (5-second keep-alive interval with a 120-second maximum
+/// idle timeout). See [`build_transport_config_with_timeouts`] to customize timeouts.
 #[must_use]
 pub fn build_transport_config() -> quinn::TransportConfig {
+    build_transport_config_with_timeouts(TransportTimeouts::default())
+}
+
+/// Builds a Quickmote [`quinn::TransportConfig`] with explicit keep-alive and idle timeouts.
+///
+/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB send and receive buffers, pins the
+/// QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled for Tailscale WireGuard
+/// compatibility, selects BBR congestion control for smooth pacing over Wi-Fi jitter, and applies
+/// the supplied [`TransportTimeouts`].
+#[must_use]
+pub fn build_transport_config_with_timeouts(timeouts: TransportTimeouts) -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
     config.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
     config.initial_mtu(TAILSCALE_SAFE_QUIC_MTU);
     config.mtu_discovery_config(None);
     config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
-    if let Ok(timeout) = quinn::IdleTimeout::try_from(MAX_IDLE_TIMEOUT) {
-        config.max_idle_timeout(Some(timeout));
+    config.keep_alive_interval(timeouts.keep_alive_interval);
+    match timeouts.max_idle_timeout {
+        Some(duration) => {
+            if let Ok(timeout) = quinn::IdleTimeout::try_from(duration) {
+                config.max_idle_timeout(Some(timeout));
+            }
+        }
+        None => {
+            config.max_idle_timeout(None);
+        }
     }
     config
 }

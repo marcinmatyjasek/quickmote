@@ -14,8 +14,9 @@ pub use input::{
     InputStreamReader,
 };
 pub use quic::{
-    bind_tuned_udp_socket, build_transport_config, read_control_message, write_control_message,
-    TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
+    bind_tuned_udp_socket, build_transport_config, build_transport_config_with_timeouts,
+    read_control_message, write_control_message, TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL,
+    DEFAULT_MAX_IDLE_TIMEOUT, TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 pub use session::{
     ClientConnectConfig, ClientRecvEvent, ClientVideoSession, HostControlEvent, HostStreamConfig,

@@ -56,6 +56,21 @@ pub enum TransportError {
     Io(String),
 }
 
+impl TransportError {
+    /// Returns `true` when this error indicates the underlying QUIC connection or session is
+    /// permanently closed/lost rather than a transient per-packet datagram or framing rejection.
+    #[must_use]
+    pub const fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::QuicConnect(_)
+                | Self::QuicConnection(_)
+                | Self::ControlStream(_)
+                | Self::SessionEnded(_)
+        )
+    }
+}
+
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -61,6 +61,93 @@ MUTTER_SC_SESSION_IFACE = "org.gnome.Mutter.ScreenCast.Session"
 MUTTER_SC_STREAM_IFACE = "org.gnome.Mutter.ScreenCast.Stream"
 MUTTER_DC_BUS = "org.gnome.Mutter.DisplayConfig"
 MUTTER_DC_PATH = "/org/gnome/Mutter/DisplayConfig"
+GNOME_SESSION_BUS = "org.gnome.SessionManager"
+GNOME_SESSION_PATH = "/org/gnome/SessionManager"
+FREEDESKTOP_SS_BUS = "org.freedesktop.ScreenSaver"
+FREEDESKTOP_SS_PATH = "/org/freedesktop/ScreenSaver"
+
+# GNOME SessionManager inhibitor flags: suspend (4) | idle/screen-blank (8) = 12.
+GNOME_INHIBIT_SUSPEND_AND_IDLE = 12
+STREAM_RECOVERY_INITIAL_BACKOFF_SECS = 0.5
+STREAM_RECOVERY_MAX_BACKOFF_SECS = 5.0
+
+
+def acquire_idle_inhibit(bus):
+    """Best-effort inhibitor keeping GNOME/freedesktop from blanking or suspending mid-session."""
+    try:
+        cookie = bus.call_sync(
+            GNOME_SESSION_BUS,
+            GNOME_SESSION_PATH,
+            GNOME_SESSION_BUS,
+            "Inhibit",
+            GLib.Variant(
+                "(susu)",
+                (
+                    "quickmote",
+                    0,
+                    "Active Quickmote remote desktop session",
+                    GNOME_INHIBIT_SUSPEND_AND_IDLE,
+                ),
+            ),
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        ).unpack()[0]
+        return ("gnome", int(cookie))
+    except Exception:
+        pass
+    try:
+        cookie = bus.call_sync(
+            FREEDESKTOP_SS_BUS,
+            FREEDESKTOP_SS_PATH,
+            FREEDESKTOP_SS_BUS,
+            "Inhibit",
+            GLib.Variant(
+                "(ss)",
+                ("quickmote", "Active Quickmote remote desktop session"),
+            ),
+            GLib.VariantType("(u)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        ).unpack()[0]
+        return ("freedesktop", int(cookie))
+    except Exception:
+        return None
+
+
+def release_idle_inhibit(bus, handle):
+    if not handle:
+        return
+    kind, cookie = handle
+    try:
+        if kind == "gnome":
+            bus.call_sync(
+                GNOME_SESSION_BUS,
+                GNOME_SESSION_PATH,
+                GNOME_SESSION_BUS,
+                "Uninhibit",
+                GLib.Variant("(u)", (int(cookie),)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+        elif kind == "freedesktop":
+            bus.call_sync(
+                FREEDESKTOP_SS_BUS,
+                FREEDESKTOP_SS_PATH,
+                FREEDESKTOP_SS_BUS,
+                "UnInhibit",
+                GLib.Variant("(u)", (int(cookie),)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+            )
+    except Exception:
+        pass
 
 
 def emit_error(code, message):
@@ -465,6 +552,10 @@ def main():
 
     cleanup_fn = [lambda: None]
     stop_event = threading.Event()
+    inhibit_handle = acquire_idle_inhibit(bus)
+    pipeline_lock = threading.Lock()
+    active_pipeline_refs = {"enc": None, "appsink": None}
+    ctrl_started = [False]
 
     def next_token(prefix):
         counter[0] += 1
@@ -476,76 +567,56 @@ def main():
     signal.signal(signal.SIGTERM, handle_term)
     signal.signal(signal.SIGINT, handle_term)
 
-    def stream_encoded_frames(node_id, pw_fd, ready_builder):
-        try:
-            active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
-                candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size
-            )
-        except Exception as exc:
-            if pw_fd is not None:
-                try:
-                    os.close(pw_fd)
-                except Exception:
-                    pass
-            cleanup_fn[0]()
-            emit_error("encoder_unavailable", f"failed starting H.264 pipeline: {exc}")
-            return 1
-
-        if pw_fd is not None:
+    def make_force_key_unit_event():
+        if GstVideo is not None and hasattr(
+            GstVideo, "video_event_new_upstream_force_key_unit"
+        ):
             try:
-                os.close(pw_fd)
+                return GstVideo.video_event_new_upstream_force_key_unit(
+                    Gst.CLOCK_TIME_NONE, True, 0
+                )
             except Exception:
                 pass
+        struct_fku = Gst.Structure.new_from_string(
+            "GstForceKeyUnit, all-headers=(boolean)true, count=(uint)0"
+        )
+        if struct_fku is None:
+            struct_fku = Gst.Structure.new_empty("GstForceKeyUnit")
+        return Gst.Event.new_custom(
+            Gst.EventType.CUSTOM_UPSTREAM,
+            struct_fku,
+        )
 
-        frame_arrivals_ns = collections.deque(maxlen=16)
-        arrivals_lock = threading.Lock()
-        src_pad = src_elem.get_static_pad("src")
-        if src_pad is not None:
-            def on_src_buffer(_pad, _info):
-                with arrivals_lock:
-                    frame_arrivals_ns.append(time.monotonic_ns())
-                return Gst.PadProbeReturn.OK
-
-            src_pad.add_probe(Gst.PadProbeType.BUFFER, on_src_buffer)
-
-        ready_line = ready_builder(active_encoder)
-        sys.stderr.write(f"{ready_line}\n")
-        sys.stderr.flush()
-
-        def make_force_key_unit_event():
-            if GstVideo is not None and hasattr(
-                GstVideo, "video_event_new_upstream_force_key_unit"
-            ):
-                try:
-                    return GstVideo.video_event_new_upstream_force_key_unit(
-                        Gst.CLOCK_TIME_NONE, True, 0
-                    )
-                except Exception:
-                    pass
-            struct_fku = Gst.Structure.new_from_string(
-                "GstForceKeyUnit, all-headers=(boolean)true, count=(uint)0"
-            )
-            if struct_fku is None:
-                struct_fku = Gst.Structure.new_empty("GstForceKeyUnit")
-            return Gst.Event.new_custom(
-                Gst.EventType.CUSTOM_UPSTREAM,
-                struct_fku,
-            )
+    def ensure_stdin_control_loop():
+        if ctrl_started[0]:
+            return
+        ctrl_started[0] = True
 
         def stdin_control_loop():
             try:
                 for raw_line in sys.stdin:
                     cmd = raw_line.strip().upper()
                     if cmd == "KEYFRAME":
-                        ev = make_force_key_unit_event()
-                        pushed = False
-                        enc_src_pad = enc_elem.get_static_pad("src")
-                        if enc_src_pad is not None:
-                            pushed = bool(enc_src_pad.send_event(ev))
-                        if not pushed:
-                            sink_pad = appsink.get_static_pad("sink")
-                            if sink_pad is not None:
-                                sink_pad.push_event(make_force_key_unit_event())
+                        # Isolate keyframe event errors so a transient pad error never terminates capture.
+                        try:
+                            with pipeline_lock:
+                                cur_enc = active_pipeline_refs["enc"]
+                                cur_sink = active_pipeline_refs["appsink"]
+                            if cur_enc is None and cur_sink is None:
+                                continue
+                            ev = make_force_key_unit_event()
+                            pushed = False
+                            if cur_enc is not None:
+                                enc_src_pad = cur_enc.get_static_pad("src")
+                                if enc_src_pad is not None:
+                                    pushed = bool(enc_src_pad.send_event(ev))
+                            if not pushed and cur_sink is not None:
+                                sink_pad = cur_sink.get_static_pad("sink")
+                                if sink_pad is not None:
+                                    sink_pad.push_event(make_force_key_unit_event())
+                        except Exception as exc:
+                            sys.stderr.write(f"WARN keyframe_request_failed: {exc}\n")
+                            sys.stderr.flush()
                     elif cmd == "STOP":
                         stop_event.set()
                         break
@@ -557,84 +628,197 @@ def main():
         ctrl_thread = threading.Thread(target=stdin_control_loop, daemon=True)
         ctrl_thread.start()
 
+    def stream_encoded_frames(node_id, pw_fd, ready_builder, reacquire_fn=None):
+        current_node_id = node_id
+        current_pw_fd = pw_fd
+        ready_sent = False
+        backoff_secs = STREAM_RECOVERY_INITIAL_BACKOFF_SECS
         out = sys.stdout.buffer
-        gst_bus = pipeline.get_bus()
         pull_timeout_ns = 100 * Gst.MSECOND
+        exit_code = 0
 
         try:
             while not stop_event.is_set():
-                if hasattr(appsink, "try_pull_sample"):
-                    sample = appsink.try_pull_sample(pull_timeout_ns)
-                else:
-                    sample = appsink.emit("try-pull-sample", pull_timeout_ns)
+                try:
+                    active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
+                        candidates,
+                        current_node_id,
+                        current_pw_fd,
+                        width,
+                        height,
+                        bitrate_kbps,
+                        gop_size,
+                    )
+                except Exception as exc:
+                    if not ready_sent:
+                        emit_error("encoder_unavailable", f"failed starting H.264 pipeline: {exc}")
+                        exit_code = 1
+                        break
+                    sys.stderr.write(f"WARN pipeline_recovery_failed: {exc}\n")
+                    sys.stderr.flush()
+                    if stop_event.wait(backoff_secs):
+                        break
+                    backoff_secs = min(STREAM_RECOVERY_MAX_BACKOFF_SECS, backoff_secs * 2.0)
+                    if reacquire_fn is not None:
+                        try:
+                            new_node_id, new_pw_fd = reacquire_fn()
+                            if current_pw_fd is not None and current_pw_fd != new_pw_fd:
+                                try:
+                                    os.close(current_pw_fd)
+                                except Exception:
+                                    pass
+                            current_node_id = new_node_id
+                            current_pw_fd = new_pw_fd
+                        except Exception as re_exc:
+                            sys.stderr.write(f"WARN stream_reacquire_failed: {re_exc}\n")
+                            sys.stderr.flush()
+                    continue
 
-                if sample is None:
-                    if gst_bus is not None:
-                        msg = gst_bus.pop_filtered(
-                            Gst.MessageType.ERROR | Gst.MessageType.EOS
+                frame_arrivals_ns = collections.deque(maxlen=16)
+                arrivals_lock = threading.Lock()
+                src_pad = src_elem.get_static_pad("src")
+                if src_pad is not None:
+                    def on_src_buffer(_pad, _info):
+                        with arrivals_lock:
+                            frame_arrivals_ns.append(time.monotonic_ns())
+                        return Gst.PadProbeReturn.OK
+
+                    src_pad.add_probe(Gst.PadProbeType.BUFFER, on_src_buffer)
+
+                with pipeline_lock:
+                    active_pipeline_refs["enc"] = enc_elem
+                    active_pipeline_refs["appsink"] = appsink
+
+                if not ready_sent:
+                    ready_line = ready_builder(active_encoder)
+                    sys.stderr.write(f"{ready_line}\n")
+                    sys.stderr.flush()
+                    ready_sent = True
+                    ensure_stdin_control_loop()
+
+                gst_bus = pipeline.get_bus()
+                interrupted_reason = None
+                pipe_broken = False
+                frames_in_epoch = 0
+
+                try:
+                    while not stop_event.is_set():
+                        if hasattr(appsink, "try_pull_sample"):
+                            sample = appsink.try_pull_sample(pull_timeout_ns)
+                        else:
+                            sample = appsink.emit("try-pull-sample", pull_timeout_ns)
+
+                        if sample is None:
+                            if gst_bus is not None:
+                                msg = gst_bus.pop_filtered(
+                                    Gst.MessageType.ERROR | Gst.MessageType.EOS
+                                )
+                                if msg is not None:
+                                    if msg.type == Gst.MessageType.ERROR:
+                                        err, _dbg = msg.parse_error()
+                                        interrupted_reason = f"GST_ERROR {err}"
+                                        sys.stderr.write(f"{interrupted_reason}\n")
+                                        sys.stderr.flush()
+                                    else:
+                                        interrupted_reason = "GST_EOS"
+                                        sys.stderr.write("WARN stream_eos_received; recovering\n")
+                                        sys.stderr.flush()
+                                    break
+                            continue
+
+                        buf = sample.get_buffer()
+                        if buf is None:
+                            continue
+
+                        now_ns = time.monotonic_ns()
+                        is_keyframe = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
+                        flags = ENCODED_FRAME_FLAG_KEYFRAME if is_keyframe else 0
+
+                        capture_us = 0
+                        encode_us = 0
+                        with arrivals_lock:
+                            arrival_ns = frame_arrivals_ns.popleft() if frame_arrivals_ns else None
+                        if arrival_ns is not None and now_ns >= arrival_ns:
+                            delta_us = (now_ns - arrival_ns) // 1000
+                            if delta_us < 5_000_000:
+                                encode_us = int(delta_us)
+
+                        ok, map_info = buf.map(Gst.MapFlags.READ)
+                        if not ok:
+                            continue
+                        try:
+                            payload = bytes(map_info.data)
+                        finally:
+                            buf.unmap(map_info)
+
+                        if not payload or len(payload) > MAX_ENCODED_FRAME_BYTES:
+                            continue
+
+                        header = struct.pack(
+                            "<4sIQQI",
+                            ENCODED_FRAME_MAGIC,
+                            flags,
+                            capture_us,
+                            encode_us,
+                            len(payload),
                         )
-                        if msg is not None:
-                            if msg.type == Gst.MessageType.ERROR:
-                                err, _dbg = msg.parse_error()
-                                sys.stderr.write(f"GST_ERROR {err}\n")
-                                sys.stderr.flush()
+                        try:
+                            out.write(header)
+                            out.write(payload)
+                            out.flush()
+                        except (BrokenPipeError, OSError):
+                            pipe_broken = True
                             break
-                    continue
 
-                buf = sample.get_buffer()
-                if buf is None:
-                    continue
-
-                now_ns = time.monotonic_ns()
-                is_keyframe = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
-                flags = ENCODED_FRAME_FLAG_KEYFRAME if is_keyframe else 0
-
-                capture_us = 0
-                encode_us = 0
-                with arrivals_lock:
-                    arrival_ns = frame_arrivals_ns.popleft() if frame_arrivals_ns else None
-                if arrival_ns is not None and now_ns >= arrival_ns:
-                    delta_us = (now_ns - arrival_ns) // 1000
-                    if delta_us < 5_000_000:
-                        encode_us = int(delta_us)
-
-                ok, map_info = buf.map(Gst.MapFlags.READ)
-                if not ok:
-                    continue
-                try:
-                    payload = bytes(map_info.data)
+                        frames_in_epoch += 1
+                        if frames_in_epoch == 1:
+                            backoff_secs = STREAM_RECOVERY_INITIAL_BACKOFF_SECS
                 finally:
-                    buf.unmap(map_info)
+                    with pipeline_lock:
+                        active_pipeline_refs["enc"] = None
+                        active_pipeline_refs["appsink"] = None
+                    try:
+                        pipeline.set_state(Gst.State.NULL)
+                    except Exception:
+                        pass
 
-                if not payload or len(payload) > MAX_ENCODED_FRAME_BYTES:
-                    continue
-
-                header = struct.pack(
-                    "<4sIQQI",
-                    ENCODED_FRAME_MAGIC,
-                    flags,
-                    capture_us,
-                    encode_us,
-                    len(payload),
-                )
-                try:
-                    out.write(header)
-                    out.write(payload)
-                    out.flush()
-                except (BrokenPipeError, OSError):
+                if pipe_broken or stop_event.is_set():
                     break
+
+                if interrupted_reason is not None:
+                    sys.stderr.write(
+                        f"WARN stream_interrupted ({interrupted_reason}); retrying in {backoff_secs:.1f}s\n"
+                    )
+                    sys.stderr.flush()
+                    if stop_event.wait(backoff_secs):
+                        break
+                    backoff_secs = min(STREAM_RECOVERY_MAX_BACKOFF_SECS, backoff_secs * 2.0)
+                    if reacquire_fn is not None:
+                        try:
+                            new_node_id, new_pw_fd = reacquire_fn()
+                            if current_pw_fd is not None and current_pw_fd != new_pw_fd:
+                                try:
+                                    os.close(current_pw_fd)
+                                except Exception:
+                                    pass
+                            current_node_id = new_node_id
+                            current_pw_fd = new_pw_fd
+                        except Exception as re_exc:
+                            sys.stderr.write(f"WARN stream_reacquire_failed: {re_exc}\n")
+                            sys.stderr.flush()
         finally:
-            try:
-                pipeline.set_state(Gst.State.NULL)
-            except Exception:
-                pass
+            if current_pw_fd is not None:
+                try:
+                    os.close(current_pw_fd)
+                except Exception:
+                    pass
             try:
                 cleanup_fn[0]()
             except Exception:
                 pass
-        return 0
+        return exit_code
 
-    def try_mutter_direct():
+    def open_mutter_stream():
         sess_path = bus.call_sync(
             MUTTER_SC_BUS,
             MUTTER_SC_PATH,
@@ -662,8 +846,6 @@ def main():
                 )
             except Exception:
                 pass
-
-        cleanup_fn[0] = stop_mutter
 
         try:
             virtual_only = types_mask == 4
@@ -760,19 +942,32 @@ def main():
                     "Mutter ScreenCast did not emit a PipeWire stream node"
                 )
 
-            node_id = got["node_id"]
-
-            def build_ready(enc_name):
-                return (
-                    f"READY backend=mutter-screencast encoder={enc_name} "
-                    f"node_id={node_id} stream_width={stream_w} stream_height={stream_h} "
-                    f"used_restore_token=false display_picker_shown=false restore_token="
-                )
-
-            return stream_encoded_frames(node_id, None, build_ready)
+            return got["node_id"], stream_w, stream_h, stop_mutter
         except Exception:
             stop_mutter()
             raise
+
+    def try_mutter_direct():
+        node_id, stream_w, stream_h, stop_mutter = open_mutter_stream()
+        cleanup_fn[0] = stop_mutter
+
+        def reacquire_mutter():
+            try:
+                cleanup_fn[0]()
+            except Exception:
+                pass
+            new_node_id, _w, _h, new_stop = open_mutter_stream()
+            cleanup_fn[0] = new_stop
+            return new_node_id, None
+
+        def build_ready(enc_name):
+            return (
+                f"READY backend=mutter-screencast encoder={enc_name} "
+                f"node_id={node_id} stream_width={stream_w} stream_height={stream_h} "
+                f"used_restore_token=false display_picker_shown=false restore_token="
+            )
+
+        return stream_encoded_frames(node_id, None, build_ready, reacquire_fn=reacquire_mutter)
 
     def run_xdg_portal():
         if not used_token and not allow_interactive:
@@ -1116,6 +1311,8 @@ def main():
         except Exception:
             pass
         return 1
+    finally:
+        release_idle_inhibit(bus, inhibit_handle)
 
 
 if __name__ == "__main__":
@@ -1287,6 +1484,49 @@ fn read_next_qmeh_frame_with_clock<R: Read, F: FnOnce() -> u64>(
         encode_done_us,
         payload,
     })
+}
+
+/// Classifies an unexpected stdout EOF from the Wayland encoded H.264 bridge subprocess.
+///
+/// If the subprocess exited with a non-zero exit code or emitted a `GST_ERROR` / `ERROR ` line on
+/// `stderr`, returns [`CaptureError::Io`] carrying the sanitized diagnostic tail rather than
+/// silently masking the failure as a clean [`CaptureError::EndOfStream`].
+#[must_use]
+pub fn classify_unexpected_bridge_eof(exit_code: Option<i32>, stderr_log: &str) -> CaptureError {
+    let relevant: Vec<&str> = stderr_log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("READY "))
+        .collect();
+    let has_error_marker = relevant
+        .iter()
+        .any(|line| line.starts_with("GST_ERROR") || line.starts_with("ERROR "));
+    let non_zero_exit = exit_code.is_some_and(|code| code != 0);
+
+    if non_zero_exit || has_error_marker {
+        let tail = relevant
+            .iter()
+            .rev()
+            .take(4)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let code_str = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        if tail.is_empty() {
+            CaptureError::Io(format!(
+                "Wayland encoded bridge exited unexpectedly (exit_code={code_str})"
+            ))
+        } else {
+            CaptureError::Io(format!(
+                "Wayland encoded bridge exited unexpectedly (exit_code={code_str}): {tail}"
+            ))
+        }
+    } else {
+        CaptureError::EndOfStream
+    }
 }
 
 /// Reads and validates the next binary `QMEH`-framed H.264 Access Unit from `reader`.
@@ -2058,8 +2298,25 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
                 Ok(frame)
             }
             Err(CaptureError::EndOfStream) => {
-                self.stop();
-                Err(CaptureError::EndOfStream)
+                self.stopped = true;
+                drop(
+                    self.stdin
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+                drop(self.stdout.take());
+                let exit_code = self
+                    .child
+                    .take()
+                    .and_then(|mut child| child.wait().ok())
+                    .and_then(|status| status.code());
+                let detail = self
+                    .stderr_thread
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                Err(classify_unexpected_bridge_eof(exit_code, &detail))
             }
             Err(err) => {
                 self.stopped = true;
