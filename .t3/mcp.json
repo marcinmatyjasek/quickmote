@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "proofly": {
+      "command": "proofly",
+      "args": ["mcp"]
+    }
+  }
+}

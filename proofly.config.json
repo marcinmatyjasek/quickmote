@@ -1,0 +1,86 @@
+{
+  "checks": {
+    "repo-hygiene": {
+      "description": "Verify repository boundaries (no GitHub Actions workflows, local-only docs, personal home paths, Tailscale addresses, or secrets)",
+      "command": ["node", "scripts/proofly/repo-hygiene.mjs"],
+      "result": "json",
+      "cache": false,
+      "evidenceName": "Repository Hygiene Log"
+    },
+    "rust-bypass": {
+      "description": "Scan added Rust lines for #[ignore] and unexplained #[allow(...)] attributes",
+      "command": ["node", "scripts/proofly/rust-bypass.mjs"],
+      "result": "json",
+      "cache": false,
+      "evidenceName": "Rust Bypass Scan Log"
+    },
+    "format": {
+      "description": "Check Rust formatting across the workspace (cargo fmt --all -- --check)",
+      "command": ["cargo", "fmt", "--all", "--", "--check"],
+      "result": "exit-code",
+      "extractFindings": true,
+      "unverifiedIf": ["could not find `Cargo\\.toml`"],
+      "evidenceName": "Rustfmt Output",
+      "paths": [
+        "**/*.rs",
+        "**/Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain*",
+        "rustfmt.toml",
+        ".rustfmt.toml"
+      ]
+    },
+    "clippy": {
+      "description": "Lint and type-check the Rust workspace (cargo clippy --workspace --all-targets -D warnings)",
+      "preset": "cargo-clippy",
+      "args": [
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--message-format=json",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "failOnWarnings": true,
+      "evidenceName": "Cargo Clippy Output",
+      "paths": [
+        "**/*.rs",
+        "**/Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain*",
+        "clippy.toml",
+        ".clippy.toml"
+      ]
+    },
+    "test": {
+      "description": "Run Rust unit and integration tests across the workspace (cargo test --workspace)",
+      "preset": "cargo-test",
+      "args": ["test", "--workspace"],
+      "timeoutMs": 600000,
+      "evidenceName": "Cargo Test Output",
+      "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
+    },
+    "rust-doc": {
+      "description": "Build Rust workspace documentation without dependencies and fail on warnings",
+      "command": ["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc", "--workspace", "--no-deps"],
+      "result": "exit-code",
+      "extractFindings": true,
+      "unverifiedIf": ["could not find `Cargo\\.toml`"],
+      "evidenceName": "Rustdoc Output",
+      "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
+    }
+  },
+  "gates": {
+    "local": {
+      "checks": {
+        "repo-hygiene": { "mode": "blocking" },
+        "rust-bypass": { "mode": "blocking" },
+        "format": { "mode": "blocking" },
+        "clippy": { "mode": "blocking" },
+        "test": { "mode": "blocking" },
+        "rust-doc": { "mode": "blocking" }
+      }
+    }
+  }
+}

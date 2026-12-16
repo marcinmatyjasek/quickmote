@@ -1,0 +1,14 @@
+[package]
+name = "quickmote-probe"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Read-only host capability and session feasibility probe for Quickmote"
+
+[lib]
+name = "quickmote_probe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quickmote-probe"
+path = "src/main.rs"
