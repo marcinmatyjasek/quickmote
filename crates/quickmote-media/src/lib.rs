@@ -1,11 +1,19 @@
-//! Core media types, codec negotiation, H.264 encoding, and latency telemetry for Quickmote.
+//! Core media types, codec negotiation, H.264 encoding/decoding, and latency telemetry for Quickmote.
 
+pub mod client_metrics;
+pub mod decoder;
 pub mod encoder;
 pub mod h264;
 pub mod metrics;
 pub mod negotiate;
 pub mod types;
 
+pub use client_metrics::{ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind};
+pub use decoder::{
+    build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_hwaccels,
+    select_decoder_backend, DecodedFrame, DecoderBackendKind, DecoderConfig,
+    DecoderSelectionPolicy, FakeVideoDecoder, FfmpegH264Decoder, VideoDecoder,
+};
 pub use encoder::{
     build_ffmpeg_args, parse_ffmpeg_encoders_output, probe_ffmpeg_backend_usable,
     probe_ffmpeg_encoders, FakeVideoEncoder, FfmpegH264Encoder, VideoEncoder,

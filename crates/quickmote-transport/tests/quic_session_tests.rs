@@ -1,0 +1,825 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
+use quickmote_protocol::{
+    ControlMessage, DropReason, FeatureFlags, FrameReassemblerConfig, KeyframeRequestReason,
+    NegotiationError, NegotiationOffer, ProtocolError, ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES,
+};
+use quickmote_transport::{
+    build_client_crypto_config, build_server_crypto_config, build_transport_config,
+    read_control_message, write_control_message, ClientConnectConfig, ClientRecvEvent,
+    ClientVideoSession, EphemeralIdentity, HostControlEvent, HostStreamConfig, NetworkPolicy,
+    QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
+};
+
+fn default_offer(
+    min: ProtocolVersion,
+    max: ProtocolVersion,
+    features: FeatureFlags,
+) -> NegotiationOffer {
+    NegotiationOffer {
+        min_version: min,
+        max_version: max,
+        features,
+        codecs: vec![Codec::H264],
+        app_version: "0.1.0".to_string(),
+    }
+}
+
+fn default_video_params() -> VideoStreamParams {
+    VideoStreamParams {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    }
+}
+
+fn sample_keyframe_packet(sequence: u64, payload_size: usize) -> EncodedPacket {
+    // Annex-B SPS (NAL 7), PPS (NAL 8), and IDR slice (NAL 5) padded to `payload_size`.
+    let mut payload = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+    ];
+    while payload.len() < payload_size {
+        payload.push((payload.len() % 251) as u8);
+    }
+    EncodedPacket {
+        sequence,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::Fake,
+        is_keyframe: true,
+        capture_start_us: 1_000 + sequence * 16_666,
+        capture_done_us: 2_000 + sequence * 16_666,
+        encode_start_us: 2_100 + sequence * 16_666,
+        encode_done_us: 4_500 + sequence * 16_666,
+        payload,
+    }
+}
+
+fn sample_pframe_packet(sequence: u64, payload_size: usize) -> EncodedPacket {
+    let mut payload = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x24, 0x6c];
+    while payload.len() < payload_size {
+        payload.push(((payload.len() + sequence as usize) % 241) as u8);
+    }
+    EncodedPacket {
+        sequence,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::Fake,
+        is_keyframe: false,
+        capture_start_us: 1_000 + sequence * 16_666,
+        capture_done_us: 2_000 + sequence * 16_666,
+        encode_start_us: 2_100 + sequence * 16_666,
+        encode_done_us: 4_200 + sequence * 16_666,
+        payload,
+    }
+}
+
+#[tokio::test]
+async fn server_and_client_enforce_network_policy_before_socket_io() {
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 4433);
+
+    let host_offer = default_offer(
+        ProtocolVersion::CURRENT,
+        ProtocolVersion::CURRENT,
+        FeatureFlags::VIDEO_H264,
+    );
+
+    let err_loopback = QuicVideoServer::bind(
+        loopback,
+        HostStreamConfig {
+            offer: host_offer.clone(),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOnly,
+        },
+    )
+    .expect_err("TailscaleOnly server must reject loopback");
+    assert!(matches!(
+        err_loopback,
+        TransportError::DisallowedAddress {
+            policy: NetworkPolicy::TailscaleOnly,
+            ..
+        }
+    ));
+
+    let err_unspecified = QuicVideoServer::bind(
+        unspecified,
+        HostStreamConfig {
+            offer: host_offer.clone(),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect_err("TailscaleOrLoopback server must reject 0.0.0.0");
+    assert!(matches!(
+        err_unspecified,
+        TransportError::DisallowedAddress { .. }
+    ));
+
+    let err_client = ClientVideoSession::connect(
+        lan,
+        ClientConnectConfig {
+            offer: host_offer,
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PrototypeTrustOnFirstUse,
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect_err("client must reject LAN target address");
+    assert!(matches!(
+        err_client,
+        TransportError::DisallowedAddress { .. }
+    ));
+}
+
+#[tokio::test]
+async fn loopback_session_handshake_ping_and_multi_fragment_video_streaming() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let host_features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::KEYFRAME_REQUEST)
+        .union(FeatureFlags::DIAGNOSTICS);
+    let client_features = FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST);
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::new(1, 0),
+                ProtocolVersion::new(1, 2),
+                host_features,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("server bind on loopback");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    let keyframe = sample_keyframe_packet(1, 6_400);
+    let pframe_small = sample_pframe_packet(2, 512);
+    let pframe_large = sample_pframe_packet(3, 3_600);
+    let expected_packets = [keyframe.clone(), pframe_small.clone(), pframe_large.clone()];
+
+    let host_task = tokio::spawn(async move {
+        let mut host_session = server.accept_session().await.expect("accept host session");
+        assert_eq!(
+            host_session.negotiated().version,
+            ProtocolVersion::new(1, 1)
+        );
+        assert_eq!(host_session.negotiated().active_features, client_features);
+        assert_eq!(host_session.negotiated().codec, Codec::H264);
+        assert!(host_session.max_datagram_size() > 500);
+
+        // Handle client's Ping
+        let evt = host_session
+            .handle_control_once()
+            .await
+            .expect("handle ping");
+        assert_eq!(evt, HostControlEvent::PingReplied { nonce: 42 });
+
+        // Stream 3 packets (first and third are multi-fragment)
+        let f1 = host_session
+            .send_video_packet(&keyframe)
+            .expect("send keyframe");
+        assert!(
+            f1 > 1,
+            "6.4 KiB keyframe should span multiple QUIC datagrams"
+        );
+        let f2 = host_session
+            .send_video_packet(&pframe_small)
+            .expect("send small p-frame");
+        assert_eq!(f2, 1);
+        let f3 = host_session
+            .send_video_packet(&pframe_large)
+            .expect("send large p-frame");
+        assert!(f3 > 1);
+
+        // Brief pause so datagrams flush ahead of control-stream SessionEnd on loopback
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host_session
+            .send_session_end("stream complete")
+            .await
+            .expect("send session end");
+
+        // Keep session alive briefly until client consumes SessionEnd
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host_session.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::new(1, 0),
+                ProtocolVersion::new(1, 1),
+                client_features,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    assert_eq!(client.negotiated().version, ProtocolVersion::new(1, 1));
+    assert_eq!(client.negotiated().active_features, client_features);
+    assert_eq!(client.video_params(), &default_video_params());
+    assert_eq!(client.remote_addr(), server_addr);
+
+    let ping_rtt = client.ping_rtt(42).await.expect("ping rtt");
+    assert!(ping_rtt < Duration::from_secs(2));
+    assert!(client.rtt() < Duration::from_secs(2));
+
+    let mut received = Vec::new();
+    let ended_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame should not hang")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame {
+                frame,
+                datagrams_received,
+                bytes_received,
+                dropped,
+                keyframe_requested,
+            } => {
+                assert!(dropped.is_empty());
+                assert!(!keyframe_requested);
+                assert!(bytes_received > 0);
+                if frame.sequence == 1 {
+                    assert!(frame.is_keyframe);
+                    assert!(frame.has_param_sets);
+                    assert!(datagrams_received > 1);
+                }
+                received.push(frame);
+            }
+            ClientRecvEvent::Ended { reason } => break reason,
+        }
+    };
+
+    assert_eq!(ended_reason, "stream complete");
+    assert_eq!(received.len(), expected_packets.len());
+    for (got, expected) in received.iter().zip(expected_packets.iter()) {
+        assert_eq!(got.sequence, expected.sequence);
+        assert_eq!(got.is_keyframe, expected.is_keyframe);
+        assert_eq!(got.capture_start_us, expected.capture_start_us);
+        assert_eq!(got.capture_done_us, expected.capture_done_us);
+        assert_eq!(got.encode_start_us, expected.encode_start_us);
+        assert_eq!(got.encode_done_us, expected.encode_done_us);
+        assert_eq!(got.payload, expected.payload);
+    }
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
+}
+
+#[tokio::test]
+async fn version_mismatch_propagates_clear_error_for_client_and_host_update() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    // Case 1: Client needs update (client max 1.0 < host min 2.0)
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::new(2, 0),
+                ProtocolVersion::new(2, 1),
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let fp = server.fingerprint();
+
+    let host_task = tokio::spawn(async move {
+        let err = server
+            .accept_session()
+            .await
+            .expect_err("must reject old client");
+        server.close();
+        err
+    });
+
+    let client_err = ClientVideoSession::connect(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::new(1, 0),
+                ProtocolVersion::new(1, 0),
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect_err("client must receive VersionMismatch");
+
+    match client_err {
+        TransportError::VersionMismatch {
+            client_needs_update,
+            required_min,
+            peer_max,
+            message,
+        } => {
+            assert!(client_needs_update);
+            assert_eq!(required_min, ProtocolVersion::new(2, 0));
+            assert_eq!(peer_max, ProtocolVersion::new(1, 0));
+            assert!(message.contains("update the client"));
+        }
+        other => panic!("expected VersionMismatch, got {other:?}"),
+    }
+
+    let server_err = host_task.await.unwrap();
+    assert!(matches!(
+        server_err,
+        TransportError::Negotiation(NegotiationError::ClientNeedsUpdate { .. })
+    ));
+
+    // Case 2: Host needs update (host max 1.0 < client min 2.0)
+    let server2 = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::new(1, 0),
+                ProtocolVersion::new(1, 0),
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let addr2 = server2.local_addr().unwrap();
+    let fp2 = server2.fingerprint();
+
+    let host_task2 = tokio::spawn(async move {
+        let err = server2
+            .accept_session()
+            .await
+            .expect_err("must reject newer client");
+        server2.close();
+        err
+    });
+
+    let client_err2 = ClientVideoSession::connect(
+        addr2,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::new(2, 0),
+                ProtocolVersion::new(2, 0),
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp2),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect_err("client must receive HostNeedsUpdate VersionMismatch");
+
+    match client_err2 {
+        TransportError::VersionMismatch {
+            client_needs_update,
+            required_min,
+            peer_max,
+            message,
+        } => {
+            assert!(!client_needs_update);
+            assert_eq!(required_min, ProtocolVersion::new(2, 0));
+            assert_eq!(peer_max, ProtocolVersion::new(1, 0));
+            assert!(message.contains("update the host"));
+        }
+        other => panic!("expected VersionMismatch, got {other:?}"),
+    }
+
+    let server_err2 = host_task2.await.unwrap();
+    assert!(matches!(
+        server_err2,
+        TransportError::Negotiation(NegotiationError::HostNeedsUpdate { .. })
+    ));
+}
+
+#[tokio::test]
+async fn keyframe_recovery_and_client_session_end_flow_over_control_stream() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let fp = server.fingerprint();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.unwrap();
+
+        // 1) Host sends a P-frame first; client is awaiting_keyframe and should auto-request an IDR
+        host.send_video_packet(&sample_pframe_packet(1, 300))
+            .unwrap();
+        let req = tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+            .await
+            .expect("host should receive auto keyframe request")
+            .unwrap();
+        assert_eq!(
+            req,
+            HostControlEvent::KeyframeRequested {
+                reason: KeyframeRequestReason::PacketLoss,
+                last_good_sequence: None,
+            }
+        );
+
+        // 2) Host responds with an IDR keyframe
+        host.send_video_packet(&sample_keyframe_packet(2, 1_800))
+            .unwrap();
+
+        // 3) Client explicitly requests another keyframe (e.g. decoder error)
+        let manual_req = tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+            .await
+            .expect("host should receive explicit keyframe request")
+            .unwrap();
+        assert_eq!(
+            manual_req,
+            HostControlEvent::KeyframeRequested {
+                reason: KeyframeRequestReason::DecoderError,
+                last_good_sequence: Some(2),
+            }
+        );
+
+        // 4) Client terminates session cleanly
+        let ended = tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+            .await
+            .expect("host should receive SessionEnd")
+            .unwrap();
+        assert_eq!(
+            ended,
+            HostControlEvent::SessionEnded {
+                reason: "viewer closed".to_string(),
+            }
+        );
+
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .expect("client should recover with keyframe")
+        .unwrap();
+    match evt {
+        ClientRecvEvent::Frame {
+            frame,
+            dropped,
+            keyframe_requested,
+            ..
+        } => {
+            assert_eq!(frame.sequence, 2);
+            assert!(frame.is_keyframe);
+            assert!(keyframe_requested);
+            assert_eq!(dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+        }
+        other => panic!("expected Frame, got {other:?}"),
+    }
+
+    client
+        .send_keyframe_request(KeyframeRequestReason::DecoderError, Some(2))
+        .await
+        .unwrap();
+    client.send_session_end("viewer closed").await.unwrap();
+
+    host_task.await.unwrap();
+    client.close();
+}
+
+#[tokio::test]
+async fn control_stream_helpers_roundtrip_and_reject_invalid_length_prefixes() {
+    let identity = EphemeralIdentity::generate("quickmote.local").unwrap();
+    let fp = identity.fingerprint();
+    let transport = Arc::new(build_transport_config());
+
+    let mut server_cfg =
+        quinn::ServerConfig::with_crypto(Arc::new(build_server_crypto_config(&identity).unwrap()));
+    server_cfg.transport_config(Arc::clone(&transport));
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_ep = quinn::Endpoint::server(server_cfg, bind_addr).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+
+        let ping = read_control_message(&mut recv).await.unwrap();
+        assert_eq!(
+            ping,
+            ControlMessage::Ping {
+                nonce: 9,
+                sent_at_us: 1234,
+            }
+        );
+        write_control_message(
+            &mut send,
+            &ControlMessage::Pong {
+                nonce: 9,
+                echoed_sent_at_us: 1234,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Next read sees zero-length prefix -> EmptyPayload
+        let zero_err = read_control_message(&mut recv)
+            .await
+            .expect_err("zero length prefix must be rejected");
+        assert!(matches!(
+            zero_err,
+            TransportError::Protocol(ProtocolError::EmptyPayload)
+        ));
+
+        // Open a second stream for oversized prefix test
+        let (_, mut recv2) = conn.accept_bi().await.unwrap();
+        let big_err = read_control_message(&mut recv2)
+            .await
+            .expect_err("oversized length prefix must be rejected");
+        assert!(matches!(
+            big_err,
+            TransportError::Protocol(ProtocolError::FrameTooLarge { .. })
+        ));
+
+        conn.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
+    });
+
+    let mut client_cfg = quinn::ClientConfig::new(Arc::new(
+        build_client_crypto_config(TrustPolicy::PinnedFingerprint(fp)).unwrap(),
+    ));
+    client_cfg.transport_config(transport);
+    let mut client_ep = quinn::Endpoint::client(bind_addr).unwrap();
+    client_ep.set_default_client_config(client_cfg);
+
+    let conn = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+    write_control_message(
+        &mut send,
+        &ControlMessage::Ping {
+            nonce: 9,
+            sent_at_us: 1234,
+        },
+    )
+    .await
+    .unwrap();
+    let pong = read_control_message(&mut recv).await.unwrap();
+    assert_eq!(
+        pong,
+        ControlMessage::Pong {
+            nonce: 9,
+            echoed_sent_at_us: 1234,
+        }
+    );
+
+    // Write invalid zero-length prefix
+    send.write_all(&0u32.to_be_bytes()).await.unwrap();
+    let _ = send.finish();
+
+    // Write oversized length prefix on second stream
+    let (mut send2, _) = conn.open_bi().await.unwrap();
+    let oversized = u32::try_from(MAX_CONTROL_MESSAGE_BYTES + 1).unwrap();
+    send2.write_all(&oversized.to_be_bytes()).await.unwrap();
+    let _ = send2.finish();
+
+    server_task.await.unwrap();
+    conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn client_session_supports_tofu_and_rejects_mismatched_pinned_fingerprint() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+
+    // 1) Mismatched pinned fingerprint fails QUIC connect
+    let wrong_fp = quickmote_transport::CertificateFingerprint::from_der(b"wrong-host-cert");
+    let accept_task = tokio::spawn({
+        // Spawn a single accept attempt that will fail TLS handshake, then accept TOFU
+        async move {
+            let _ = server.accept_session().await;
+            let mut host = server.accept_session().await.expect("accept TOFU session");
+            host.send_video_packet(&sample_keyframe_packet(1, 400))
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            host.send_session_end("tofu ok").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            host.close();
+            server.close();
+        }
+    });
+
+    let err = ClientVideoSession::connect(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(wrong_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect_err("wrong fingerprint must fail handshake");
+    assert!(matches!(err, TransportError::QuicConnect(_)));
+
+    // 2) TOFU connects and receives the streamed frame cleanly
+    let mut client = ClientVideoSession::connect(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PrototypeTrustOnFirstUse,
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("TOFU client should connect");
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        evt,
+        ClientRecvEvent::Frame { frame, .. } if frame.sequence == 1 && frame.is_keyframe
+    ));
+
+    let end_evt = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        end_evt,
+        ClientRecvEvent::Ended {
+            reason: "tofu ok".to_string()
+        }
+    );
+
+    client.close();
+    accept_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn ipv6_loopback_session_streams_video_frames() {
+    let bind_addr = SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0);
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("IPv6 loopback bind");
+    let addr = server.local_addr().unwrap();
+    let fp = server.fingerprint();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.unwrap();
+        assert!(host.remote_addr().is_ipv6());
+        host.send_video_packet(&sample_keyframe_packet(10, 2_048))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        host.send_session_end("ipv6 complete").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("IPv6 client connect");
+
+    let evt = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        evt,
+        ClientRecvEvent::Frame { frame, .. } if frame.sequence == 10 && frame.payload.len() == 2_048
+    ));
+
+    let end_evt = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        end_evt,
+        ClientRecvEvent::Ended {
+            reason: "ipv6 complete".to_string()
+        }
+    );
+
+    client.close();
+    host_task.await.unwrap();
+}

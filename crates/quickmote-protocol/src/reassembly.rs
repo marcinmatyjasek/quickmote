@@ -1,0 +1,474 @@
+//! Dependency-aware video datagram reassembly and stale-frame recovery.
+
+use std::collections::BTreeMap;
+
+use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
+
+use crate::error::ProtocolError;
+use crate::video_datagram::{parse_video_datagram, VideoDatagramHeader};
+
+/// Reason a video frame or datagram was dropped by [`FrameReassembler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DropReason {
+    /// Frame did not receive all fragments before expiring or being evicted.
+    IncompleteFrame,
+    /// Older incomplete or queued frame was superseded by a newer complete IDR keyframe.
+    StaleGopJump,
+    /// Non-keyframe (P-frame) could not be decoded while waiting for a fresh IDR keyframe.
+    AwaitingKeyframe,
+    /// Datagram belonged to an already-delivered or already-discarded older frame.
+    DuplicateOrLate,
+}
+
+/// Complete video Access Unit reassembled from one or more QUIC video datagrams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReassembledFrame {
+    /// Monotonically increasing frame sequence number.
+    pub sequence: u64,
+    /// Whether this frame is an IDR keyframe.
+    pub is_keyframe: bool,
+    /// Whether the wire header indicated inline parameter sets (SPS + PPS).
+    pub has_param_sets: bool,
+    /// Capture-start timestamp copied from the wire header (microseconds).
+    pub capture_start_us: u64,
+    /// Capture-done timestamp copied from the wire header (microseconds).
+    pub capture_done_us: u64,
+    /// Encode-start timestamp copied from the wire header (microseconds).
+    pub encode_start_us: u64,
+    /// Encode-done timestamp copied from the wire header (microseconds).
+    pub encode_done_us: u64,
+    /// Receiver monotonic timestamp when the final completing fragment arrived (microseconds).
+    pub received_at_us: u64,
+    /// Reassembled encoded frame payload bytes.
+    pub payload: Vec<u8>,
+}
+
+impl ReassembledFrame {
+    /// Converts this reassembled frame into a [`quickmote_media::EncodedPacket`] for decoding or
+    /// telemetry reporting.
+    #[must_use]
+    pub fn into_encoded_packet(self, codec: Codec, backend: EncoderBackendKind) -> EncodedPacket {
+        EncodedPacket {
+            sequence: self.sequence,
+            codec,
+            backend,
+            is_keyframe: self.is_keyframe,
+            capture_start_us: self.capture_start_us,
+            capture_done_us: self.capture_done_us,
+            encode_start_us: self.encode_start_us,
+            encode_done_us: self.encode_done_us,
+            payload: self.payload,
+        }
+    }
+}
+
+/// Output produced by [`FrameReassembler::push_datagram`] or [`FrameReassembler::expire_stale`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReassemblyOutput {
+    /// Complete frames ready for immediate decoding in ascending decode order.
+    pub ready_frames: Vec<ReassembledFrame>,
+    /// Dropped frame sequence numbers paired with the reason each frame was dropped.
+    pub dropped: Vec<(u64, DropReason)>,
+    /// `true` when the caller should send a `KeyframeRequest` over `SessionControl`.
+    pub request_keyframe: bool,
+}
+
+/// Configuration bounds for [`FrameReassembler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameReassemblerConfig {
+    /// Maximum number of concurrent in-flight frames retained before evicting the oldest frame.
+    pub max_inflight_frames: usize,
+    /// Maximum age of an undelivered frame in microseconds before it is expired as stale.
+    pub max_frame_age_us: u64,
+}
+
+impl Default for FrameReassemblerConfig {
+    fn default() -> Self {
+        Self {
+            max_inflight_frames: 8,
+            max_frame_age_us: 150_000,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InflightFrame {
+    header: VideoDatagramHeader,
+    first_seen_us: u64,
+    last_seen_us: u64,
+    fragments: Vec<Option<Vec<u8>>>,
+    received_count: usize,
+}
+
+impl InflightFrame {
+    fn new(header: VideoDatagramHeader, payload: &[u8], now_us: u64) -> Self {
+        let mut fragments = vec![None; usize::from(header.frag_count)];
+        fragments[usize::from(header.frag_idx)] = Some(payload.to_vec());
+        Self {
+            header,
+            first_seen_us: now_us,
+            last_seen_us: now_us,
+            fragments,
+            received_count: 1,
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        self.received_count == self.fragments.len()
+    }
+
+    fn would_complete_with(&self, header: &VideoDatagramHeader) -> bool {
+        let idx = usize::from(header.frag_idx);
+        if header.frag_count != self.header.frag_count || idx >= self.fragments.len() {
+            return false;
+        }
+        if self.fragments[idx].is_some() {
+            self.is_complete()
+        } else {
+            self.received_count + 1 == self.fragments.len()
+        }
+    }
+
+    fn insert_fragment(
+        &mut self,
+        header: &VideoDatagramHeader,
+        payload: &[u8],
+        now_us: u64,
+    ) -> Result<(), ProtocolError> {
+        if header.frag_count != self.header.frag_count {
+            return Err(ProtocolError::InconsistentFragmentMetadata {
+                frame_seq: header.frame_seq,
+                reason: "frag_count mismatch across fragments",
+            });
+        }
+        if header.flags != self.header.flags {
+            return Err(ProtocolError::InconsistentFragmentMetadata {
+                frame_seq: header.frame_seq,
+                reason: "flags mismatch across fragments",
+            });
+        }
+        if header.capture_start_us != self.header.capture_start_us
+            || header.capture_done_us != self.header.capture_done_us
+            || header.encode_start_us != self.header.encode_start_us
+            || header.encode_done_us != self.header.encode_done_us
+        {
+            return Err(ProtocolError::InconsistentFragmentMetadata {
+                frame_seq: header.frame_seq,
+                reason: "timestamps mismatch across fragments",
+            });
+        }
+
+        let idx = usize::from(header.frag_idx);
+        if self.fragments[idx].is_none() {
+            self.fragments[idx] = Some(payload.to_vec());
+            self.received_count += 1;
+        }
+        self.last_seen_us = now_us;
+        Ok(())
+    }
+
+    fn into_reassembled_frame(self, received_at_us: u64) -> ReassembledFrame {
+        let total_len: usize = self
+            .fragments
+            .iter()
+            .filter_map(|frag| frag.as_ref().map(Vec::len))
+            .sum();
+        let mut payload = Vec::with_capacity(total_len);
+        for frag in self.fragments.into_iter().flatten() {
+            payload.extend_from_slice(&frag);
+        }
+
+        ReassembledFrame {
+            sequence: self.header.frame_seq,
+            is_keyframe: self.header.is_keyframe(),
+            has_param_sets: self.header.has_param_sets(),
+            capture_start_us: self.header.capture_start_us,
+            capture_done_us: self.header.capture_done_us,
+            encode_start_us: self.header.encode_start_us,
+            encode_done_us: self.header.encode_done_us,
+            received_at_us,
+            payload,
+        }
+    }
+}
+
+/// Dependency-aware video frame reassembler for unreliable QUIC datagrams.
+///
+/// Enforces H.264/inter-frame decode dependencies: starts in `awaiting_keyframe` mode, reassembles
+/// out-of-order and duplicate fragments cleanly, jumps directly to newer complete IDR keyframes
+/// (`StaleGopJump`), drops dependent P-frames when loss occurs (`AwaitingKeyframe`), and throttles
+/// keyframe requests until recovery or expiry.
+#[derive(Debug)]
+pub struct FrameReassembler {
+    config: FrameReassemblerConfig,
+    inflight: BTreeMap<u64, InflightFrame>,
+    awaiting_keyframe: bool,
+    keyframe_requested: bool,
+    last_delivered_seq: Option<u64>,
+    discarded_up_to: Option<u64>,
+}
+
+impl FrameReassembler {
+    /// Creates a new [`FrameReassembler`] starting in `awaiting_keyframe` mode.
+    #[must_use]
+    pub fn new(mut config: FrameReassemblerConfig) -> Self {
+        if config.max_inflight_frames == 0 {
+            config.max_inflight_frames = 1;
+        }
+        Self {
+            config,
+            inflight: BTreeMap::new(),
+            awaiting_keyframe: true,
+            keyframe_requested: false,
+            last_delivered_seq: None,
+            discarded_up_to: None,
+        }
+    }
+
+    /// Returns `true` when the reassembler is waiting for an IDR keyframe before delivering
+    /// dependent P-frames.
+    #[must_use]
+    pub const fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    /// Returns the sequence number of the most recently delivered frame, if any.
+    #[must_use]
+    pub const fn last_delivered_sequence(&self) -> Option<u64> {
+        self.last_delivered_seq
+    }
+
+    /// Feeds one raw video datagram received at monotonic timestamp `now_us`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProtocolError`] if the datagram fails wire parsing or conflicts with metadata
+    /// previously received for the same `frame_seq`.
+    pub fn push_datagram(
+        &mut self,
+        bytes: &[u8],
+        now_us: u64,
+    ) -> Result<ReassemblyOutput, ProtocolError> {
+        let (header, slice) = parse_video_datagram(bytes)?;
+        let mut output = ReassemblyOutput::default();
+
+        if self.is_late_or_discarded(header.frame_seq) {
+            output
+                .dropped
+                .push((header.frame_seq, DropReason::DuplicateOrLate));
+            return Ok(output);
+        }
+
+        // If this datagram immediately completes a non-stale IDR keyframe, let the GOP jump
+        // drop older frames as `StaleGopJump` instead of expiring them with a spurious keyframe
+        // request.
+        let completes_fresh_keyframe = header.is_keyframe()
+            && (header.frag_count == 1
+                || self.inflight.get(&header.frame_seq).is_some_and(|frame| {
+                    frame.would_complete_with(&header) && !self.is_expired(frame, now_us)
+                }));
+
+        if !completes_fresh_keyframe {
+            self.expire_stale_into(now_us, &mut output);
+            if self.is_late_or_discarded(header.frame_seq) {
+                output
+                    .dropped
+                    .push((header.frame_seq, DropReason::DuplicateOrLate));
+                return Ok(output);
+            }
+        }
+
+        if let Some(existing) = self.inflight.get_mut(&header.frame_seq) {
+            existing.insert_fragment(&header, slice, now_us)?;
+        } else {
+            if self.awaiting_keyframe
+                && !header.is_keyframe()
+                && !self.has_inflight_keyframe_before(header.frame_seq)
+            {
+                output
+                    .dropped
+                    .push((header.frame_seq, DropReason::AwaitingKeyframe));
+                if !self.keyframe_requested {
+                    self.keyframe_requested = true;
+                    output.request_keyframe = true;
+                }
+                return Ok(output);
+            }
+
+            self.inflight
+                .insert(header.frame_seq, InflightFrame::new(header, slice, now_us));
+        }
+
+        let is_complete = self
+            .inflight
+            .get(&header.frame_seq)
+            .is_some_and(InflightFrame::is_complete);
+
+        if is_complete && header.is_keyframe() {
+            self.deliver_keyframe_jump(header.frame_seq, now_us, &mut output);
+            self.drain_consecutive_ready(now_us, &mut output);
+            return Ok(output);
+        }
+
+        if !self.awaiting_keyframe {
+            self.drain_consecutive_ready(now_us, &mut output);
+        }
+
+        self.enforce_inflight_limit(&mut output);
+        Ok(output)
+    }
+
+    /// Expires any in-flight frames whose age has reached `max_frame_age_us` at `now_us`,
+    /// dropping dependent P-frames and requesting a fresh keyframe when loss occurs.
+    pub fn expire_stale(&mut self, now_us: u64) -> ReassemblyOutput {
+        let mut output = ReassemblyOutput::default();
+        self.expire_stale_into(now_us, &mut output);
+        output
+    }
+
+    const fn is_expired(&self, frame: &InflightFrame, now_us: u64) -> bool {
+        now_us.saturating_sub(frame.first_seen_us) >= self.config.max_frame_age_us
+    }
+
+    fn is_late_or_discarded(&self, seq: u64) -> bool {
+        self.last_delivered_seq.is_some_and(|last| seq <= last)
+            || self.discarded_up_to.is_some_and(|floor| seq <= floor)
+    }
+
+    fn has_inflight_keyframe_before(&self, seq: u64) -> bool {
+        self.inflight
+            .range(..seq)
+            .any(|(_, frame)| frame.header.is_keyframe())
+    }
+
+    fn record_discarded(&mut self, seq: u64) {
+        self.discarded_up_to = Some(self.discarded_up_to.map_or(seq, |prev| prev.max(seq)));
+    }
+
+    fn deliver_keyframe_jump(
+        &mut self,
+        keyframe_seq: u64,
+        now_us: u64,
+        output: &mut ReassemblyOutput,
+    ) {
+        let stale_seqs: Vec<u64> = self
+            .inflight
+            .range(..keyframe_seq)
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in stale_seqs {
+            self.inflight.remove(&seq);
+            output.dropped.push((seq, DropReason::StaleGopJump));
+        }
+
+        if let Some(frame) = self.inflight.remove(&keyframe_seq) {
+            self.awaiting_keyframe = false;
+            self.keyframe_requested = false;
+            self.last_delivered_seq = Some(keyframe_seq);
+            output
+                .ready_frames
+                .push(frame.into_reassembled_frame(now_us));
+        }
+    }
+
+    fn drain_consecutive_ready(&mut self, now_us: u64, output: &mut ReassemblyOutput) {
+        while let Some(last) = self.last_delivered_seq {
+            let Some(next_seq) = last.checked_add(1) else {
+                break;
+            };
+            let ready = self
+                .inflight
+                .get(&next_seq)
+                .is_some_and(InflightFrame::is_complete);
+            if !ready {
+                break;
+            }
+            if let Some(frame) = self.inflight.remove(&next_seq) {
+                let delivered_at = frame.last_seen_us.max(now_us);
+                self.last_delivered_seq = Some(next_seq);
+                output
+                    .ready_frames
+                    .push(frame.into_reassembled_frame(delivered_at));
+            }
+        }
+    }
+
+    fn purge_leading_dependent_p_frames(&mut self, output: &mut ReassemblyOutput) {
+        let to_drop: Vec<u64> = self
+            .inflight
+            .iter()
+            .take_while(|(_, frame)| !frame.header.is_keyframe())
+            .map(|(&seq, _)| seq)
+            .collect();
+        for seq in to_drop {
+            self.inflight.remove(&seq);
+            output.dropped.push((seq, DropReason::AwaitingKeyframe));
+        }
+    }
+
+    fn enforce_inflight_limit(&mut self, output: &mut ReassemblyOutput) {
+        while self.inflight.len() > self.config.max_inflight_frames {
+            let Some((oldest_seq, oldest_frame)) = self.inflight.pop_first() else {
+                break;
+            };
+            let reason = if oldest_frame.is_complete() {
+                DropReason::AwaitingKeyframe
+            } else {
+                DropReason::IncompleteFrame
+            };
+            output.dropped.push((oldest_seq, reason));
+            self.record_discarded(oldest_seq);
+            self.awaiting_keyframe = true;
+            if !self.keyframe_requested {
+                self.keyframe_requested = true;
+                output.request_keyframe = true;
+            }
+            self.purge_leading_dependent_p_frames(output);
+        }
+    }
+
+    fn expire_stale_into(&mut self, now_us: u64, output: &mut ReassemblyOutput) {
+        let has_any_expired = self
+            .inflight
+            .values()
+            .any(|frame| self.is_expired(frame, now_us));
+        if !has_any_expired {
+            return;
+        }
+
+        let mut to_remove: Vec<(u64, DropReason, bool)> = Vec::new();
+        let mut chain_broken = false;
+
+        for (&seq, frame) in &self.inflight {
+            if self.is_expired(frame, now_us) {
+                let reason = if frame.is_complete() {
+                    DropReason::AwaitingKeyframe
+                } else {
+                    DropReason::IncompleteFrame
+                };
+                to_remove.push((seq, reason, true));
+                chain_broken = true;
+            } else if frame.header.is_keyframe() {
+                chain_broken = false;
+            } else if chain_broken {
+                to_remove.push((seq, DropReason::AwaitingKeyframe, false));
+            }
+        }
+
+        if to_remove.is_empty() {
+            return;
+        }
+
+        for (seq, reason, was_expired) in to_remove {
+            self.inflight.remove(&seq);
+            output.dropped.push((seq, reason));
+            if was_expired {
+                self.record_discarded(seq);
+            }
+        }
+
+        self.awaiting_keyframe = true;
+        self.keyframe_requested = true;
+        output.request_keyframe = true;
+    }
+}

@@ -1,0 +1,847 @@
+//! Host and client QUIC video streaming sessions over unreliable video datagrams and reliable
+//! `SessionControl` streams.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use quickmote_media::{EncodedPacket, EncoderBackendKind};
+use quickmote_protocol::{
+    fragment_encoded_packet, negotiate_session, ControlMessage, DropReason, FrameReassembler,
+    FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
+    NegotiationOffer, ReassembledFrame, TrafficClass,
+};
+
+use crate::error::TransportError;
+use crate::quic::{
+    build_transport_config, read_control_message, write_control_message, ControlStreamReader,
+};
+use crate::tailscale::{validate_socket_addr, NetworkPolicy};
+use crate::tls::{
+    build_client_crypto_config, build_server_crypto_config, CertificateFingerprint,
+    EphemeralIdentity, TrustPolicy,
+};
+
+const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
+const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Active host video stream parameters advertised in `ControlMessage::Welcome`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoStreamParams {
+    /// Active encoded video width in pixels.
+    pub width: u32,
+    /// Active encoded video height in pixels.
+    pub height: u32,
+    /// Active target frame rate in frames per second.
+    pub fps: u32,
+    /// Active host encoder backend kind.
+    pub encoder_backend: EncoderBackendKind,
+    /// Whether the active host encoder backend is hardware-accelerated.
+    pub hardware_accelerated: bool,
+}
+
+/// Configuration for binding and serving a [`QuicVideoServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostStreamConfig {
+    /// Host protocol version range, feature bitmask, codec list, and application version.
+    pub offer: NegotiationOffer,
+    /// Video stream dimensions, frame rate, and encoder metadata sent on handshake acceptance.
+    pub video: VideoStreamParams,
+    /// Address policy enforced on the server bind socket address.
+    pub network_policy: NetworkPolicy,
+}
+
+/// Configuration for connecting a [`ClientVideoSession`] to a Quickmote host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientConnectConfig {
+    /// Client protocol version range, feature bitmask, codec list, and application version.
+    pub offer: NegotiationOffer,
+    /// Preferred video stream width in pixels.
+    pub preferred_width: u32,
+    /// Preferred video stream height in pixels.
+    pub preferred_height: u32,
+    /// Preferred video frame rate in frames per second.
+    pub preferred_fps: u32,
+    /// Address policy enforced on the target host socket address.
+    pub network_policy: NetworkPolicy,
+    /// TLS certificate trust policy enforced during the QUIC handshake.
+    pub trust_policy: TrustPolicy,
+    /// Reassembler bounds for incoming video datagrams.
+    pub reassembler: FrameReassemblerConfig,
+}
+
+/// Control events processed by [`HostVideoSession::handle_control_once`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostControlEvent {
+    /// Client sent a `Ping` and the host automatically replied with a matching `Pong`.
+    PingReplied {
+        /// Nonce echoed back to the client.
+        nonce: u64,
+    },
+    /// Client requested an immediate IDR keyframe from the host encoder.
+    KeyframeRequested {
+        /// Reason the client requested a fresh keyframe.
+        reason: KeyframeRequestReason,
+        /// Last frame sequence successfully reassembled/decoded before recovery, if any.
+        last_good_sequence: Option<u64>,
+    },
+    /// Client requested graceful session termination.
+    SessionEnded {
+        /// Human-readable termination reason.
+        reason: String,
+    },
+    /// Any other control message received from the client.
+    Other(ControlMessage),
+}
+
+/// Events yielded by [`ClientVideoSession::recv_next_frame`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientRecvEvent {
+    /// A complete video Access Unit reassembled from one or more QUIC video datagrams.
+    Frame {
+        /// Reassembled frame payload, flags, and end-to-end timestamps.
+        frame: ReassembledFrame,
+        /// Number of QUIC datagrams received while waiting for this frame.
+        datagrams_received: usize,
+        /// Total wire datagram bytes received while waiting for this frame.
+        bytes_received: usize,
+        /// Any frames dropped by the reassembler while waiting for this frame.
+        dropped: Vec<(u64, DropReason)>,
+        /// `true` when the client sent an automatic `KeyframeRequest` while waiting for this frame.
+        keyframe_requested: bool,
+    },
+    /// The remote host ended the session cleanly or closed the QUIC connection.
+    Ended {
+        /// Human-readable termination reason.
+        reason: String,
+    },
+}
+
+/// QUIC host listener accepting Quickmote client video sessions.
+pub struct QuicVideoServer {
+    endpoint: quinn::Endpoint,
+    fingerprint: CertificateFingerprint,
+    config: HostStreamConfig,
+}
+
+impl fmt::Debug for QuicVideoServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicVideoServer")
+            .field("local_addr", &self.endpoint.local_addr().ok())
+            .field("fingerprint", &self.fingerprint)
+            .field("network_policy", &self.config.network_policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuicVideoServer {
+    /// Binds a Quickmote QUIC server endpoint on `addr` after enforcing `config.network_policy`.
+    ///
+    /// Must be called from within a Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `addr` violates `config.network_policy`,
+    /// [`TransportError::Tls`] if ephemeral identity or TLS configuration fails, or
+    /// [`TransportError::Io`] if the UDP socket cannot be bound.
+    pub fn bind(addr: SocketAddr, config: HostStreamConfig) -> Result<Self, TransportError> {
+        validate_socket_addr(addr, config.network_policy)?;
+
+        let identity = EphemeralIdentity::generate(QUICKMOTE_SERVER_NAME)?;
+        let fingerprint = identity.fingerprint();
+        let server_crypto = build_server_crypto_config(&identity)?;
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        server_config.transport_config(Arc::new(build_transport_config()));
+
+        let endpoint = quinn::Endpoint::server(server_config, addr)?;
+
+        Ok(Self {
+            endpoint,
+            fingerprint,
+            config,
+        })
+    }
+
+    /// Returns the actual local socket address bound by this server endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Io`] if the underlying socket address cannot be queried.
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        self.endpoint.local_addr().map_err(TransportError::from)
+    }
+
+    /// Returns the SHA-256 fingerprint of this server's ephemeral TLS certificate.
+    #[must_use]
+    pub const fn fingerprint(&self) -> CertificateFingerprint {
+        self.fingerprint
+    }
+
+    /// Accepts the next incoming QUIC connection, performs the `Hello`/`Welcome` protocol
+    /// negotiation handshake over the `SessionControl` stream, and returns a live
+    /// [`HostVideoSession`].
+    ///
+    /// When version ranges do not overlap, the server transmits a [`ControlMessage::VersionMismatch`]
+    /// frame before closing the handshake and returning [`TransportError::Negotiation`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] if the server endpoint is closed,
+    /// [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on transport
+    /// failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session(&self) -> Result<HostVideoSession, TransportError> {
+        let incoming =
+            self.endpoint.accept().await.ok_or_else(|| {
+                TransportError::SessionEnded("server endpoint closed".to_string())
+            })?;
+
+        let connection = incoming
+            .await
+            .map_err(|err| TransportError::QuicConnection(err.to_string()))?;
+
+        let (mut control_send, mut control_recv) = connection
+            .accept_bi()
+            .await
+            .map_err(|err| TransportError::ControlStream(err.to_string()))?;
+
+        apply_control_stream_priority(&control_send)?;
+
+        let hello = read_control_message(&mut control_recv).await?;
+        let client_offer = match hello {
+            ControlMessage::Hello { offer, .. } => offer,
+            other => {
+                let err_msg = format!("expected Hello as first control message, got {other:?}");
+                let _ = write_control_message(
+                    &mut control_send,
+                    &ControlMessage::SessionEnd {
+                        reason: err_msg.clone(),
+                    },
+                )
+                .await;
+                let _ = control_send.finish();
+                let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed()).await;
+                return Err(TransportError::ControlStream(err_msg));
+            }
+        };
+
+        let negotiated = match negotiate_session(&client_offer, &self.config.offer) {
+            Ok(negotiated) => negotiated,
+            Err(err) => {
+                let rejection_msg = match &err {
+                    NegotiationError::ClientNeedsUpdate {
+                        client_max,
+                        host_min,
+                    } => ControlMessage::VersionMismatch {
+                        client_needs_update: true,
+                        required_min: *host_min,
+                        peer_max: *client_max,
+                        message: err.to_string(),
+                    },
+                    NegotiationError::HostNeedsUpdate {
+                        client_min,
+                        host_max,
+                    } => ControlMessage::VersionMismatch {
+                        client_needs_update: false,
+                        required_min: *client_min,
+                        peer_max: *host_max,
+                        message: err.to_string(),
+                    },
+                    NegotiationError::InvalidRange { .. }
+                    | NegotiationError::NoCommonCodec { .. } => ControlMessage::SessionEnd {
+                        reason: err.to_string(),
+                    },
+                };
+
+                let _ = write_control_message(&mut control_send, &rejection_msg).await;
+                let _ = control_send.finish();
+                let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed()).await;
+                return Err(TransportError::Negotiation(err));
+            }
+        };
+
+        let welcome = ControlMessage::Welcome {
+            negotiated: negotiated.clone(),
+            width: self.config.video.width,
+            height: self.config.video.height,
+            fps: self.config.video.fps,
+            encoder_backend: self.config.video.encoder_backend,
+            hardware_accelerated: self.config.video.hardware_accelerated,
+        };
+        write_control_message(&mut control_send, &welcome).await?;
+
+        Ok(HostVideoSession {
+            connection,
+            control_send,
+            control_reader: ControlStreamReader::new(control_recv),
+            negotiated,
+        })
+    }
+
+    /// Closes the server endpoint immediately.
+    pub fn close(&self) {
+        self.endpoint.close(0u32.into(), b"server closed");
+    }
+}
+
+/// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
+pub struct HostVideoSession {
+    connection: quinn::Connection,
+    control_send: quinn::SendStream,
+    control_reader: ControlStreamReader,
+    negotiated: NegotiatedSession,
+}
+
+impl fmt::Debug for HostVideoSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostVideoSession")
+            .field("remote_addr", &self.connection.remote_address())
+            .field("negotiated", &self.negotiated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostVideoSession {
+    /// Returns the negotiated protocol version, active feature mask, and video codec.
+    #[must_use]
+    pub const fn negotiated(&self) -> &NegotiatedSession {
+        &self.negotiated
+    }
+
+    /// Returns the remote peer's socket address.
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// Returns Quinn's current smoothed round-trip time estimate for this connection.
+    #[must_use]
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    /// Returns the maximum QUIC datagram payload size currently permitted by the peer, or `0` if
+    /// datagrams are unavailable.
+    #[must_use]
+    pub fn max_datagram_size(&self) -> usize {
+        self.connection.max_datagram_size().unwrap_or(0)
+    }
+
+    /// Fragments `packet` to fit within the connection's active QUIC datagram MTU and transmits
+    /// each fragment as an unreliable QUIC datagram.
+    ///
+    /// Returns the number of datagram fragments transmitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
+    /// [`TransportError::Protocol`] if the packet cannot be fragmented.
+    pub fn send_video_packet(&self, packet: &EncodedPacket) -> Result<usize, TransportError> {
+        let max_datagram_bytes = self.connection.max_datagram_size().ok_or_else(|| {
+            TransportError::Datagram(
+                "QUIC datagrams are not enabled on this connection".to_string(),
+            )
+        })?;
+
+        let fragments = fragment_encoded_packet(packet, max_datagram_bytes)?;
+        let count = fragments.len();
+        for fragment in fragments {
+            self.connection
+                .send_datagram(fragment.into())
+                .map_err(|err| TransportError::Datagram(err.to_string()))?;
+        }
+        Ok(count)
+    }
+
+    /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
+    /// [`TransportError::ControlStream`] if reading fails.
+    pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control_reader.read_message().await
+    }
+
+    /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding or
+    /// stream write failure.
+    pub async fn send_control_message(
+        &mut self,
+        msg: &ControlMessage,
+    ) -> Result<(), TransportError> {
+        write_control_message(&mut self.control_send, msg).await
+    }
+
+    /// Reads and handles one control message from the client.
+    ///
+    /// Automatically replies to [`ControlMessage::Ping`] with a matching [`ControlMessage::Pong`],
+    /// and surfaces keyframe requests, session termination, or other control messages as
+    /// [`HostControlEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if reading from or replying on the control stream fails.
+    pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
+        match self.recv_control_message().await? {
+            ControlMessage::Ping { nonce, sent_at_us } => {
+                self.send_control_message(&ControlMessage::Pong {
+                    nonce,
+                    echoed_sent_at_us: sent_at_us,
+                })
+                .await?;
+                Ok(HostControlEvent::PingReplied { nonce })
+            }
+            ControlMessage::KeyframeRequest {
+                reason,
+                last_good_sequence,
+            } => Ok(HostControlEvent::KeyframeRequested {
+                reason,
+                last_good_sequence,
+            }),
+            ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
+            other => Ok(HostControlEvent::Other(other)),
+        }
+    }
+
+    /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
+    /// stream without immediately tearing down in-flight video datagrams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// termination frame fails.
+    pub async fn send_session_end(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::SessionEnd {
+            reason: reason.into(),
+        })
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Closes the underlying QUIC connection immediately.
+    pub fn close(self) {
+        self.connection.close(0u32.into(), b"host closed");
+    }
+}
+
+/// Active client-side QUIC session receiving and reassembling video datagrams from a Quickmote host.
+pub struct ClientVideoSession {
+    endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    control_send: quinn::SendStream,
+    control_reader: ControlStreamReader,
+    negotiated: NegotiatedSession,
+    video_params: VideoStreamParams,
+    reassembler: FrameReassembler,
+    ready_frames: VecDeque<ReassembledFrame>,
+    started_at: Instant,
+    pending_end_reason: Option<String>,
+}
+
+impl fmt::Debug for ClientVideoSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientVideoSession")
+            .field("remote_addr", &self.connection.remote_address())
+            .field("negotiated", &self.negotiated)
+            .field("video_params", &self.video_params)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientVideoSession {
+    /// Connects to a Quickmote QUIC host at `remote`, enforces `config.network_policy` and
+    /// `config.trust_policy`, and completes the `Hello`/`Welcome` handshake.
+    ///
+    /// Must be called from within a Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `remote` violates `config.network_policy`,
+    /// [`TransportError::Tls`] or [`TransportError::QuicConnect`] if QUIC/TLS connection fails,
+    /// [`TransportError::VersionMismatch`] if the host rejects the offered protocol version range,
+    /// or [`TransportError::ControlStream`] / [`TransportError::SessionEnded`] on handshake failure.
+    pub async fn connect(
+        remote: SocketAddr,
+        config: ClientConnectConfig,
+    ) -> Result<Self, TransportError> {
+        validate_socket_addr(remote, config.network_policy)?;
+
+        let client_crypto = build_client_crypto_config(config.trust_policy)?;
+        let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
+        client_config.transport_config(Arc::new(build_transport_config()));
+
+        let bind_addr = client_bind_addr_for(remote);
+        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+        endpoint.set_default_client_config(client_config);
+
+        let connecting = endpoint
+            .connect(remote, QUICKMOTE_SERVER_NAME)
+            .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+        let connection = connecting
+            .await
+            .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+
+        let (mut control_send, mut control_recv) = connection
+            .open_bi()
+            .await
+            .map_err(|err| TransportError::ControlStream(err.to_string()))?;
+
+        apply_control_stream_priority(&control_send)?;
+
+        let hello = ControlMessage::Hello {
+            offer: config.offer,
+            preferred_width: config.preferred_width,
+            preferred_height: config.preferred_height,
+            preferred_fps: config.preferred_fps,
+        };
+        write_control_message(&mut control_send, &hello).await?;
+
+        match read_control_message(&mut control_recv).await? {
+            ControlMessage::Welcome {
+                negotiated,
+                width,
+                height,
+                fps,
+                encoder_backend,
+                hardware_accelerated,
+            } => Ok(Self {
+                endpoint,
+                connection,
+                control_send,
+                control_reader: ControlStreamReader::new(control_recv),
+                negotiated,
+                video_params: VideoStreamParams {
+                    width,
+                    height,
+                    fps,
+                    encoder_backend,
+                    hardware_accelerated,
+                },
+                reassembler: FrameReassembler::new(config.reassembler),
+                ready_frames: VecDeque::new(),
+                started_at: Instant::now(),
+                pending_end_reason: None,
+            }),
+            ControlMessage::VersionMismatch {
+                client_needs_update,
+                required_min,
+                peer_max,
+                message,
+            } => {
+                connection.close(0u32.into(), b"version mismatch");
+                endpoint.close(0u32.into(), b"version mismatch");
+                Err(TransportError::VersionMismatch {
+                    client_needs_update,
+                    required_min,
+                    peer_max,
+                    message,
+                })
+            }
+            ControlMessage::SessionEnd { reason } => {
+                connection.close(0u32.into(), b"session rejected");
+                endpoint.close(0u32.into(), b"session rejected");
+                Err(TransportError::SessionEnded(reason))
+            }
+            other => {
+                connection.close(0u32.into(), b"unexpected handshake reply");
+                endpoint.close(0u32.into(), b"unexpected handshake reply");
+                Err(TransportError::ControlStream(format!(
+                    "expected Welcome or VersionMismatch after Hello, got {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Returns the negotiated protocol version, active feature mask, and video codec.
+    #[must_use]
+    pub const fn negotiated(&self) -> &NegotiatedSession {
+        &self.negotiated
+    }
+
+    /// Returns the host's active video stream parameters advertised in `Welcome`.
+    #[must_use]
+    pub const fn video_params(&self) -> &VideoStreamParams {
+        &self.video_params
+    }
+
+    /// Returns the connected host's socket address.
+    #[must_use]
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// Returns Quinn's current smoothed round-trip time estimate for this connection.
+    #[must_use]
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    /// Sends an out-of-band [`ControlMessage::KeyframeRequest`] to the host over `SessionControl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on write failure.
+    pub async fn send_keyframe_request(
+        &mut self,
+        reason: KeyframeRequestReason,
+        last_good_sequence: Option<u64>,
+    ) -> Result<(), TransportError> {
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::KeyframeRequest {
+                reason,
+                last_good_sequence,
+            },
+        )
+        .await
+    }
+
+    /// Sends a [`ControlMessage::Ping`] with `nonce` and waits for the matching
+    /// [`ControlMessage::Pong`], returning the measured control-stream round-trip duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] if the host terminates the session before replying,
+    /// or [`TransportError::ControlStream`] / [`TransportError::Protocol`] on stream errors.
+    pub async fn ping_rtt(&mut self, nonce: u64) -> Result<Duration, TransportError> {
+        let start = Instant::now();
+        let sent_at_us = self.elapsed_us();
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::Ping { nonce, sent_at_us },
+        )
+        .await?;
+
+        loop {
+            match self.control_reader.read_message().await? {
+                ControlMessage::Pong {
+                    nonce: reply_nonce, ..
+                } if reply_nonce == nonce => return Ok(start.elapsed()),
+                ControlMessage::Ping {
+                    nonce: peer_nonce,
+                    sent_at_us: peer_ts,
+                } => {
+                    write_control_message(
+                        &mut self.control_send,
+                        &ControlMessage::Pong {
+                            nonce: peer_nonce,
+                            echoed_sent_at_us: peer_ts,
+                        },
+                    )
+                    .await?;
+                }
+                ControlMessage::SessionEnd { reason } => {
+                    return Err(TransportError::SessionEnded(reason));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Receives and reassembles the next complete video frame or detects graceful session end.
+    ///
+    /// Automatically buffers additional frames when multiple frames become ready together so no
+    /// reassembled frame is ever lost, automatically transmits a `KeyframeRequest` whenever
+    /// [`FrameReassembler`] signals loss recovery is needed, and multiplexes the control stream
+    /// so [`ControlMessage::SessionEnd`] is observed promptly without hanging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] if a malformed video datagram or control frame arrives,
+    /// or [`TransportError::ControlStream`] on unexpected control-stream errors.
+    pub async fn recv_next_frame(&mut self) -> Result<ClientRecvEvent, TransportError> {
+        if let Some(frame) = self.ready_frames.pop_front() {
+            return Ok(ClientRecvEvent::Frame {
+                frame,
+                datagrams_received: 0,
+                bytes_received: 0,
+                dropped: Vec::new(),
+                keyframe_requested: false,
+            });
+        }
+        if let Some(reason) = self.pending_end_reason.take() {
+            return Ok(ClientRecvEvent::Ended { reason });
+        }
+
+        let mut datagrams_received = 0usize;
+        let mut bytes_received = 0usize;
+        let mut dropped: Vec<(u64, DropReason)> = Vec::new();
+        let mut keyframe_requested = false;
+
+        loop {
+            tokio::select! {
+                biased;
+
+                datagram_res = self.connection.read_datagram() => {
+                    match datagram_res {
+                        Ok(bytes) => {
+                            datagrams_received += 1;
+                            bytes_received += bytes.len();
+                            let now_us = self.elapsed_us();
+                            let output = self.reassembler.push_datagram(&bytes, now_us)?;
+                            dropped.extend(output.dropped);
+
+                            if output.request_keyframe {
+                                keyframe_requested = true;
+                                let last_good = self.reassembler.last_delivered_sequence();
+                                self.send_keyframe_request(
+                                    KeyframeRequestReason::PacketLoss,
+                                    last_good,
+                                )
+                                .await?;
+                            }
+
+                            if !output.ready_frames.is_empty() {
+                                self.ready_frames.extend(output.ready_frames);
+                                if let Some(frame) = self.ready_frames.pop_front() {
+                                    return Ok(ClientRecvEvent::Frame {
+                                        frame,
+                                        datagrams_received,
+                                        bytes_received,
+                                        dropped,
+                                        keyframe_requested,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let reason = match err {
+                                quinn::ConnectionError::ApplicationClosed(close) => {
+                                    let text = String::from_utf8_lossy(&close.reason);
+                                    if text.is_empty() {
+                                        "connection closed by peer".to_string()
+                                    } else {
+                                        text.into_owned()
+                                    }
+                                }
+                                other => other.to_string(),
+                            };
+                            if let Some(frame) = self.ready_frames.pop_front() {
+                                self.pending_end_reason = Some(reason);
+                                return Ok(ClientRecvEvent::Frame {
+                                    frame,
+                                    datagrams_received,
+                                    bytes_received,
+                                    dropped,
+                                    keyframe_requested,
+                                });
+                            }
+                            return Ok(ClientRecvEvent::Ended { reason });
+                        }
+                    }
+                }
+
+                ctrl_res = self.control_reader.read_message() => {
+                    match ctrl_res {
+                        Ok(ControlMessage::SessionEnd { reason }) => {
+                            if let Some(frame) = self.ready_frames.pop_front() {
+                                self.pending_end_reason = Some(reason);
+                                return Ok(ClientRecvEvent::Frame {
+                                    frame,
+                                    datagrams_received,
+                                    bytes_received,
+                                    dropped,
+                                    keyframe_requested,
+                                });
+                            }
+                            return Ok(ClientRecvEvent::Ended { reason });
+                        }
+                        Ok(ControlMessage::Ping { nonce, sent_at_us }) => {
+                            write_control_message(
+                                &mut self.control_send,
+                                &ControlMessage::Pong {
+                                    nonce,
+                                    echoed_sent_at_us: sent_at_us,
+                                },
+                            )
+                            .await?;
+                        }
+                        Ok(_) => {}
+                        Err(TransportError::SessionEnded(reason)) => {
+                            if let Some(frame) = self.ready_frames.pop_front() {
+                                self.pending_end_reason = Some(reason);
+                                return Ok(ClientRecvEvent::Frame {
+                                    frame,
+                                    datagrams_received,
+                                    bytes_received,
+                                    dropped,
+                                    keyframe_requested,
+                                });
+                            }
+                            return Ok(ClientRecvEvent::Ended { reason });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends a graceful [`ControlMessage::SessionEnd`] notice to the host and finishes the
+    /// outbound control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on write failure.
+    pub async fn send_session_end(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::SessionEnd {
+                reason: reason.into(),
+            },
+        )
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Closes the underlying QUIC connection and client endpoint immediately.
+    pub fn close(self) {
+        self.connection.close(0u32.into(), b"client closed");
+        self.endpoint.close(0u32.into(), b"client closed");
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+fn apply_control_stream_priority(send: &quinn::SendStream) -> Result<(), TransportError> {
+    if let Some(priority) = TrafficClass::SessionControl.quic_stream_priority() {
+        send.set_priority(priority).map_err(|err| {
+            TransportError::ControlStream(format!("failed to set SessionControl priority: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
+    match remote.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            }
+        }
+    }
+}
