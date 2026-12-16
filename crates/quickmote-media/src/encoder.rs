@@ -204,6 +204,8 @@ pub fn build_ffmpeg_args(
         args.push(device.to_string());
     }
 
+    // Note: Do not pass `-fflags +nobuffer` before `-f rawvideo`; FFmpeg's stream probe reads
+    // and discards frame 0 when `AVFMT_FLAG_NOBUFFER` is set on rawvideo input.
     args.extend([
         "-f".to_string(),
         "rawvideo".to_string(),
@@ -224,16 +226,39 @@ pub fn build_ffmpeg_args(
                 "format=nv12,hwupload".to_string(),
                 "-c:v".to_string(),
                 "h264_vaapi".to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
             ]);
         }
         EncoderBackendKind::Nvenc => {
+            let bufsize_kbps = (config.bitrate_kbps / 2).max(500);
             args.extend([
                 "-c:v".to_string(),
                 "h264_nvenc".to_string(),
                 "-preset".to_string(),
-                "p1".to_string(),
+                "p3".to_string(),
                 "-tune".to_string(),
                 "ull".to_string(),
+                "-zerolatency".to_string(),
+                "1".to_string(),
+                "-delay".to_string(),
+                "0".to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+                "-no-scenecut".to_string(),
+                "1".to_string(),
+                "-forced-idr".to_string(),
+                "1".to_string(),
+                "-repeat-headers".to_string(),
+                "1".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-cq".to_string(),
+                "20".to_string(),
+                "-maxrate".to_string(),
+                format!("{}k", config.bitrate_kbps),
+                "-bufsize".to_string(),
+                format!("{bufsize_kbps}k"),
                 "-pix_fmt".to_string(),
                 "nv12".to_string(),
             ]);
@@ -246,6 +271,8 @@ pub fn build_ffmpeg_args(
                 "true".to_string(),
                 "-allow_sw".to_string(),
                 "1".to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
                 "-pix_fmt".to_string(),
                 "nv12".to_string(),
             ]);
@@ -258,6 +285,10 @@ pub fn build_ffmpeg_args(
                 "ultrafast".to_string(),
                 "-tune".to_string(),
                 "zerolatency".to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+                "-x264-params".to_string(),
+                "repeat-headers=1:annexb=1".to_string(),
                 "-pix_fmt".to_string(),
                 "yuv420p".to_string(),
             ]);
@@ -270,6 +301,8 @@ pub fn build_ffmpeg_args(
         config.keyframe_interval.to_string(),
         "-b:v".to_string(),
         format!("{}k", config.bitrate_kbps),
+        "-flush_packets".to_string(),
+        "1".to_string(),
         "-f".to_string(),
         "h264".to_string(),
         "pipe:1".to_string(),

@@ -60,9 +60,14 @@ fn host_subcommand_parses_defaults_and_all_flags() {
     assert!(!cfg.unattended);
     assert_eq!(cfg.portal_source, PortalSourceChoice::Monitor);
     assert_eq!(cfg.encoder, EncoderChoice::Auto);
+    assert_eq!(cfg.width, 1280);
+    assert_eq!(cfg.height, 720);
+    assert_eq!(cfg.fps, 60);
+    assert_eq!(cfg.bitrate_kbps, 12_000);
     assert_eq!(cfg.frames, 0);
     assert!(!cfg.pace_realtime);
     assert_eq!(cfg.output_format, OutputFormat::Text);
+    assert!(help_text().contains("default: 12000"));
 
     let full = parse_args(&s(&[
         "host",

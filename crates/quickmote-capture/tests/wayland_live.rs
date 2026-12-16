@@ -3,9 +3,10 @@ use std::path::PathBuf;
 
 use quickmote_capture::{
     build_wayland_gstreamer_caps, has_persisted_restore_token, mutter_cursor_mode,
-    parse_wayland_bridge_control_line, CaptureError, CapturePixelFormat, FileTokenStore,
-    PortalCursorMode, PortalSourceType, RestoreTokenStore, WaylandBackendPreference,
-    WaylandBridgeReady, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+    parse_wayland_bridge_control_line, wayland_live::wayland_gstreamer_pipeline_args, CaptureError,
+    CapturePixelFormat, FileTokenStore, PortalCursorMode, PortalSourceType, RestoreTokenStore,
+    WaylandBackendPreference, WaylandBridgeReady, WaylandPortalCaptureConfig,
+    WaylandPortalFrameSource,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -126,4 +127,79 @@ fn build_wayland_gstreamer_caps_and_unattended_connect_validate_inputs() {
         .expect("save sample token");
     assert!(has_persisted_restore_token(&temp_dir, "default").expect("token should exist"));
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn wayland_gstreamer_pipeline_args_includes_leaky_queue_and_unsynced_fdsink() {
+    let mutter_args =
+        wayland_gstreamer_pipeline_args(81, None, 1920, 1080, 60, CapturePixelFormat::Bgra8)
+            .expect("valid mutter pipeline args");
+    assert_eq!(
+        mutter_args,
+        vec![
+            "-q",
+            "pipewiresrc",
+            "path=81",
+            "do-timestamp=true",
+            "!",
+            "videoconvert",
+            "!",
+            "videoscale",
+            "!",
+            "videorate",
+            "!",
+            "video/x-raw,format=BGRA,width=1920,height=1080,framerate=60/1",
+            "!",
+            "queue",
+            "leaky=downstream",
+            "max-size-buffers=1",
+            "max-size-bytes=0",
+            "max-size-time=0",
+            "!",
+            "fdsink",
+            "fd=1",
+            "sync=false",
+        ]
+    );
+
+    let portal_args =
+        wayland_gstreamer_pipeline_args(74, Some(17), 1280, 720, 60, CapturePixelFormat::Nv12)
+            .expect("valid portal pipeline args");
+    assert_eq!(
+        portal_args,
+        vec![
+            "-q",
+            "pipewiresrc",
+            "fd=17",
+            "path=74",
+            "do-timestamp=true",
+            "!",
+            "videoconvert",
+            "!",
+            "videoscale",
+            "!",
+            "videorate",
+            "!",
+            "video/x-raw,format=NV12,width=1280,height=720,framerate=60/1",
+            "!",
+            "queue",
+            "leaky=downstream",
+            "max-size-buffers=1",
+            "max-size-bytes=0",
+            "max-size-time=0",
+            "!",
+            "fdsink",
+            "fd=1",
+            "sync=false",
+        ]
+    );
+
+    assert!(matches!(
+        wayland_gstreamer_pipeline_args(0, None, 1280, 720, 60, CapturePixelFormat::Bgra8),
+        Err(CaptureError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        wayland_gstreamer_pipeline_args(74, Some(-1), 1280, 720, 60, CapturePixelFormat::Bgra8),
+        Err(CaptureError::InvalidConfig(_))
+    ));
 }

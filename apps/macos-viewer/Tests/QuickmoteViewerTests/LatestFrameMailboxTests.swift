@@ -50,4 +50,33 @@ final class LatestFrameMailboxTests: XCTestCase {
         XCTAssertTrue(r4.needsSchedule)
         XCTAssertEqual(mailbox.takeLatest()?.sequence, 13)
     }
+
+    func testStoresDecodedVideoImageAndCoalescesWithRawFramesWithoutCopying() throws {
+        let mailbox = LatestFrameMailbox()
+        let rawPacket = makePacket(seq: 20)
+        let cgImage = try XCTUnwrap(rawPacket.makeCGImage())
+        let decoded = DecodedVideoImage(
+            sequence: 21,
+            width: 1,
+            height: 1,
+            image: cgImage,
+            decodeDurationUs: 850
+        )
+
+        let r1 = mailbox.store(rawPacket)
+        XCTAssertTrue(r1.needsSchedule)
+        XCTAssertEqual(r1.coalescedCount, 0)
+
+        let r2 = mailbox.store(decoded)
+        XCTAssertFalse(r2.needsSchedule)
+        XCTAssertEqual(r2.coalescedCount, 1)
+
+        let entry = try XCTUnwrap(mailbox.takeLatest())
+        XCTAssertEqual(entry.sequence, 21)
+        XCTAssertEqual(entry.width, 1)
+        XCTAssertEqual(entry.height, 1)
+        let resolvedImage = try XCTUnwrap(entry.resolveCGImage())
+        XCTAssertTrue(resolvedImage === cgImage)
+        XCTAssertNil(mailbox.takeLatest())
+    }
 }

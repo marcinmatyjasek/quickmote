@@ -81,7 +81,7 @@ Milestone M2 adds three Rust workspace crates (`quickmote-protocol`, `quickmote-
    cargo run --release -p quickmote-m2 -- host \
      --bind <ubuntu-tailscale-ip>:4433 \
      --source wayland --wayland-backend auto --unattended \
-     --encoder auto --width 1280 --height 720 --fps 60 --bitrate-kbps 6000
+     --encoder auto --width 1920 --height 1080 --fps 60 --bitrate-kbps 12000
    ```
    Copy the `TLS SHA-256 fingerprint` printed on `stderr`.
 3. **Connect from `<mac-host>` and display Ubuntu live in the SwiftUI window:**
@@ -102,7 +102,16 @@ Milestone M2 adds three Rust workspace crates (`quickmote-protocol`, `quickmote-
 
 ---
 
+## Initial Live `<ubuntu-host>` -> `<mac-host>` Observations & Low-Latency Optimizations
+
+The first live `<ubuntu-host>` (Wayland Mutter + NVENC) -> Tailscale QUIC -> `<mac-host>` (`QuickmoteViewer`) session rendered `13,238` live frames at `1280x720` (`54.9 FPS`, `1.90 Mbps`, `RTT 14.67 ms`, native `CALayer` render `0.01 ms p50/p95`), and immediately exposed four concrete latency/quality bottlenecks:
+
+1. **FFmpeg CLI decoder buffering (`72.91 ms` decode p50) & raw BGRA pipe saturation (`+1400` coalesced frames):** Replaced on macOS (`--render macos-window --decoder auto|videotoolbox`) with direct compressed H.264 passthrough (`QM2H`) decoded in-process via Apple `VTDecompressionSession` (`kVTDecompressionPropertyKey_RealTime = true`), measured at `0.81 ms p50` in `QuickmoteViewer --self-test` (~90x lower decode latency and ~300x less pipe bandwidth).
+2. **FFmpeg NVENC multi-frame buffering (`89.72 ms` encode p50) & soft quality:** Upgraded `h264_nvenc` flags to `-preset p3 -tune ull -zerolatency 1 -delay 0 -bf 0 -no-scenecut 1 -forced-idr 1 -repeat-headers 1 -rc vbr -cq 20 -flush_packets 1`, capped host IDR interval at `<= 30` frames, and raised default host bitrate to `12000 kbps`.
+3. **PipeWire/GStreamer frame queueing:** Added `queue leaky=downstream max-size-buffers=1` before `fdsink fd=1 sync=false` in `wayland_live.rs` so stale frames are dropped rather than queued.
+4. **Client QUIC receive stalls (`516` dropped frames) & `unknown` network path:** Decoupled async QUIC datagram reads from blocking decode/sink writes on a dedicated worker thread, and added Tailscale peer path classification (`tailscale-direct` / `tailscale-relayed` / `tailscale`).
+
 ## Verification Gaps & Next Concrete Step
 
-- **Remaining `UNVERIFIED` item:** Live `<ubuntu-host>` (Wayland Mutter/Portal capture + NVENC H.264) -> Tailscale QUIC -> `<mac-host>` (`QuickmoteViewer` SwiftUI window) measurement recording actual Tailscale RTT, direct vs. relayed path, achieved FPS, decode/render percentiles, and dropped frames.
-- **Next milestone readiness:** All local M2 building blocks (versioned protocol, Quinn QUIC datagram transport, Tailscale address guard, H.264 decoder, and native macOS SwiftUI viewer) are verified locally via automated tests and loopback QUIC benchmarks. Running the live Ubuntu -> Mac Tailscale command pair above completes the final live M2 measurement before starting M3 (input control from Mac to Ubuntu).
+- **Remaining `UNVERIFIED` item:** Re-measuring the post-optimization live `<ubuntu-host>` (1080p/12 Mbps zero-latency NVENC + leaky PipeWire) -> Tailscale QUIC -> `<mac-host>` (`QM2H` in-process `VTDecompressionSession`) session to confirm reduced end-to-end encode/decode latency and dropped-frame counts.
+- **Next milestone readiness:** All local M2 building blocks and low-latency optimizations are verified locally via automated tests and Proofly Gate. Re-running the live Ubuntu -> Mac command pair above verifies the optimized M2 baseline before starting M3 (input control from Mac to Ubuntu).

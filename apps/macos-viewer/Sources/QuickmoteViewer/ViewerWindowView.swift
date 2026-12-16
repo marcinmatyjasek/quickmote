@@ -40,6 +40,7 @@ struct ViewerWindowView: View {
                             telemetry: state.telemetry,
                             resolution: state.currentResolution,
                             renderStats: state.renderStats,
+                            localDecodeStats: state.localDecodeStats,
                             coalescedFrames: state.coalescedFrames,
                             streamPhase: state.streamPhase
                         )
@@ -234,6 +235,7 @@ private struct DiagnosticsHudCard: View {
     let telemetry: TelemetrySnapshot?
     let resolution: (width: UInt32, height: UInt32)?
     let renderStats: RenderLatencyStats?
+    let localDecodeStats: RenderLatencyStats?
     let coalescedFrames: UInt64
     let streamPhase: StreamPhase
 
@@ -256,7 +258,7 @@ private struct DiagnosticsHudCard: View {
             metricRow(strings.droppedFrames, formattedDroppedFrames)
             metricRow(strings.captureLatency, formattedMs(telemetry?.captureP50Ms))
             metricRow(strings.encodeLatency, formattedMs(telemetry?.encodeP50Ms))
-            metricRow(strings.decodeLatency, formattedMs(telemetry?.decodeP50Ms))
+            metricRow(strings.decodeLatency, formattedDecodeLatency)
             metricRow(strings.renderLatency, formattedRenderLatency)
             metricRow(strings.renderedFrames, "\(renderStats?.renderedFrameCount ?? 0)")
 
@@ -338,6 +340,13 @@ private struct DiagnosticsHudCard: View {
             return "\(remoteDropped) (+\(coalescedFrames))"
         }
         return "\(remoteDropped)"
+    }
+
+    private var formattedDecodeLatency: String {
+        if let stats = localDecodeStats {
+            return String(format: "%.2f ms (p95 %.2f)", stats.p50Ms, stats.p95Ms)
+        }
+        return formattedMs(telemetry?.decodeP50Ms)
     }
 
     private var formattedRenderLatency: String {

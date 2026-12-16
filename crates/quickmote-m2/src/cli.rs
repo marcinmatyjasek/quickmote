@@ -63,7 +63,7 @@ pub enum DecoderChoice {
 pub enum RenderSinkChoice {
     /// Headless pixel validation and benchmark sink.
     Headless,
-    /// Native macOS SwiftUI viewer window spawned over `QM2F`/`QM2M`/`QM2E` stdin pipe.
+    /// Native macOS SwiftUI viewer window spawned over `QM2F`/`QM2H`/`QM2M`/`QM2E` stdin pipe.
     MacOsWindow,
 }
 
@@ -132,7 +132,7 @@ pub struct HostCliConfig {
     pub height: u32,
     /// Target frame rate in frames per second (default: `60`).
     pub fps: u32,
-    /// Target average encoding bitrate in kilobits per second (default: `6000`).
+    /// Target average encoding bitrate in kilobits per second (default: `12000`).
     pub bitrate_kbps: u32,
     /// Maximum frames to stream (`0` = stream continuously until client disconnects or Ctrl+C).
     pub frames: u64,
@@ -243,7 +243,7 @@ HOST OPTIONS:\n\
     --width <u32>                                    Frame width (default: 1280)\n\
     --height <u32>                                   Frame height (default: 720)\n\
     --fps <u32>                                      Target FPS (default: 60)\n\
-    --bitrate-kbps <u32>                             Target bitrate in kbps (default: 6000)\n\
+    --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
     --text | --json                                  Output format (default: --text)\n\
@@ -319,7 +319,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut width = 1280u32;
     let mut height = 720u32;
     let mut fps = 60u32;
-    let mut bitrate_kbps = 6000u32;
+    let mut bitrate_kbps = 12_000u32;
     let mut frames = 0u64;
     let mut pace_realtime = false;
     let mut selected_format: Option<OutputFormat> = None;

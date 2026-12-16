@@ -1,4 +1,50 @@
+import CoreGraphics
 import Foundation
+
+/// A ready-to-present frame handed off from the background reader to the UI thread,
+/// avoiding redundant BGRA copies when `QM2H` frames are decoded in-process via VideoToolbox.
+public enum RenderedFrameEntry: Sendable {
+    case rawFrame(VideoFramePacket)
+    case decodedImage(DecodedVideoImage)
+
+    public var sequence: UInt64 {
+        switch self {
+        case .rawFrame(let packet):
+            return packet.sequence
+        case .decodedImage(let decoded):
+            return decoded.sequence
+        }
+    }
+
+    public var width: UInt32 {
+        switch self {
+        case .rawFrame(let packet):
+            return packet.width
+        case .decodedImage(let decoded):
+            return decoded.width
+        }
+    }
+
+    public var height: UInt32 {
+        switch self {
+        case .rawFrame(let packet):
+            return packet.height
+        case .decodedImage(let decoded):
+            return decoded.height
+        }
+    }
+
+    /// Returns a `CGImage` ready for `CALayer.contents` assignment without copying
+    /// already-decoded `VideoToolbox` images.
+    public func resolveCGImage() -> CGImage? {
+        switch self {
+        case .rawFrame(let packet):
+            return packet.makeCGImage()
+        case .decodedImage(let decoded):
+            return decoded.image
+        }
+    }
+}
 
 /// Thread-safe single-slot mailbox that hands off the newest video frame from the
 /// background pipe reader to the UI thread, coalescing stale unrendered frames when
@@ -13,7 +59,7 @@ public final class LatestFrameMailbox: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var pendingFrame: VideoFramePacket?
+    private var pendingEntry: RenderedFrameEntry?
     private var coalescedFrames: UInt64 = 0
 
     public init() {}
@@ -24,26 +70,36 @@ public final class LatestFrameMailbox: @unchecked Sendable {
         return coalescedFrames
     }
 
-    /// Replaces any unconsumed frame with `packet`.
-    public func store(_ packet: VideoFramePacket) -> StoreResult {
+    /// Replaces any unconsumed frame entry with `entry`.
+    public func store(_ entry: RenderedFrameEntry) -> StoreResult {
         lock.lock()
         defer { lock.unlock() }
 
-        let wasOccupied = (pendingFrame != nil)
+        let wasOccupied = (pendingEntry != nil)
         if wasOccupied {
             coalescedFrames &+= 1
         }
-        pendingFrame = packet
+        pendingEntry = entry
         return StoreResult(needsSchedule: !wasOccupied, coalescedCount: coalescedFrames)
     }
 
-    /// Consumes and returns the latest pending frame, or `nil` if none is waiting.
-    public func takeLatest() -> VideoFramePacket? {
+    /// Replaces any unconsumed frame with raw BGRA `packet`.
+    public func store(_ packet: VideoFramePacket) -> StoreResult {
+        store(.rawFrame(packet))
+    }
+
+    /// Replaces any unconsumed frame with an already-decoded `DecodedVideoImage`.
+    public func store(_ decoded: DecodedVideoImage) -> StoreResult {
+        store(.decodedImage(decoded))
+    }
+
+    /// Consumes and returns the latest pending frame entry, or `nil` if none is waiting.
+    public func takeLatest() -> RenderedFrameEntry? {
         lock.lock()
         defer { lock.unlock() }
 
-        let frame = pendingFrame
-        pendingFrame = nil
-        return frame
+        let entry = pendingEntry
+        pendingEntry = nil
+        return entry
     }
 }

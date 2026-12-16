@@ -216,8 +216,15 @@ def main():
             "!",
             caps,
             "!",
+            "queue",
+            "leaky=downstream",
+            "max-size-buffers=1",
+            "max-size-bytes=0",
+            "max-size-time=0",
+            "!",
             "fdsink",
             "fd=1",
+            "sync=false",
         ])
 
         proc = subprocess.Popen(
@@ -803,6 +810,65 @@ pub fn build_wayland_gstreamer_caps(
     Ok((caps, gst_format))
 }
 
+/// Builds the `gst-launch-1.0` argument list used by the Wayland PipeWire capture bridge,
+/// including a single-frame downstream-leaky queue and unsynced `fdsink` to prevent frame
+/// backlog latency under backpressure.
+///
+/// # Errors
+///
+/// Returns [`CaptureError::InvalidConfig`] if `node_id` is zero, `pw_fd` is negative, or
+/// the target dimensions, frame rate, or pixel format are invalid.
+pub fn wayland_gstreamer_pipeline_args(
+    node_id: u32,
+    pw_fd: Option<i32>,
+    width: u32,
+    height: u32,
+    fps: u32,
+    pixel_format: CapturePixelFormat,
+) -> Result<Vec<String>, CaptureError> {
+    if node_id == 0 {
+        return Err(CaptureError::InvalidConfig(
+            "PipeWire node_id must be greater than zero".into(),
+        ));
+    }
+    if let Some(fd) = pw_fd {
+        if fd < 0 {
+            return Err(CaptureError::InvalidConfig(
+                "PipeWire file descriptor must be non-negative".into(),
+            ));
+        }
+    }
+    let (caps, _) = build_wayland_gstreamer_caps(width, height, fps, pixel_format)?;
+
+    let mut args = vec!["-q".to_string(), "pipewiresrc".to_string()];
+    if let Some(fd) = pw_fd {
+        args.push(format!("fd={fd}"));
+    }
+    args.extend([
+        format!("path={node_id}"),
+        "do-timestamp=true".to_string(),
+        "!".to_string(),
+        "videoconvert".to_string(),
+        "!".to_string(),
+        "videoscale".to_string(),
+        "!".to_string(),
+        "videorate".to_string(),
+        "!".to_string(),
+        caps,
+        "!".to_string(),
+        "queue".to_string(),
+        "leaky=downstream".to_string(),
+        "max-size-buffers=1".to_string(),
+        "max-size-bytes=0".to_string(),
+        "max-size-time=0".to_string(),
+        "!".to_string(),
+        "fdsink".to_string(),
+        "fd=1".to_string(),
+        "sync=false".to_string(),
+    ]);
+    Ok(args)
+}
+
 /// Parses a single control handshake line (`READY ...` or `ERROR ...`) emitted by the Wayland
 /// ScreenCast bridge.
 pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeReady, CaptureError> {
@@ -1268,5 +1334,42 @@ impl FrameSource for WaylandPortalFrameSource {
 impl Drop for WaylandPortalFrameSource {
     fn drop(&mut self) {
         self.shutdown_child();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WAYLAND_BRIDGE_SCRIPT;
+
+    #[test]
+    fn wayland_bridge_script_includes_leaky_queue_before_unsynced_fdsink() {
+        let queue_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"queue\"")
+            .expect("bridge script must include queue element");
+        let leaky_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"leaky=downstream\"")
+            .expect("bridge script must set leaky=downstream");
+        let max_buffers_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"max-size-buffers=1\"")
+            .expect("bridge script must cap queue to 1 buffer");
+        let max_bytes_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"max-size-bytes=0\"")
+            .expect("bridge script must disable byte queue limit");
+        let max_time_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"max-size-time=0\"")
+            .expect("bridge script must disable time queue limit");
+        let fdsink_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"fdsink\"")
+            .expect("bridge script must include fdsink");
+        let sync_false_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"sync=false\"")
+            .expect("bridge script must set sync=false on fdsink");
+
+        assert!(queue_idx < leaky_idx);
+        assert!(leaky_idx < max_buffers_idx);
+        assert!(max_buffers_idx < max_bytes_idx);
+        assert!(max_bytes_idx < max_time_idx);
+        assert!(max_time_idx < fdsink_idx);
+        assert!(fdsink_idx < sync_false_idx);
     }
 }

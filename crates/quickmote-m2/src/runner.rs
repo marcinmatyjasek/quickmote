@@ -1,8 +1,9 @@
 //! Milestone M2 host streamer, client receiver, and end-to-end QUIC loopback benchmark runners.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quickmote_capture::{
@@ -13,23 +14,23 @@ use quickmote_capture::{
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, ClientVideoMetricsCollector,
-    ClientVideoMetricsSummary, Codec, CodecNegotiator, DecoderBackendKind, DecoderConfig,
-    DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
+    ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame, DecoderBackendKind,
+    DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
     EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
     FfmpegH264Encoder, FrameDropKind, FrameTimestamps, NegotiatedEncoder, PixelFormat, RawFrame,
     VideoDecoder, VideoDimensions, VideoEncoder,
 };
 use quickmote_probe::model::Platform;
-use quickmote_probe::sanitize::sanitize_text;
+use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
     DropReason, FeatureFlags, FrameReassemblerConfig, NegotiationOffer, ProtocolVersion,
 };
 use quickmote_transport::{
-    classify_network_path, ClientConnectConfig, ClientRecvEvent, ClientVideoSession,
-    HostControlEvent, HostStreamConfig, HostVideoSession, NetworkPolicy, QuicVideoServer,
-    TransportError, TrustPolicy, VideoStreamParams,
+    classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientRecvEvent,
+    ClientVideoSession, HostControlEvent, HostStreamConfig, HostVideoSession, NetworkPathKind,
+    NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
     ClientCliConfig, DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice,
@@ -41,9 +42,13 @@ use crate::sink::{FrameSink, HeadlessBenchSink, MacOsWindowSink, ViewerTelemetry
 /// JSON schema version emitted by `quickmote-m2` reports.
 pub const SCHEMA_VERSION: u32 = 1;
 
-const HOST_PACKET_CHANNEL_CAPACITY: usize = 16;
+const HOST_PACKET_CHANNEL_CAPACITY: usize = 4;
 const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
+const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
+const CLIENT_KEYFRAME_SEND_TIMEOUT: Duration = Duration::from_millis(20);
+const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const TELEMETRY_FRAME_INTERVAL: u64 = 10;
 const TELEMETRY_TIME_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -641,16 +646,457 @@ pub async fn run_host_stream(
     })
 }
 
+/// Computes the host H.264 IDR keyframe interval in frames, capped at 30 frames
+/// (0.5 s maximum IDR recovery window at 60 FPS).
+#[must_use]
+pub fn host_keyframe_interval(fps: u32) -> u32 {
+    fps.clamp(1, 30)
+}
+
+/// Returns `true` when the client should stream compressed `QM2H` H.264 Access Units directly to
+/// the native macOS viewer (`QuickmoteViewer`) for in-process VideoToolbox decoding instead of
+/// spawning a client-side FFmpeg decoder subprocess.
+#[must_use]
+pub const fn should_use_native_h264_passthrough(
+    render: RenderSinkChoice,
+    decoder: DecoderChoice,
+    is_macos: bool,
+) -> bool {
+    is_macos
+        && matches!(render, RenderSinkChoice::MacOsWindow)
+        && matches!(decoder, DecoderChoice::Auto | DecoderChoice::VideoToolbox)
+}
+
+/// Parses `tailscale status --json` output to determine whether the peer owning `remote_ip`
+/// currently has a direct WireGuard endpoint (`Some(true)`) or is relayed via DERP (`Some(false)`).
+///
+/// Returns `None` when JSON parsing fails, Tailscale is not running, or the matching peer has
+/// neither direct nor relay metadata populated. Never stores or emits IP addresses or hostnames.
+#[must_use]
+pub fn parse_tailscale_peer_direct(raw_json: &str, remote_ip: IpAddr) -> Option<bool> {
+    let root = parse_json(raw_json).ok()?;
+    let backend_state = root.get("BackendState").and_then(|v| v.as_str())?;
+    if backend_state != "Running" {
+        return None;
+    }
+
+    let peers = root.get("Peer").and_then(|v| v.as_object())?;
+    for (_, peer_val) in peers {
+        let Some(ips) = peer_val.get("TailscaleIPs").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let matches_peer = ips
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .any(|ip| ip == remote_ip);
+        if !matches_peer {
+            continue;
+        }
+
+        let has_direct_addr = peer_val
+            .get("CurAddr")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_direct_addr {
+            return Some(true);
+        }
+
+        let has_relay = peer_val
+            .get("Relay")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_relay {
+            return Some(false);
+        }
+
+        return None;
+    }
+
+    None
+}
+
+/// Resolves the canonical network path label for `remote` given an optional Tailscale peer
+/// directness probe result.
+///
+/// Loopback peers always classify as `"loopback"`. Tailscale peers classify as
+/// `"tailscale-direct"`, `"tailscale-relayed"`, or `"tailscale"` when status lookup is
+/// unavailable or inconclusive.
+#[must_use]
+pub fn resolve_network_path_label(remote: SocketAddr, tailscale_direct: Option<bool>) -> String {
+    match classify_network_path(remote, tailscale_direct) {
+        NetworkPathKind::Loopback => NetworkPathKind::Loopback.as_str().to_string(),
+        NetworkPathKind::TailscaleDirect => NetworkPathKind::TailscaleDirect.as_str().to_string(),
+        NetworkPathKind::TailscaleRelayed => NetworkPathKind::TailscaleRelayed.as_str().to_string(),
+        NetworkPathKind::Unknown => {
+            if is_tailscale_ip(remote.ip()) {
+                "tailscale".to_string()
+            } else {
+                NetworkPathKind::Unknown.as_str().to_string()
+            }
+        }
+    }
+}
+
+fn run_tailscale_status_json() -> Option<String> {
+    let run_cmd = |program: &str| {
+        Command::new(program)
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+    };
+
+    match run_cmd("tailscale") {
+        Ok(out) if out.status.success() => return String::from_utf8(out.stdout).ok(),
+        Ok(_) => return None,
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return None,
+        Err(_) => {}
+    }
+
+    if cfg!(target_os = "macos") {
+        if let Ok(out) = run_cmd(MACOS_TAILSCALE_APP_CLI) {
+            if out.status.success() {
+                return String::from_utf8(out.stdout).ok();
+            }
+        }
+    }
+
+    None
+}
+
+fn probe_tailscale_peer_direct(remote_ip: IpAddr) -> Option<bool> {
+    let raw_json = run_tailscale_status_json()?;
+    parse_tailscale_peer_direct(&raw_json, remote_ip)
+}
+
+async fn detect_network_path_label(remote: SocketAddr) -> String {
+    if !is_tailscale_ip(remote.ip()) {
+        return resolve_network_path_label(remote, None);
+    }
+
+    let remote_ip = remote.ip();
+    let probe_res = tokio::time::timeout(
+        TAILSCALE_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || probe_tailscale_peer_direct(remote_ip)),
+    )
+    .await;
+
+    let direct = match probe_res {
+        Ok(Ok(value)) => value,
+        _ => None,
+    };
+
+    resolve_network_path_label(remote, direct)
+}
+
+fn lock_metrics(
+    metrics: &Arc<Mutex<ClientVideoMetricsCollector>>,
+) -> MutexGuard<'_, ClientVideoMetricsCollector> {
+    metrics
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+enum ClientDecodeStage {
+    Decode(Box<dyn VideoDecoder>),
+    EncodedPassthrough {
+        backend: DecoderBackendKind,
+        dimensions: VideoDimensions,
+    },
+}
+
+impl ClientDecodeStage {
+    fn backend(&self) -> DecoderBackendKind {
+        match self {
+            Self::Decode(decoder) => decoder.backend(),
+            Self::EncodedPassthrough { backend, .. } => *backend,
+        }
+    }
+
+    fn is_hardware(&self) -> bool {
+        match self {
+            Self::Decode(decoder) => decoder.is_hardware(),
+            Self::EncodedPassthrough { backend, .. } => backend.is_hardware(),
+        }
+    }
+}
+
 /// Runs a live client QUIC receive -> H.264 decode -> presentation sink loop, flushing trailing
 /// decoded frames at stream end and returning an aggregated [`M2SessionReport`].
+///
+/// Decoding and sink presentation run on a dedicated blocking thread (`tokio::task::spawn_blocking`)
+/// connected via a bounded channel so the async QUIC datagram receive loop never stalls behind
+/// blocking decoder or viewer pipe I/O.
 ///
 /// # Errors
 ///
 /// Returns [`M2Error`] if QUIC transport, decoding, or frame sink presentation fails.
 pub async fn run_client_stream(
+    session: ClientVideoSession,
+    decoder: Box<dyn VideoDecoder>,
+    sink: Box<dyn FrameSink>,
+    mode: &str,
+    max_frames: u64,
+    warnings: Vec<String>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
+    run_client_stream_inner(
+        session,
+        ClientDecodeStage::Decode(decoder),
+        sink,
+        mode,
+        max_frames,
+        warnings,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs a live client QUIC receive -> compressed `QM2H` H.264 passthrough loop without spawning a
+/// client-side FFmpeg decoder subprocess.
+///
+/// Reassembled H.264 Access Units are forwarded directly to `sink.present_encoded(...)` on a
+/// dedicated blocking consumer thread so `QuickmoteViewer` can decode them in-process via Apple
+/// VideoToolbox.
+///
+/// # Errors
+///
+/// Returns [`M2Error`] if `sink` does not support `QM2H` passthrough, dimensions are invalid, or
+/// QUIC transport / sink presentation fails.
+pub async fn run_client_passthrough_stream(
+    session: ClientVideoSession,
+    sink: Box<dyn FrameSink>,
+    decoder_backend: DecoderBackendKind,
+    mode: &str,
+    max_frames: u64,
+    warnings: Vec<String>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
+    if !sink.supports_encoded_h264() {
+        return Err(M2Error::Sink(format!(
+            "sink `{}` does not support compressed QM2H H.264 passthrough",
+            sink.name()
+        )));
+    }
+    let dimensions =
+        VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+    run_client_stream_inner(
+        session,
+        ClientDecodeStage::EncodedPassthrough {
+            backend: decoder_backend,
+            dimensions,
+        },
+        sink,
+        mode,
+        max_frames,
+        warnings,
+        shutdown,
+    )
+    .await
+}
+
+struct ConsumerWorkerContext {
+    decode_stage: ClientDecodeStage,
+    sink: Box<dyn FrameSink>,
+    video_params: VideoStreamParams,
+    codec: Codec,
+    decoder_backend: DecoderBackendKind,
+    network_path: String,
+    started: Instant,
+    max_frames: u64,
+    metrics: Arc<Mutex<ClientVideoMetricsCollector>>,
+    cancel: Arc<AtomicBool>,
+    hit_limit: Arc<AtomicBool>,
+    done: Arc<Notify>,
+}
+
+fn run_client_consumer_worker(
+    mut rx: mpsc::Receiver<EncodedPacket>,
+    mut ctx: ConsumerWorkerContext,
+) -> Result<(), M2Error> {
+    let mut rendered_count = 0u64;
+    let mut last_telemetry_at = Instant::now();
+    let mut published_any_telemetry = false;
+    let mut run_error: Option<M2Error> = None;
+
+    let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
+                                       rendered: u64|
+     -> Result<(), M2Error> {
+        if !published_any_telemetry
+            || rendered.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
+            || last_telemetry_at.elapsed() >= TELEMETRY_TIME_INTERVAL
+        {
+            let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
+            let telemetry = build_viewer_telemetry(
+                &ctx.video_params,
+                ctx.codec,
+                ctx.decoder_backend,
+                &ctx.network_path,
+                &summary,
+                "Streaming",
+            );
+            sink.publish_telemetry(&telemetry)?;
+            published_any_telemetry = true;
+            last_telemetry_at = Instant::now();
+        }
+        Ok(())
+    };
+
+    while let Some(packet) = rx.blocking_recv() {
+        if ctx.cancel.load(Ordering::Acquire) {
+            break;
+        }
+        if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
+            ctx.hit_limit.store(true, Ordering::Release);
+            break;
+        }
+
+        match &mut ctx.decode_stage {
+            ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
+                Ok(decoded_frames) => {
+                    for decoded in decoded_frames {
+                        if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
+                            break;
+                        }
+                        let render_dur = match ctx.sink.present(&decoded) {
+                            Ok(dur) => dur,
+                            Err(err) => {
+                                run_error = Some(err);
+                                break;
+                            }
+                        };
+                        let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
+                        {
+                            let mut guard = lock_metrics(&ctx.metrics);
+                            guard.record_frame_decoded(&decoded);
+                            guard.record_frame_rendered(render_us);
+                        }
+                        rendered_count = rendered_count.saturating_add(1);
+                        if let Err(err) = maybe_publish_telemetry(&mut *ctx.sink, rendered_count) {
+                            run_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    run_error = Some(M2Error::Media(err));
+                }
+            },
+            ClientDecodeStage::EncodedPassthrough {
+                backend,
+                dimensions,
+            } => match ctx.sink.present_encoded(&packet, *dimensions) {
+                Ok(present_dur) => {
+                    let render_us = u64::try_from(present_dur.as_micros()).unwrap_or(u64::MAX);
+                    let meta = DecodedFrame {
+                        sequence: packet.sequence,
+                        dimensions: *dimensions,
+                        pixel_format: PixelFormat::Bgra8,
+                        backend: *backend,
+                        is_keyframe: packet.is_keyframe,
+                        capture_start_us: packet.capture_start_us,
+                        capture_done_us: packet.capture_done_us,
+                        encode_start_us: packet.encode_start_us,
+                        encode_done_us: packet.encode_done_us,
+                        decode_start_us: 0,
+                        decode_done_us: 0,
+                        data: Vec::new(),
+                    };
+                    {
+                        let mut guard = lock_metrics(&ctx.metrics);
+                        guard.record_frame_decoded(&meta);
+                        guard.record_frame_rendered(render_us);
+                    }
+                    rendered_count = rendered_count.saturating_add(1);
+                    if let Err(err) = maybe_publish_telemetry(&mut *ctx.sink, rendered_count) {
+                        run_error = Some(err);
+                    }
+                }
+                Err(err) => {
+                    run_error = Some(err);
+                }
+            },
+        }
+
+        if run_error.is_some() {
+            break;
+        }
+        if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
+            ctx.hit_limit.store(true, Ordering::Release);
+            break;
+        }
+    }
+
+    // Close the receiver before flush/finish so the async QUIC task wakes immediately if still active.
+    drop(rx);
+    if run_error.is_some() || ctx.hit_limit.load(Ordering::Acquire) {
+        ctx.done.notify_one();
+    }
+
+    if run_error.is_none()
+        && !ctx.cancel.load(Ordering::Acquire)
+        && (ctx.max_frames == 0 || rendered_count < ctx.max_frames)
+    {
+        if let ClientDecodeStage::Decode(decoder) = &mut ctx.decode_stage {
+            match decoder.flush() {
+                Ok(trailing) => {
+                    for decoded in trailing {
+                        if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
+                            break;
+                        }
+                        let render_dur = match ctx.sink.present(&decoded) {
+                            Ok(dur) => dur,
+                            Err(err) => {
+                                run_error = Some(err);
+                                break;
+                            }
+                        };
+                        let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
+                        {
+                            let mut guard = lock_metrics(&ctx.metrics);
+                            guard.record_frame_decoded(&decoded);
+                            guard.record_frame_rendered(render_us);
+                        }
+                        rendered_count = rendered_count.saturating_add(1);
+                    }
+                }
+                Err(err) => {
+                    run_error = Some(M2Error::Media(err));
+                }
+            }
+        }
+    }
+
+    if run_error.is_none() {
+        let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
+        let final_telemetry = build_viewer_telemetry(
+            &ctx.video_params,
+            ctx.codec,
+            ctx.decoder_backend,
+            &ctx.network_path,
+            &summary,
+            "Stream ended",
+        );
+        let _ = ctx.sink.publish_telemetry(&final_telemetry);
+    }
+
+    let finish_res = ctx.sink.finish();
+    ctx.done.notify_one();
+
+    if let Some(err) = run_error {
+        return Err(err);
+    }
+    finish_res
+}
+
+async fn run_client_stream_inner(
     mut session: ClientVideoSession,
-    mut decoder: Box<dyn VideoDecoder>,
-    mut sink: Box<dyn FrameSink>,
+    decode_stage: ClientDecodeStage,
+    sink: Box<dyn FrameSink>,
     mode: &str,
     max_frames: u64,
     warnings: Vec<String>,
@@ -659,143 +1105,182 @@ pub async fn run_client_stream(
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec;
     let video_params = session.video_params().clone();
-    let network_path = classify_network_path(session.remote_addr(), None);
-    let decoder_backend = decoder.backend();
-    let decoder_hardware_accelerated = decoder.is_hardware();
+    let remote_addr = session.remote_addr();
+    let decoder_backend = decode_stage.backend();
+    let decoder_hardware_accelerated = decode_stage.is_hardware();
     let render_sink = sink.name().to_string();
 
-    let started = Instant::now();
-    let mut metrics = ClientVideoMetricsCollector::new();
-    let mut rendered_count = 0u64;
-    let mut last_telemetry_at = Instant::now();
-    let mut published_any_telemetry = false;
+    // Sample control-stream RTT and probe Tailscale peer path concurrently up front so loopback
+    // stays zero-overhead and Tailscale peers resolve direct vs relayed without blocking streaming.
+    let (rtt_probe, network_path) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(500), session.ping_rtt(1)),
+        detect_network_path_label(remote_addr),
+    );
 
-    // Sample control-stream RTT once up front; fall back cleanly to Quinn's smoothed handshake RTT.
-    if let Ok(Ok(rtt_dur)) =
-        tokio::time::timeout(Duration::from_millis(500), session.ping_rtt(1)).await
-    {
+    let started = Instant::now();
+    let metrics = Arc::new(Mutex::new(ClientVideoMetricsCollector::new()));
+
+    if let Ok(Ok(rtt_dur)) = rtt_probe {
         let rtt_us = u64::try_from(rtt_dur.as_micros())
             .unwrap_or(u64::MAX)
             .max(1);
-        metrics.record_rtt_us(rtt_us);
+        lock_metrics(&metrics).record_rtt_us(rtt_us);
     } else {
         let rtt_us = u64::try_from(session.rtt().as_micros()).unwrap_or(u64::MAX);
         if rtt_us > 0 {
-            metrics.record_rtt_us(rtt_us);
+            lock_metrics(&metrics).record_rtt_us(rtt_us);
         }
     }
+
+    let (tx, rx) = mpsc::channel::<EncodedPacket>(CLIENT_CONSUMER_CHANNEL_CAPACITY);
+    let cancel_consumer = Arc::new(AtomicBool::new(false));
+    let consumer_hit_limit = Arc::new(AtomicBool::new(false));
+    let consumer_done = Arc::new(Notify::new());
+
+    let worker_ctx = ConsumerWorkerContext {
+        decode_stage,
+        sink,
+        video_params: video_params.clone(),
+        codec,
+        decoder_backend,
+        network_path: network_path.clone(),
+        started,
+        max_frames,
+        metrics: Arc::clone(&metrics),
+        cancel: Arc::clone(&cancel_consumer),
+        hit_limit: Arc::clone(&consumer_hit_limit),
+        done: Arc::clone(&consumer_done),
+    };
+    let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
+
+    let drop_when_full = mode != "loopback-bench";
+    let mut recv_error: Option<M2Error> = None;
 
     loop {
         tokio::select! {
             event_res = session.recv_next_frame() => {
-                match event_res? {
-                    ClientRecvEvent::Frame {
+                match event_res {
+                    Ok(ClientRecvEvent::Frame {
                         frame,
                         datagrams_received,
                         bytes_received,
                         dropped,
                         keyframe_requested,
-                    } => {
-                        if datagrams_received > 0 {
-                            metrics.record_datagram(bytes_received);
-                            for _ in 1..datagrams_received {
-                                metrics.record_datagram(0);
-                            }
-                        }
-                        for (_seq, reason) in dropped {
-                            match reason {
-                                DropReason::IncompleteFrame => {
-                                    metrics.record_frame_dropped(FrameDropKind::NetworkIncomplete);
+                    }) => {
+                        {
+                            let mut guard = lock_metrics(&metrics);
+                            if datagrams_received > 0 {
+                                guard.record_datagram(bytes_received);
+                                for _ in 1..datagrams_received {
+                                    guard.record_datagram(0);
                                 }
-                                DropReason::AwaitingKeyframe | DropReason::StaleGopJump => {
-                                    metrics.record_frame_dropped(FrameDropKind::DependencySkip);
-                                }
-                                DropReason::DuplicateOrLate => {}
                             }
-                        }
-                        if keyframe_requested {
-                            metrics.record_keyframe_request();
-                        }
-                        metrics.record_frame_received();
+                            for (_seq, reason) in dropped {
+                                match reason {
+                                    DropReason::IncompleteFrame => {
+                                        guard.record_frame_dropped(FrameDropKind::NetworkIncomplete);
+                                    }
+                                    DropReason::AwaitingKeyframe | DropReason::StaleGopJump => {
+                                        guard.record_frame_dropped(FrameDropKind::DependencySkip);
+                                    }
+                                    DropReason::DuplicateOrLate => {}
+                                }
+                            }
+                            if keyframe_requested {
+                                guard.record_keyframe_request();
+                            }
+                            guard.record_frame_received();
 
-                        let rtt_us = u64::try_from(session.rtt().as_micros()).unwrap_or(u64::MAX);
-                        if rtt_us > 0 {
-                            metrics.record_rtt_us(rtt_us);
+                            let rtt_us =
+                                u64::try_from(session.rtt().as_micros()).unwrap_or(u64::MAX);
+                            if rtt_us > 0 {
+                                guard.record_rtt_us(rtt_us);
+                            }
                         }
 
                         let packet = frame.into_encoded_packet(codec, video_params.encoder_backend);
-                        let decoded_frames = decoder.decode(&packet)?;
-                        for decoded in decoded_frames {
-                            if max_frames > 0 && rendered_count >= max_frames {
-                                break;
+                        if drop_when_full {
+                            match tx.try_send(packet) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                    if consumer_hit_limit.load(Ordering::Acquire) {
+                                        let _ = session.send_session_end("max frames reached").await;
+                                        break;
+                                    }
+                                    if pkt.is_keyframe {
+                                        match tokio::time::timeout(
+                                            CLIENT_KEYFRAME_SEND_TIMEOUT,
+                                            tx.send(pkt),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(_)) => {
+                                                if consumer_hit_limit.load(Ordering::Acquire) {
+                                                    let _ = session
+                                                        .send_session_end("max frames reached")
+                                                        .await;
+                                                }
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                lock_metrics(&metrics)
+                                                    .record_frame_dropped(FrameDropKind::RenderSkip);
+                                            }
+                                        }
+                                    } else {
+                                        lock_metrics(&metrics)
+                                            .record_frame_dropped(FrameDropKind::RenderSkip);
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    if consumer_hit_limit.load(Ordering::Acquire) {
+                                        let _ = session.send_session_end("max frames reached").await;
+                                    }
+                                    break;
+                                }
                             }
-                            metrics.record_frame_decoded(&decoded);
-                            let render_dur = sink.present(&decoded)?;
-                            let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
-                            metrics.record_frame_rendered(render_us);
-                            rendered_count = rendered_count.saturating_add(1);
-
-                            if !published_any_telemetry
-                                || rendered_count.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
-                                || last_telemetry_at.elapsed() >= TELEMETRY_TIME_INTERVAL
-                            {
-                                let elapsed_us =
-                                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                                let summary = metrics.summarize(elapsed_us);
-                                let telemetry = build_viewer_telemetry(
-                                    &video_params,
-                                    codec,
-                                    decoder_backend,
-                                    network_path.as_str(),
-                                    &summary,
-                                    "Streaming",
-                                );
-                                sink.publish_telemetry(&telemetry)?;
-                                published_any_telemetry = true;
-                                last_telemetry_at = Instant::now();
+                        } else if tx.send(packet).await.is_err() {
+                            if consumer_hit_limit.load(Ordering::Acquire) {
+                                let _ = session.send_session_end("max frames reached").await;
                             }
-                        }
-
-                        if max_frames > 0 && rendered_count >= max_frames {
-                            let _ = session.send_session_end("max frames reached").await;
                             break;
                         }
                     }
-                    ClientRecvEvent::Ended { .. } => break,
+                    Ok(ClientRecvEvent::Ended { .. }) => break,
+                    Err(err) => {
+                        recv_error = Some(M2Error::Transport(err));
+                        break;
+                    }
                 }
             }
+            () = consumer_done.notified() => {
+                if consumer_hit_limit.load(Ordering::Acquire) {
+                    let _ = session.send_session_end("max frames reached").await;
+                }
+                break;
+            }
             () = wait_for_shutdown(&mut shutdown) => {
+                cancel_consumer.store(true, Ordering::Release);
                 let _ = session.send_session_end("client interrupted").await;
                 break;
             }
         }
     }
 
-    let trailing = decoder.flush()?;
-    for decoded in trailing {
-        if max_frames > 0 && rendered_count >= max_frames {
-            break;
-        }
-        metrics.record_frame_decoded(&decoded);
-        let render_dur = sink.present(&decoded)?;
-        let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
-        metrics.record_frame_rendered(render_us);
-        rendered_count = rendered_count.saturating_add(1);
+    drop(tx);
+    let worker_res = worker
+        .await
+        .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
+    session.close();
+
+    if let Some(err) = recv_error {
+        return Err(err);
     }
+    worker_res?;
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let summary = metrics.summarize(elapsed_us);
-    let final_telemetry = build_viewer_telemetry(
-        &video_params,
-        codec,
-        decoder_backend,
-        network_path.as_str(),
-        &summary,
-        "Stream ended",
-    );
-    let _ = sink.publish_telemetry(&final_telemetry);
-    sink.finish()?;
-    session.close();
+    let summary = lock_metrics(&metrics).summarize(elapsed_us);
 
     Ok(M2SessionReport {
         schema_version: SCHEMA_VERSION,
@@ -810,7 +1295,7 @@ pub async fn run_client_stream(
         width: video_params.width,
         height: video_params.height,
         target_fps: video_params.fps,
-        network_path: network_path.as_str().to_string(),
+        network_path,
         render_sink,
         metrics: summary,
         warnings,
@@ -865,7 +1350,7 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
         dimensions,
         fps: config.fps,
         bitrate_kbps: config.bitrate_kbps,
-        keyframe_interval: config.fps.max(1),
+        keyframe_interval: host_keyframe_interval(config.fps),
         input_format: PixelFormat::Bgra8,
         vaapi_device: None,
     };
@@ -968,7 +1453,7 @@ pub async fn run_host_cli(
         dimensions,
         fps: config.fps,
         bitrate_kbps: config.bitrate_kbps,
-        keyframe_interval: config.fps.max(1),
+        keyframe_interval: host_keyframe_interval(config.fps),
         input_format: PixelFormat::Bgra8,
         vaapi_device: None,
     };
@@ -1070,6 +1555,24 @@ pub async fn run_client_cli(
         },
     )
     .await?;
+
+    if should_use_native_h264_passthrough(config.render, config.decoder, cfg!(target_os = "macos"))
+    {
+        let sink: Box<dyn FrameSink> = Box::new(MacOsWindowSink::spawn(
+            config.viewer_bin.as_deref(),
+            config.lang.as_str(),
+        )?);
+        return run_client_passthrough_stream(
+            session,
+            sink,
+            DecoderBackendKind::VideoToolbox,
+            "client",
+            config.max_frames,
+            Vec::new(),
+            shutdown,
+        )
+        .await;
+    }
 
     let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
     let decoder = build_decoder(config.decoder, dims)?;

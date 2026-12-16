@@ -4,17 +4,23 @@ import Foundation
 public enum PipeProtocolConstants {
     public static let headerByteCount = 8
     public static let frameHeaderByteCount = 24
+    public static let h264HeaderByteCount = 36
     public static let maxFramePayloadBytes: UInt32 = 64 * 1024 * 1024
+    public static let maxH264PayloadBytes: UInt32 = 16 * 1024 * 1024
     public static let maxJsonPayloadBytes: UInt32 = 1 * 1024 * 1024
 
     public static let frameMagic = "QM2F"
+    public static let h264FrameMagic = "QM2H"
     public static let telemetryMagic = "QM2M"
     public static let endOfStreamMagic = "QM2E"
+
+    public static let h264FlagKeyframe: UInt32 = 0x01
 }
 
 /// Decoded messages produced by `PipeFrameDecoder`.
 public enum PipeMessage: Equatable, Sendable {
     case frame(VideoFramePacket)
+    case h264Frame(H264FramePacket)
     case telemetry(TelemetrySnapshot)
     case endOfStream
 }
@@ -25,6 +31,8 @@ public enum PipeProtocolError: Error, Equatable, CustomStringConvertible, Sendab
     case payloadTooLarge(magic: String, length: UInt32, limit: UInt32)
     case nonEmptyEndOfStream(length: UInt32)
     case frameHeaderTooShort(length: UInt32)
+    case h264HeaderTooShort(length: UInt32)
+    case emptyH264Payload
     case invalidFrameDimensions(width: UInt32, height: UInt32)
     case pixelByteCountMismatch(expected: UInt64, actual: UInt64)
     case invalidTelemetryJson(String)
@@ -39,6 +47,10 @@ public enum PipeProtocolError: Error, Equatable, CustomStringConvertible, Sendab
             return "End-of-stream packet 'QM2E' must have zero payload length, got \(length)"
         case .frameHeaderTooShort(let length):
             return "Frame packet 'QM2F' payload (\(length) bytes) is shorter than 24-byte frame header"
+        case .h264HeaderTooShort(let length):
+            return "H.264 frame packet 'QM2H' payload (\(length) bytes) is shorter than 36-byte H.264 header"
+        case .emptyH264Payload:
+            return "H.264 frame packet 'QM2H' must include at least 1 byte of Annex-B data"
         case .invalidFrameDimensions(let width, let height):
             return "Invalid frame dimensions: \(width)x\(height)"
         case .pixelByteCountMismatch(let expected, let actual):
@@ -84,6 +96,9 @@ public enum PipeMessageEncoder {
             out.append(packet.bgraData)
             return out
 
+        case .h264Frame(let packet):
+            return try encodeH264Frame(packet)
+
         case .telemetry(let snapshot):
             let jsonData: Data
             do {
@@ -114,6 +129,39 @@ public enum PipeMessageEncoder {
         }
     }
 
+    public static func encodeH264Frame(_ packet: H264FramePacket) throws -> Data {
+        guard packet.width > 0, packet.height > 0 else {
+            throw PipeProtocolError.invalidFrameDimensions(width: packet.width, height: packet.height)
+        }
+        guard !packet.annexBData.isEmpty else {
+            throw PipeProtocolError.emptyH264Payload
+        }
+        let payloadLenU64 = UInt64(PipeProtocolConstants.h264HeaderByteCount) + UInt64(packet.annexBData.count)
+        guard payloadLenU64 <= UInt64(PipeProtocolConstants.maxH264PayloadBytes) else {
+            let clamped = UInt32(min(payloadLenU64, UInt64(UInt32.max)))
+            throw PipeProtocolError.payloadTooLarge(
+                magic: PipeProtocolConstants.h264FrameMagic,
+                length: clamped,
+                limit: PipeProtocolConstants.maxH264PayloadBytes
+            )
+        }
+        let payloadLen = UInt32(payloadLenU64)
+        let flags: UInt32 = packet.isKeyframe ? PipeProtocolConstants.h264FlagKeyframe : 0
+
+        var out = Data()
+        out.reserveCapacity(PipeProtocolConstants.headerByteCount + Int(payloadLen))
+        out.append(contentsOf: PipeProtocolConstants.h264FrameMagic.utf8)
+        appendBigEndian(payloadLen, to: &out)
+        appendBigEndian(packet.sequence, to: &out)
+        appendBigEndian(packet.width, to: &out)
+        appendBigEndian(packet.height, to: &out)
+        appendBigEndian(flags, to: &out)
+        appendBigEndian(packet.captureUs, to: &out)
+        appendBigEndian(packet.encodeUs, to: &out)
+        out.append(packet.annexBData)
+        return out
+    }
+
     private static func appendBigEndian(_ value: UInt32, to data: inout Data) {
         var be = value.bigEndian
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
@@ -129,6 +177,7 @@ public enum PipeMessageEncoder {
 public struct PipeFrameDecoder: Sendable {
     private enum PacketKind {
         case frame
+        case h264Frame
         case telemetry
         case endOfStream
     }
@@ -172,6 +221,8 @@ public struct PipeFrameDecoder: Sendable {
             switch kind {
             case .frame:
                 message = try decodeFramePayload(start: payloadStart, length: Int(payloadLen))
+            case .h264Frame:
+                message = try decodeH264FramePayload(start: payloadStart, length: Int(payloadLen))
             case .telemetry:
                 let jsonSlice = buffer.subdata(in: payloadStart..<payloadEnd)
                 message = try decodeTelemetryPayload(jsonSlice)
@@ -198,6 +249,8 @@ public struct PipeFrameDecoder: Sendable {
             switch b3 {
             case 0x46: // 'F'
                 return .frame
+            case 0x48: // 'H'
+                return .h264Frame
             case 0x4D: // 'M'
                 return .telemetry
             case 0x45: // 'E'
@@ -225,6 +278,21 @@ public struct PipeFrameDecoder: Sendable {
             }
             if payloadLength < UInt32(PipeProtocolConstants.frameHeaderByteCount) {
                 throw PipeProtocolError.frameHeaderTooShort(length: payloadLength)
+            }
+
+        case .h264Frame:
+            if payloadLength > PipeProtocolConstants.maxH264PayloadBytes {
+                throw PipeProtocolError.payloadTooLarge(
+                    magic: PipeProtocolConstants.h264FrameMagic,
+                    length: payloadLength,
+                    limit: PipeProtocolConstants.maxH264PayloadBytes
+                )
+            }
+            if payloadLength < UInt32(PipeProtocolConstants.h264HeaderByteCount) {
+                throw PipeProtocolError.h264HeaderTooShort(length: payloadLength)
+            }
+            if payloadLength == UInt32(PipeProtocolConstants.h264HeaderByteCount) {
+                throw PipeProtocolError.emptyH264Payload
             }
 
         case .telemetry:
@@ -270,6 +338,40 @@ public struct PipeFrameDecoder: Sendable {
                 height: height,
                 captureToDecodeUs: captureToDecodeUs,
                 bgraData: bgraData
+            )
+        )
+    }
+
+    private func decodeH264FramePayload(start: Int, length: Int) throws -> PipeMessage {
+        let sequence = readBigEndianUInt64(at: start)
+        let width = readBigEndianUInt32(at: start + 8)
+        let height = readBigEndianUInt32(at: start + 12)
+        let flags = readBigEndianUInt32(at: start + 16)
+        let captureUs = readBigEndianUInt64(at: start + 20)
+        let encodeUs = readBigEndianUInt64(at: start + 28)
+
+        guard width > 0, height > 0 else {
+            throw PipeProtocolError.invalidFrameDimensions(width: width, height: height)
+        }
+
+        let annexBStart = start + PipeProtocolConstants.h264HeaderByteCount
+        let annexBEnd = start + length
+        guard annexBEnd > annexBStart else {
+            throw PipeProtocolError.emptyH264Payload
+        }
+
+        let annexBData = buffer.subdata(in: annexBStart..<annexBEnd)
+        let isKeyframe = (flags & PipeProtocolConstants.h264FlagKeyframe) != 0
+
+        return .h264Frame(
+            H264FramePacket(
+                sequence: sequence,
+                width: width,
+                height: height,
+                isKeyframe: isKeyframe,
+                captureUs: captureUs,
+                encodeUs: encodeUs,
+                annexBData: annexBData
             )
         )
     }

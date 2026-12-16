@@ -1,10 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::time::Duration;
 
 use quickmote_capture::{CapturePixelFormat, SyntheticFrameSource, SyntheticSourceConfig};
 use quickmote_media::{
-    Codec, DecoderConfig, DecoderSelectionPolicy, EncoderBackendKind, EncoderConfig,
-    FakeVideoDecoder, FakeVideoEncoder, PixelFormat, VideoDimensions,
+    Codec, DecodedFrame, DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy,
+    EncoderBackendKind, EncoderConfig, FakeVideoDecoder, FakeVideoEncoder, PixelFormat,
+    VideoDimensions,
 };
 use quickmote_protocol::{FeatureFlags, FrameReassemblerConfig, NegotiationOffer, ProtocolVersion};
 use quickmote_transport::{
@@ -12,11 +14,19 @@ use quickmote_transport::{
     TrustPolicy, VideoStreamParams,
 };
 
-use quickmote_m2::cli::{DecoderChoice, EncoderChoice, LoopbackBenchConfig, OutputFormat};
-use quickmote_m2::runner::{
-    run_client_stream, run_host_stream, run_loopback_bench, SCHEMA_VERSION,
+use quickmote_m2::cli::{
+    DecoderChoice, EncoderChoice, LoopbackBenchConfig, OutputFormat, RenderSinkChoice,
 };
-use quickmote_m2::sink::{PipeViewerSink, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME};
+use quickmote_m2::error::M2Error;
+use quickmote_m2::runner::{
+    host_keyframe_interval, parse_tailscale_peer_direct, resolve_network_path_label,
+    run_client_passthrough_stream, run_client_stream, run_host_stream, run_loopback_bench,
+    should_use_native_h264_passthrough, SCHEMA_VERSION,
+};
+use quickmote_m2::sink::{
+    FrameSink, PipeViewerSink, ViewerTelemetry, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME,
+    PIPE_MAGIC_H264,
+};
 
 fn ffmpeg_available() -> bool {
     Command::new("ffmpeg")
@@ -242,4 +252,487 @@ impl std::io::Write for SharedVecWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+struct SlowBenchSink {
+    delay: Duration,
+    presented: u64,
+    finished: bool,
+}
+
+impl SlowBenchSink {
+    fn new(delay: Duration) -> Self {
+        Self {
+            delay,
+            presented: 0,
+            finished: false,
+        }
+    }
+}
+
+impl FrameSink for SlowBenchSink {
+    fn name(&self) -> &'static str {
+        "slow-test-sink"
+    }
+
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        frame.validate()?;
+        std::thread::sleep(self.delay);
+        self.presented = self.presented.saturating_add(1);
+        Ok(self.delay)
+    }
+
+    fn publish_telemetry(&mut self, _telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        self.finished = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn native_h264_passthrough_selection_matrix() {
+    // Only macOS + MacOsWindow + (Auto | VideoToolbox) enables native QM2H passthrough.
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Auto,
+        true
+    ));
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::VideoToolbox,
+        true
+    ));
+
+    // Software, Fake, Headless, or non-macOS must NOT bypass the client decoder.
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Software,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Fake,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::Headless,
+        DecoderChoice::Auto,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::Headless,
+        DecoderChoice::VideoToolbox,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Auto,
+        false
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::VideoToolbox,
+        false
+    ));
+}
+
+#[test]
+fn host_keyframe_interval_caps_at_30_frames() {
+    assert_eq!(host_keyframe_interval(0), 1);
+    assert_eq!(host_keyframe_interval(1), 1);
+    assert_eq!(host_keyframe_interval(24), 24);
+    assert_eq!(host_keyframe_interval(30), 30);
+    assert_eq!(host_keyframe_interval(60), 30);
+    assert_eq!(host_keyframe_interval(120), 30);
+}
+
+#[test]
+fn network_path_classification_resolves_loopback_tailscale_direct_relayed_and_fallback() {
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+    assert_eq!(resolve_network_path_label(loopback, None), "loopback");
+    assert_eq!(resolve_network_path_label(loopback, Some(true)), "loopback");
+
+    let ts_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 42));
+    let ts_addr = SocketAddr::new(ts_ip, 4433);
+    assert_eq!(
+        resolve_network_path_label(ts_addr, Some(true)),
+        "tailscale-direct"
+    );
+    assert_eq!(
+        resolve_network_path_label(ts_addr, Some(false)),
+        "tailscale-relayed"
+    );
+    assert_eq!(resolve_network_path_label(ts_addr, None), "tailscale");
+
+    let other_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4433);
+    assert_eq!(resolve_network_path_label(other_addr, None), "unknown");
+
+    // Verify JSON parser extracts direct vs relayed state for the exact remote peer IP.
+    let direct_json = format!(
+        r#"{{"BackendState":"Running","Peer":{{"node1":{{"TailscaleIPs":["{ts_ip}"],"CurAddr":"198.51.100.10:41641","Relay":"fra"}}}}}}"#
+    );
+    assert_eq!(parse_tailscale_peer_direct(&direct_json, ts_ip), Some(true));
+
+    let relayed_json = format!(
+        r#"{{"BackendState":"Running","Peer":{{"node1":{{"TailscaleIPs":["{ts_ip}"],"CurAddr":"","Relay":"fra"}}}}}}"#
+    );
+    assert_eq!(
+        parse_tailscale_peer_direct(&relayed_json, ts_ip),
+        Some(false)
+    );
+
+    let neither_json = format!(
+        r#"{{"BackendState":"Running","Peer":{{"node1":{{"TailscaleIPs":["{ts_ip}"],"CurAddr":"","Relay":""}}}}}}"#
+    );
+    assert_eq!(parse_tailscale_peer_direct(&neither_json, ts_ip), None);
+
+    let stopped_json = format!(
+        r#"{{"BackendState":"Stopped","Peer":{{"node1":{{"TailscaleIPs":["{ts_ip}"],"CurAddr":"198.51.100.10:41641"}}}}}}"#
+    );
+    assert_eq!(parse_tailscale_peer_direct(&stopped_json, ts_ip), None);
+
+    let other_ip = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99));
+    assert_eq!(parse_tailscale_peer_direct(&direct_json, other_ip), None);
+}
+
+#[tokio::test]
+async fn client_passthrough_stream_emits_qm2h_without_decoding_over_quic() {
+    let dimensions = VideoDimensions::new(320, 180).expect("valid dimensions");
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features: FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::KEYFRAME_REQUEST)
+            .union(FeatureFlags::DIAGNOSTICS),
+        codecs: vec![Codec::H264],
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let video = VideoStreamParams {
+        width: 320,
+        height: 180,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+        width: 320,
+        height: 180,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: Some(6),
+        pace_realtime: false,
+    })
+    .expect("synthetic source");
+    let encoder = FakeVideoEncoder::new(EncoderConfig {
+        dimensions,
+        fps: 60,
+        bitrate_kbps: 2000,
+        keyframe_interval: 30,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    })
+    .expect("fake encoder");
+
+    let (host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 320,
+                preferred_height: 180,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::default(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let shared_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let sink = PipeViewerSink::new(SharedVecWriter(shared_buf.clone()));
+
+    let (host_report, client_report) = tokio::try_join!(
+        run_host_stream(
+            host_session,
+            Box::new(source),
+            Box::new(encoder),
+            video,
+            6,
+            Vec::new(),
+            None,
+        ),
+        run_client_passthrough_stream(
+            client_session,
+            Box::new(sink),
+            DecoderBackendKind::VideoToolbox,
+            "client",
+            0,
+            Vec::new(),
+            None,
+        )
+    )
+    .expect("passthrough stream succeeds");
+
+    server.close();
+
+    assert_eq!(host_report.frames_sent, 6);
+    assert_eq!(client_report.decoder_backend, "videotoolbox");
+    assert!(client_report.decoder_hardware_accelerated);
+    assert_eq!(client_report.metrics.frames_received, 6);
+    assert_eq!(client_report.metrics.frames_decoded, 6);
+    assert_eq!(client_report.metrics.frames_rendered, 6);
+    assert_eq!(client_report.metrics.frames_dropped_total, 0);
+    assert!(client_report.metrics.keyframes_decoded >= 1);
+
+    let wire = shared_buf.lock().expect("lock buffer");
+    assert!(wire.starts_with(PIPE_MAGIC_H264));
+    assert!(wire.ends_with(&[
+        PIPE_MAGIC_END_OF_STREAM[0],
+        PIPE_MAGIC_END_OF_STREAM[1],
+        PIPE_MAGIC_END_OF_STREAM[2],
+        PIPE_MAGIC_END_OF_STREAM[3],
+        0,
+        0,
+        0,
+        0,
+    ]));
+}
+
+#[tokio::test]
+async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip() {
+    let dimensions = VideoDimensions::new(160, 90).expect("valid dimensions");
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features: FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::KEYFRAME_REQUEST)
+            .union(FeatureFlags::DIAGNOSTICS),
+        codecs: vec![Codec::H264],
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let video = VideoStreamParams {
+        width: 160,
+        height: 90,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    // Send 40 unpaced frames rapidly against a slow 12ms/frame sink so the capacity-16
+    // consumer queue fills and triggers non-blocking RenderSkip drops on stale non-keyframes.
+    let total_frames = 40u64;
+    let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+        width: 160,
+        height: 90,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: Some(total_frames),
+        pace_realtime: false,
+    })
+    .expect("synthetic source");
+    let encoder = FakeVideoEncoder::new(EncoderConfig {
+        dimensions,
+        fps: 60,
+        bitrate_kbps: 1000,
+        keyframe_interval: 30,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    })
+    .expect("fake encoder");
+    let decoder = FakeVideoDecoder::new(DecoderConfig {
+        dimensions,
+        output_format: PixelFormat::Bgra8,
+        policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::Fake),
+    })
+    .expect("fake decoder");
+
+    let (host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 160,
+                preferred_height: 90,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::default(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let slow_sink = SlowBenchSink::new(Duration::from_millis(12));
+
+    let (host_report, client_report) = tokio::try_join!(
+        run_host_stream(
+            host_session,
+            Box::new(source),
+            Box::new(encoder),
+            video,
+            total_frames,
+            Vec::new(),
+            None,
+        ),
+        run_client_stream(
+            client_session,
+            Box::new(decoder),
+            Box::new(slow_sink),
+            "client",
+            0,
+            Vec::new(),
+            None,
+        )
+    )
+    .expect("slow sink client stream completes cleanly");
+
+    server.close();
+
+    assert_eq!(host_report.frames_sent, total_frames);
+    assert_eq!(client_report.metrics.frames_received, total_frames);
+    assert!(
+        client_report.metrics.frames_dropped_render > 0,
+        "expected RenderSkip drops when slow sink falls behind bounded consumer channel; got render_drops={}, rendered={}",
+        client_report.metrics.frames_dropped_render,
+        client_report.metrics.frames_rendered
+    );
+    assert!(client_report.metrics.frames_rendered > 0);
+    assert_eq!(
+        client_report.metrics.frames_rendered + client_report.metrics.frames_dropped_render,
+        total_frames
+    );
+}
+
+#[tokio::test]
+async fn client_stream_stops_cleanly_at_max_frames_with_decoupled_consumer() {
+    let dimensions = VideoDimensions::new(160, 90).expect("valid dimensions");
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features: FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::KEYFRAME_REQUEST)
+            .union(FeatureFlags::DIAGNOSTICS),
+        codecs: vec![Codec::H264],
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let video = VideoStreamParams {
+        width: 160,
+        height: 90,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    // Host streams continuously (max_frames = 0) while client stops after 5 frames.
+    let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+        width: 160,
+        height: 90,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: None,
+        pace_realtime: true,
+    })
+    .expect("synthetic source");
+    let encoder = FakeVideoEncoder::new(EncoderConfig {
+        dimensions,
+        fps: 60,
+        bitrate_kbps: 1000,
+        keyframe_interval: 30,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    })
+    .expect("fake encoder");
+    let decoder = FakeVideoDecoder::new(DecoderConfig {
+        dimensions,
+        output_format: PixelFormat::Bgra8,
+        policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::Fake),
+    })
+    .expect("fake decoder");
+
+    let (host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 160,
+                preferred_height: 90,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::default(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let sink = quickmote_m2::sink::HeadlessBenchSink::new();
+
+    let (host_report, client_report) = tokio::try_join!(
+        run_host_stream(
+            host_session,
+            Box::new(source),
+            Box::new(encoder),
+            video,
+            0,
+            Vec::new(),
+            None,
+        ),
+        run_client_stream(
+            client_session,
+            Box::new(decoder),
+            Box::new(sink),
+            "client",
+            5,
+            Vec::new(),
+            None,
+        )
+    )
+    .expect("max_frames client termination succeeds");
+
+    server.close();
+
+    assert!(host_report.frames_sent >= 5);
+    assert_eq!(client_report.metrics.frames_rendered, 5);
+    assert_eq!(client_report.metrics.frames_dropped_total, 0);
 }

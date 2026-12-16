@@ -24,6 +24,7 @@ final class ViewerState: ObservableObject {
     @Published private(set) var currentResolution: (width: UInt32, height: UInt32)?
     @Published private(set) var telemetry: TelemetrySnapshot?
     @Published private(set) var renderStats: RenderLatencyStats?
+    @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
 
     let customTitle: String?
@@ -88,6 +89,10 @@ final class ViewerState: ObservableObject {
 
         readerQueue.async { [weak self] in
             var decoder = PipeFrameDecoder()
+            let vtDecoder = VideoToolboxH264Decoder()
+            defer { vtDecoder.invalidate() }
+            var decodeLatencyTracker = RenderLatencyTracker()
+            var lastDecodeStatsPublishNs: UInt64 = 0
             var readBuffer = [UInt8](repeating: 0, count: 65_536)
 
             while !stopFlag.isSet {
@@ -109,13 +114,51 @@ final class ViewerState: ObservableObject {
                                         self?.drainLatestFrame()
                                     }
                                 }
+                            case .h264Frame(let packet):
+                                let decoded: DecodedVideoImage?
+                                do {
+                                    decoded = try vtDecoder.decode(packet)
+                                } catch VideoToolboxDecoderError.decodeFailed {
+                                    // Recover cleanly on the next IDR if an upstream frame was lost.
+                                    vtDecoder.resetKeyframeState()
+                                    continue
+                                }
+                                if let decoded {
+                                    decodeLatencyTracker.record(durationUs: decoded.decodeDurationUs)
+                                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                                    let shouldPublishStats =
+                                        decodeLatencyTracker.renderedFrameCount == 1
+                                        || (nowNs &- lastDecodeStatsPublishNs) >= 100_000_000
+                                    let statsSnapshot: RenderLatencyStats? = shouldPublishStats
+                                        ? decodeLatencyTracker.stats()
+                                        : nil
+                                    if shouldPublishStats {
+                                        lastDecodeStatsPublishNs = nowNs
+                                    }
+
+                                    let result = mailbox.store(decoded)
+                                    if result.needsSchedule || statsSnapshot != nil {
+                                        Task { @MainActor [weak self] in
+                                            if let statsSnapshot {
+                                                self?.localDecodeStats = statsSnapshot
+                                            }
+                                            if result.needsSchedule {
+                                                self?.drainLatestFrame()
+                                            }
+                                        }
+                                    }
+                                }
                             case .telemetry(let snapshot):
                                 Task { @MainActor [weak self] in
                                     self?.telemetry = snapshot
                                 }
                             case .endOfStream:
+                                let finalDecodeStats = decodeLatencyTracker.stats()
                                 stopFlag.set()
                                 Task { @MainActor [weak self] in
+                                    if let finalDecodeStats {
+                                        self?.localDecodeStats = finalDecodeStats
+                                    }
                                     self?.drainLatestFrame()
                                     self?.streamPhase = .ended
                                 }
@@ -132,7 +175,11 @@ final class ViewerState: ObservableObject {
                     }
                 } else if bytesRead == 0 {
                     // Graceful EOF on stdin.
+                    let finalDecodeStats = decodeLatencyTracker.stats()
                     Task { @MainActor [weak self] in
+                        if let finalDecodeStats {
+                            self?.localDecodeStats = finalDecodeStats
+                        }
                         self?.drainLatestFrame()
                         if let self, case .error = self.streamPhase {
                             return
@@ -159,16 +206,16 @@ final class ViewerState: ObservableObject {
     }
 
     private func drainLatestFrame() {
-        guard let packet = mailbox.takeLatest() else { return }
+        guard let entry = mailbox.takeLatest() else { return }
         coalescedFrames = mailbox.totalCoalescedFrames
 
-        guard let cgImage = packet.makeCGImage() else {
+        guard let cgImage = entry.resolveCGImage() else {
             return
         }
 
         currentImage = cgImage
-        currentFrameSequence = packet.sequence
-        currentResolution = (packet.width, packet.height)
+        currentFrameSequence = entry.sequence
+        currentResolution = (entry.width, entry.height)
         if case .waiting = streamPhase {
             streamPhase = .streaming
         } else if case .ended = streamPhase {

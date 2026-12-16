@@ -3,9 +3,12 @@ use std::path::PathBuf;
 use quickmote_m2::error::M2Error;
 use quickmote_m2::sink::{
     resolve_viewer_binary, FrameSink, HeadlessBenchSink, MacOsWindowSink, PipeViewerSink,
-    ViewerTelemetry,
+    ViewerTelemetry, PIPE_H264_SUBHEADER_BYTES, PIPE_MAGIC_H264, PIPE_MAX_H264_PAYLOAD_BYTES,
 };
-use quickmote_media::{DecodedFrame, DecoderBackendKind, PixelFormat, VideoDimensions};
+use quickmote_media::{
+    Codec, DecodedFrame, DecoderBackendKind, EncodedPacket, EncoderBackendKind, PixelFormat,
+    VideoDimensions,
+};
 
 fn make_bgra_frame(sequence: u64, width: u32, height: u32, fill: u8) -> DecodedFrame {
     let dimensions = VideoDimensions::new(width, height).expect("valid dimensions");
@@ -234,5 +237,159 @@ fn macos_window_sink_can_spawn_pipe_and_reap_child_process() {
     let missing = PathBuf::from("definitely-missing-viewer-binary");
     let err = MacOsWindowSink::spawn(Some(&missing), "en")
         .expect_err("spawning missing viewer binary must fail");
+    assert!(matches!(err, M2Error::Sink(_)));
+}
+
+fn make_h264_packet(sequence: u64, is_keyframe: bool, payload: Vec<u8>) -> EncodedPacket {
+    EncodedPacket {
+        sequence,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::SoftwareX264,
+        is_keyframe,
+        capture_start_us: 10_000,
+        capture_done_us: 11_750, // capture_us = 1750
+        encode_start_us: 11_750,
+        encode_done_us: 15_000, // encode_us = 3250
+        payload,
+    }
+}
+
+#[test]
+fn pipe_viewer_sink_writes_exact_qm2h_wire_format_for_keyframe_and_delta() {
+    let mut sink = PipeViewerSink::new(Vec::<u8>::new());
+    assert!(sink.supports_encoded_h264());
+
+    let dims = VideoDimensions::new(1280, 720).expect("valid dimensions");
+    let idr_bytes = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    ];
+    let p_bytes = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x01];
+
+    let keyframe = make_h264_packet(42, true, idr_bytes.clone());
+    let delta = make_h264_packet(43, false, p_bytes.clone());
+
+    let _dur0 = sink
+        .present_h264(&keyframe, dims)
+        .expect("present_h264 keyframe");
+    let _dur1 = sink
+        .present_encoded(&delta, dims)
+        .expect("present_encoded delta");
+    sink.finish().expect("finish QM2E");
+
+    assert_eq!(sink.frames_written(), 2);
+
+    let bytes = sink.into_inner();
+    let mut offset = 0usize;
+
+    // 1. Verify QM2H keyframe packet byte-for-byte
+    assert_eq!(&bytes[offset..offset + 4], PIPE_MAGIC_H264);
+    assert_eq!(&bytes[offset..offset + 4], b"QM2H");
+    offset += 4;
+
+    let payload_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    offset += 4;
+    assert_eq!(PIPE_H264_SUBHEADER_BYTES, 36);
+    assert_eq!(payload_len, 36 + idr_bytes.len());
+
+    let seq = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+    let width = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let height = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let flags = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let capture_us = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+    let encode_us = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+
+    assert_eq!(seq, 42);
+    assert_eq!(width, 1280);
+    assert_eq!(height, 720);
+    assert_eq!(flags, 0x01);
+    assert_eq!(capture_us, 1_750);
+    assert_eq!(encode_us, 3_250);
+    assert_eq!(
+        &bytes[offset..offset + idr_bytes.len()],
+        idr_bytes.as_slice()
+    );
+    offset += idr_bytes.len();
+
+    // 2. Verify QM2H delta packet byte-for-byte
+    assert_eq!(&bytes[offset..offset + 4], b"QM2H");
+    offset += 4;
+    let delta_payload_len =
+        u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+    offset += 4;
+    assert_eq!(delta_payload_len, 36 + p_bytes.len());
+
+    let delta_seq = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+    let delta_width = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let delta_height = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let delta_flags = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    let delta_capture_us = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+    let delta_encode_us = u64::from_be_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    offset += 8;
+
+    assert_eq!(delta_seq, 43);
+    assert_eq!(delta_width, 1280);
+    assert_eq!(delta_height, 720);
+    assert_eq!(delta_flags, 0x00);
+    assert_eq!(delta_capture_us, 1_750);
+    assert_eq!(delta_encode_us, 3_250);
+    assert_eq!(&bytes[offset..offset + p_bytes.len()], p_bytes.as_slice());
+    offset += p_bytes.len();
+
+    // 3. Verify trailing QM2E end-of-stream packet
+    assert_eq!(&bytes[offset..offset + 4], b"QM2E");
+    offset += 4;
+    let eos_len = u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    offset += 4;
+    assert_eq!(eos_len, 0);
+    assert_eq!(offset, bytes.len());
+}
+
+#[test]
+fn pipe_viewer_sink_rejects_empty_oversized_and_non_h264_qm2h_packets() {
+    let mut sink = PipeViewerSink::new(Vec::<u8>::new());
+    let dims = VideoDimensions::new(640, 360).expect("valid dimensions");
+
+    // Empty payload rejected
+    let empty_pkt = make_h264_packet(0, true, Vec::new());
+    let err = sink
+        .present_h264(&empty_pkt, dims)
+        .expect_err("empty QM2H payload must be rejected");
+    assert!(matches!(err, M2Error::Sink(_)));
+
+    // Oversized payload (> 16 MiB including 36-byte subheader) rejected
+    assert_eq!(PIPE_MAX_H264_PAYLOAD_BYTES, 16 * 1024 * 1024);
+    let oversized_len = (PIPE_MAX_H264_PAYLOAD_BYTES as usize) - PIPE_H264_SUBHEADER_BYTES + 1;
+    let oversized_pkt = make_h264_packet(1, true, vec![0xAA; oversized_len]);
+    let err = sink
+        .present_h264(&oversized_pkt, dims)
+        .expect_err("oversized QM2H payload must be rejected");
+    assert!(matches!(err, M2Error::Sink(_)));
+
+    // Non-H.264 codec rejected
+    let mut hevc_pkt = make_h264_packet(2, true, vec![0x00, 0x00, 0x00, 0x01, 0x40]);
+    hevc_pkt.codec = Codec::Hevc;
+    let err = sink
+        .present_h264(&hevc_pkt, dims)
+        .expect_err("non-H264 codec must be rejected by QM2H");
+    assert!(matches!(err, M2Error::Sink(_)));
+
+    // HeadlessBenchSink does not support QM2H passthrough
+    let mut headless = HeadlessBenchSink::new();
+    assert!(!headless.supports_encoded_h264());
+    let valid_pkt = make_h264_packet(3, true, vec![0x00, 0x00, 0x00, 0x01, 0x65]);
+    let err = headless
+        .present_encoded(&valid_pkt, dims)
+        .expect_err("headless sink must reject present_encoded");
     assert!(matches!(err, M2Error::Sink(_)));
 }
