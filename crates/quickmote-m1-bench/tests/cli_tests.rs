@@ -4,7 +4,7 @@ use std::process::Command;
 
 use quickmote_m1_bench::cli::{
     help_text, parse_args, version_text, CliCommand, EncoderChoice, OutputFormat,
-    PortalSourceChoice, RunOptions, SourceChoice, VerifyOptions,
+    PortalSourceChoice, RunOptions, SourceChoice, VerifyOptions, WaylandBackendChoice,
 };
 use quickmote_media::{contains_keyframe, contains_parameter_sets};
 use quickmote_probe::sanitize::{parse_json, JsonValue};
@@ -24,6 +24,7 @@ fn parses_run_defaults_and_full_option_set() {
             pace_realtime: false,
             unattended: false,
             portal_source: PortalSourceChoice::Monitor,
+            wayland_backend: WaylandBackendChoice::Auto,
             profile: "default".to_string(),
             output_h264: None,
             output_format: OutputFormat::Text,
@@ -51,6 +52,8 @@ fn parses_run_defaults_and_full_option_set() {
             "--unattended",
             "--portal-source",
             "virtual",
+            "--wayland-backend",
+            "mutter",
             "--profile",
             "headless-test",
             "--output-h264",
@@ -68,6 +71,7 @@ fn parses_run_defaults_and_full_option_set() {
             pace_realtime: true,
             unattended: true,
             portal_source: PortalSourceChoice::Virtual,
+            wayland_backend: WaylandBackendChoice::Mutter,
             profile: "headless-test".to_string(),
             output_h264: Some(PathBuf::from("out.h264")),
             output_format: OutputFormat::Json,
@@ -147,6 +151,7 @@ fn parses_verify_ubuntu_help_version_and_rejects_invalid_args() {
     assert!(parse_args(["run", "--bitrate-kbps", "0"]).is_err());
     assert!(parse_args(["run", "--output-h264"]).is_err());
     assert!(parse_args(["run", "--portal-source", "invalid"]).is_err());
+    assert!(parse_args(["run", "--wayland-backend", "sway"]).is_err());
     assert!(parse_args(["run", "--profile", "   "]).is_err());
     assert!(parse_args(["run", "--bogus"]).is_err());
     assert!(parse_args(["verify-ubuntu", "--frames", "0"]).is_err());

@@ -281,14 +281,17 @@ fn classify_linux_outcome(
                 reason: "Active Linux capture-to-H.264 pipeline produced valid Annex-B output."
                     .to_string(),
             };
-            let reconnect = if report.used_restore_token && !report.display_picker_shown {
+            let reconnect = if !report.display_picker_shown {
+                let reason = if report.used_restore_token {
+                    "Capture reused persisted restore_token without showing display picker."
+                } else {
+                    "Capture connected directly without showing an interactive display picker."
+                };
                 M1ScenarioResult {
                     scenario: M1ScenarioId::ReconnectWithoutDisplayPicker,
                     status: ExperimentStatus::Passed,
                     evidence,
-                    reason:
-                        "Capture reused persisted restore_token without showing display picker."
-                            .to_string(),
+                    reason: reason.to_string(),
                 }
             } else {
                 default_reconnect

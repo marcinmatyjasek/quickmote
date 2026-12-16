@@ -159,6 +159,20 @@ fn linux_restore_token_run_marks_reconnect_scenario_passed() {
             _ => assert_eq!(item.status, ExperimentStatus::Unverified),
         }
     }
+
+    // Direct zero-picker Mutter capture (no restore_token needed, no display picker shown)
+    // must also mark ReconnectWithoutDisplayPicker as Passed honestly.
+    let direct_bench = sample_bench_report(true, false, false);
+    let direct_report =
+        evaluate_ubuntu_verification(Platform::Linux, &probe, Some(&ctx), Some(direct_bench));
+    assert_eq!(direct_report.status, UbuntuVerifyStatus::Pass);
+    assert_eq!(
+        direct_report.matrix.scenarios[1].status,
+        ExperimentStatus::Passed
+    );
+    assert!(direct_report.matrix.scenarios[1]
+        .reason
+        .contains("without showing an interactive display picker"));
 }
 
 #[test]

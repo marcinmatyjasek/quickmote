@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, select_linux_capture_strategy,
-    CapturePixelFormat, FrameSource, LinuxSessionContext, PortalCursorMode, PortalSourceType,
-    SyntheticFrameSource, SyntheticSourceConfig, WaylandPortalCaptureConfig,
-    WaylandPortalFrameSource, DEFAULT_PORTAL_PROFILE,
+    CaptureError, CapturePixelFormat, FrameSource, LinuxSessionContext, PortalCursorMode,
+    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
+    WaylandPortalCaptureConfig, WaylandPortalFrameSource, DEFAULT_PORTAL_PROFILE,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, Codec, CodecNegotiator, EncoderBackendKind,
@@ -63,6 +63,17 @@ pub enum EncoderChoice {
     Fake,
 }
 
+/// Wayland ScreenCast D-Bus backend preference for `--source wayland`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandBackendChoice {
+    /// Try direct GNOME Mutter ScreenCast first (zero picker), falling back to `xdg-desktop-portal`.
+    Auto,
+    /// Require direct GNOME `org.gnome.Mutter.ScreenCast`.
+    Mutter,
+    /// Require `org.freedesktop.portal.ScreenCast` (`restore_token` lifecycle).
+    Portal,
+}
+
 /// Wayland ScreenCast portal source type selection for `--source wayland`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortalSourceChoice {
@@ -96,6 +107,8 @@ pub struct RunOptions {
     pub unattended: bool,
     /// Portal source type requested for `--source wayland` (default: `Monitor`).
     pub portal_source: PortalSourceChoice,
+    /// Wayland D-Bus backend preference (`Auto`, `Mutter`, or `Portal`; default: `Auto`).
+    pub wayland_backend: WaylandBackendChoice,
     /// Logical restore-token store profile name (default: `"default"`).
     pub profile: String,
     /// Optional filesystem path to write the raw Annex-B H.264 bitstream.
@@ -117,6 +130,7 @@ impl Default for RunOptions {
             pace_realtime: false,
             unattended: false,
             portal_source: PortalSourceChoice::Monitor,
+            wayland_backend: WaylandBackendChoice::Auto,
             profile: DEFAULT_PORTAL_PROFILE.to_string(),
             output_h264: None,
             output_format: OutputFormat::Text,
@@ -176,8 +190,9 @@ RUN OPTIONS:\n\
     --frames <u64>                                   Frames to encode (default: 30)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 6000)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
-    --unattended                                     Require persisted restore_token without picker\n\
-    --portal-source <monitor|virtual>                Wayland portal source type (default: monitor)\n\
+    --unattended                                     Require zero-picker capture (Mutter direct or persisted restore_token)\n\
+    --portal-source <monitor|virtual>                Wayland source type (default: monitor)\n\
+    --wayland-backend <auto|mutter|portal>           Wayland D-Bus backend (default: auto)\n\
     --profile <name>                                 Restore token store profile (default: default)\n\
     --output-h264 <path>                             Write raw Annex-B H.264 stream to path\n\
     --text                                           Emit human-readable text report (default)\n\
@@ -299,6 +314,19 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
                     other => {
                         return Err(format!(
                             "invalid `--portal-source` value `{other}` (expected monitor|virtual)"
+                        ));
+                    }
+                };
+            }
+            "--wayland-backend" => {
+                let val = next_value(args, &mut idx, "--wayland-backend")?;
+                opts.wayland_backend = match val {
+                    "auto" => WaylandBackendChoice::Auto,
+                    "mutter" => WaylandBackendChoice::Mutter,
+                    "portal" => WaylandBackendChoice::Portal,
+                    other => {
+                        return Err(format!(
+                            "invalid `--wayland-backend` value `{other}` (expected auto|mutter|portal)"
                         ));
                     }
                 };
@@ -452,21 +480,27 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
                     max_frames: Some(opts.frames),
                     pace_realtime: opts.pace_realtime,
                 })?)
-            } else if has_default_restore_token(&opts.profile) {
-                Box::new(connect_wayland_source(opts, false)?)
             } else {
-                pre_warnings.push(
-                    "No persisted Wayland ScreenCast restore_token found; selected synthetic frame source. Run with `--source wayland` once to grant ScreenCast permission."
-                        .to_string(),
-                );
-                Box::new(SyntheticFrameSource::new(SyntheticSourceConfig {
-                    width: opts.width,
-                    height: opts.height,
-                    fps: opts.fps,
-                    pixel_format: CapturePixelFormat::Bgra8,
-                    max_frames: Some(opts.frames),
-                    pace_realtime: opts.pace_realtime,
-                })?)
+                match connect_wayland_source(opts, false) {
+                    Ok(live) => Box::new(live),
+                    Err(BenchError::Capture(CaptureError::PermissionDenied(_)))
+                        if !has_default_restore_token(&opts.profile) =>
+                    {
+                        pre_warnings.push(
+                            "Zero-picker Wayland capture unavailable without a persisted restore_token; selected synthetic frame source."
+                                .to_string(),
+                        );
+                        Box::new(SyntheticFrameSource::new(SyntheticSourceConfig {
+                            width: opts.width,
+                            height: opts.height,
+                            fps: opts.fps,
+                            pixel_format: CapturePixelFormat::Bgra8,
+                            max_frames: Some(opts.frames),
+                            pace_realtime: opts.pace_realtime,
+                        })?)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
     };
@@ -583,19 +617,29 @@ pub fn execute_verify_ubuntu(opts: &VerifyOptions) -> UbuntuVerificationReport {
     );
 
     let bench_result = if select_linux_capture_strategy(&linux_ctx).is_ok() {
-        let use_live_wayland = has_default_restore_token(DEFAULT_PORTAL_PROFILE);
-        let run_opts = RunOptions {
-            source: if use_live_wayland {
-                SourceChoice::Wayland
-            } else {
-                SourceChoice::Synthetic
-            },
+        let live_opts = RunOptions {
+            source: SourceChoice::Wayland,
             encoder: EncoderChoice::Auto,
-            unattended: use_live_wayland,
+            unattended: true,
+            wayland_backend: WaylandBackendChoice::Auto,
             frames: opts.frames,
             ..RunOptions::default()
         };
-        Some(execute_run(&run_opts))
+        match execute_run(&live_opts) {
+            Ok(report) => Some(Ok(report)),
+            Err(BenchError::Capture(
+                CaptureError::PermissionDenied(_) | CaptureError::BackendUnavailable(_),
+            )) if !has_default_restore_token(DEFAULT_PORTAL_PROFILE) => {
+                let synthetic_opts = RunOptions {
+                    source: SourceChoice::Synthetic,
+                    encoder: EncoderChoice::Auto,
+                    frames: opts.frames,
+                    ..RunOptions::default()
+                };
+                Some(execute_run(&synthetic_opts))
+            }
+            Err(err) => Some(Err(err)),
+        }
     } else {
         None
     };
@@ -722,6 +766,11 @@ fn connect_wayland_source(
         PortalSourceChoice::Monitor => vec![PortalSourceType::Monitor],
         PortalSourceChoice::Virtual => vec![PortalSourceType::Virtual],
     };
+    let backend_preference = match opts.wayland_backend {
+        WaylandBackendChoice::Auto => WaylandBackendPreference::Auto,
+        WaylandBackendChoice::Mutter => WaylandBackendPreference::MutterDirect,
+        WaylandBackendChoice::Portal => WaylandBackendPreference::XdgPortal,
+    };
     let config = WaylandPortalCaptureConfig {
         width: opts.width,
         height: opts.height,
@@ -734,6 +783,8 @@ fn connect_wayland_source(
         cursor_mode: PortalCursorMode::Embedded,
         allow_interactive,
         start_timeout_secs: if allow_interactive { 120 } else { 5 },
+        backend_preference,
+        connector: None,
     };
     Ok(WaylandPortalFrameSource::connect(config)?)
 }

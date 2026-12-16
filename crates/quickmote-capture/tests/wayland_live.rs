@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use quickmote_capture::{
-    build_wayland_gstreamer_caps, has_persisted_restore_token, parse_wayland_bridge_control_line,
-    CaptureError, CapturePixelFormat, FileTokenStore, PortalCursorMode, PortalSourceType,
-    RestoreTokenStore, WaylandBridgeReady, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+    build_wayland_gstreamer_caps, has_persisted_restore_token, mutter_cursor_mode,
+    parse_wayland_bridge_control_line, CaptureError, CapturePixelFormat, FileTokenStore,
+    PortalCursorMode, PortalSourceType, RestoreTokenStore, WaylandBackendPreference,
+    WaylandBridgeReady, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -26,6 +27,7 @@ fn parse_wayland_bridge_control_line_parses_ready_and_error_variants() {
     assert_eq!(
         ready,
         WaylandBridgeReady {
+            backend: "xdg-desktop-portal".to_string(),
             pipewire_node_id: 74,
             stream_width: 2560,
             stream_height: 1600,
@@ -35,6 +37,23 @@ fn parse_wayland_bridge_control_line_parses_ready_and_error_variants() {
             restore_token: Some("tok_rotated_123".to_string()),
         }
     );
+
+    let mutter_ready = parse_wayland_bridge_control_line(
+        "READY backend=mutter-screencast node_id=81 stream_width=2560 stream_height=1600 used_restore_token=false display_picker_shown=false start_elapsed_ms=22 restore_token=",
+    )
+    .expect("Mutter READY line should parse");
+    assert_eq!(mutter_ready.backend, "mutter-screencast");
+    assert_eq!(mutter_ready.pipewire_node_id, 81);
+    assert!(!mutter_ready.display_picker_shown);
+    assert!(!mutter_ready.used_restore_token);
+    assert_eq!(mutter_ready.restore_token, None);
+
+    assert_eq!(mutter_cursor_mode(PortalCursorMode::Hidden), 0);
+    assert_eq!(mutter_cursor_mode(PortalCursorMode::Embedded), 1);
+    assert_eq!(mutter_cursor_mode(PortalCursorMode::Metadata), 2);
+    assert_eq!(WaylandBackendPreference::Auto.as_str(), "auto");
+    assert_eq!(WaylandBackendPreference::MutterDirect.as_str(), "mutter");
+    assert_eq!(WaylandBackendPreference::XdgPortal.as_str(), "portal");
 
     let ready_no_token = parse_wayland_bridge_control_line(
         "READY node_id=91 stream_width=1920 stream_height=1080 used_restore_token=false display_picker_shown=true start_elapsed_ms=2300 restore_token=",
@@ -95,6 +114,8 @@ fn build_wayland_gstreamer_caps_and_unattended_connect_validate_inputs() {
         cursor_mode: PortalCursorMode::Embedded,
         allow_interactive: false,
         start_timeout_secs: 3,
+        backend_preference: WaylandBackendPreference::XdgPortal,
+        connector: None,
     })
     .expect_err("unattended connect without restore_token must fail immediately without prompting");
     assert!(matches!(err, CaptureError::PermissionDenied(_)));

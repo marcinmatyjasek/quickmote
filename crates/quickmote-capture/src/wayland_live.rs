@@ -1,8 +1,14 @@
-//! Live Linux Wayland `org.freedesktop.portal.ScreenCast` + PipeWire capture source.
+//! Live Linux Wayland ScreenCast + PipeWire capture source.
 //!
-//! Keeps the D-Bus portal session open for the lifetime of the GStreamer PipeWire stream,
-//! persists and rotates `restore_token` values atomically via [`FileTokenStore`], and emits
-//! raw frames through the [`FrameSource`] trait.
+//! Supports two Wayland ScreenCast D-Bus backends behind a single [`FrameSource`] seam:
+//! - **Direct GNOME Mutter (`org.gnome.Mutter.ScreenCast`):** Zero-picker `RecordMonitor` and
+//!   `RecordVirtual` capture on unsandboxed GNOME Wayland sessions without requiring an
+//!   interactive display picker or prior `restore_token`.
+//! - **XDG Desktop Portal (`org.freedesktop.portal.ScreenCast`):** Cross-compositor portal
+//!   capture with atomic `0600` `restore_token` persistence and rotation via [`FileTokenStore`].
+//!
+//! In [`WaylandBackendPreference::Auto`] mode (default), Mutter direct is attempted first and
+//! automatically falls back to `xdg-desktop-portal` when unavailable or restricted.
 
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,7 +31,42 @@ pub const TOKEN_DIR_ENV: &str = "QUICKMOTE_TOKEN_DIR";
 /// Default token store profile used for primary Wayland desktop capture.
 pub const DEFAULT_PORTAL_PROFILE: &str = "default";
 
-const PORTAL_BRIDGE_SCRIPT: &str = r#"
+/// Preferred Wayland ScreenCast D-Bus backend strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaylandBackendPreference {
+    /// Try direct GNOME `org.gnome.Mutter.ScreenCast` first (zero display picker), falling back
+    /// to `org.freedesktop.portal.ScreenCast` with `restore_token` when Mutter is unavailable.
+    #[default]
+    Auto,
+    /// Require direct GNOME `org.gnome.Mutter.ScreenCast` (`RecordMonitor` / `RecordVirtual`).
+    MutterDirect,
+    /// Require `org.freedesktop.portal.ScreenCast` (`restore_token` lifecycle).
+    XdgPortal,
+}
+
+impl WaylandBackendPreference {
+    /// Returns the CLI/wire identifier for this backend preference.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MutterDirect => "mutter",
+            Self::XdgPortal => "portal",
+        }
+    }
+}
+
+/// Maps [`PortalCursorMode`] to Mutter's `MetaScreenCastCursorMode` uint32 enum.
+#[must_use]
+pub const fn mutter_cursor_mode(mode: PortalCursorMode) -> u32 {
+    match mode {
+        PortalCursorMode::Hidden => 0,
+        PortalCursorMode::Embedded => 1,
+        PortalCursorMode::Metadata => 2,
+    }
+}
+
+const WAYLAND_BRIDGE_SCRIPT: &str = r#"
 import os
 import signal
 import subprocess
@@ -43,6 +84,13 @@ SCREENCAST_IFACE = "org.freedesktop.portal.ScreenCast"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
 SESSION_IFACE = "org.freedesktop.portal.Session"
 
+MUTTER_SC_BUS = "org.gnome.Mutter.ScreenCast"
+MUTTER_SC_PATH = "/org/gnome/Mutter/ScreenCast"
+MUTTER_SC_SESSION_IFACE = "org.gnome.Mutter.ScreenCast.Session"
+MUTTER_SC_STREAM_IFACE = "org.gnome.Mutter.ScreenCast.Stream"
+MUTTER_DC_BUS = "org.gnome.Mutter.DisplayConfig"
+MUTTER_DC_PATH = "/org/gnome/Mutter/DisplayConfig"
+
 
 def emit_error(code, message):
     clean = str(message).replace("\n", " ").replace("\r", " ").strip()
@@ -50,21 +98,71 @@ def emit_error(code, message):
     sys.stderr.flush()
 
 
+def resolve_mutter_monitor(bus, requested_connector, fallback_w, fallback_h):
+    state = bus.call_sync(
+        MUTTER_DC_BUS,
+        MUTTER_DC_PATH,
+        MUTTER_DC_BUS,
+        "GetCurrentState",
+        None,
+        None,
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    ).unpack()
+    monitors = state[1]
+    logical_monitors = state[2] if len(state) > 2 else []
+
+    primary_connector = None
+    for lm in logical_monitors:
+        # (x, y, scale, transform, primary, monitors_list, props)
+        if len(lm) >= 6 and bool(lm[4]) and lm[5]:
+            primary_connector = lm[5][0][0]
+            break
+
+    chosen = None
+    for mon in monitors:
+        connector = mon[0][0]
+        if requested_connector and connector == requested_connector:
+            chosen = mon
+            break
+        if not requested_connector and primary_connector and connector == primary_connector:
+            chosen = mon
+            break
+    if chosen is None and monitors:
+        chosen = monitors[0]
+    if chosen is None:
+        raise RuntimeError("no active monitor reported by org.gnome.Mutter.DisplayConfig")
+
+    connector = chosen[0][0]
+    stream_w, stream_h = fallback_w, fallback_h
+    for mode in chosen[1]:
+        # (id, width, height, refresh_rate, preferred_scale, supported_scales, props)
+        props = mode[6] if len(mode) > 6 and isinstance(mode[6], dict) else {}
+        if props.get("is-current"):
+            stream_w, stream_h = int(mode[1]), int(mode[2])
+            break
+    return connector, stream_w, stream_h
+
+
 def main():
-    if len(sys.argv) != 8:
-        emit_error("invalid_config", "expected 7 arguments to Wayland portal bridge")
+    if len(sys.argv) != 10:
+        emit_error("invalid_config", "expected 9 arguments to Wayland ScreenCast bridge")
         return 2
 
-    types_mask = int(sys.argv[1])
-    cursor_mode = int(sys.argv[2])
-    persist_mode = int(sys.argv[3])
-    width = int(sys.argv[4])
-    height = int(sys.argv[5])
-    fps = int(sys.argv[6])
-    gst_format = sys.argv[7]
+    backend_pref = sys.argv[1]  # auto | mutter | portal
+    types_mask = int(sys.argv[2])
+    portal_cursor_mode = int(sys.argv[3])
+    mutter_cursor_mode = int(sys.argv[4])
+    persist_mode = int(sys.argv[5])
+    width = int(sys.argv[6])
+    height = int(sys.argv[7])
+    fps = int(sys.argv[8])
+    gst_format = sys.argv[9]
 
     allow_interactive = os.environ.get("QUICKMOTE_ALLOW_INTERACTIVE", "1") == "1"
     start_timeout_secs = int(os.environ.get("QUICKMOTE_START_TIMEOUT_SECS", "60"))
+    requested_connector = os.environ.get("QUICKMOTE_CONNECTOR", "").strip()
 
     restore_token = sys.stdin.readline().strip()
     used_token = bool(restore_token)
@@ -73,21 +171,100 @@ def main():
     sender = bus.get_unique_name().lstrip(":").replace(".", "_")
     pid = os.getpid()
     counter = [0]
-    session_handle = None
-    gst_proc = None
+
+    cleanup_fn = [lambda: None]
+    gst_proc = [None]
 
     def next_token(prefix):
         counter[0] += 1
         return f"quickmote_{prefix}_{pid}_{counter[0]}"
 
-    def close_session():
-        if session_handle:
+    def handle_term(_signum, _frame):
+        proc = gst_proc[0]
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        try:
+            cleanup_fn[0]()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    signal.signal(signal.SIGINT, handle_term)
+
+    def run_gstreamer_and_wait(node_id, pw_fd, ready_line):
+        caps = f"video/x-raw,format={gst_format},width={width},height={height},framerate={fps}/1"
+        gst_cmd = ["gst-launch-1.0", "-q", "pipewiresrc"]
+        pass_fds = ()
+        if pw_fd is not None:
+            os.set_inheritable(pw_fd, True)
+            gst_cmd.append(f"fd={pw_fd}")
+            pass_fds = (pw_fd,)
+        gst_cmd.extend([
+            f"path={int(node_id)}",
+            "do-timestamp=true",
+            "!",
+            "videoconvert",
+            "!",
+            "videoscale",
+            "!",
+            "videorate",
+            "!",
+            caps,
+            "!",
+            "fdsink",
+            "fd=1",
+        ])
+
+        proc = subprocess.Popen(
+            gst_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=sys.stdout.fileno(),
+            stderr=subprocess.PIPE,
+            pass_fds=pass_fds,
+        )
+        gst_proc[0] = proc
+        if pw_fd is not None:
+            os.close(pw_fd)
+
+        sys.stderr.write(f"{ready_line}\n")
+        sys.stderr.flush()
+
+        gst_rc = proc.wait()
+        gst_err = ""
+        if proc.stderr is not None:
+            gst_err = proc.stderr.read().decode("utf-8", errors="replace").strip()
+        if gst_rc != 0 and gst_err:
+            sys.stderr.write(f"GST_ERROR {gst_err}\n")
+            sys.stderr.flush()
+        cleanup_fn[0]()
+        return 0
+
+    def try_mutter_direct():
+        t_start = time.monotonic()
+        sess_path = bus.call_sync(
+            MUTTER_SC_BUS,
+            MUTTER_SC_PATH,
+            MUTTER_SC_BUS,
+            "CreateSession",
+            GLib.Variant("(a{sv})", ({},)),
+            GLib.VariantType("(o)"),
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        ).unpack()[0]
+
+        def stop_mutter():
             try:
                 bus.call_sync(
-                    PORTAL_BUS,
-                    session_handle,
-                    SESSION_IFACE,
-                    "Close",
+                    MUTTER_SC_BUS,
+                    sess_path,
+                    MUTTER_SC_SESSION_IFACE,
+                    "Stop",
                     None,
                     None,
                     Gio.DBusCallFlags.NONE,
@@ -97,20 +274,132 @@ def main():
             except Exception:
                 pass
 
-    def handle_term(_signum, _frame):
-        if gst_proc is not None and gst_proc.poll() is None:
-            gst_proc.terminate()
+        cleanup_fn[0] = stop_mutter
+
+        try:
+            virtual_only = types_mask == 4
+            if virtual_only:
+                stream_w, stream_h = width, height
+                stream_path = bus.call_sync(
+                    MUTTER_SC_BUS,
+                    sess_path,
+                    MUTTER_SC_SESSION_IFACE,
+                    "RecordVirtual",
+                    GLib.Variant(
+                        "(a{sv})",
+                        ({
+                            "cursor-mode": GLib.Variant("u", mutter_cursor_mode),
+                            "is-platform": GLib.Variant("b", False),
+                        },),
+                    ),
+                    GLib.VariantType("(o)"),
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                ).unpack()[0]
+            else:
+                connector, stream_w, stream_h = resolve_mutter_monitor(
+                    bus, requested_connector, width, height
+                )
+                stream_path = bus.call_sync(
+                    MUTTER_SC_BUS,
+                    sess_path,
+                    MUTTER_SC_SESSION_IFACE,
+                    "RecordMonitor",
+                    GLib.Variant(
+                        "(sa{sv})",
+                        (connector, {"cursor-mode": GLib.Variant("u", mutter_cursor_mode)}),
+                    ),
+                    GLib.VariantType("(o)"),
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                ).unpack()[0]
+
+            loop = GLib.MainLoop()
+            got = {"node_id": None, "timed_out": False}
+
+            def on_pw(_c, _s, _p, _i, _sig, params):
+                got["node_id"] = int(params.unpack()[0])
+                if loop.is_running():
+                    loop.quit()
+
+            sub = bus.signal_subscribe(
+                MUTTER_SC_BUS,
+                MUTTER_SC_STREAM_IFACE,
+                "PipeWireStreamAdded",
+                stream_path,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                on_pw,
+            )
             try:
-                gst_proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                gst_proc.kill()
-        close_session()
-        sys.exit(0)
+                bus.call_sync(
+                    MUTTER_SC_BUS,
+                    sess_path,
+                    MUTTER_SC_SESSION_IFACE,
+                    "Start",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                )
+                if got["node_id"] is None:
+                    tid = GLib.timeout_add_seconds(
+                        5, lambda: (got.__setitem__("timed_out", True), loop.quit(), False)[2]
+                    )
+                    loop.run()
+                    if not got["timed_out"]:
+                        GLib.source_remove(tid)
+            finally:
+                bus.signal_unsubscribe(sub)
 
-    signal.signal(signal.SIGTERM, handle_term)
-    signal.signal(signal.SIGINT, handle_term)
+            if got["node_id"] is None or got["node_id"] <= 0:
+                stop_mutter()
+                raise RuntimeError("Mutter ScreenCast did not emit a PipeWire stream node")
 
-    try:
+            elapsed_ms = int((time.monotonic() - t_start) * 1000)
+            ready = (
+                f"READY backend=mutter-screencast node_id={got['node_id']} "
+                f"stream_width={stream_w} stream_height={stream_h} "
+                f"used_restore_token=false display_picker_shown=false "
+                f"start_elapsed_ms={elapsed_ms} restore_token="
+            )
+            return run_gstreamer_and_wait(got["node_id"], None, ready)
+        except Exception:
+            stop_mutter()
+            raise
+
+    def run_xdg_portal():
+        if not used_token and not allow_interactive:
+            emit_error(
+                "permission_denied",
+                "no persisted ScreenCast restore_token for unattended xdg-desktop-portal capture",
+            )
+            return 1
+
+        session_handle = [None]
+
+        def close_portal():
+            if session_handle[0]:
+                try:
+                    bus.call_sync(
+                        PORTAL_BUS,
+                        session_handle[0],
+                        SESSION_IFACE,
+                        "Close",
+                        None,
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        2000,
+                        None,
+                    )
+                except Exception:
+                    pass
+
+        cleanup_fn[0] = close_portal
+
         # 1. CreateSession
         req_tok = next_token("create")
         sess_tok = next_token("sess")
@@ -120,7 +409,7 @@ def main():
         }
         expected_create = f"/org/freedesktop/portal/desktop/request/{sender}/{req_tok}"
         loop = GLib.MainLoop()
-        create_res = {"done": False, "code": None, "results": None}
+        create_res = {"done": False, "code": None, "results": None, "timed_out": False}
 
         def on_create(_c, _s, _p, _i, _sig, params):
             code, res_dict = params.unpack()
@@ -152,9 +441,11 @@ def main():
                 None,
             )
             if not create_res["done"]:
-                tid = GLib.timeout_add_seconds(10, lambda: (create_res.__setitem__("timed_out", True), loop.quit(), False)[2])
+                tid = GLib.timeout_add_seconds(
+                    10, lambda: (create_res.__setitem__("timed_out", True), loop.quit(), False)[2]
+                )
                 loop.run()
-                if not create_res.get("timed_out"):
+                if not create_res["timed_out"]:
                     GLib.source_remove(tid)
         finally:
             bus.signal_unsubscribe(sub)
@@ -163,8 +454,8 @@ def main():
             emit_error("backend_unavailable", f"CreateSession failed (code={create_res['code']})")
             return 1
 
-        session_handle = create_res["results"].get("session_handle")
-        if not session_handle:
+        session_handle[0] = create_res["results"].get("session_handle")
+        if not session_handle[0]:
             emit_error("backend_unavailable", "CreateSession returned no session_handle")
             return 1
 
@@ -174,14 +465,14 @@ def main():
         sel_opts = {
             "handle_token": GLib.Variant("s", sel_tok),
             "types": GLib.Variant("u", types_mask),
-            "cursor_mode": GLib.Variant("u", cursor_mode),
+            "cursor_mode": GLib.Variant("u", portal_cursor_mode),
             "persist_mode": GLib.Variant("u", persist_mode),
         }
         if used_token:
             sel_opts["restore_token"] = GLib.Variant("s", restore_token)
 
         loop2 = GLib.MainLoop()
-        sel_res = {"done": False, "code": None}
+        sel_res = {"done": False, "code": None, "timed_out": False}
 
         def on_sel(_c, _s, _p, _i, _sig, params):
             code, _ = params.unpack()
@@ -205,23 +496,25 @@ def main():
                 PORTAL_PATH,
                 SCREENCAST_IFACE,
                 "SelectSources",
-                GLib.Variant("(oa{sv})", (session_handle, sel_opts)),
+                GLib.Variant("(oa{sv})", (session_handle[0], sel_opts)),
                 GLib.VariantType("(o)"),
                 Gio.DBusCallFlags.NONE,
                 10000,
                 None,
             )
             if not sel_res["done"]:
-                tid2 = GLib.timeout_add_seconds(10, lambda: (sel_res.__setitem__("timed_out", True), loop2.quit(), False)[2])
+                tid2 = GLib.timeout_add_seconds(
+                    10, lambda: (sel_res.__setitem__("timed_out", True), loop2.quit(), False)[2]
+                )
                 loop2.run()
-                if not sel_res.get("timed_out"):
+                if not sel_res["timed_out"]:
                     GLib.source_remove(tid2)
         finally:
             bus.signal_unsubscribe(sub2)
 
         if not sel_res["done"] or sel_res["code"] != 0:
             emit_error("backend_unavailable", f"SelectSources failed (code={sel_res['code']})")
-            close_session()
+            close_portal()
             return 1
 
         # 3. Start
@@ -275,7 +568,7 @@ def main():
                 PORTAL_PATH,
                 SCREENCAST_IFACE,
                 "Start",
-                GLib.Variant("(osa{sv})", (session_handle, "", start_opts)),
+                GLib.Variant("(osa{sv})", (session_handle[0], "", start_opts)),
                 GLib.VariantType("(o)"),
                 Gio.DBusCallFlags.NONE,
                 10000,
@@ -292,7 +585,7 @@ def main():
         start_elapsed_ms = int((time.monotonic() - t_start) * 1000)
 
         if start_res["timed_out"]:
-            close_session()
+            close_portal()
             if used_token and not allow_interactive:
                 emit_error(
                     "restore_token_rejected",
@@ -306,16 +599,16 @@ def main():
             return 1
 
         if not start_res["done"]:
-            close_session()
+            close_portal()
             emit_error("backend_unavailable", "portal ScreenCast.Start returned no response")
             return 1
 
         if start_res["code"] == 1:
-            close_session()
+            close_portal()
             emit_error("permission_denied", "portal ScreenCast request was cancelled by user")
             return 1
         if start_res["code"] != 0:
-            close_session()
+            close_portal()
             emit_error(
                 "backend_unavailable",
                 f"portal ScreenCast.Start failed with response code {start_res['code']}",
@@ -325,7 +618,7 @@ def main():
         res_dict = start_res["results"] or {}
         streams = res_dict.get("streams") or []
         if not streams:
-            close_session()
+            close_portal()
             emit_error("backend_unavailable", "portal ScreenCast.Start returned no PipeWire streams")
             return 1
 
@@ -342,7 +635,7 @@ def main():
             PORTAL_PATH,
             SCREENCAST_IFACE,
             "OpenPipeWireRemote",
-            GLib.Variant("(oa{sv})", (session_handle, {})),
+            GLib.Variant("(oa{sv})", (session_handle[0], {})),
             GLib.VariantType("(h)"),
             Gio.DBusCallFlags.NONE,
             10000,
@@ -351,58 +644,38 @@ def main():
         )
         fd_index = reply_fd.unpack()[0]
         pw_fd = fd_list.steal_fds()[fd_index]
-        os.set_inheritable(pw_fd, True)
 
-        caps = f"video/x-raw,format={gst_format},width={width},height={height},framerate={fps}/1"
-        gst_cmd = [
-            "gst-launch-1.0",
-            "-q",
-            "pipewiresrc",
-            f"fd={pw_fd}",
-            f"path={int(node_id)}",
-            "do-timestamp=true",
-            "!",
-            "videoconvert",
-            "!",
-            "videoscale",
-            "!",
-            "videorate",
-            "!",
-            caps,
-            "!",
-            "fdsink",
-            "fd=1",
-        ]
-
-        gst_proc = subprocess.Popen(
-            gst_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=sys.stdout.fileno(),
-            stderr=subprocess.PIPE,
-            pass_fds=(pw_fd,),
-        )
-        os.close(pw_fd)
-
-        sys.stderr.write(
-            f"READY node_id={int(node_id)} stream_width={stream_w} stream_height={stream_h} "
+        ready = (
+            f"READY backend=xdg-desktop-portal node_id={int(node_id)} "
+            f"stream_width={stream_w} stream_height={stream_h} "
             f"used_restore_token={'true' if used_token else 'false'} "
             f"display_picker_shown={'true' if display_picker_shown else 'false'} "
-            f"start_elapsed_ms={start_elapsed_ms} restore_token={new_token}\n"
+            f"start_elapsed_ms={start_elapsed_ms} restore_token={new_token}"
         )
-        sys.stderr.flush()
+        return run_gstreamer_and_wait(int(node_id), pw_fd, ready)
 
-        gst_rc = gst_proc.wait()
-        gst_err = ""
-        if gst_proc.stderr is not None:
-            gst_err = gst_proc.stderr.read().decode("utf-8", errors="replace").strip()
-        if gst_rc != 0 and gst_err:
-            sys.stderr.write(f"GST_ERROR {gst_err}\n")
-            sys.stderr.flush()
-        close_session()
-        return 0
+    try:
+        if backend_pref == "mutter":
+            try:
+                return try_mutter_direct()
+            except Exception as exc:
+                emit_error("backend_unavailable", f"Mutter direct ScreenCast failed: {exc}")
+                return 1
+        elif backend_pref == "portal":
+            return run_xdg_portal()
+        else:
+            try:
+                return try_mutter_direct()
+            except Exception as mutter_exc:
+                sys.stderr.write(f"FALLBACK mutter->portal: {mutter_exc}\n")
+                sys.stderr.flush()
+                return run_xdg_portal()
     except Exception as exc:
         emit_error("io", str(exc))
-        close_session()
+        try:
+            cleanup_fn[0]()
+        except Exception:
+            pass
         return 1
 
 
@@ -410,7 +683,7 @@ if __name__ == "__main__":
     sys.exit(main())
 "#;
 
-/// Configuration for live Wayland `xdg-desktop-portal` ScreenCast + PipeWire capture.
+/// Configuration for live Wayland ScreenCast + PipeWire capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandPortalCaptureConfig {
     /// Target frame width in pixels after scaling.
@@ -431,27 +704,33 @@ pub struct WaylandPortalCaptureConfig {
     pub source_types: Vec<PortalSourceType>,
     /// Requested cursor rendering mode.
     pub cursor_mode: PortalCursorMode,
-    /// Whether an interactive GNOME/portal display picker dialog is allowed.
-    /// When `false`, capture requires a persisted `restore_token` and never prompts.
+    /// Whether an interactive portal display picker dialog is allowed when falling back to
+    /// `xdg-desktop-portal`. When `false`, portal fallback requires a persisted `restore_token`.
     pub allow_interactive: bool,
     /// Timeout in seconds waiting for `ScreenCast.Start` portal response.
     pub start_timeout_secs: u32,
+    /// Preferred Wayland ScreenCast D-Bus backend (`Auto`, `MutterDirect`, or `XdgPortal`).
+    pub backend_preference: WaylandBackendPreference,
+    /// Optional monitor connector name (e.g., `"eDP-1"`) for direct Mutter `RecordMonitor`.
+    pub connector: Option<String>,
 }
 
-/// Parsed handshake metadata emitted by the Wayland portal capture bridge once streaming begins.
+/// Parsed handshake metadata emitted by the Wayland capture bridge once streaming begins.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandBridgeReady {
-    /// PipeWire node identifier returned by `ScreenCast.Start`.
+    /// Active Wayland backend (`"mutter-screencast"` or `"xdg-desktop-portal"`).
+    pub backend: String,
+    /// PipeWire node identifier returned by Mutter or `ScreenCast.Start`.
     pub pipewire_node_id: u32,
-    /// Source stream width reported by the portal.
+    /// Source stream width reported by the compositor or portal.
     pub stream_width: u32,
-    /// Source stream height reported by the portal.
+    /// Source stream height reported by the compositor or portal.
     pub stream_height: u32,
     /// Whether a stored `restore_token` was passed to `SelectSources`.
     pub used_restore_token: bool,
     /// Whether an interactive display picker dialog was observed.
     pub display_picker_shown: bool,
-    /// Elapsed milliseconds spent in `ScreenCast.Start`.
+    /// Elapsed milliseconds spent establishing the ScreenCast stream.
     pub start_elapsed_ms: u64,
     /// Optional new or rotated `restore_token` issued by the portal.
     pub restore_token: Option<String>,
@@ -525,7 +804,7 @@ pub fn build_wayland_gstreamer_caps(
 }
 
 /// Parses a single control handshake line (`READY ...` or `ERROR ...`) emitted by the Wayland
-/// portal bridge.
+/// ScreenCast bridge.
 pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeReady, CaptureError> {
     let trimmed = line.trim();
     if let Some(rest) = trimmed.strip_prefix("ERROR ") {
@@ -555,6 +834,7 @@ pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeRead
         )));
     };
 
+    let mut backend = "xdg-desktop-portal".to_string();
     let mut node_id: Option<u32> = None;
     let mut stream_width: Option<u32> = None;
     let mut stream_height: Option<u32> = None;
@@ -568,6 +848,9 @@ pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeRead
             continue;
         };
         match key {
+            "backend" if !value.is_empty() => {
+                backend = value.to_string();
+            }
             "node_id" => {
                 node_id = value.parse::<u32>().ok().filter(|&id| id > 0);
             }
@@ -602,6 +885,7 @@ pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeRead
     }
 
     Ok(WaylandBridgeReady {
+        backend,
         pipewire_node_id: node_id
             .ok_or_else(|| CaptureError::Io("missing valid node_id in READY line".into()))?,
         stream_width: stream_width
@@ -622,6 +906,7 @@ pub fn parse_wayland_bridge_control_line(line: &str) -> Result<WaylandBridgeRead
 /// Live Wayland ScreenCast + PipeWire [`FrameSource`] implementation.
 pub struct WaylandPortalFrameSource {
     info: CaptureSourceInfo,
+    active_backend: String,
     frame_size: usize,
     max_frames: Option<u64>,
     frames_emitted: u64,
@@ -638,6 +923,7 @@ pub struct WaylandPortalFrameSource {
 impl std::fmt::Debug for WaylandPortalFrameSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WaylandPortalFrameSource")
+            .field("active_backend", &self.active_backend)
             .field("info", &self.info)
             .field("frames_emitted", &self.frames_emitted)
             .field("rotated_token", &self.rotated_token)
@@ -647,13 +933,14 @@ impl std::fmt::Debug for WaylandPortalFrameSource {
 }
 
 impl WaylandPortalFrameSource {
-    /// Connects to `org.freedesktop.portal.ScreenCast`, starts a PipeWire capture stream, and
-    /// persists or rotates the portal `restore_token` atomically via [`FileTokenStore`].
+    /// Connects to Wayland ScreenCast (preferring direct GNOME Mutter when configured, or
+    /// `org.freedesktop.portal.ScreenCast`), starts a PipeWire capture stream, and persists or
+    /// rotates any portal `restore_token` atomically via [`FileTokenStore`].
     pub fn connect(config: WaylandPortalCaptureConfig) -> Result<Self, CaptureError> {
         validate_profile(&config.profile)?;
         if config.source_types.is_empty() {
             return Err(CaptureError::InvalidConfig(
-                "Wayland portal capture requires at least one PortalSourceType".into(),
+                "Wayland capture requires at least one PortalSourceType".into(),
             ));
         }
         let (_caps, gst_format) = build_wayland_gstreamer_caps(
@@ -670,9 +957,12 @@ impl WaylandPortalFrameSource {
         let mut token_store = FileTokenStore::new(&config.token_store_dir);
         let stored_token = token_store.load(&config.profile)?;
 
-        if stored_token.is_none() && !config.allow_interactive {
+        if config.backend_preference == WaylandBackendPreference::XdgPortal
+            && stored_token.is_none()
+            && !config.allow_interactive
+        {
             return Err(CaptureError::PermissionDenied(format!(
-                "no persisted ScreenCast restore_token for profile `{}`; run interactively once with `--source wayland` to grant permission",
+                "no persisted ScreenCast restore_token for profile `{}`; run interactively once with `--source wayland --wayland-backend portal` to grant permission",
                 config.profile
             )));
         }
@@ -691,33 +981,39 @@ impl WaylandPortalFrameSource {
             config.start_timeout_secs
         };
 
-        let mut child = Command::new("python3")
-            .args([
-                "-u",
-                "-c",
-                PORTAL_BRIDGE_SCRIPT,
-                &types_mask.to_string(),
-                &config.cursor_mode.as_u32().to_string(),
-                "2", // PersistMode::UntilRevoked
-                &config.width.to_string(),
-                &config.height.to_string(),
-                &config.fps.to_string(),
-                gst_format,
-            ])
-            .env(
-                "QUICKMOTE_ALLOW_INTERACTIVE",
-                if config.allow_interactive { "1" } else { "0" },
-            )
-            .env("QUICKMOTE_START_TIMEOUT_SECS", timeout_secs.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                CaptureError::BackendUnavailable(format!(
-                    "failed to spawn Wayland ScreenCast bridge (requires python3 + PyGObject Gio + gst-launch-1.0): {err}"
-                ))
-            })?;
+        let mut cmd = Command::new("python3");
+        cmd.args([
+            "-u",
+            "-c",
+            WAYLAND_BRIDGE_SCRIPT,
+            config.backend_preference.as_str(),
+            &types_mask.to_string(),
+            &config.cursor_mode.as_u32().to_string(),
+            &mutter_cursor_mode(config.cursor_mode).to_string(),
+            "2", // PersistMode::UntilRevoked
+            &config.width.to_string(),
+            &config.height.to_string(),
+            &config.fps.to_string(),
+            gst_format,
+        ])
+        .env(
+            "QUICKMOTE_ALLOW_INTERACTIVE",
+            if config.allow_interactive { "1" } else { "0" },
+        )
+        .env("QUICKMOTE_START_TIMEOUT_SECS", timeout_secs.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        if let Some(connector) = config.connector.as_deref() {
+            cmd.env("QUICKMOTE_CONNECTOR", connector);
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            CaptureError::BackendUnavailable(format!(
+                "failed to spawn Wayland ScreenCast bridge (requires python3 + PyGObject Gio + gst-launch-1.0): {err}"
+            ))
+        })?;
 
         if let Some(mut stdin) = child.stdin.take() {
             if let Some(token) = stored_token.as_deref() {
@@ -777,7 +1073,7 @@ impl WaylandPortalFrameSource {
                 let _ = child.wait();
                 let _ = stderr_thread.join();
                 return Err(CaptureError::BackendUnavailable(format!(
-                    "timed out waiting for Wayland ScreenCast portal handshake after {}s",
+                    "timed out waiting for Wayland ScreenCast handshake after {}s",
                     wait_limit.as_secs()
                 )));
             }
@@ -820,8 +1116,8 @@ impl WaylandPortalFrameSource {
             fps: config.fps,
             pixel_format: config.pixel_format,
             display_id: format!(
-                "pipewire-node-{} ({}x{})",
-                ready.pipewire_node_id, ready.stream_width, ready.stream_height
+                "{}:pipewire-node-{} ({}x{})",
+                ready.backend, ready.pipewire_node_id, ready.stream_width, ready.stream_height
             ),
             used_restore_token: ready.used_restore_token,
             display_picker_shown: ready.display_picker_shown,
@@ -829,6 +1125,7 @@ impl WaylandPortalFrameSource {
 
         Ok(Self {
             info,
+            active_backend: ready.backend,
             frame_size,
             max_frames: config.max_frames,
             frames_emitted: 0,
@@ -843,12 +1140,20 @@ impl WaylandPortalFrameSource {
         })
     }
 
+    /// Returns the active Wayland D-Bus backend (`"mutter-screencast"` or `"xdg-desktop-portal"`).
+    #[must_use]
+    pub fn active_backend(&self) -> &str {
+        &self.active_backend
+    }
+
     /// Returns whether the portal issued a rotated `restore_token` that replaced the stored token.
+    #[must_use]
     pub const fn rotated_token(&self) -> bool {
         self.rotated_token
     }
 
-    /// Returns the native stream resolution reported by the portal prior to scaling.
+    /// Returns the native stream resolution reported by the compositor or portal prior to scaling.
+    #[must_use]
     pub const fn native_stream_dimensions(&self) -> (u32, u32) {
         (self.stream_width, self.stream_height)
     }
@@ -856,7 +1161,7 @@ impl WaylandPortalFrameSource {
     fn shutdown_child(&mut self) {
         drop(self.stdout.take());
         if let Some(mut child) = self.child.take() {
-            // Closing stdout causes GStreamer fdsink to stop so the bridge can call Session.Close.
+            // Closing stdout stops GStreamer fdsink so the bridge can close/stop the session cleanly.
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
                 match child.try_wait() {
