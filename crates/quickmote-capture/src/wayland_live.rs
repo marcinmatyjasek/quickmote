@@ -209,6 +209,7 @@ def main():
             "do-timestamp=true",
             "!",
             "videoconvert",
+            "n-threads=4",
             "!",
             "videoscale",
             "!",
@@ -849,6 +850,7 @@ pub fn wayland_gstreamer_pipeline_args(
         "do-timestamp=true".to_string(),
         "!".to_string(),
         "videoconvert".to_string(),
+        "n-threads=4".to_string(),
         "!".to_string(),
         "videoscale".to_string(),
         "!".to_string(),
@@ -1371,5 +1373,21 @@ mod tests {
         assert!(max_bytes_idx < max_time_idx);
         assert!(max_time_idx < fdsink_idx);
         assert!(fdsink_idx < sync_false_idx);
+    }
+
+    #[test]
+    fn wayland_bridge_script_enables_multithreaded_videoconvert() {
+        let videoconvert_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"videoconvert\"")
+            .expect("bridge script must include videoconvert element");
+        let threads_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"n-threads=4\"")
+            .expect("bridge script must configure videoconvert with n-threads=4");
+        let videoscale_idx = WAYLAND_BRIDGE_SCRIPT
+            .find("\"videoscale\"")
+            .expect("bridge script must include videoscale element");
+
+        assert!(videoconvert_idx < threads_idx);
+        assert!(threads_idx < videoscale_idx);
     }
 }

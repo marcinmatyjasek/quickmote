@@ -334,3 +334,47 @@ fn expired_incomplete_recovery_keyframe_reemits_keyframe_request() {
     assert!(expired.request_keyframe);
     assert!(reassembler.is_awaiting_keyframe());
 }
+
+#[test]
+fn multi_fragment_p_frame_while_awaiting_keyframe_is_counted_once() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    assert!(reassembler.is_awaiting_keyframe());
+
+    let p_frags = fragment_encoded_packet(&make_p_frame(1, 3_000), 800).unwrap();
+    assert_eq!(p_frags.len(), 4);
+
+    // Fragment 0 triggers AwaitingKeyframe and requests a keyframe once.
+    let out0 = reassembler.push_datagram(&p_frags[0], 1_000).unwrap();
+    assert!(out0.ready_frames.is_empty());
+    assert_eq!(out0.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+    assert!(out0.request_keyframe);
+
+    // Remaining fragments of the same P-frame must be classified as DuplicateOrLate
+    // so the frame is counted as dropped only once, not once per fragment.
+    for (idx, frag) in p_frags.iter().enumerate().skip(1) {
+        let out = reassembler
+            .push_datagram(frag, 1_000 + (idx as u64) * 100)
+            .unwrap();
+        assert!(out.ready_frames.is_empty());
+        assert_eq!(out.dropped, vec![(1, DropReason::DuplicateOrLate)]);
+        assert!(!out.request_keyframe);
+    }
+
+    // A later keyframe with higher sequence number is still accepted cleanly.
+    let idr = make_idr(2, 600);
+    let idr_frags = fragment_encoded_packet(&idr, 1_200).unwrap();
+    let out_idr = reassembler.push_datagram(&idr_frags[0], 17_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert!(out_idr.dropped.is_empty());
+    assert!(!out_idr.request_keyframe);
+    assert_eq!(out_idr.ready_frames.len(), 1);
+    assert_eq!(out_idr.ready_frames[0].sequence, 2);
+    assert_eq!(out_idr.ready_frames[0].payload, idr.payload);
+}
+
+#[test]
+fn default_config_uses_wifi_jitter_tolerant_bounds() {
+    let cfg = FrameReassemblerConfig::default();
+    assert_eq!(cfg.max_inflight_frames, 16);
+    assert_eq!(cfg.max_frame_age_us, 250_000);
+}

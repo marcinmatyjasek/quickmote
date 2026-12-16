@@ -231,7 +231,7 @@ pub fn build_ffmpeg_args(
             ]);
         }
         EncoderBackendKind::Nvenc => {
-            let bufsize_kbps = (config.bitrate_kbps / 2).max(500);
+            let bufsize_kbps = (config.bitrate_kbps / 4).max(500);
             args.extend([
                 "-c:v".to_string(),
                 "h264_nvenc".to_string(),
@@ -254,7 +254,7 @@ pub fn build_ffmpeg_args(
                 "-rc".to_string(),
                 "vbr".to_string(),
                 "-cq".to_string(),
-                "20".to_string(),
+                "23".to_string(),
                 "-maxrate".to_string(),
                 format!("{}k", config.bitrate_kbps),
                 "-bufsize".to_string(),

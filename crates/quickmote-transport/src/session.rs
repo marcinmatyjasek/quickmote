@@ -17,6 +17,7 @@ use quickmote_protocol::{
 use crate::error::TransportError;
 use crate::quic::{
     build_transport_config, read_control_message, write_control_message, ControlStreamReader,
+    TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use crate::tailscale::{validate_socket_addr, NetworkPolicy};
 use crate::tls::{
@@ -26,6 +27,8 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
+const PACED_BURST_FRAGMENTS: usize = 6;
+const PACED_BURST_DELAY: Duration = Duration::from_micros(200);
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,8 +331,9 @@ impl HostVideoSession {
         self.connection.max_datagram_size().unwrap_or(0)
     }
 
-    /// Fragments `packet` to fit within the connection's active QUIC datagram MTU and transmits
-    /// each fragment as an unreliable QUIC datagram.
+    /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
+    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits each fragment as an unreliable QUIC
+    /// datagram.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -338,13 +342,7 @@ impl HostVideoSession {
     /// Returns [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
     /// [`TransportError::Protocol`] if the packet cannot be fragmented.
     pub fn send_video_packet(&self, packet: &EncodedPacket) -> Result<usize, TransportError> {
-        let max_datagram_bytes = self.connection.max_datagram_size().ok_or_else(|| {
-            TransportError::Datagram(
-                "QUIC datagrams are not enabled on this connection".to_string(),
-            )
-        })?;
-
-        let fragments = fragment_encoded_packet(packet, max_datagram_bytes)?;
+        let fragments = self.fragment_video_packet(packet)?;
         let count = fragments.len();
         for fragment in fragments {
             self.connection
@@ -352,6 +350,55 @@ impl HostVideoSession {
                 .map_err(|err| TransportError::Datagram(err.to_string()))?;
         }
         Ok(count)
+    }
+
+    /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
+    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments in paced bursts over unreliable
+    /// QUIC datagrams.
+    ///
+    /// Small frames (`<= 6` fragments) are transmitted immediately with zero sleep overhead. Larger
+    /// frames (such as keyframes) are sent in bursts of 6 fragments separated by 200 µs micro-paces
+    /// to avoid overflowing Wi-Fi and WireGuard transmit queues.
+    ///
+    /// Returns the number of datagram fragments transmitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
+    /// [`TransportError::Protocol`] if the packet cannot be fragmented.
+    pub async fn send_video_packet_paced(
+        &self,
+        packet: &EncodedPacket,
+    ) -> Result<usize, TransportError> {
+        let fragments = self.fragment_video_packet(packet)?;
+        let count = fragments.len();
+        for (idx, fragment) in fragments.into_iter().enumerate() {
+            self.connection
+                .send_datagram(fragment.into())
+                .map_err(|err| TransportError::Datagram(err.to_string()))?;
+            let sent = idx + 1;
+            if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
+                tokio::time::sleep(PACED_BURST_DELAY).await;
+            }
+        }
+        Ok(count)
+    }
+
+    fn fragment_video_packet(
+        &self,
+        packet: &EncodedPacket,
+    ) -> Result<Vec<Vec<u8>>, TransportError> {
+        let max_datagram_bytes = self
+            .connection
+            .max_datagram_size()
+            .ok_or_else(|| {
+                TransportError::Datagram(
+                    "QUIC datagrams are not enabled on this connection".to_string(),
+                )
+            })?
+            .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
+
+        fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
     }
 
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.

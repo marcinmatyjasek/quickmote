@@ -1,5 +1,6 @@
 //! Quinn transport configuration and async length-prefixed control stream framing helpers.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use quickmote_protocol::{
@@ -9,19 +10,36 @@ use quickmote_protocol::{
 
 use crate::error::TransportError;
 
+/// Tailscale WireGuard-safe QUIC initial and maximum UDP payload MTU in bytes.
+///
+/// Tailscale WireGuard tunnels use a 1280-byte MTU; pinning QUIC to 1200 bytes and disabling
+/// PMTU discovery prevents outer WireGuard fragmentation and drops on full-sized video datagrams.
+pub const TAILSCALE_SAFE_QUIC_MTU: u16 = 1200;
+
+/// Maximum per-datagram fragmentation budget in bytes for video packets sent over Tailscale.
+///
+/// Leaves headroom below [`TAILSCALE_SAFE_QUIC_MTU`] for QUIC short headers, frame framing, and
+/// AEAD authentication tags.
+pub const TAILSCALE_SAFE_DATAGRAM_BYTES: usize = 1150;
+
 const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds the default Quickmote [`quinn::TransportConfig`].
 ///
-/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB send and receive buffers, a 5-second
-/// keep-alive interval, and a 30-second maximum idle timeout.
+/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB send and receive buffers, pins the
+/// QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled for Tailscale WireGuard
+/// compatibility, selects BBR congestion control for smooth pacing over Wi-Fi jitter, and sets a
+/// 5-second keep-alive interval with a 30-second maximum idle timeout.
 #[must_use]
 pub fn build_transport_config() -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
     config.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
+    config.initial_mtu(TAILSCALE_SAFE_QUIC_MTU);
+    config.mtu_discovery_config(None);
+    config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
     if let Ok(timeout) = quinn::IdleTimeout::try_from(MAX_IDLE_TIMEOUT) {
         config.max_idle_timeout(Some(timeout));

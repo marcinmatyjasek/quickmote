@@ -91,6 +91,15 @@ fn build_wayland_gstreamer_caps_and_unattended_connect_validate_inputs() {
         "video/x-raw,format=BGRA,width=1280,height=720,framerate=60/1"
     );
 
+    let (nv12_caps, nv12_fmt) =
+        build_wayland_gstreamer_caps(1920, 1200, 60, CapturePixelFormat::Nv12)
+            .expect("valid NV12 caps");
+    assert_eq!(nv12_fmt, "NV12");
+    assert_eq!(
+        nv12_caps,
+        "video/x-raw,format=NV12,width=1920,height=1200,framerate=60/1"
+    );
+
     assert!(matches!(
         build_wayland_gstreamer_caps(1280, 720, 0, CapturePixelFormat::Bgra8),
         Err(CaptureError::InvalidConfig(_))
@@ -143,6 +152,7 @@ fn wayland_gstreamer_pipeline_args_includes_leaky_queue_and_unsynced_fdsink() {
             "do-timestamp=true",
             "!",
             "videoconvert",
+            "n-threads=4",
             "!",
             "videoscale",
             "!",
@@ -175,6 +185,7 @@ fn wayland_gstreamer_pipeline_args_includes_leaky_queue_and_unsynced_fdsink() {
             "do-timestamp=true",
             "!",
             "videoconvert",
+            "n-threads=4",
             "!",
             "videoscale",
             "!",

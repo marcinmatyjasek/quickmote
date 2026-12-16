@@ -17,10 +17,10 @@ pub use format::{
 };
 pub use runner::{
     build_decoder, build_encoder, current_platform_id, default_negotiation_offer,
-    host_keyframe_interval, parse_tailscale_peer_direct, resolve_network_path_label,
-    run_client_cli, run_client_passthrough_stream, run_client_stream, run_host_cli,
-    run_host_stream, run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder,
-    HostRunReport, M2SessionReport, SCHEMA_VERSION,
+    host_keyframe_interval, parse_tailscale_peer_direct, preferred_wayland_capture_format,
+    resolve_network_path_label, run_client_cli, run_client_passthrough_stream, run_client_stream,
+    run_host_cli, run_host_stream, run_loopback_bench, should_use_native_h264_passthrough,
+    BuiltEncoder, HostRunReport, M2SessionReport, SCHEMA_VERSION,
 };
 pub use sink::{
     resolve_viewer_binary, FrameSink, HeadlessBenchSink, MacOsWindowSink, PipeViewerSink,

@@ -384,6 +384,20 @@ fn has_default_restore_token(profile: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Selects the preferred Wayland PipeWire capture pixel format for `width` x `height`.
+///
+/// Uses [`CapturePixelFormat::Nv12`] (1.5 bytes/pixel) whenever both dimensions are even so
+/// GStreamer and FFmpeg hardware encoders transfer ~2.67x fewer bytes with zero CPU `BGRA -> NV12`
+/// conversion, falling back to [`CapturePixelFormat::Bgra8`] for odd dimensions.
+#[must_use]
+pub const fn preferred_wayland_capture_format(width: u32, height: u32) -> CapturePixelFormat {
+    if width.is_multiple_of(2) && height.is_multiple_of(2) {
+        CapturePixelFormat::Nv12
+    } else {
+        CapturePixelFormat::Bgra8
+    }
+}
+
 fn connect_wayland_source(
     config: &HostCliConfig,
     max_frames: Option<u64>,
@@ -403,7 +417,7 @@ fn connect_wayland_source(
         width: config.width,
         height: config.height,
         fps: config.fps,
-        pixel_format: CapturePixelFormat::Bgra8,
+        pixel_format: preferred_wayland_capture_format(config.width, config.height),
         max_frames,
         profile: config.profile.clone(),
         token_store_dir,
@@ -526,7 +540,7 @@ pub async fn run_host_stream(
             maybe_pkt = rx.recv() => {
                 match maybe_pkt {
                     Some(Ok(packet)) => {
-                        match session.send_video_packet(&packet) {
+                        match session.send_video_packet_paced(&packet).await {
                             Ok(dgrams) => {
                                 frames_sent = frames_sent.saturating_add(1);
                                 datagrams_sent = datagrams_sent.saturating_add(dgrams as u64);
@@ -646,11 +660,11 @@ pub async fn run_host_stream(
     })
 }
 
-/// Computes the host H.264 IDR keyframe interval in frames, capped at 30 frames
-/// (0.5 s maximum IDR recovery window at 60 FPS).
+/// Computes the host H.264 IDR keyframe interval in frames, capped at 60 frames
+/// (1.0 s maximum IDR recovery window at 60 FPS, avoiding excessive keyframe bursts).
 #[must_use]
 pub fn host_keyframe_interval(fps: u32) -> u32 {
-    fps.clamp(1, 30)
+    fps.clamp(1, 60)
 }
 
 /// Returns `true` when the client should stream compressed `QM2H` H.264 Access Units directly to
@@ -1346,12 +1360,13 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
         pace_realtime: config.pace_realtime,
     })?;
 
+    let input_format = convert_pixel_format(source.source_info().pixel_format);
     let enc_config = EncoderConfig {
         dimensions,
         fps: config.fps,
         bitrate_kbps: config.bitrate_kbps,
         keyframe_interval: host_keyframe_interval(config.fps),
-        input_format: PixelFormat::Bgra8,
+        input_format,
         vaapi_device: None,
     };
     let BuiltEncoder {
@@ -1449,12 +1464,13 @@ pub async fn run_host_cli(
     let dimensions = VideoDimensions::new(config.width, config.height)?;
     let (source, mut warnings) = build_host_source(config)?;
 
+    let input_format = convert_pixel_format(source.source_info().pixel_format);
     let enc_config = EncoderConfig {
         dimensions,
         fps: config.fps,
         bitrate_kbps: config.bitrate_kbps,
         keyframe_interval: host_keyframe_interval(config.fps),
-        input_format: PixelFormat::Bgra8,
+        input_format,
         vaapi_device: None,
     };
     let BuiltEncoder {

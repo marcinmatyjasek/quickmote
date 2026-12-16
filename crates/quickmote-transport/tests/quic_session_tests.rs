@@ -11,7 +11,8 @@ use quickmote_transport::{
     build_client_crypto_config, build_server_crypto_config, build_transport_config,
     read_control_message, write_control_message, ClientConnectConfig, ClientRecvEvent,
     ClientVideoSession, EphemeralIdentity, HostControlEvent, HostStreamConfig, NetworkPolicy,
-    QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
+    QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams, TAILSCALE_SAFE_DATAGRAM_BYTES,
+    TAILSCALE_SAFE_QUIC_MTU,
 };
 
 fn default_offer(
@@ -822,4 +823,136 @@ async fn ipv6_loopback_session_streams_video_frames() {
 
     client.close();
     host_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn tailscale_safe_mtu_and_paced_large_keyframe_delivery() {
+    assert_eq!(TAILSCALE_SAFE_QUIC_MTU, 1_200);
+    assert_eq!(TAILSCALE_SAFE_DATAGRAM_BYTES, 1_150);
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("server bind on loopback");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    // > 25 KB keyframe produces > 20 fragments under the 1150-byte Tailscale-safe cap.
+    let large_keyframe = sample_keyframe_packet(1, 28_000);
+    let small_pframe = sample_pframe_packet(2, 400);
+    let expected_packets = [large_keyframe.clone(), small_pframe.clone()];
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept host session");
+        let initial_max_dgram = host.max_datagram_size();
+        assert!(
+            initial_max_dgram > 500 && initial_max_dgram <= usize::from(TAILSCALE_SAFE_QUIC_MTU),
+            "initial max_datagram_size ({initial_max_dgram}) must stay within Tailscale-safe <= 1200"
+        );
+
+        let kf_frags = host
+            .send_video_packet_paced(&large_keyframe)
+            .await
+            .expect("send paced large keyframe");
+        assert!(
+            kf_frags > 20,
+            "28 KB keyframe must fragment into > 20 datagrams, got {kf_frags}"
+        );
+
+        let p_frags = host
+            .send_video_packet_paced(&small_pframe)
+            .await
+            .expect("send paced small p-frame");
+        assert_eq!(p_frags, 1);
+
+        // Ensure PMTU discovery did not probe above 1200 bytes after transmitting traffic.
+        let post_send_max_dgram = host.max_datagram_size();
+        assert!(
+            post_send_max_dgram <= usize::from(TAILSCALE_SAFE_QUIC_MTU),
+            "post-send max_datagram_size ({post_send_max_dgram}) must stay <= 1200 (PMTU discovery disabled)"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host.send_session_end("paced complete")
+            .await
+            .expect("send session end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    let mut received = Vec::new();
+    let ended_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame should not hang")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame {
+                frame,
+                datagrams_received,
+                bytes_received,
+                dropped,
+                keyframe_requested,
+            } => {
+                assert!(dropped.is_empty(), "expected 0 drops, got {dropped:?}");
+                assert!(!keyframe_requested);
+                assert!(bytes_received > 0);
+                if frame.sequence == 1 {
+                    assert!(frame.is_keyframe);
+                    assert!(frame.has_param_sets);
+                    assert!(
+                        datagrams_received > 20,
+                        "expected > 20 datagrams for 28 KB keyframe, got {datagrams_received}"
+                    );
+                }
+                received.push(frame);
+            }
+            ClientRecvEvent::Ended { reason } => break reason,
+        }
+    };
+
+    assert_eq!(ended_reason, "paced complete");
+    assert_eq!(received.len(), expected_packets.len());
+    for (got, expected) in received.iter().zip(expected_packets.iter()) {
+        assert_eq!(got.sequence, expected.sequence);
+        assert_eq!(got.is_keyframe, expected.is_keyframe);
+        assert_eq!(got.capture_start_us, expected.capture_start_us);
+        assert_eq!(got.capture_done_us, expected.capture_done_us);
+        assert_eq!(got.encode_start_us, expected.encode_start_us);
+        assert_eq!(got.encode_done_us, expected.encode_done_us);
+        assert_eq!(got.payload, expected.payload);
+    }
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
 }

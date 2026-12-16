@@ -85,8 +85,8 @@ pub struct FrameReassemblerConfig {
 impl Default for FrameReassemblerConfig {
     fn default() -> Self {
         Self {
-            max_inflight_frames: 8,
-            max_frame_age_us: 150_000,
+            max_inflight_frames: 16,
+            max_frame_age_us: 250_000,
         }
     }
 }
@@ -285,6 +285,7 @@ impl FrameReassembler {
                 && !header.is_keyframe()
                 && !self.has_inflight_keyframe_before(header.frame_seq)
             {
+                self.record_discarded(header.frame_seq);
                 output
                     .dropped
                     .push((header.frame_seq, DropReason::AwaitingKeyframe));

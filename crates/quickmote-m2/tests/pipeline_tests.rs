@@ -19,9 +19,9 @@ use quickmote_m2::cli::{
 };
 use quickmote_m2::error::M2Error;
 use quickmote_m2::runner::{
-    host_keyframe_interval, parse_tailscale_peer_direct, resolve_network_path_label,
-    run_client_passthrough_stream, run_client_stream, run_host_stream, run_loopback_bench,
-    should_use_native_h264_passthrough, SCHEMA_VERSION,
+    host_keyframe_interval, parse_tailscale_peer_direct, preferred_wayland_capture_format,
+    resolve_network_path_label, run_client_passthrough_stream, run_client_stream, run_host_stream,
+    run_loopback_bench, should_use_native_h264_passthrough, SCHEMA_VERSION,
 };
 use quickmote_m2::sink::{
     FrameSink, PipeViewerSink, ViewerTelemetry, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME,
@@ -340,13 +340,33 @@ fn native_h264_passthrough_selection_matrix() {
 }
 
 #[test]
-fn host_keyframe_interval_caps_at_30_frames() {
+fn host_keyframe_interval_caps_at_60_frames() {
     assert_eq!(host_keyframe_interval(0), 1);
     assert_eq!(host_keyframe_interval(1), 1);
     assert_eq!(host_keyframe_interval(24), 24);
     assert_eq!(host_keyframe_interval(30), 30);
-    assert_eq!(host_keyframe_interval(60), 30);
-    assert_eq!(host_keyframe_interval(120), 30);
+    assert_eq!(host_keyframe_interval(60), 60);
+    assert_eq!(host_keyframe_interval(120), 60);
+}
+
+#[test]
+fn preferred_wayland_capture_format_selects_nv12_for_even_dimensions() {
+    assert_eq!(
+        preferred_wayland_capture_format(1920, 1200),
+        CapturePixelFormat::Nv12
+    );
+    assert_eq!(
+        preferred_wayland_capture_format(1280, 720),
+        CapturePixelFormat::Nv12
+    );
+    assert_eq!(
+        preferred_wayland_capture_format(1921, 1080),
+        CapturePixelFormat::Bgra8
+    );
+    assert_eq!(
+        preferred_wayland_capture_format(1280, 721),
+        CapturePixelFormat::Bgra8
+    );
 }
 
 #[test]
