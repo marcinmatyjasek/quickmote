@@ -9,11 +9,11 @@ use quickmote_protocol::{
     ProtocolError, ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES,
 };
 use quickmote_transport::{
-    build_client_crypto_config, build_server_crypto_config, build_transport_config,
-    read_control_message, write_control_message, ClientConnectConfig, ClientRecvEvent,
-    ClientVideoSession, EphemeralIdentity, HostControlEvent, HostStreamConfig, NetworkPolicy,
-    QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams, TAILSCALE_SAFE_DATAGRAM_BYTES,
-    TAILSCALE_SAFE_QUIC_MTU,
+    bind_tuned_udp_socket, build_client_crypto_config, build_server_crypto_config,
+    build_transport_config, read_control_message, write_control_message, ClientConnectConfig,
+    ClientRecvEvent, ClientVideoSession, EphemeralIdentity, HostControlEvent, HostStreamConfig,
+    NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
+    TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 
 fn default_offer(
@@ -1117,4 +1117,164 @@ async fn idle_expiry_timer_requests_keyframe_for_incomplete_frame_without_subseq
 
     client.close();
     server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn video_fec_negotiation_and_streaming_over_tuned_udp_quic_endpoints() {
+    // Verify socket2-tuned UDP socket helper binds cleanly on both IPv4 and IPv6 loopback.
+    let v4_sock = bind_tuned_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("IPv4 tuned UDP bind");
+    assert!(v4_sock.local_addr().unwrap().port() > 0);
+    let v6_sock = bind_tuned_udp_socket(SocketAddr::new(
+        IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        0,
+    ))
+    .expect("IPv6 tuned UDP bind");
+    assert!(v6_sock.local_addr().unwrap().port() > 0);
+    drop(v4_sock);
+    drop(v6_sock);
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let fec_features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::KEYFRAME_REQUEST)
+        .union(FeatureFlags::VIDEO_FEC);
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                fec_features,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("server bind with tuned UDP socket");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    // 10+ fragment IDR (>= 6 -> +2 interleaved parity), 1-fragment P-frame (+0 parity),
+    // and 3-fragment P-frame (2..6 -> +1 parity).
+    let large_idr = sample_keyframe_packet(1, 12_000);
+    let small_p = sample_pframe_packet(2, 400);
+    let medium_p = sample_pframe_packet(3, 3_000);
+    let expected_packets = [large_idr.clone(), small_p.clone(), medium_p.clone()];
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept FEC session");
+        assert!(
+            host.negotiated()
+                .active_features
+                .contains(FeatureFlags::VIDEO_FEC),
+            "host must negotiate FeatureFlags::VIDEO_FEC"
+        );
+
+        let max_dgram = host.max_datagram_size().min(TAILSCALE_SAFE_DATAGRAM_BYTES);
+        let expected_idr_data = fragment_encoded_packet(&large_idr, max_dgram - 2)
+            .unwrap()
+            .len();
+        assert!(expected_idr_data >= 6);
+        let sent_idr = host
+            .send_video_packet_paced(&large_idr)
+            .await
+            .expect("send FEC IDR");
+        assert_eq!(
+            sent_idr,
+            expected_idr_data + 2,
+            "frames with >= 6 data fragments must append 2 interleaved parity datagrams"
+        );
+
+        let sent_small = host
+            .send_video_packet(&small_p)
+            .expect("send single-fragment P-frame");
+        assert_eq!(
+            sent_small, 1,
+            "single-fragment frame must not append FEC parity"
+        );
+
+        let expected_med_data = fragment_encoded_packet(&medium_p, max_dgram - 2)
+            .unwrap()
+            .len();
+        assert!((2..6).contains(&expected_med_data));
+        let sent_med = host
+            .send_video_packet(&medium_p)
+            .expect("send medium FEC P-frame");
+        assert_eq!(
+            sent_med,
+            expected_med_data + 1,
+            "frames with 2..6 data fragments must append 1 XOR parity datagram"
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host.send_session_end("fec complete")
+            .await
+            .expect("send session end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                fec_features,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    )
+    .await
+    .expect("client connect with tuned UDP socket");
+
+    assert!(
+        client
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC),
+        "client must negotiate FeatureFlags::VIDEO_FEC"
+    );
+
+    let mut received = Vec::new();
+    let ended_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame should not hang")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame {
+                frame,
+                dropped,
+                keyframe_requested,
+                ..
+            } => {
+                assert!(
+                    dropped.is_empty(),
+                    "lossless FEC stream must report 0 drops (including trailing parity), got {dropped:?}"
+                );
+                assert!(!keyframe_requested);
+                received.push(frame);
+            }
+            ClientRecvEvent::Ended { reason } => break reason,
+        }
+    };
+
+    assert_eq!(ended_reason, "fec complete");
+    assert_eq!(received.len(), expected_packets.len());
+    for (got, expected) in received.iter().zip(expected_packets.iter()) {
+        assert_eq!(got.sequence, expected.sequence);
+        assert_eq!(got.is_keyframe, expected.is_keyframe);
+        assert_eq!(got.payload, expected.payload);
+    }
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
 }

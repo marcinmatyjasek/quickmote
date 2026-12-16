@@ -46,6 +46,7 @@ fn feature_flags_bitmask_operations() {
         FeatureFlags::INPUT_CONTROL,
         FeatureFlags::CLIPBOARD_TEXT,
         FeatureFlags::FILE_TRANSFER,
+        FeatureFlags::VIDEO_FEC,
     ];
 
     // Every defined feature flag must occupy a distinct single bit.

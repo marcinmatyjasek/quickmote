@@ -9,17 +9,17 @@ use std::time::{Duration, Instant};
 
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    classify_datagram_channel, fragment_encoded_packet, negotiate_session, ControlMessage,
-    DatagramChannel, DropReason, FeatureFlags, FrameReassembler, FrameReassemblerConfig,
-    KeyframeRequestReason, NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame,
-    TrafficClass,
+    classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
+    negotiate_session, ControlMessage, DatagramChannel, DropReason, FeatureFlags, FrameReassembler,
+    FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
+    NegotiationOffer, ReassembledFrame, TrafficClass,
 };
 
 use crate::error::TransportError;
 use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
-    build_transport_config, read_control_message, write_control_message, ControlStreamReader,
-    TAILSCALE_SAFE_DATAGRAM_BYTES,
+    bind_tuned_udp_socket, build_transport_config, read_control_message, write_control_message,
+    ControlStreamReader, TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use crate::tailscale::{validate_socket_addr, NetworkPolicy};
 use crate::tls::{
@@ -160,7 +160,13 @@ impl QuicVideoServer {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
         server_config.transport_config(Arc::new(build_transport_config()));
 
-        let endpoint = quinn::Endpoint::server(server_config, addr)?;
+        let udp_socket = bind_tuned_udp_socket(addr)?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            udp_socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
 
         Ok(Self {
             endpoint,
@@ -432,7 +438,16 @@ impl HostVideoSession {
             })?
             .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
 
-        fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
+        if self
+            .negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
+        {
+            fragment_encoded_packet_with_fec(packet, max_datagram_bytes)
+                .map_err(TransportError::from)
+        } else {
+            fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
+        }
     }
 
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
@@ -562,7 +577,13 @@ impl ClientVideoSession {
         client_config.transport_config(Arc::new(build_transport_config()));
 
         let bind_addr = client_bind_addr_for(remote);
-        let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+        let udp_socket = bind_tuned_udp_socket(bind_addr)?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            udp_socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
         endpoint.set_default_client_config(client_config);
 
         let connecting = endpoint

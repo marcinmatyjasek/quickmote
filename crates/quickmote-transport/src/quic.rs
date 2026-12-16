@@ -1,5 +1,6 @@
 //! Quinn transport configuration and async length-prefixed control stream framing helpers.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +24,36 @@ pub const TAILSCALE_SAFE_QUIC_MTU: u16 = 1200;
 pub const TAILSCALE_SAFE_DATAGRAM_BYTES: usize = 1150;
 
 const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const UDP_SOCKET_BUFFER_CANDIDATES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Creates and binds a non-blocking UDP socket on `addr` with best-effort OS-level send and
+/// receive socket buffer sizing.
+///
+/// Attempts to configure 4 MiB buffers first, gracefully falling back to 2 MiB and 1 MiB if OS
+/// sysctl limits cap UDP socket buffer sizes below 4 MiB.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Io`] if socket creation, binding, or non-blocking configuration fails.
+pub fn bind_tuned_udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket, TransportError> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    for &size in &UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in &UDP_SOCKET_BUFFER_CANDIDATES {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket.bind(&socket2::SockAddr::from(addr))?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
 
 /// Builds the default Quickmote [`quinn::TransportConfig`].
 ///

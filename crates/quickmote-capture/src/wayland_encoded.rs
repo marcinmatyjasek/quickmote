@@ -137,8 +137,11 @@ def candidate_encoders(pref):
         if kind == "nvenc-cuda":
             if (
                 has_element("cudaupload")
-                and has_element("cudaconvertscale")
                 and has_element("nvh264enc")
+                and (
+                    has_element("cudaconvertscale")
+                    or (has_element("cudaconvert") and has_element("cudascale"))
+                )
             ):
                 available.append(kind)
         elif kind == "nvenc":
@@ -165,6 +168,27 @@ def candidate_encoders(pref):
     return available
 
 
+def configure_nvh264enc(enc, bitrate_kbps, gop_size):
+    vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
+    set_enum_candidates(
+        enc,
+        "preset",
+        ["low-latency-hp", "p1", "low-latency", "p2", "low-latency-hq", "hq"],
+    )
+    set_prop_if_supported(enc, "zerolatency", True)
+    set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
+    set_prop_if_supported(enc, "bitrate", bitrate_kbps)
+    set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
+    set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
+    set_prop_if_supported(enc, "gop-size", gop_size)
+    set_prop_if_supported(enc, "bframes", 0)
+    set_prop_if_supported(enc, "rc-lookahead", 0)
+    set_prop_if_supported(enc, "spatial-aq", False)
+    set_prop_if_supported(enc, "temporal-aq", False)
+    set_prop_if_supported(enc, "aud", False)
+    set_prop_if_supported(enc, "repeat-sequence-header", True)
+
+
 def build_pipeline_for_encoder(
     kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
 ):
@@ -186,11 +210,24 @@ def build_pipeline_for_encoder(
     if kind == "nvenc-cuda":
         src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
         upload = Gst.ElementFactory.make("cudaupload", "upload")
-        conv = Gst.ElementFactory.make("cudaconvertscale", "conv")
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
-        if src_caps is None or upload is None or conv is None or raw_caps is None:
-            raise RuntimeError("failed to create CUDA upload/convert elements")
+        if src_caps is None or upload is None or raw_caps is None:
+            raise RuntimeError("failed to create CUDA upload/caps elements")
         src_caps.set_property("caps", Gst.Caps.from_string("video/x-raw"))
+
+        cuda_ops = []
+        if has_element("cudaconvertscale"):
+            conv = Gst.ElementFactory.make("cudaconvertscale", "conv")
+            if conv is None:
+                raise RuntimeError("failed to create cudaconvertscale element")
+            cuda_ops.append(conv)
+        else:
+            conv = Gst.ElementFactory.make("cudaconvert", "conv")
+            scale = Gst.ElementFactory.make("cudascale", "scale")
+            if conv is None or scale is None:
+                raise RuntimeError("failed to create cudaconvert/cudascale elements")
+            cuda_ops.extend([conv, scale])
+
         raw_caps.set_property(
             "caps",
             Gst.Caps.from_string(
@@ -200,20 +237,8 @@ def build_pipeline_for_encoder(
         enc = Gst.ElementFactory.make("nvh264enc", "enc")
         if enc is None:
             raise RuntimeError("failed to create nvh264enc element")
-        vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
-        set_enum_candidates(
-            enc, "preset", ["low-latency-hq", "low-latency", "p1", "p2", "p3", "hq"]
-        )
-        set_prop_if_supported(enc, "zerolatency", True)
-        set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
-        set_prop_if_supported(enc, "bitrate", bitrate_kbps)
-        set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
-        set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
-        set_prop_if_supported(enc, "gop-size", gop_size)
-        set_prop_if_supported(enc, "bframes", 0)
-        set_prop_if_supported(enc, "aud", False)
-        set_prop_if_supported(enc, "repeat-sequence-header", True)
-        elements.extend([src_caps, upload, conv, raw_caps, enc])
+        configure_nvh264enc(enc, bitrate_kbps, gop_size)
+        elements.extend([src_caps, upload, *cuda_ops, raw_caps, enc])
     else:
         vconv = Gst.ElementFactory.make("videoconvert", "vconv")
         vscale = Gst.ElementFactory.make("videoscale", "vscale")
@@ -224,31 +249,21 @@ def build_pipeline_for_encoder(
         set_prop_if_supported(vscale, "n-threads", 4)
         set_enum_candidates(vscale, "method", ["bilinear", 1])
 
-        raw_fmt = "I420" if kind == "x264" else "NV12"
-        raw_caps.set_property(
-            "caps",
-            Gst.Caps.from_string(
-                f"video/x-raw,format={raw_fmt},width={width},height={height}"
-            ),
-        )
+        if kind == "nvenc":
+            raw_caps_str = (
+                f"video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height}"
+            )
+        elif kind == "x264":
+            raw_caps_str = f"video/x-raw,format=I420,width={width},height={height}"
+        else:
+            raw_caps_str = f"video/x-raw,format=NV12,width={width},height={height}"
+        raw_caps.set_property("caps", Gst.Caps.from_string(raw_caps_str))
 
         if kind == "nvenc":
             enc = Gst.ElementFactory.make("nvh264enc", "enc")
             if enc is None:
                 raise RuntimeError("failed to create nvh264enc element")
-            vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
-            set_enum_candidates(
-                enc, "preset", ["low-latency-hq", "low-latency", "p1", "p2", "p3", "hq"]
-            )
-            set_prop_if_supported(enc, "zerolatency", True)
-            set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
-            set_prop_if_supported(enc, "bitrate", bitrate_kbps)
-            set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
-            set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
-            set_prop_if_supported(enc, "gop-size", gop_size)
-            set_prop_if_supported(enc, "bframes", 0)
-            set_prop_if_supported(enc, "aud", False)
-            set_prop_if_supported(enc, "repeat-sequence-header", True)
+            configure_nvh264enc(enc, bitrate_kbps, gop_size)
         elif kind == "vaapi":
             if has_element("vah264enc"):
                 enc = Gst.ElementFactory.make("vah264enc", "enc")
@@ -315,7 +330,8 @@ def start_best_pipeline(
     candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size
 ):
     errors = []
-    for kind in candidates:
+    total = len(candidates)
+    for idx, kind in enumerate(candidates):
         pipeline = None
         try:
             pipeline, src, enc, sink = build_pipeline_for_encoder(
@@ -339,6 +355,9 @@ def start_best_pipeline(
             return kind, pipeline, src, enc, sink
         except Exception as exc:
             errors.append(f"{kind}: {exc}")
+            if idx + 1 < total:
+                sys.stderr.write(f"PIPELINE_FALLBACK {kind}: {exc}\n")
+                sys.stderr.flush()
             if pipeline is not None:
                 try:
                     pipeline.set_state(Gst.State.NULL)
@@ -1325,9 +1344,9 @@ impl fmt::Display for DirectEncoderPreference {
 /// Concrete GStreamer H.264 encoder pipeline selected for direct PipeWire capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectEncoderKind {
-    /// NVIDIA NVENC fed via `cudaupload ! cudaconvertscale` in `memory:CUDAMemory`.
+    /// NVIDIA NVENC fed via `cudaupload` and `cudaconvertscale` (or `cudaconvert ! cudascale`) in `memory:CUDAMemory`.
     NvencCuda,
-    /// NVIDIA NVENC fed via CPU `videoconvert ! videoscale`.
+    /// NVIDIA NVENC fed via `videoconvert ! videoscale` with zero-copy `BGRx`/`BGRA`/`NV12` passthrough when dimensions match.
     Nvenc,
     /// VA-API hardware H.264 encoder (`vah264enc` / `vaapih264enc`).
     VaApi,
@@ -1608,10 +1627,10 @@ pub fn build_direct_gst_pipeline_desc(
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height} ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=NV12,width={width},height={height} ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=NV12,width={width},height={height} ! vah264enc rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"

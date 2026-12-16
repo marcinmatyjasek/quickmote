@@ -226,7 +226,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc_cuda,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080 ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc_cuda.contains("videorate"));
@@ -237,7 +237,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=NV12,width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc.contains("videorate"));
@@ -277,7 +277,8 @@ fn build_direct_gst_pipeline_desc_includes_optional_pipewire_fd() {
         DirectEncoderKind::NvencCuda,
     )
     .expect("pipeline with pw_fd");
-    assert!(with_fd.starts_with("pipewiresrc fd=19 path=74 do-timestamp=true ! cudaupload"));
+    assert!(with_fd
+        .starts_with("pipewiresrc fd=19 path=74 do-timestamp=true ! video/x-raw ! cudaupload"));
 }
 
 #[test]
@@ -490,6 +491,16 @@ fn encoded_frame_source_trait_supports_pull_keyframe_and_send() {
 #[test]
 fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("GstForceKeyUnit"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("video_event_new_upstream_force_key_unit"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvh264enc"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("BGRx"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("cudaconvert"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("cudascale"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("rc-lookahead"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("spatial-aq"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("temporal-aq"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("low-latency-hp"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("PIPELINE_FALLBACK"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("b\"QMEH\""));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("DELTA_UNIT"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("alignment=au"));

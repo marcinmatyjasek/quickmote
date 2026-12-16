@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 
 use crate::error::ProtocolError;
-use crate::video_datagram::{parse_video_datagram, VideoDatagramHeader};
+use crate::video_datagram::{parse_video_datagram, VideoDatagramHeader, FLAG_FEC_PARITY};
+
+const FRAME_FLAGS_MASK: u8 = !FLAG_FEC_PARITY;
 
 /// Reason a video frame or datagram was dropped by [`FrameReassembler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,18 +112,42 @@ struct InflightFrame {
     last_seen_us: u64,
     fragments: Vec<Option<Vec<u8>>>,
     received_count: usize,
+    fec_parity: [Option<Vec<u8>>; 2],
 }
 
 impl InflightFrame {
-    fn new(header: VideoDatagramHeader, payload: &[u8], now_us: u64) -> Self {
+    fn new(mut header: VideoDatagramHeader, payload: &[u8], now_us: u64) -> Self {
+        let is_parity = header.is_fec_parity();
+        let idx = usize::from(header.frag_idx);
+        header.flags &= FRAME_FLAGS_MASK;
+
         let mut fragments = vec![None; usize::from(header.frag_count)];
-        fragments[usize::from(header.frag_idx)] = Some(payload.to_vec());
+        let mut fec_parity: [Option<Vec<u8>>; 2] = [None, None];
+        let received_count = if is_parity {
+            if idx < fec_parity.len() {
+                fec_parity[idx] = Some(payload.to_vec());
+            }
+            0
+        } else {
+            fragments[idx] = Some(payload.to_vec());
+            1
+        };
+
         Self {
             header,
             first_seen_us: now_us,
             last_seen_us: now_us,
             fragments,
-            received_count: 1,
+            received_count,
+            fec_parity,
+        }
+    }
+
+    const fn fec_stride(frag_count: usize) -> usize {
+        if frag_count >= 6 {
+            2
+        } else {
+            1
         }
     }
 
@@ -129,15 +155,162 @@ impl InflightFrame {
         self.received_count == self.fragments.len()
     }
 
-    fn would_complete_with(&self, header: &VideoDatagramHeader) -> bool {
-        let idx = usize::from(header.frag_idx);
-        if header.frag_count != self.header.frag_count || idx >= self.fragments.len() {
+    fn group_can_recover_with_parity(
+        &self,
+        group: usize,
+        parity: &[u8],
+        pending_data: Option<(usize, usize)>,
+    ) -> bool {
+        if parity.len() < 3 {
             return false;
         }
-        if self.fragments[idx].is_some() {
-            self.is_complete()
-        } else {
-            self.received_count + 1 == self.fragments.len()
+        let frag_count = self.fragments.len();
+        let stride = Self::fec_stride(frag_count);
+        let mut missing_count = 0usize;
+        let mut recovered_len = u16::from_be_bytes([parity[0], parity[1]]);
+
+        for idx in (group..frag_count).step_by(stride) {
+            if let Some(frag) = self.fragments[idx].as_deref() {
+                let Ok(len) = u16::try_from(frag.len()) else {
+                    return false;
+                };
+                recovered_len ^= len;
+            } else if let Some((pending_idx, pending_len)) = pending_data {
+                if pending_idx == idx {
+                    let Ok(len) = u16::try_from(pending_len) else {
+                        return false;
+                    };
+                    recovered_len ^= len;
+                } else {
+                    missing_count += 1;
+                }
+            } else {
+                missing_count += 1;
+            }
+        }
+
+        if missing_count != 1 {
+            return false;
+        }
+
+        let recovered_len = usize::from(recovered_len);
+        recovered_len > 0 && recovered_len <= parity.len() - 2
+    }
+
+    fn would_complete_with(&self, header: &VideoDatagramHeader, payload: &[u8]) -> bool {
+        if header.frag_count != self.header.frag_count {
+            return false;
+        }
+        if (header.flags & FRAME_FLAGS_MASK) != (self.header.flags & FRAME_FLAGS_MASK) {
+            return false;
+        }
+        let frag_count = self.fragments.len();
+        if self.is_complete() {
+            return true;
+        }
+
+        if header.is_fec_parity() {
+            if frag_count < 2 || self.received_count + 1 != frag_count || payload.len() < 3 {
+                return false;
+            }
+            let stride = Self::fec_stride(frag_count);
+            let group = usize::from(header.frag_idx);
+            if group >= stride || self.fec_parity[group].is_some() {
+                return false;
+            }
+            return self.group_can_recover_with_parity(group, payload, None);
+        }
+
+        let idx = usize::from(header.frag_idx);
+        if idx >= frag_count || self.fragments[idx].is_some() {
+            return false;
+        }
+        if self.received_count + 1 == frag_count {
+            return true;
+        }
+        if self.received_count + 2 == frag_count && frag_count >= 2 {
+            let stride = Self::fec_stride(frag_count);
+            let group = idx % stride;
+            if let Some(parity) = self.fec_parity[group].as_deref() {
+                return self.group_can_recover_with_parity(
+                    group,
+                    parity,
+                    Some((idx, payload.len())),
+                );
+            }
+        }
+        false
+    }
+
+    fn try_recover_fec(&mut self) {
+        let frag_count = self.fragments.len();
+        if frag_count < 2 || self.is_complete() {
+            return;
+        }
+
+        let stride = Self::fec_stride(frag_count);
+        for group in 0..stride {
+            let Some(parity) = self.fec_parity[group].as_deref() else {
+                continue;
+            };
+            if parity.len() < 3 {
+                continue;
+            }
+
+            let mut missing_idx = None;
+            let mut missing_count = 0usize;
+            for idx in (group..frag_count).step_by(stride) {
+                if self.fragments[idx].is_none() {
+                    missing_idx = Some(idx);
+                    missing_count += 1;
+                    if missing_count > 1 {
+                        break;
+                    }
+                }
+            }
+
+            if missing_count != 1 {
+                continue;
+            }
+            let Some(missing_idx) = missing_idx else {
+                continue;
+            };
+
+            let mut recovered_len = u16::from_be_bytes([parity[0], parity[1]]);
+            let parity_data = &parity[2..];
+
+            let mut valid_lengths = true;
+            for idx in (group..frag_count).step_by(stride) {
+                if let Some(frag) = self.fragments[idx].as_deref() {
+                    if let Ok(len) = u16::try_from(frag.len()) {
+                        recovered_len ^= len;
+                    } else {
+                        valid_lengths = false;
+                        break;
+                    }
+                }
+            }
+            if !valid_lengths {
+                continue;
+            }
+
+            let recovered_len = usize::from(recovered_len);
+            if recovered_len == 0 || recovered_len > parity_data.len() {
+                continue;
+            }
+
+            let mut recovered = parity_data[..recovered_len].to_vec();
+            for idx in (group..frag_count).step_by(stride) {
+                if let Some(frag) = self.fragments[idx].as_deref() {
+                    let limit = frag.len().min(recovered_len);
+                    for (dst, &src) in recovered[..limit].iter_mut().zip(frag[..limit].iter()) {
+                        *dst ^= src;
+                    }
+                }
+            }
+
+            self.fragments[missing_idx] = Some(recovered);
+            self.received_count += 1;
         }
     }
 
@@ -153,7 +326,7 @@ impl InflightFrame {
                 reason: "frag_count mismatch across fragments",
             });
         }
-        if header.flags != self.header.flags {
+        if (header.flags & FRAME_FLAGS_MASK) != (self.header.flags & FRAME_FLAGS_MASK) {
             return Err(ProtocolError::InconsistentFragmentMetadata {
                 frame_seq: header.frame_seq,
                 reason: "flags mismatch across fragments",
@@ -170,10 +343,22 @@ impl InflightFrame {
             });
         }
 
-        let idx = usize::from(header.frag_idx);
-        if self.fragments[idx].is_none() {
-            self.fragments[idx] = Some(payload.to_vec());
-            self.received_count += 1;
+        if header.is_fec_parity() {
+            let slot = usize::from(header.frag_idx);
+            if !self.is_complete()
+                && slot < self.fec_parity.len()
+                && self.fec_parity[slot].is_none()
+            {
+                self.fec_parity[slot] = Some(payload.to_vec());
+                self.try_recover_fec();
+            }
+        } else {
+            let idx = usize::from(header.frag_idx);
+            if self.fragments[idx].is_none() {
+                self.fragments[idx] = Some(payload.to_vec());
+                self.received_count += 1;
+                self.try_recover_fec();
+            }
         }
         self.last_seen_us = now_us;
         Ok(())
@@ -287,9 +472,11 @@ impl FrameReassembler {
         let mut output = ReassemblyOutput::default();
 
         if self.is_late_or_discarded(header.frame_seq) {
-            output
-                .dropped
-                .push((header.frame_seq, DropReason::DuplicateOrLate));
+            if !header.is_fec_parity() {
+                output
+                    .dropped
+                    .push((header.frame_seq, DropReason::DuplicateOrLate));
+            }
             return Ok(output);
         }
 
@@ -297,17 +484,19 @@ impl FrameReassembler {
         // drop older frames as `StaleGopJump` instead of expiring them with a spurious keyframe
         // request.
         let completes_fresh_keyframe = header.is_keyframe()
-            && (header.frag_count == 1
+            && ((!header.is_fec_parity() && header.frag_count == 1)
                 || self.inflight.get(&header.frame_seq).is_some_and(|frame| {
-                    frame.would_complete_with(&header) && !self.is_expired(frame, now_us)
+                    frame.would_complete_with(&header, slice) && !self.is_expired(frame, now_us)
                 }));
 
         if !completes_fresh_keyframe {
             self.expire_stale_into(now_us, &mut output);
             if self.is_late_or_discarded(header.frame_seq) {
-                output
-                    .dropped
-                    .push((header.frame_seq, DropReason::DuplicateOrLate));
+                if !header.is_fec_parity() {
+                    output
+                        .dropped
+                        .push((header.frame_seq, DropReason::DuplicateOrLate));
+                }
                 return Ok(output);
             }
         }
@@ -319,6 +508,9 @@ impl FrameReassembler {
                 && !header.is_keyframe()
                 && !self.has_inflight_keyframe_before(header.frame_seq)
             {
+                if header.is_fec_parity() {
+                    return Ok(output);
+                }
                 self.record_discarded(header.frame_seq);
                 output
                     .dropped

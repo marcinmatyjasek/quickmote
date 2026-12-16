@@ -232,7 +232,8 @@ pub fn current_platform_id() -> String {
 pub fn negotiation_offer(enable_input: bool) -> NegotiationOffer {
     let mut features = FeatureFlags::VIDEO_H264
         .union(FeatureFlags::KEYFRAME_REQUEST)
-        .union(FeatureFlags::DIAGNOSTICS);
+        .union(FeatureFlags::DIAGNOSTICS)
+        .union(FeatureFlags::VIDEO_FEC);
     if enable_input {
         features = features.union(FeatureFlags::INPUT_CONTROL);
     }
@@ -2368,7 +2369,13 @@ fn try_connect_direct_wayland_encoded(
     };
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
-    let gop_size = config.fps.saturating_mul(2).clamp(60, 180);
+    let gop_size = if max_frames.is_none() {
+        // Long GOP eliminates unnecessary periodic IDR bitrate spikes during live interactive/gaming
+        // sessions; client connects and packet loss trigger immediate on-demand GstForceKeyUnit IDRs.
+        3_600
+    } else {
+        config.fps.saturating_mul(2).clamp(60, 180)
+    };
     let encoded_cfg = WaylandEncodedConfig {
         width: config.width,
         height: config.height,
@@ -2827,7 +2834,10 @@ pub async fn run_host_cli(
         warnings,
     };
     let report = match pipeline {
-        HostPipelineChoice::DirectEncoded(direct_source) => {
+        HostPipelineChoice::DirectEncoded(mut direct_source) => {
+            if config.frames == 0 {
+                let _ = direct_source.request_keyframe();
+            }
             run_host_encoded_stream_with_input(
                 session,
                 direct_source,

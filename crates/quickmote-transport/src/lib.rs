@@ -14,7 +14,7 @@ pub use input::{
     InputStreamReader,
 };
 pub use quic::{
-    build_transport_config, read_control_message, write_control_message,
+    bind_tuned_udp_socket, build_transport_config, read_control_message, write_control_message,
     TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 pub use session::{
