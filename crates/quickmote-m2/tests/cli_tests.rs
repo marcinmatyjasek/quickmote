@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use quickmote_m2::cli::{
     help_text, parse_args, version_text, CliAction, DecoderChoice, EncoderChoice, HostSourceChoice,
-    OutputFormat, PortalSourceChoice, RenderSinkChoice, ViewerLang, WaylandBackendChoice,
+    InputBackendChoice, InputInjectorChoice, InputModeChoice, OutputFormat, PortalSourceChoice,
+    RenderSinkChoice, ViewerLang, WaylandBackendChoice,
 };
 use quickmote_m2::error::M2Error;
 
@@ -23,12 +24,17 @@ fn help_and_version_flags_work() {
         "host",
         "client",
         "loopback-bench",
+        "click-latency-bench",
         "--bind",
         "--connect",
         "--allow-loopback",
         "--fingerprint",
         "--render",
         "--lang",
+        "--input-backend",
+        "--input-mode",
+        "--no-input",
+        "--clicks",
     ] {
         assert!(help.contains(token), "help_text missing `{token}`");
     }
@@ -66,6 +72,8 @@ fn host_subcommand_parses_defaults_and_all_flags() {
     assert_eq!(cfg.bitrate_kbps, 12_000);
     assert_eq!(cfg.frames, 0);
     assert!(!cfg.pace_realtime);
+    assert_eq!(cfg.input, InputInjectorChoice::Auto);
+    assert_eq!(cfg.input_backend, InputBackendChoice::Auto);
     assert_eq!(cfg.output_format, OutputFormat::Text);
     assert!(help_text().contains("default: 12000"));
 
@@ -94,6 +102,10 @@ fn host_subcommand_parses_defaults_and_all_flags() {
         "--frames",
         "120",
         "--pace-realtime",
+        "--input",
+        "wayland",
+        "--input-backend",
+        "portal",
         "--json",
     ]))
     .unwrap();
@@ -112,6 +124,8 @@ fn host_subcommand_parses_defaults_and_all_flags() {
     assert_eq!(cfg.bitrate_kbps, 8000);
     assert_eq!(cfg.frames, 120);
     assert!(cfg.pace_realtime);
+    assert_eq!(cfg.input, InputInjectorChoice::Wayland);
+    assert_eq!(cfg.input_backend, InputBackendChoice::Portal);
     assert_eq!(cfg.output_format, OutputFormat::Json);
 }
 
@@ -156,7 +170,37 @@ fn client_subcommand_parses_defaults_fingerprint_and_viewer_options() {
     assert_eq!(cfg.viewer_bin, Some(PathBuf::from("QuickmoteViewer")));
     assert_eq!(cfg.lang, ViewerLang::Pl);
     assert_eq!(cfg.max_frames, 45);
+    assert!(cfg.enable_input);
+    assert_eq!(cfg.input_mode, InputModeChoice::AutoTranslate);
     assert_eq!(cfg.output_format, OutputFormat::Json);
+
+    // Explicit --no-input and --input-mode physical
+    let no_input = parse_args(&s(&[
+        "client",
+        "--connect",
+        "127.0.0.1:4433",
+        "--no-input",
+        "--input-mode",
+        "physical",
+    ]))
+    .unwrap();
+    let CliAction::Client(no_input_cfg) = no_input else {
+        panic!("expected CliAction::Client");
+    };
+    assert!(!no_input_cfg.enable_input);
+    assert_eq!(no_input_cfg.input_mode, InputModeChoice::Physical);
+
+    // Conflicting --input and --no-input rejected
+    assert!(matches!(
+        parse_args(&s(&[
+            "client",
+            "--connect",
+            "127.0.0.1:4433",
+            "--input",
+            "--no-input"
+        ])),
+        Err(M2Error::Cli(_))
+    ));
 
     // Invalid fingerprint fails
     assert!(matches!(
@@ -228,6 +272,106 @@ fn loopback_bench_subcommand_parses_defaults_and_rejects_conflicting_flags() {
     // Conflicting --text and --json rejected
     assert!(matches!(
         parse_args(&s(&["loopback-bench", "--text", "--json"])),
+        Err(M2Error::Cli(_))
+    ));
+}
+
+#[test]
+fn click_latency_bench_subcommand_parses_loopback_remote_and_validation_rules() {
+    // Defaults
+    let action = parse_args(&s(&["click-latency-bench"])).unwrap();
+    let CliAction::ClickLatencyBench(cfg) = action else {
+        panic!("expected CliAction::ClickLatencyBench");
+    };
+    assert_eq!(cfg.width, 1280);
+    assert_eq!(cfg.height, 720);
+    assert_eq!(cfg.fps, 60);
+    assert_eq!(cfg.clicks, 20);
+    assert_eq!(cfg.encoder, EncoderChoice::Auto);
+    assert_eq!(cfg.decoder, DecoderChoice::Auto);
+    assert_eq!(cfg.bitrate_kbps, 6000);
+    assert_eq!(cfg.timeout_ms, 1000);
+    assert!((cfg.color_threshold - 80.0).abs() < f64::EPSILON);
+    assert!(!cfg.pace_realtime);
+    assert_eq!(cfg.connect, None);
+    assert_eq!(cfg.fingerprint, None);
+    assert!(!cfg.allow_loopback);
+    assert_eq!(cfg.output_format, OutputFormat::Text);
+
+    // Remote mode with --connect requires --fingerprint
+    assert!(matches!(
+        parse_args(&s(&[
+            "click-latency-bench",
+            "--connect",
+            "127.0.0.1:4433",
+            "--allow-loopback"
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+
+    // Full remote flags succeed
+    let hex_fp = "ab".repeat(32);
+    let remote = parse_args(&s(&[
+        "click-latency-bench",
+        "--width",
+        "640",
+        "--height",
+        "360",
+        "--fps",
+        "30",
+        "--clicks",
+        "12",
+        "--encoder",
+        "x264",
+        "--decoder",
+        "software",
+        "--bitrate-kbps",
+        "3000",
+        "--timeout-ms",
+        "1500",
+        "--color-threshold",
+        "65.5",
+        "--pace-realtime",
+        "--connect",
+        "127.0.0.1:4433",
+        "--fingerprint",
+        &hex_fp,
+        "--allow-loopback",
+        "--json",
+    ]))
+    .unwrap();
+    let CliAction::ClickLatencyBench(cfg) = remote else {
+        panic!("expected CliAction::ClickLatencyBench");
+    };
+    assert_eq!(cfg.width, 640);
+    assert_eq!(cfg.height, 360);
+    assert_eq!(cfg.fps, 30);
+    assert_eq!(cfg.clicks, 12);
+    assert_eq!(cfg.encoder, EncoderChoice::X264);
+    assert_eq!(cfg.decoder, DecoderChoice::Software);
+    assert_eq!(cfg.bitrate_kbps, 3000);
+    assert_eq!(cfg.timeout_ms, 1500);
+    assert!((cfg.color_threshold - 65.5).abs() < f64::EPSILON);
+    assert!(cfg.pace_realtime);
+    assert_eq!(
+        cfg.connect,
+        Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433))
+    );
+    assert!(cfg.fingerprint.is_some());
+    assert!(cfg.allow_loopback);
+    assert_eq!(cfg.output_format, OutputFormat::Json);
+
+    // Zero clicks, zero timeout, non-positive threshold rejected
+    assert!(matches!(
+        parse_args(&s(&["click-latency-bench", "--clicks", "0"])),
+        Err(M2Error::Cli(_))
+    ));
+    assert!(matches!(
+        parse_args(&s(&["click-latency-bench", "--timeout-ms", "0"])),
+        Err(M2Error::Cli(_))
+    ));
+    assert!(matches!(
+        parse_args(&s(&["click-latency-bench", "--color-threshold", "0"])),
         Err(M2Error::Cli(_))
     ));
 }

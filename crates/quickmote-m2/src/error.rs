@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use quickmote_capture::CaptureError;
+use quickmote_input::InputError;
 use quickmote_media::MediaError;
 use quickmote_transport::TransportError;
 
@@ -14,6 +15,8 @@ pub enum M2Error {
     Cli(String),
     /// Desktop or synthetic capture source failure.
     Capture(CaptureError),
+    /// Remote input translation, host injection, or click-to-display latency measurement failure.
+    Input(InputError),
     /// Video encoding, decoding, or pixel-buffer validation failure.
     Media(MediaError),
     /// QUIC transport, TLS trust, address policy, or control-stream failure.
@@ -29,6 +32,7 @@ impl fmt::Display for M2Error {
         match self {
             Self::Cli(msg) => write!(f, "CLI error: {msg}"),
             Self::Capture(err) => write!(f, "capture error: {err}"),
+            Self::Input(err) => write!(f, "input error: {err}"),
             Self::Media(err) => write!(f, "media error: {err}"),
             Self::Transport(err) => write!(f, "transport error: {err}"),
             Self::Sink(msg) => write!(f, "sink error: {msg}"),
@@ -41,6 +45,7 @@ impl Error for M2Error {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Capture(err) => Some(err),
+            Self::Input(err) => Some(err),
             Self::Media(err) => Some(err),
             Self::Transport(err) => Some(err),
             Self::Io(err) => Some(err),
@@ -52,6 +57,12 @@ impl Error for M2Error {
 impl From<CaptureError> for M2Error {
     fn from(err: CaptureError) -> Self {
         Self::Capture(err)
+    }
+}
+
+impl From<InputError> for M2Error {
+    fn from(err: InputError) -> Self {
+        Self::Input(err)
     }
 }
 

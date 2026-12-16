@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 quickmote-capture = { path = "../quickmote-capture" }
+quickmote-input = { path = "../quickmote-input" }
 quickmote-media = { path = "../quickmote-media" }
 quickmote-probe = { path = "../quickmote-probe" }
 quickmote-protocol = { path = "../quickmote-protocol" }

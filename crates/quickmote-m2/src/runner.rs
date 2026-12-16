@@ -1,42 +1,53 @@
 //! Milestone M2 host streamer, client receiver, and end-to-end QUIC loopback benchmark runners.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
-    CapturedFrame, FrameSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
-    SyntheticSourceConfig, WaylandBackendPreference, WaylandPortalCaptureConfig,
-    WaylandPortalFrameSource,
+    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, FrameSource, PortalCursorMode,
+    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
+    WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+};
+use quickmote_input::{
+    evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
+    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode, MacKeyInput,
+    NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
+    WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, ClientVideoMetricsCollector,
     ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame, DecoderBackendKind,
     DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
     EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
-    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, NegotiatedEncoder, PixelFormat, RawFrame,
-    VideoDecoder, VideoDimensions, VideoEncoder,
+    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder, PixelFormat,
+    RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
 };
 use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
-    DropReason, FeatureFlags, FrameReassemblerConfig, NegotiationOffer, ProtocolVersion,
+    ButtonState, DropReason, FeatureFlags, FrameReassemblerConfig, InputEvent, InputEventPayload,
+    KeyState, ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram,
+    ProtocolVersion,
 };
 use quickmote_transport::{
-    classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientRecvEvent,
-    ClientVideoSession, HostControlEvent, HostStreamConfig, HostVideoSession, NetworkPathKind,
-    NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
+    classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
+    ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
+    HostStreamConfig, HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer,
+    TransportError, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    ClientCliConfig, DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice,
+    ClickLatencyBenchConfig, ClientCliConfig, DecoderChoice, EncoderChoice, HostCliConfig,
+    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
     LoopbackBenchConfig, PortalSourceChoice, RenderSinkChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
+use crate::input_pipe::{read_next_viewer_input, translate_viewer_input, TranslatedViewerInput};
 use crate::sink::{FrameSink, HeadlessBenchSink, MacOsWindowSink, ViewerTelemetry};
 
 /// JSON schema version emitted by `quickmote-m2` reports.
@@ -118,7 +129,84 @@ pub struct HostRunReport {
     pub keyframe_requests_handled: u64,
     /// Smoothed QUIC round-trip time estimate in milliseconds before connection close.
     pub rtt_ms: f64,
+    /// Whether `FeatureFlags::INPUT_CONTROL` was negotiated for this session.
+    pub input_control_negotiated: bool,
+    /// Active host remote input injection backend identifier (e.g. `"mutter-remote-desktop"`, `"fake"`, `"disabled"`).
+    pub input_backend: String,
+    /// Total unreliable pointer position datagrams received and applied on the host.
+    pub pointer_events_received: u64,
+    /// Total reliable discrete input events received and applied on the host.
+    pub input_events_received: u64,
     /// Non-fatal warnings recorded during startup or streaming.
+    pub warnings: Vec<String>,
+}
+
+/// Functional verification summary for M3 remote input control executed over live QUIC loopback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct M3FunctionalChecks {
+    /// Whether `FeatureFlags::INPUT_CONTROL` was negotiated during the session handshake.
+    pub input_control_negotiated: bool,
+    /// Number of unreliable pointer datagrams received on host datagram channel `1`.
+    pub pointer_datagrams_received: u64,
+    /// Whether mouse scroll events arrived intact on the host over the priority-30 stream.
+    pub scroll_verified: bool,
+    /// Whether ASCII and Polish UTF-8 diacritics (`"zażółć gęślą jaźń"`) arrived intact.
+    pub polish_utf8_verified: bool,
+    /// Whether macOS `Cmd+C` translated to Linux `Ctrl+C` under `AutoTranslate`.
+    pub cmd_to_ctrl_shortcut_verified: bool,
+    /// Whether terminal `Ctrl+C` was preserved verbatim as `Ctrl+C` under `AutoTranslate`.
+    pub terminal_ctrl_preserved_verified: bool,
+}
+
+impl M3FunctionalChecks {
+    /// Returns `true` when every M3 remote input functional check passed.
+    #[must_use]
+    pub const fn all_passed(&self) -> bool {
+        self.input_control_negotiated
+            && self.pointer_datagrams_received > 0
+            && self.scroll_verified
+            && self.polish_utf8_verified
+            && self.cmd_to_ctrl_shortcut_verified
+            && self.terminal_ctrl_preserved_verified
+    }
+}
+
+/// Complete report produced by `quickmote-m2 click-latency-bench`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickLatencyBenchReport {
+    /// JSON report schema version (`1`).
+    pub schema_version: u32,
+    /// Execution mode identifier (`"click-latency-bench-loopback"` or `"click-latency-bench-remote"`).
+    pub mode: String,
+    /// Host/client platform and CPU architecture string.
+    pub platform: String,
+    /// Negotiated Quickmote wire protocol version (e.g. `"1.0"`).
+    pub protocol_version: String,
+    /// Negotiated video codec identifier (e.g. `"h264"`).
+    pub codec: String,
+    /// Active host encoder backend identifier.
+    pub encoder_backend: String,
+    /// Whether the active host encoder backend is hardware-accelerated.
+    pub encoder_hardware_accelerated: bool,
+    /// Active client decoder backend identifier.
+    pub decoder_backend: String,
+    /// Whether the active client decoder backend is hardware-accelerated.
+    pub decoder_hardware_accelerated: bool,
+    /// Active stream width in pixels.
+    pub width: u32,
+    /// Active stream height in pixels.
+    pub height: u32,
+    /// Target frame rate in frames per second.
+    pub target_fps: u32,
+    /// Classified transport network path (`"loopback"`, `"tailscale-direct"`, etc.).
+    pub network_path: String,
+    /// Aggregated single-clock click-to-display latency summary and MVP target check.
+    pub click_latency: ClickLatencySummary,
+    /// Functional M3 input checks (populated in loopback mode; `None` in remote live mode).
+    pub functional_checks: Option<M3FunctionalChecks>,
+    /// Total decoded frames observed during the benchmark session.
+    pub frames_decoded: u64,
+    /// Non-fatal warnings recorded during setup or measurement.
     pub warnings: Vec<String>,
 }
 
@@ -132,19 +220,30 @@ pub fn current_platform_id() -> String {
     )
 }
 
-/// Builds the default M2 protocol negotiation offer supporting H.264, keyframe requests, and
-/// diagnostics telemetry.
+/// Builds a protocol negotiation offer supporting H.264, keyframe requests, diagnostics telemetry,
+/// and optionally [`FeatureFlags::INPUT_CONTROL`] when `enable_input` is `true`.
 #[must_use]
-pub fn default_negotiation_offer() -> NegotiationOffer {
+pub fn negotiation_offer(enable_input: bool) -> NegotiationOffer {
+    let mut features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::KEYFRAME_REQUEST)
+        .union(FeatureFlags::DIAGNOSTICS);
+    if enable_input {
+        features = features.union(FeatureFlags::INPUT_CONTROL);
+    }
     NegotiationOffer {
         min_version: ProtocolVersion::CURRENT,
         max_version: ProtocolVersion::CURRENT,
-        features: FeatureFlags::VIDEO_H264
-            .union(FeatureFlags::KEYFRAME_REQUEST)
-            .union(FeatureFlags::DIAGNOSTICS),
+        features,
         codecs: vec![Codec::H264],
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// Builds the default protocol negotiation offer supporting H.264, keyframe requests,
+/// diagnostics telemetry, and M3 remote input control ([`FeatureFlags::INPUT_CONTROL`]).
+#[must_use]
+pub fn default_negotiation_offer() -> NegotiationOffer {
+    negotiation_offer(true)
 }
 
 const fn convert_pixel_format(fmt: CapturePixelFormat) -> PixelFormat {
@@ -447,26 +546,174 @@ async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+enum HostInputWork {
+    Pointer(PointerPositionDatagram),
+    Event(InputEvent),
+}
+
+fn spawn_host_input_pipeline(
+    mut input_rx: HostInputReceiver,
+    mut injector: Box<dyn InputInjector>,
+    pointer_counter: Arc<AtomicU64>,
+    event_counter: Arc<AtomicU64>,
+    mut stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<Vec<String>> {
+    let (work_tx, mut work_rx) = mpsc::channel::<HostInputWork>(256);
+    let injector_worker = tokio::task::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        while let Some(work) = work_rx.blocking_recv() {
+            let res = match work {
+                HostInputWork::Pointer(pos) => {
+                    pointer_counter.fetch_add(1, Ordering::Relaxed);
+                    injector.move_pointer_absolute(pos.x_norm, pos.y_norm)
+                }
+                HostInputWork::Event(ev) => {
+                    event_counter.fetch_add(1, Ordering::Relaxed);
+                    injector.apply_event(&ev.payload)
+                }
+            };
+            if let Err(err) = res {
+                if warnings.len() < 8 {
+                    warnings.push(sanitize_text(&format!(
+                        "Host input injection warning: {err}"
+                    )));
+                }
+            }
+        }
+        let _ = injector.release_all();
+        injector.stop();
+        warnings
+    });
+
+    tokio::spawn(async move {
+        let mut warnings = Vec::new();
+        loop {
+            tokio::select! {
+                res = input_rx.recv_input() => {
+                    match res {
+                        Ok(HostInputEvent::Pointer(pos)) => {
+                            // Pointer datagrams are high-frequency: drop stale samples if the injector queue is full.
+                            let _ = work_tx.try_send(HostInputWork::Pointer(pos));
+                        }
+                        Ok(HostInputEvent::Event(ev)) => {
+                            if work_tx.send(HostInputWork::Event(ev)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(HostInputEvent::Closed { .. }) => break,
+                        Err(err) => {
+                            warnings.push(sanitize_text(&format!(
+                                "Host input receiver stopped: {err}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(work_tx);
+        if let Ok(worker_warnings) = injector_worker.await {
+            warnings.extend(worker_warnings);
+        }
+        warnings
+    })
+}
+
 /// Runs a live host capture -> encode -> QUIC datagram streaming session while concurrently
 /// servicing client control messages (`Ping`, `KeyframeRequest`, `SessionEnd`).
 ///
 /// Capture and encoding execute on a dedicated blocking thread (`tokio::task::spawn_blocking`)
 /// connected via a bounded channel so the async QUIC transport and control stream stay responsive.
+/// Remote input events (if negotiated) are consumed with a [`NoopInputInjector`]; use
+/// [`run_host_stream_with_input`] to supply a live or fake [`InputInjector`].
 ///
 /// # Errors
 ///
 /// Returns [`M2Error`] if capture, encoding, or QUIC transport fails unexpectedly.
 pub async fn run_host_stream(
-    mut session: HostVideoSession,
-    mut source: Box<dyn FrameSource + Send>,
-    mut encoder: Box<dyn VideoEncoder + Send>,
+    session: HostVideoSession,
+    source: Box<dyn FrameSource + Send>,
+    encoder: Box<dyn VideoEncoder + Send>,
     video: VideoStreamParams,
     max_frames: u64,
     warnings: Vec<String>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_stream_with_input(
+        session,
+        source,
+        encoder,
+        HostStreamRunParams {
+            video,
+            max_frames,
+            warnings,
+        },
+        Box::new(NoopInputInjector::new()),
+        shutdown,
+    )
+    .await
+}
+
+/// Parameters controlling a host streaming session run by [`run_host_stream_with_input`].
+#[derive(Debug, Clone)]
+pub struct HostStreamRunParams {
+    /// Active video stream dimensions, frame rate, and encoder metadata.
+    pub video: VideoStreamParams,
+    /// Maximum frames to send (`0` = stream continuously until client disconnects or shutdown).
+    pub max_frames: u64,
+    /// Non-fatal warnings accumulated during capture/encoder/injector setup.
+    pub warnings: Vec<String>,
+}
+
+/// Runs a live host capture -> encode -> QUIC datagram streaming session while concurrently
+/// servicing client control messages and injecting remote M3 input events into `injector`.
+///
+/// Always calls [`InputInjector::release_all`] and [`InputInjector::stop`] on session exit so no
+/// keys or mouse buttons remain stuck on the host.
+///
+/// # Errors
+///
+/// Returns [`M2Error`] if capture, encoding, input receiver setup, or QUIC transport fails.
+pub async fn run_host_stream_with_input(
+    mut session: HostVideoSession,
+    mut source: Box<dyn FrameSource + Send>,
+    mut encoder: Box<dyn VideoEncoder + Send>,
+    params: HostStreamRunParams,
+    mut injector: Box<dyn InputInjector>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
+    let HostStreamRunParams {
+        video,
+        max_frames,
+        mut warnings,
+    } = params;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec.as_str().to_string();
+    let input_control_negotiated = session.input_enabled();
+    let input_backend = injector.backend_kind().as_str().to_string();
+    let pointer_events_received = Arc::new(AtomicU64::new(0));
+    let input_events_received = Arc::new(AtomicU64::new(0));
+
+    let (input_stop_tx, input_stop_rx) = watch::channel(false);
+    let input_task = if input_control_negotiated {
+        let input_rx = session.take_input_receiver()?;
+        Some(spawn_host_input_pipeline(
+            input_rx,
+            injector,
+            Arc::clone(&pointer_events_received),
+            Arc::clone(&input_events_received),
+            input_stop_rx,
+        ))
+    } else {
+        let _ = injector.release_all();
+        injector.stop();
+        None
+    };
 
     let (tx, mut rx) =
         mpsc::channel::<Result<EncodedPacket, M2Error>>(HOST_PACKET_CHANNEL_CAPACITY);
@@ -591,8 +838,12 @@ pub async fn run_host_stream(
     let _ = worker.await;
 
     if let Some(err) = worker_error {
+        let _ = input_stop_tx.send(true);
         let _ = session.send_session_end("host pipeline error").await;
         session.close();
+        if let Some(handle) = input_task {
+            let _ = handle.await;
+        }
         return Err(err);
     }
 
@@ -640,7 +891,14 @@ pub async fn run_host_stream(
     }
 
     let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+    let _ = input_stop_tx.send(true);
     session.close();
+
+    if let Some(handle) = input_task {
+        if let Ok(input_warnings) = handle.await {
+            warnings.extend(input_warnings);
+        }
+    }
 
     Ok(HostRunReport {
         schema_version: SCHEMA_VERSION,
@@ -656,6 +914,10 @@ pub async fn run_host_stream(
         datagrams_sent,
         keyframe_requests_handled,
         rtt_ms,
+        input_control_negotiated,
+        input_backend,
+        pointer_events_received: pointer_events_received.load(Ordering::Relaxed),
+        input_events_received: input_events_received.load(Ordering::Relaxed),
         warnings,
     })
 }
@@ -847,6 +1109,162 @@ impl ClientDecodeStage {
 /// # Errors
 ///
 /// Returns [`M2Error`] if QUIC transport, decoding, or frame sink presentation fails.
+struct ClientInputBridge {
+    stop_tx: watch::Sender<bool>,
+    events_sent: Arc<AtomicU64>,
+    warnings: Arc<Mutex<Vec<String>>>,
+    sender_task: tokio::task::JoinHandle<()>,
+}
+
+impl ClientInputBridge {
+    fn start(
+        mut stdout: ChildStdout,
+        mut input_sender: ClientInputSender,
+        mode: InputModeChoice,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::channel::<TranslatedViewerInput>(256);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let events_sent = Arc::new(AtomicU64::new(0));
+        let sent_counter = Arc::clone(&events_sent);
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let reader_warnings = Arc::clone(&warnings);
+
+        let key_mode = match mode {
+            InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
+            InputModeChoice::Physical => KeyMappingMode::Physical,
+        };
+
+        std::thread::spawn(move || {
+            let mut translator = InputTranslator::new(key_mode);
+            loop {
+                match read_next_viewer_input(&mut stdout) {
+                    Ok(Some(msg)) => {
+                        let translated = translate_viewer_input(msg, &mut translator);
+                        if tx.blocking_send(translated).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        let mut guard = reader_warnings
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.push(sanitize_text(&format!(
+                            "Viewer input pipe reader stopped on protocol error: {err}"
+                        )));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let sender_task = tokio::spawn(async move {
+            let mut pointer_seq = 1u64;
+            let mut event_seq = 1u64;
+            loop {
+                tokio::select! {
+                    maybe_item = rx.recv() => {
+                        let Some(item) = maybe_item else {
+                            break;
+                        };
+                        match item {
+                            TranslatedViewerInput::Pointer(mut pos) => {
+                                pos.sequence = pointer_seq;
+                                pointer_seq = pointer_seq.saturating_add(1);
+                                if input_sender.send_pointer_position(pos).is_ok() {
+                                    sent_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            TranslatedViewerInput::Events { client_ts_us, payloads } => {
+                                for payload in payloads {
+                                    let ev = InputEvent {
+                                        sequence: event_seq,
+                                        client_ts_us,
+                                        payload,
+                                    };
+                                    event_seq = event_seq.saturating_add(1);
+                                    if input_sender.send_input_event(&ev).await.is_ok() {
+                                        sent_counter.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        input_sender.finish();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let release = InputEvent {
+                sequence: event_seq,
+                client_ts_us: 0,
+                payload: InputEventPayload::ReleaseAll,
+            };
+            let _ = input_sender.send_input_event(&release).await;
+            input_sender.finish();
+        });
+
+        Self {
+            stop_tx,
+            events_sent,
+            warnings,
+            sender_task,
+        }
+    }
+
+    fn events_sent_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.events_sent)
+    }
+
+    async fn stop(self) -> Vec<String> {
+        let _ = self.stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(200), self.sender_task).await;
+        self.warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn spawn_macos_window_with_input(
+    config: &ClientCliConfig,
+    session: &mut ClientVideoSession,
+    input_active: bool,
+) -> Result<(MacOsWindowSink, Option<ClientInputBridge>), M2Error> {
+    let mut mac_sink = MacOsWindowSink::spawn_with_input(
+        config.lang.as_str(),
+        None,
+        config.viewer_bin.as_deref(),
+        input_active,
+        config.input_mode.as_str(),
+    )?;
+    let input_bridge = if input_active {
+        if let Some(stdout) = mac_sink.take_input_stdout() {
+            let sender = session.take_input_sender()?;
+            Some(ClientInputBridge::start(stdout, sender, config.input_mode))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((mac_sink, input_bridge))
+}
+
+struct ClientStreamOptions<'a> {
+    mode: &'a str,
+    max_frames: u64,
+    warnings: Vec<String>,
+    shutdown: Option<watch::Receiver<bool>>,
+    input_bridge: Option<ClientInputBridge>,
+}
+
 pub async fn run_client_stream(
     session: ClientVideoSession,
     decoder: Box<dyn VideoDecoder>,
@@ -860,10 +1278,13 @@ pub async fn run_client_stream(
         session,
         ClientDecodeStage::Decode(decoder),
         sink,
-        mode,
-        max_frames,
-        warnings,
-        shutdown,
+        ClientStreamOptions {
+            mode,
+            max_frames,
+            warnings,
+            shutdown,
+            input_bridge: None,
+        },
     )
     .await
 }
@@ -903,10 +1324,13 @@ pub async fn run_client_passthrough_stream(
             dimensions,
         },
         sink,
-        mode,
-        max_frames,
-        warnings,
-        shutdown,
+        ClientStreamOptions {
+            mode,
+            max_frames,
+            warnings,
+            shutdown,
+            input_bridge: None,
+        },
     )
     .await
 }
@@ -924,6 +1348,8 @@ struct ConsumerWorkerContext {
     cancel: Arc<AtomicBool>,
     hit_limit: Arc<AtomicBool>,
     done: Arc<Notify>,
+    input_enabled: Option<bool>,
+    input_events_sent: Option<Arc<AtomicU64>>,
 }
 
 fn run_client_consumer_worker(
@@ -951,6 +1377,12 @@ fn run_client_consumer_worker(
                 &ctx.network_path,
                 &summary,
                 "Streaming",
+                (
+                    ctx.input_enabled,
+                    ctx.input_events_sent
+                        .as_ref()
+                        .map(|counter| counter.load(Ordering::Relaxed)),
+                ),
             );
             sink.publish_telemetry(&telemetry)?;
             published_any_telemetry = true;
@@ -1094,6 +1526,12 @@ fn run_client_consumer_worker(
             &ctx.network_path,
             &summary,
             "Stream ended",
+            (
+                ctx.input_enabled,
+                ctx.input_events_sent
+                    .as_ref()
+                    .map(|counter| counter.load(Ordering::Relaxed)),
+            ),
         );
         let _ = ctx.sink.publish_telemetry(&final_telemetry);
     }
@@ -1111,11 +1549,15 @@ async fn run_client_stream_inner(
     mut session: ClientVideoSession,
     decode_stage: ClientDecodeStage,
     sink: Box<dyn FrameSink>,
-    mode: &str,
-    max_frames: u64,
-    warnings: Vec<String>,
-    mut shutdown: Option<watch::Receiver<bool>>,
+    options: ClientStreamOptions<'_>,
 ) -> Result<M2SessionReport, M2Error> {
+    let ClientStreamOptions {
+        mode,
+        max_frames,
+        mut warnings,
+        mut shutdown,
+        input_bridge,
+    } = options;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec;
     let video_params = session.video_params().clone();
@@ -1123,6 +1565,10 @@ async fn run_client_stream_inner(
     let decoder_backend = decode_stage.backend();
     let decoder_hardware_accelerated = decode_stage.is_hardware();
     let render_sink = sink.name().to_string();
+    let input_enabled = input_bridge.as_ref().map(|_| true);
+    let input_events_sent = input_bridge
+        .as_ref()
+        .map(ClientInputBridge::events_sent_counter);
 
     // Sample control-stream RTT and probe Tailscale peer path concurrently up front so loopback
     // stays zero-overhead and Tailscale peers resolve direct vs relayed without blocking streaming.
@@ -1164,6 +1610,8 @@ async fn run_client_stream_inner(
         cancel: Arc::clone(&cancel_consumer),
         hit_limit: Arc::clone(&consumer_hit_limit),
         done: Arc::clone(&consumer_done),
+        input_enabled,
+        input_events_sent,
     };
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
 
@@ -1283,6 +1731,9 @@ async fn run_client_stream_inner(
     }
 
     drop(tx);
+    if let Some(bridge) = input_bridge {
+        warnings.extend(bridge.stop().await);
+    }
     let worker_res = worker
         .await
         .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
@@ -1323,7 +1774,9 @@ fn build_viewer_telemetry(
     network_path: &str,
     summary: &ClientVideoMetricsSummary,
     status_text: &str,
+    input_meta: (Option<bool>, Option<u64>),
 ) -> ViewerTelemetry {
+    let (input_enabled, input_events_sent) = input_meta;
     ViewerTelemetry {
         width: video.width,
         height: video.height,
@@ -1340,6 +1793,9 @@ fn build_viewer_telemetry(
         decode_p50_ms: summary.decode_ms.p50_ms,
         render_p50_ms: summary.render_ms.p50_ms,
         status_text: status_text.to_string(),
+        input_enabled,
+        input_events_sent,
+        click_to_display_p50_ms: None,
     }
 }
 
@@ -1450,19 +1906,70 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
     Ok(client_report)
 }
 
+fn build_host_input_injector(
+    config: &HostCliConfig,
+) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
+    let mut warnings = Vec::new();
+    let platform = Platform::current();
+    let backend_preference = match config.input_backend {
+        InputBackendChoice::Auto => WaylandInputBackendPreference::Auto,
+        InputBackendChoice::Mutter => WaylandInputBackendPreference::MutterDirect,
+        InputBackendChoice::Portal => WaylandInputBackendPreference::XdgPortal,
+    };
+
+    let build_wayland_cfg = || -> WaylandInputConfig {
+        let mut cfg = WaylandInputConfig::new(config.width, config.height);
+        cfg.backend_preference = backend_preference;
+        cfg.profile = format!("{}-input", config.profile);
+        cfg.allow_interactive = !config.unattended;
+        cfg
+    };
+
+    match config.input {
+        InputInjectorChoice::None => Ok((Box::new(NoopInputInjector::new()), warnings)),
+        InputInjectorChoice::Fake => Ok((Box::new(FakeInputInjector::new()), warnings)),
+        InputInjectorChoice::Wayland => {
+            let injector = WaylandRemoteDesktopInjector::connect(build_wayland_cfg())?;
+            Ok((Box::new(injector), warnings))
+        }
+        InputInjectorChoice::Auto => {
+            if platform != Platform::Linux {
+                warnings.push(format!(
+                    "Live Wayland RemoteDesktop input injection is unavailable on `{}`; selected fake input injector.",
+                    platform.as_str()
+                ));
+                Ok((Box::new(FakeInputInjector::new()), warnings))
+            } else {
+                match WaylandRemoteDesktopInjector::connect(build_wayland_cfg()) {
+                    Ok(injector) => Ok((Box::new(injector), warnings)),
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "Wayland RemoteDesktop input injection unavailable ({err}); selected fake input injector."
+                        )));
+                        Ok((Box::new(FakeInputInjector::new()), warnings))
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Executes the `quickmote-m2 host` CLI workflow: binds [`QuicVideoServer`], prints a sanitized
 /// startup banner to `stderr` (listening port and TLS SHA-256 fingerprint), accepts one client
-/// session, streams video frames, and returns a [`HostRunReport`].
+/// session, streams video frames while injecting M3 remote input, and returns a [`HostRunReport`].
 ///
 /// # Errors
 ///
-/// Returns [`M2Error`] if capture, encoder setup, bind policy validation, or QUIC streaming fails.
+/// Returns [`M2Error`] if capture, encoder setup, input injector setup, bind policy validation,
+/// or QUIC streaming fails.
 pub async fn run_host_cli(
     config: &HostCliConfig,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let dimensions = VideoDimensions::new(config.width, config.height)?;
     let (source, mut warnings) = build_host_source(config)?;
+    let (injector, input_warnings) = build_host_input_injector(config)?;
+    warnings.extend(input_warnings);
 
     let input_format = convert_pixel_format(source.source_info().pixel_format);
     let enc_config = EncoderConfig {
@@ -1492,11 +1999,12 @@ pub async fn run_host_cli(
     } else {
         NetworkPolicy::TailscaleOnly
     };
+    let offer_input = config.input != InputInjectorChoice::None;
 
     let server = QuicVideoServer::bind(
         config.bind,
         HostStreamConfig {
-            offer: default_negotiation_offer(),
+            offer: negotiation_offer(offer_input),
             video: video_params.clone(),
             network_policy,
         },
@@ -1521,13 +2029,16 @@ pub async fn run_host_cli(
     };
     let session = session_res?;
 
-    let report = run_host_stream(
+    let report = run_host_stream_with_input(
         session,
         source,
         encoder,
-        video_params,
-        config.frames,
-        warnings,
+        HostStreamRunParams {
+            video: video_params,
+            max_frames: config.frames,
+            warnings,
+        },
+        injector,
         shutdown,
     )
     .await;
@@ -1538,7 +2049,8 @@ pub async fn run_host_cli(
 
 /// Executes the `quickmote-m2 client` CLI workflow: connects to the configured QUIC host,
 /// initializes the selected decoder and presentation sink (`headless` or `macos-window`),
-/// streams and renders video frames, and returns an [`M2SessionReport`].
+/// wires M3 remote input forwarding when negotiated, streams and renders video frames, and
+/// returns an [`M2SessionReport`].
 ///
 /// # Errors
 ///
@@ -1558,10 +2070,10 @@ pub async fn run_client_cli(
         None => TrustPolicy::PrototypeTrustOnFirstUse,
     };
 
-    let session = ClientVideoSession::connect(
+    let mut session = ClientVideoSession::connect(
         config.connect,
         ClientConnectConfig {
-            offer: default_negotiation_offer(),
+            offer: negotiation_offer(config.enable_input),
             preferred_width: 1280,
             preferred_height: 720,
             preferred_fps: 60,
@@ -1572,42 +2084,1290 @@ pub async fn run_client_cli(
     )
     .await?;
 
+    let input_active = config.enable_input && session.input_enabled();
+
     if should_use_native_h264_passthrough(config.render, config.decoder, cfg!(target_os = "macos"))
     {
-        let sink: Box<dyn FrameSink> = Box::new(MacOsWindowSink::spawn(
-            config.viewer_bin.as_deref(),
-            config.lang.as_str(),
-        )?);
-        return run_client_passthrough_stream(
+        let (mac_sink, input_bridge) =
+            spawn_macos_window_with_input(config, &mut session, input_active)?;
+        let dimensions =
+            VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+        return run_client_stream_inner(
             session,
-            sink,
-            DecoderBackendKind::VideoToolbox,
-            "client",
-            config.max_frames,
-            Vec::new(),
-            shutdown,
+            ClientDecodeStage::EncodedPassthrough {
+                backend: DecoderBackendKind::VideoToolbox,
+                dimensions,
+            },
+            Box::new(mac_sink),
+            ClientStreamOptions {
+                mode: "client",
+                max_frames: config.max_frames,
+                warnings: Vec::new(),
+                shutdown,
+                input_bridge,
+            },
         )
         .await;
     }
 
     let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
     let decoder = build_decoder(config.decoder, dims)?;
-    let sink: Box<dyn FrameSink> = match config.render {
-        RenderSinkChoice::Headless => Box::new(HeadlessBenchSink::new()),
-        RenderSinkChoice::MacOsWindow => Box::new(MacOsWindowSink::spawn(
-            config.viewer_bin.as_deref(),
-            config.lang.as_str(),
-        )?),
+    let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
+    {
+        RenderSinkChoice::Headless => (Box::new(HeadlessBenchSink::new()), None),
+        RenderSinkChoice::MacOsWindow => {
+            let (mac_sink, bridge) =
+                spawn_macos_window_with_input(config, &mut session, input_active)?;
+            (Box::new(mac_sink), bridge)
+        }
     };
 
-    run_client_stream(
+    run_client_stream_inner(
         session,
-        decoder,
+        ClientDecodeStage::Decode(decoder),
         sink,
-        "client",
-        config.max_frames,
-        Vec::new(),
-        shutdown,
+        ClientStreamOptions {
+            mode: "client",
+            max_frames: config.max_frames,
+            warnings: Vec::new(),
+            shutdown,
+            input_bridge,
+        },
     )
     .await
+}
+
+const CLICK_TARGET_BOX_SIZE: u32 = 160;
+const CLICK_DETECT_ROI_SIZE: u32 = 120;
+const CLICK_DARK_BGRA: [u8; 4] = [0x10, 0x10, 0x10, 0xFF];
+const CLICK_GREEN_BGRA: [u8; 4] = [0x10, 0xF0, 0x10, 0xFF];
+const CLICK_BG_BGRA: [u8; 4] = [0x24, 0x28, 0x30, 0xFF];
+const CLICK_BAR_BGRA: [u8; 4] = [0xD0, 0x90, 0x30, 0xFF];
+
+/// Synthetic [`FrameSource`] whose centered `160x160` target box flips immediately between
+/// `#101010` and `#10F010` whenever an atomic toggle counter increments.
+///
+/// Used by [`run_click_latency_bench`] to measure real single-clock click-to-display latency
+/// through the full Quickmote QUIC input -> host -> H.264 encode -> QUIC video -> decode pipeline.
+#[derive(Debug)]
+pub struct ReactiveClickFrameSource {
+    width: u32,
+    height: u32,
+    fps: u32,
+    pace_realtime: bool,
+    toggle_counter: Arc<AtomicU64>,
+    info: CaptureSourceInfo,
+    dark_template: Vec<u8>,
+    green_template: Vec<u8>,
+    bar_max_x: usize,
+    sequence: u64,
+    stopped: bool,
+    started_at: Instant,
+    pacing_origin: Option<Instant>,
+}
+
+impl ReactiveClickFrameSource {
+    /// Creates a new [`ReactiveClickFrameSource`] rendering `width x height` BGRA8 frames at `fps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::InvalidConfig`] if dimensions or `fps` are zero or overflow buffer
+    /// size calculations.
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        pace_realtime: bool,
+        toggle_counter: Arc<AtomicU64>,
+    ) -> Result<Self, CaptureError> {
+        if width == 0 || height == 0 {
+            return Err(CaptureError::InvalidConfig(format!(
+                "reactive click frame dimensions must be non-zero, got {width}x{height}"
+            )));
+        }
+        if fps == 0 {
+            return Err(CaptureError::InvalidConfig(
+                "reactive click frame rate must be greater than zero".to_string(),
+            ));
+        }
+        let frame_len = CapturePixelFormat::Bgra8
+            .bytes_per_frame(width, height)
+            .ok_or_else(|| {
+                CaptureError::InvalidConfig("reactive click frame byte size overflow".to_string())
+            })?;
+
+        let box_w = CLICK_TARGET_BOX_SIZE.min(width);
+        let box_h = CLICK_TARGET_BOX_SIZE.min(height);
+        let box_x = ((width - box_w) / 2) as usize;
+        let box_y = ((height - box_h) / 2) as usize;
+
+        let dark_template = build_click_template(
+            frame_len,
+            width as usize,
+            height as usize,
+            (box_x, box_y, box_w as usize, box_h as usize),
+            CLICK_DARK_BGRA,
+        );
+        let green_template = build_click_template(
+            frame_len,
+            width as usize,
+            height as usize,
+            (box_x, box_y, box_w as usize, box_h as usize),
+            CLICK_GREEN_BGRA,
+        );
+
+        let bar_max_x = box_x.saturating_sub(8).min(96);
+        let info = CaptureSourceInfo {
+            kind: CaptureSourceKind::Synthetic,
+            width,
+            height,
+            fps,
+            pixel_format: CapturePixelFormat::Bgra8,
+            display_id: "reactive-click-0".to_string(),
+            used_restore_token: false,
+            display_picker_shown: false,
+        };
+
+        Ok(Self {
+            width,
+            height,
+            fps,
+            pace_realtime,
+            toggle_counter,
+            info,
+            dark_template,
+            green_template,
+            bar_max_x,
+            sequence: 0,
+            stopped: false,
+            started_at: Instant::now(),
+            pacing_origin: None,
+        })
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+}
+
+fn build_click_template(
+    frame_len: usize,
+    width: usize,
+    height: usize,
+    box_rect: (usize, usize, usize, usize),
+    box_color: [u8; 4],
+) -> Vec<u8> {
+    let (box_x, box_y, box_w, box_h) = box_rect;
+    let mut bg_row = vec![0u8; width * 4];
+    for px in bg_row.as_chunks_mut::<4>().0 {
+        *px = CLICK_BG_BGRA;
+    }
+
+    let mut box_row = bg_row.clone();
+    let box_start = box_x * 4;
+    let box_end = (box_x + box_w) * 4;
+    for px in box_row[box_start..box_end].as_chunks_mut::<4>().0 {
+        *px = box_color;
+    }
+
+    let mut frame = vec![0u8; frame_len];
+    let row_bytes = width * 4;
+    for y in 0..height {
+        let dst = &mut frame[y * row_bytes..(y + 1) * row_bytes];
+        if y >= box_y && y < box_y + box_h {
+            dst.copy_from_slice(&box_row);
+        } else {
+            dst.copy_from_slice(&bg_row);
+        }
+    }
+    frame
+}
+
+impl FrameSource for ReactiveClickFrameSource {
+    fn source_info(&self) -> &CaptureSourceInfo {
+        &self.info
+    }
+
+    fn next_frame(&mut self) -> Result<CapturedFrame, CaptureError> {
+        if self.stopped {
+            return Err(CaptureError::EndOfStream);
+        }
+
+        if self.pace_realtime {
+            let origin = *self.pacing_origin.get_or_insert_with(Instant::now);
+            if self.sequence > 0 {
+                let frame_interval_ns = 1_000_000_000u128 / u128::from(self.fps);
+                let target_ns = frame_interval_ns.saturating_mul(u128::from(self.sequence));
+                let target_offset =
+                    Duration::from_nanos(u64::try_from(target_ns).unwrap_or(u64::MAX));
+                let deadline = origin + target_offset;
+                let now = Instant::now();
+                if deadline > now {
+                    std::thread::sleep(deadline - now);
+                }
+            }
+        } else if self.sequence > 0 {
+            // Brief yield keeps continuous unpaced streaming from saturating loopback UDP buffers.
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let capture_start_us = self.elapsed_us();
+        let toggles = self.toggle_counter.load(Ordering::Acquire);
+        let mut data = if toggles.is_multiple_of(2) {
+            self.dark_template.clone()
+        } else {
+            self.green_template.clone()
+        };
+
+        // Paint a narrow moving marker outside the center target box so video motion is live.
+        if self.bar_max_x >= 4 {
+            let bar_w = 4usize;
+            let span = self.bar_max_x - bar_w + 1;
+            let bar_x = (self.sequence as usize * 3) % span;
+            let row_bytes = self.width as usize * 4;
+            let bar_h = (self.height as usize).min(64);
+            for y in 0..bar_h {
+                let start = y * row_bytes + bar_x * 4;
+                for px in data[start..start + bar_w * 4].as_chunks_mut::<4>().0 {
+                    *px = CLICK_BAR_BGRA;
+                }
+            }
+        }
+
+        let capture_done_us = self.elapsed_us().max(capture_start_us);
+        let frame = CapturedFrame {
+            sequence: self.sequence,
+            width: self.width,
+            height: self.height,
+            pixel_format: CapturePixelFormat::Bgra8,
+            capture_start_us,
+            capture_done_us,
+            data,
+        };
+        self.sequence = self.sequence.saturating_add(1);
+        Ok(frame)
+    }
+
+    fn stop(&mut self) {
+        self.stopped = true;
+    }
+}
+
+/// Pixel-preserving deterministic fake H.264 encoder for fast `click-latency-bench --encoder fake --decoder fake`
+/// runs. Embeds the sampled center pixel `[B, G, R, A]` into a valid Annex-B packet trailer.
+struct ClickBenchFakeEncoder {
+    config: EncoderConfig,
+    frames_encoded: u64,
+}
+
+impl ClickBenchFakeEncoder {
+    fn new(config: EncoderConfig) -> Result<Self, MediaError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            frames_encoded: 0,
+        })
+    }
+}
+
+impl VideoEncoder for ClickBenchFakeEncoder {
+    fn backend(&self) -> EncoderBackendKind {
+        EncoderBackendKind::Fake
+    }
+
+    fn codec(&self) -> Codec {
+        Codec::H264
+    }
+
+    fn encode(&mut self, frame: &RawFrame) -> Result<Vec<EncodedPacket>, MediaError> {
+        let interval = u64::from(self.config.keyframe_interval.max(1));
+        let is_keyframe = self.frames_encoded.is_multiple_of(interval);
+        self.frames_encoded = self.frames_encoded.saturating_add(1);
+
+        let w = frame.dimensions.width as usize;
+        let h = frame.dimensions.height as usize;
+        let center_offset = ((h / 2) * w + (w / 2)) * 4;
+        let center_bgra = if center_offset + 4 <= frame.data.len() {
+            [
+                frame.data[center_offset],
+                frame.data[center_offset + 1],
+                frame.data[center_offset + 2],
+                frame.data[center_offset + 3],
+            ]
+        } else {
+            CLICK_DARK_BGRA
+        };
+
+        let mut payload = Vec::with_capacity(if is_keyframe { 40 } else { 20 });
+        if is_keyframe {
+            payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1F]);
+            payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80]);
+            payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]);
+        } else {
+            payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24]);
+        }
+        payload.extend_from_slice(&frame.sequence.to_be_bytes());
+        payload.extend_from_slice(&center_bgra);
+
+        let encode_start_us = frame.timestamps.capture_done_us;
+        let encode_done_us = encode_start_us.saturating_add(100);
+
+        Ok(vec![EncodedPacket {
+            sequence: frame.sequence,
+            codec: Codec::H264,
+            backend: EncoderBackendKind::Fake,
+            is_keyframe,
+            capture_start_us: frame.timestamps.capture_start_us,
+            capture_done_us: frame.timestamps.capture_done_us,
+            encode_start_us,
+            encode_done_us,
+            payload,
+        }])
+    }
+
+    fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Companion pixel-preserving fake H.264 decoder for [`ClickBenchFakeEncoder`].
+struct ClickBenchFakeDecoder {
+    dimensions: VideoDimensions,
+    frame_len: usize,
+    seen_keyframe: bool,
+}
+
+impl ClickBenchFakeDecoder {
+    fn new(dimensions: VideoDimensions) -> Result<Self, MediaError> {
+        VideoDimensions::new(dimensions.width, dimensions.height)?;
+        let frame_len = PixelFormat::Bgra8
+            .bytes_per_frame(dimensions.width, dimensions.height)
+            .ok_or_else(|| MediaError::InvalidDimensions {
+                width: dimensions.width,
+                height: dimensions.height,
+                reason: "dimensions overflow BGRA8 frame length".to_string(),
+            })?;
+        Ok(Self {
+            dimensions,
+            frame_len,
+            seen_keyframe: false,
+        })
+    }
+}
+
+impl VideoDecoder for ClickBenchFakeDecoder {
+    fn backend(&self) -> DecoderBackendKind {
+        DecoderBackendKind::Fake
+    }
+
+    fn decode(&mut self, packet: &EncodedPacket) -> Result<Vec<DecodedFrame>, MediaError> {
+        if !self.seen_keyframe {
+            if !packet.is_keyframe {
+                return Ok(Vec::new());
+            }
+            self.seen_keyframe = true;
+        }
+        let color = if packet.payload.len() >= 4 {
+            let tail = &packet.payload[packet.payload.len() - 4..];
+            [tail[0], tail[1], tail[2], tail[3]]
+        } else {
+            CLICK_DARK_BGRA
+        };
+        let mut data = vec![0u8; self.frame_len];
+        for px in data.as_chunks_mut::<4>().0 {
+            *px = color;
+        }
+        let decode_start_us = packet.encode_done_us;
+        let decode_done_us = decode_start_us.saturating_add(100);
+        Ok(vec![DecodedFrame {
+            sequence: packet.sequence,
+            dimensions: self.dimensions,
+            pixel_format: PixelFormat::Bgra8,
+            backend: DecoderBackendKind::Fake,
+            is_keyframe: packet.is_keyframe,
+            capture_start_us: packet.capture_start_us,
+            capture_done_us: packet.capture_done_us,
+            encode_start_us: packet.encode_start_us,
+            encode_done_us: packet.encode_done_us,
+            decode_start_us,
+            decode_done_us,
+            data,
+        }])
+    }
+
+    fn flush(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        Ok(Vec::new())
+    }
+}
+
+struct SharedFakeInjector {
+    inner: Arc<Mutex<FakeInputInjector>>,
+}
+
+impl SharedFakeInjector {
+    fn lock_inner(&self) -> MutexGuard<'_, FakeInputInjector> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl InputInjector for SharedFakeInjector {
+    fn backend_kind(&self) -> InputBackendKind {
+        InputBackendKind::Fake
+    }
+
+    fn move_pointer_absolute(&mut self, x_norm: u16, y_norm: u16) -> Result<(), InputError> {
+        self.lock_inner().move_pointer_absolute(x_norm, y_norm)
+    }
+
+    fn mouse_button(
+        &mut self,
+        button: MouseButton,
+        state: ButtonState,
+        x_norm: u16,
+        y_norm: u16,
+    ) -> Result<(), InputError> {
+        self.lock_inner()
+            .mouse_button(button, state, x_norm, y_norm)
+    }
+
+    fn scroll(&mut self, dx_120: i32, dy_120: i32) -> Result<(), InputError> {
+        self.lock_inner().scroll(dx_120, dy_120)
+    }
+
+    fn key_event(
+        &mut self,
+        evdev_code: u16,
+        state: KeyState,
+        modifiers: ModifierFlags,
+    ) -> Result<(), InputError> {
+        self.lock_inner().key_event(evdev_code, state, modifiers)
+    }
+
+    fn unicode_text(&mut self, text: &str) -> Result<(), InputError> {
+        self.lock_inner().unicode_text(text)
+    }
+
+    fn release_all(&mut self) -> Result<(), InputError> {
+        self.lock_inner().release_all()
+    }
+
+    fn stop(&mut self) {
+        self.lock_inner().stop();
+    }
+}
+
+struct LiveClickClientPipeline {
+    frame_rx: mpsc::Receiver<(DecodedFrame, Instant)>,
+    stop_tx: watch::Sender<bool>,
+    recv_task: tokio::task::JoinHandle<Result<(), M2Error>>,
+    decode_task: tokio::task::JoinHandle<Result<(), M2Error>>,
+}
+
+impl LiveClickClientPipeline {
+    fn start(mut session: ClientVideoSession, mut decoder: Box<dyn VideoDecoder>) -> Self {
+        let codec = session.negotiated().codec;
+        let encoder_backend = session.video_params().encoder_backend;
+        let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(8);
+        let (frame_tx, frame_rx) = mpsc::channel::<(DecodedFrame, Instant)>(8);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let decode_task = tokio::task::spawn_blocking(move || -> Result<(), M2Error> {
+            while let Some(packet) = pkt_rx.blocking_recv() {
+                let decoded_frames = decoder.decode(&packet)?;
+                let decoded_at = Instant::now();
+                for frame in decoded_frames {
+                    if frame_tx.blocking_send((frame, decoded_at)).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let recv_task = tokio::spawn(async move {
+            let mut result = Ok(());
+            loop {
+                tokio::select! {
+                    ev = session.recv_next_frame() => {
+                        match ev {
+                            Ok(ClientRecvEvent::Frame { frame, .. }) => {
+                                let packet = frame.into_encoded_packet(codec, encoder_backend);
+                                if pkt_tx.send(packet).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientRecvEvent::Ended { .. }) => break,
+                            Err(err) => {
+                                result = Err(M2Error::Transport(err));
+                                break;
+                            }
+                        }
+                    }
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            let _ = session.send_session_end("click latency benchmark complete").await;
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(pkt_tx);
+            session.close();
+            result
+        });
+
+        Self {
+            frame_rx,
+            stop_tx,
+            recv_task,
+            decode_task,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.stop_tx.send(true);
+        drop(self.frame_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.recv_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.decode_task).await;
+    }
+}
+
+/// Runs a real-clock click-to-display latency benchmark over QUIC loopback (including live M3
+/// remote input functional verification) or against a live remote host running
+/// `scripts/click-latency-target.py`.
+///
+/// # Errors
+///
+/// Returns [`M2Error`] if configuration validation, encoder/decoder setup, QUIC handshake,
+/// `INPUT_CONTROL` negotiation, or transport/decode streaming fails.
+pub async fn run_click_latency_bench(
+    config: &ClickLatencyBenchConfig,
+) -> Result<ClickLatencyBenchReport, M2Error> {
+    if config.clicks == 0 {
+        return Err(M2Error::Cli(
+            "`--clicks` must be greater than zero".to_string(),
+        ));
+    }
+    if config.timeout_ms == 0 {
+        return Err(M2Error::Cli(
+            "`--timeout-ms` must be greater than zero".to_string(),
+        ));
+    }
+    if !config.color_threshold.is_finite() || config.color_threshold <= 0.0 {
+        return Err(M2Error::Cli(
+            "`--color-threshold` must be a finite number greater than zero".to_string(),
+        ));
+    }
+
+    if let Some(remote_addr) = config.connect {
+        return run_click_latency_bench_remote(config, remote_addr).await;
+    }
+    run_click_latency_bench_loopback(config).await
+}
+
+async fn run_click_latency_bench_loopback(
+    config: &ClickLatencyBenchConfig,
+) -> Result<ClickLatencyBenchReport, M2Error> {
+    let dimensions = VideoDimensions::new(config.width, config.height)?;
+    let use_fake_media = match (config.encoder, config.decoder) {
+        (EncoderChoice::Fake, DecoderChoice::Fake) => true,
+        (EncoderChoice::Fake, _) | (_, DecoderChoice::Fake) => {
+            return Err(M2Error::Cli(
+                "`click-latency-bench` requires both `--encoder fake` and `--decoder fake` together, or real H.264 encoder/decoder backends".to_string(),
+            ));
+        }
+        _ => false,
+    };
+
+    let toggle_counter = Arc::new(AtomicU64::new(0));
+    let source = ReactiveClickFrameSource::new(
+        config.width,
+        config.height,
+        config.fps,
+        config.pace_realtime,
+        Arc::clone(&toggle_counter),
+    )?;
+
+    let enc_config = EncoderConfig {
+        dimensions,
+        fps: config.fps,
+        bitrate_kbps: config.bitrate_kbps,
+        keyframe_interval: host_keyframe_interval(config.fps),
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    };
+
+    let (encoder, encoder_backend, encoder_hw, mut warnings): (
+        Box<dyn VideoEncoder + Send>,
+        EncoderBackendKind,
+        bool,
+        Vec<String>,
+    ) = if use_fake_media {
+        (
+            Box::new(ClickBenchFakeEncoder::new(enc_config)?),
+            EncoderBackendKind::Fake,
+            false,
+            Vec::new(),
+        )
+    } else {
+        let built = build_encoder(config.encoder, enc_config)?;
+        (
+            built.encoder,
+            built.negotiated.backend,
+            built.negotiated.backend.is_hardware(),
+            built.warnings,
+        )
+    };
+
+    let video_params = VideoStreamParams {
+        width: config.width,
+        height: config.height,
+        fps: config.fps,
+        encoder_backend,
+        hardware_accelerated: encoder_hw,
+    };
+    let offer = negotiation_offer(true);
+
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video_params.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )?;
+    let server_addr = server.local_addr()?;
+    let fingerprint = server.fingerprint();
+
+    let (host_session, mut client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            server_addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: config.width,
+                preferred_height: config.height,
+                preferred_fps: config.fps,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::default(),
+            }
+        )
+    )?;
+
+    let input_negotiated = host_session.input_enabled() && client_session.input_enabled();
+    if !input_negotiated {
+        server.close();
+        return Err(M2Error::Transport(TransportError::InputDisabled));
+    }
+
+    let protocol_version = client_session.negotiated().version.to_string();
+    let codec = client_session.negotiated().codec.as_str().to_string();
+    let decoder_dims = VideoDimensions::new(
+        client_session.video_params().width,
+        client_session.video_params().height,
+    )?;
+    let decoder: Box<dyn VideoDecoder> = if use_fake_media {
+        Box::new(ClickBenchFakeDecoder::new(decoder_dims)?)
+    } else {
+        build_decoder(config.decoder, decoder_dims)?
+    };
+    let decoder_backend = decoder.backend().as_str().to_string();
+    let decoder_hw = decoder.is_hardware();
+
+    let click_toggles = Arc::clone(&toggle_counter);
+    let shared_fake = Arc::new(Mutex::new(FakeInputInjector::new().with_click_callback(
+        Box::new(move |button, state, _x, _y| {
+            if button == MouseButton::Left && state == ButtonState::Pressed {
+                click_toggles.fetch_add(1, Ordering::Release);
+            }
+        }),
+    )));
+    let host_injector = Box::new(SharedFakeInjector {
+        inner: Arc::clone(&shared_fake),
+    });
+
+    let (host_stop_tx, host_stop_rx) = watch::channel(false);
+    let host_task = tokio::spawn(run_host_stream_with_input(
+        host_session,
+        Box::new(source),
+        encoder,
+        HostStreamRunParams {
+            video: video_params,
+            max_frames: 0,
+            warnings: Vec::new(),
+        },
+        host_injector,
+        Some(host_stop_rx),
+    ));
+
+    let mut input_sender = client_session.take_input_sender()?;
+    let mut pipeline = LiveClickClientPipeline::start(client_session, decoder);
+
+    let roi = PixelRegion::center_box(
+        decoder_dims.width,
+        decoder_dims.height,
+        CLICK_DETECT_ROI_SIZE,
+    )?;
+    let mut detector = RegionColorDetector::new(roi, config.color_threshold)?;
+    let mut collector = ClickLatencyCollector::new();
+    let mut frames_decoded = 0u64;
+    let mut last_frame_at: Option<Instant> = None;
+
+    // Wait for initial live decoded frame so the video pipeline is warm and baseline ROI is set.
+    let warmup_timeout = Duration::from_millis(config.timeout_ms.max(3000));
+    wait_for_initial_frame(
+        &mut pipeline.frame_rx,
+        &mut detector,
+        &mut collector,
+        &mut frames_decoded,
+        &mut last_frame_at,
+        warmup_timeout,
+    )
+    .await?;
+
+    // Phase 1: M3 functional verification over the live QUIC loopback session.
+    let mut pointer_seq = 1u64;
+    let mut event_seq = 1u64;
+    let functional_checks = {
+        let mut tracker = ClickBenchTracker {
+            frame_rx: &mut pipeline.frame_rx,
+            detector: &mut detector,
+            collector: &mut collector,
+            frames_decoded: &mut frames_decoded,
+            last_frame_at: &mut last_frame_at,
+        };
+        let checks = run_m3_functional_verification(
+            &mut input_sender,
+            &shared_fake,
+            &mut tracker,
+            &mut pointer_seq,
+            &mut event_seq,
+        )
+        .await?;
+
+        // Phase 2: Real-clock single-machine click-to-display latency probes.
+        run_click_trials(
+            config.clicks,
+            Duration::from_millis(config.timeout_ms),
+            Duration::from_millis(0),
+            &mut input_sender,
+            &mut tracker,
+            &mut event_seq,
+        )
+        .await?;
+        checks
+    };
+
+    let _ = input_sender
+        .send_input_event(&InputEvent {
+            sequence: event_seq,
+            client_ts_us: 0,
+            payload: InputEventPayload::ReleaseAll,
+        })
+        .await;
+    input_sender.finish();
+
+    pipeline.stop().await;
+    let _ = host_stop_tx.send(true);
+    if let Ok(Ok(Ok(host_report))) = tokio::time::timeout(Duration::from_secs(3), host_task).await {
+        warnings.extend(host_report.warnings);
+    }
+    server.close();
+
+    Ok(ClickLatencyBenchReport {
+        schema_version: SCHEMA_VERSION,
+        mode: "click-latency-bench-loopback".to_string(),
+        platform: current_platform_id(),
+        protocol_version,
+        codec,
+        encoder_backend: encoder_backend.as_str().to_string(),
+        encoder_hardware_accelerated: encoder_hw,
+        decoder_backend,
+        decoder_hardware_accelerated: decoder_hw,
+        width: decoder_dims.width,
+        height: decoder_dims.height,
+        target_fps: config.fps,
+        network_path: "loopback".to_string(),
+        click_latency: collector.summarize(),
+        functional_checks: Some(functional_checks),
+        frames_decoded,
+        warnings,
+    })
+}
+
+async fn run_click_latency_bench_remote(
+    config: &ClickLatencyBenchConfig,
+    remote_addr: SocketAddr,
+) -> Result<ClickLatencyBenchReport, M2Error> {
+    let fingerprint = config.fingerprint.ok_or_else(|| {
+        M2Error::Cli(
+            "`click-latency-bench` with `--connect <ip:port>` requires `--fingerprint <sha256>`"
+                .to_string(),
+        )
+    })?;
+    let network_policy = if config.allow_loopback {
+        NetworkPolicy::TailscaleOrLoopback
+    } else {
+        NetworkPolicy::TailscaleOnly
+    };
+
+    let mut client_session = ClientVideoSession::connect(
+        remote_addr,
+        ClientConnectConfig {
+            offer: negotiation_offer(true),
+            preferred_width: config.width,
+            preferred_height: config.height,
+            preferred_fps: config.fps,
+            network_policy,
+            trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await?;
+
+    if !client_session.input_enabled() {
+        client_session.close();
+        return Err(M2Error::Transport(TransportError::InputDisabled));
+    }
+
+    let protocol_version = client_session.negotiated().version.to_string();
+    let codec = client_session.negotiated().codec.as_str().to_string();
+    let video_params = client_session.video_params().clone();
+    let network_path = detect_network_path_label(client_session.remote_addr()).await;
+
+    let decoder_dims = VideoDimensions::new(video_params.width, video_params.height)?;
+    let decoder = build_decoder(config.decoder, decoder_dims)?;
+    let decoder_backend = decoder.backend().as_str().to_string();
+    let decoder_hw = decoder.is_hardware();
+
+    let mut input_sender = client_session.take_input_sender()?;
+    let mut pipeline = LiveClickClientPipeline::start(client_session, decoder);
+
+    let roi = PixelRegion::center_box(
+        decoder_dims.width,
+        decoder_dims.height,
+        CLICK_DETECT_ROI_SIZE,
+    )?;
+    let mut detector = RegionColorDetector::new(roi, config.color_threshold)?;
+    let mut collector = ClickLatencyCollector::new();
+    let mut frames_decoded = 0u64;
+    let mut last_frame_at: Option<Instant> = None;
+
+    let warmup_timeout = Duration::from_millis(config.timeout_ms.max(4000));
+    wait_for_initial_frame(
+        &mut pipeline.frame_rx,
+        &mut detector,
+        &mut collector,
+        &mut frames_decoded,
+        &mut last_frame_at,
+        warmup_timeout,
+    )
+    .await?;
+
+    let mut event_seq = 1u64;
+    {
+        let mut tracker = ClickBenchTracker {
+            frame_rx: &mut pipeline.frame_rx,
+            detector: &mut detector,
+            collector: &mut collector,
+            frames_decoded: &mut frames_decoded,
+            last_frame_at: &mut last_frame_at,
+        };
+        run_click_trials(
+            config.clicks,
+            Duration::from_millis(config.timeout_ms),
+            Duration::from_millis(15),
+            &mut input_sender,
+            &mut tracker,
+            &mut event_seq,
+        )
+        .await?;
+    }
+
+    let _ = input_sender
+        .send_input_event(&InputEvent {
+            sequence: event_seq,
+            client_ts_us: 0,
+            payload: InputEventPayload::ReleaseAll,
+        })
+        .await;
+    input_sender.finish();
+    pipeline.stop().await;
+
+    Ok(ClickLatencyBenchReport {
+        schema_version: SCHEMA_VERSION,
+        mode: "click-latency-bench-remote".to_string(),
+        platform: current_platform_id(),
+        protocol_version,
+        codec,
+        encoder_backend: video_params.encoder_backend.as_str().to_string(),
+        encoder_hardware_accelerated: video_params.hardware_accelerated,
+        decoder_backend,
+        decoder_hardware_accelerated: decoder_hw,
+        width: video_params.width,
+        height: video_params.height,
+        target_fps: video_params.fps,
+        network_path,
+        click_latency: collector.summarize(),
+        functional_checks: None,
+        frames_decoded,
+        warnings: Vec::new(),
+    })
+}
+
+async fn wait_for_initial_frame(
+    frame_rx: &mut mpsc::Receiver<(DecodedFrame, Instant)>,
+    detector: &mut RegionColorDetector,
+    collector: &mut ClickLatencyCollector,
+    frames_decoded: &mut u64,
+    last_frame_at: &mut Option<Instant>,
+    timeout: Duration,
+) -> Result<(), M2Error> {
+    let maybe_frame = tokio::time::timeout(timeout, frame_rx.recv())
+        .await
+        .map_err(|_| {
+            M2Error::Sink(
+                "timed out waiting for initial decoded video frame in click-latency-bench"
+                    .to_string(),
+            )
+        })?;
+    let Some((frame, decoded_at)) = maybe_frame else {
+        return Err(M2Error::Sink(
+            "video stream ended before initial decoded frame arrived".to_string(),
+        ));
+    };
+    *frames_decoded = frames_decoded.saturating_add(1);
+    if let Some(prev) = *last_frame_at {
+        collector.record_frame_gap(decoded_at.saturating_duration_since(prev));
+    }
+    *last_frame_at = Some(decoded_at);
+    let _ = detector.observe_bgra_frame(
+        &frame.data,
+        frame.dimensions.width,
+        frame.dimensions.height,
+    )?;
+    Ok(())
+}
+
+fn drain_pending_frames_and_refresh_baseline(
+    frame_rx: &mut mpsc::Receiver<(DecodedFrame, Instant)>,
+    detector: &mut RegionColorDetector,
+    collector: &mut ClickLatencyCollector,
+    frames_decoded: &mut u64,
+    last_frame_at: &mut Option<Instant>,
+) -> Result<(), M2Error> {
+    let mut latest_frame: Option<DecodedFrame> = None;
+    while let Ok((frame, decoded_at)) = frame_rx.try_recv() {
+        *frames_decoded = frames_decoded.saturating_add(1);
+        if let Some(prev) = *last_frame_at {
+            collector.record_frame_gap(decoded_at.saturating_duration_since(prev));
+        }
+        *last_frame_at = Some(decoded_at);
+        latest_frame = Some(frame);
+    }
+    if let Some(frame) = latest_frame {
+        let color = sample_bgra_region(
+            &frame.data,
+            frame.dimensions.width,
+            frame.dimensions.height,
+            detector.roi(),
+        )?;
+        detector.set_baseline(color);
+    }
+    Ok(())
+}
+
+struct ClickBenchTracker<'a> {
+    frame_rx: &'a mut mpsc::Receiver<(DecodedFrame, Instant)>,
+    detector: &'a mut RegionColorDetector,
+    collector: &'a mut ClickLatencyCollector,
+    frames_decoded: &'a mut u64,
+    last_frame_at: &'a mut Option<Instant>,
+}
+
+async fn run_m3_functional_verification(
+    input_sender: &mut ClientInputSender,
+    shared_fake: &Arc<Mutex<FakeInputInjector>>,
+    tracker: &mut ClickBenchTracker<'_>,
+    pointer_seq: &mut u64,
+    event_seq: &mut u64,
+) -> Result<M3FunctionalChecks, M2Error> {
+    // 1. Send unreliable pointer datagrams on channel 1.
+    for step in 0..5u16 {
+        let pos = PointerPositionDatagram {
+            sequence: *pointer_seq,
+            x_norm: 10_000u16.saturating_add(step.saturating_mul(1_000)),
+            y_norm: 20_000u16.saturating_add(step.saturating_mul(500)),
+            client_ts_us: (*pointer_seq).saturating_mul(1_000),
+        };
+        *pointer_seq = pointer_seq.saturating_add(1);
+        input_sender.send_pointer_position(pos)?;
+    }
+
+    // 2. Send mouse scroll over priority-30 InputEvents stream.
+    send_reliable_payload(
+        input_sender,
+        event_seq,
+        InputEventPayload::MouseScroll {
+            dx_120: 0,
+            dy_120: -120,
+        },
+    )
+    .await?;
+
+    // 3. Send ASCII + Polish UTF-8 diacritics ("zażółć gęślą jaźń").
+    send_reliable_payload(
+        input_sender,
+        event_seq,
+        InputEventPayload::UnicodeText {
+            text: "hello".to_string(),
+        },
+    )
+    .await?;
+    send_reliable_payload(
+        input_sender,
+        event_seq,
+        InputEventPayload::UnicodeText {
+            text: "zażółć gęślą jaźń".to_string(),
+        },
+    )
+    .await?;
+
+    // 4. Translate & send Cmd+C (auto-translated -> Ctrl+C) and terminal Ctrl+C (preserved verbatim).
+    let mut translator = InputTranslator::new(KeyMappingMode::AutoTranslate);
+    let shortcut_inputs = [
+        MacKeyInput {
+            mac_keycode: mac::VK_ANSI_C,
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags::SUPER,
+            characters: Some("c".to_string()),
+        },
+        MacKeyInput {
+            mac_keycode: mac::VK_ANSI_C,
+            state: KeyState::Released,
+            modifiers: ModifierFlags::SUPER,
+            characters: Some("c".to_string()),
+        },
+        MacKeyInput {
+            mac_keycode: mac::VK_ANSI_C,
+            state: KeyState::Pressed,
+            modifiers: ModifierFlags::CTRL,
+            characters: None,
+        },
+        MacKeyInput {
+            mac_keycode: mac::VK_ANSI_C,
+            state: KeyState::Released,
+            modifiers: ModifierFlags::CTRL,
+            characters: None,
+        },
+    ];
+    for key_input in &shortcut_inputs {
+        for payload in translator.translate_key(key_input) {
+            send_reliable_payload(input_sender, event_seq, payload).await?;
+        }
+    }
+
+    // Wait briefly for host input worker to process all functional events while draining video frames.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        drain_pending_frames_and_refresh_baseline(
+            tracker.frame_rx,
+            tracker.detector,
+            tracker.collector,
+            tracker.frames_decoded,
+            tracker.last_frame_at,
+        )?;
+        let checks = inspect_m3_functional_checks(shared_fake);
+        if checks.all_passed() || tokio::time::Instant::now() >= deadline {
+            return Ok(checks);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn inspect_m3_functional_checks(shared_fake: &Arc<Mutex<FakeInputInjector>>) -> M3FunctionalChecks {
+    let inj = shared_fake
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pointer_datagrams_received = inj.pointer_moves();
+    let scroll_verified = inj.scrolls() >= 1 && inj.total_scroll() == (0, -120);
+    let polish_utf8_verified = inj.typed_texts().iter().any(|t| t == "hello")
+        && inj.typed_texts().iter().any(|t| t == "zażółć gęślą jaźń");
+
+    let actions = inj.actions();
+    let mut saw_synthetic_ctrl_press = false;
+    let mut ctrl_c_press_count = 0usize;
+    let mut saw_cmd_c_sequence = false;
+    for action in actions {
+        if let RecordedInputAction::KeyEvent {
+            evdev_code,
+            state: KeyState::Pressed,
+            modifiers,
+        } = *action
+        {
+            if evdev_code == evdev::KEY_LEFTCTRL {
+                saw_synthetic_ctrl_press = true;
+            }
+            if evdev_code == evdev::KEY_C
+                && modifiers.contains(ModifierFlags::CTRL)
+                && !modifiers.contains(ModifierFlags::SUPER)
+            {
+                ctrl_c_press_count += 1;
+                if saw_synthetic_ctrl_press {
+                    saw_cmd_c_sequence = true;
+                }
+            }
+        }
+    }
+
+    M3FunctionalChecks {
+        input_control_negotiated: true,
+        pointer_datagrams_received,
+        scroll_verified,
+        polish_utf8_verified,
+        cmd_to_ctrl_shortcut_verified: saw_cmd_c_sequence,
+        terminal_ctrl_preserved_verified: ctrl_c_press_count >= 2,
+    }
+}
+
+async fn send_reliable_payload(
+    input_sender: &mut ClientInputSender,
+    event_seq: &mut u64,
+    payload: InputEventPayload,
+) -> Result<(), M2Error> {
+    let ev = InputEvent {
+        sequence: *event_seq,
+        client_ts_us: (*event_seq).saturating_mul(1_000),
+        payload,
+    };
+    *event_seq = event_seq.saturating_add(1);
+    input_sender.send_input_event(&ev).await?;
+    Ok(())
+}
+
+async fn run_click_trials(
+    clicks: u32,
+    click_timeout: Duration,
+    inter_click_delay: Duration,
+    input_sender: &mut ClientInputSender,
+    tracker: &mut ClickBenchTracker<'_>,
+    event_seq: &mut u64,
+) -> Result<(), M2Error> {
+    const CENTER_NORM: u16 = 32_768;
+
+    for trial in 0..clicks {
+        if trial > 0 && !inter_click_delay.is_zero() {
+            let sleep_until = tokio::time::Instant::now() + inter_click_delay;
+            while tokio::time::Instant::now() < sleep_until {
+                let remaining = sleep_until.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, tracker.frame_rx.recv()).await {
+                    Ok(Some((frame, decoded_at))) => {
+                        *tracker.frames_decoded = tracker.frames_decoded.saturating_add(1);
+                        if let Some(prev) = *tracker.last_frame_at {
+                            tracker
+                                .collector
+                                .record_frame_gap(decoded_at.saturating_duration_since(prev));
+                        }
+                        *tracker.last_frame_at = Some(decoded_at);
+                        let color = sample_bgra_region(
+                            &frame.data,
+                            frame.dimensions.width,
+                            frame.dimensions.height,
+                            tracker.detector.roi(),
+                        )?;
+                        tracker.detector.set_baseline(color);
+                    }
+                    Ok(None) => {
+                        return Err(M2Error::Sink(
+                            "video stream ended before all click latency trials completed"
+                                .to_string(),
+                        ));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        drain_pending_frames_and_refresh_baseline(
+            tracker.frame_rx,
+            tracker.detector,
+            tracker.collector,
+            tracker.frames_decoded,
+            tracker.last_frame_at,
+        )?;
+
+        let sent_at = Instant::now();
+        send_reliable_payload(
+            input_sender,
+            event_seq,
+            InputEventPayload::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+                x_norm: CENTER_NORM,
+                y_norm: CENTER_NORM,
+            },
+        )
+        .await?;
+        send_reliable_payload(
+            input_sender,
+            event_seq,
+            InputEventPayload::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Released,
+                x_norm: CENTER_NORM,
+                y_norm: CENTER_NORM,
+            },
+        )
+        .await?;
+
+        let deadline = tokio::time::Instant::now() + click_timeout;
+        let mut detected = false;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining, tracker.frame_rx.recv()).await {
+                Ok(Some((frame, decoded_at))) => {
+                    *tracker.frames_decoded = tracker.frames_decoded.saturating_add(1);
+                    if let Some(prev) = *tracker.last_frame_at {
+                        tracker
+                            .collector
+                            .record_frame_gap(decoded_at.saturating_duration_since(prev));
+                    }
+                    *tracker.last_frame_at = Some(decoded_at);
+                    if tracker
+                        .detector
+                        .observe_bgra_frame(
+                            &frame.data,
+                            frame.dimensions.width,
+                            frame.dimensions.height,
+                        )?
+                        .is_some()
+                    {
+                        tracker
+                            .collector
+                            .record_click_latency(decoded_at.saturating_duration_since(sent_at));
+                        detected = true;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    return Err(M2Error::Sink(
+                        "video stream ended while awaiting click-to-display response".to_string(),
+                    ));
+                }
+                Err(_) => break,
+            }
+        }
+        if !detected {
+            tracker.collector.record_timeout();
+        }
+    }
+
+    Ok(())
 }

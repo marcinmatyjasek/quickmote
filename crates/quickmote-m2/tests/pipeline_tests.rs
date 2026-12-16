@@ -1,8 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
-use quickmote_capture::{CapturePixelFormat, SyntheticFrameSource, SyntheticSourceConfig};
+use quickmote_capture::{
+    CapturePixelFormat, FrameSource, SyntheticFrameSource, SyntheticSourceConfig,
+};
+use quickmote_input::{sample_bgra_region, PixelRegion};
 use quickmote_media::{
     Codec, DecodedFrame, DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy,
     EncoderBackendKind, EncoderConfig, FakeVideoDecoder, FakeVideoEncoder, PixelFormat,
@@ -15,13 +20,15 @@ use quickmote_transport::{
 };
 
 use quickmote_m2::cli::{
-    DecoderChoice, EncoderChoice, LoopbackBenchConfig, OutputFormat, RenderSinkChoice,
+    ClickLatencyBenchConfig, DecoderChoice, EncoderChoice, LoopbackBenchConfig, OutputFormat,
+    RenderSinkChoice,
 };
 use quickmote_m2::error::M2Error;
 use quickmote_m2::runner::{
     host_keyframe_interval, parse_tailscale_peer_direct, preferred_wayland_capture_format,
-    resolve_network_path_label, run_client_passthrough_stream, run_client_stream, run_host_stream,
-    run_loopback_bench, should_use_native_h264_passthrough, SCHEMA_VERSION,
+    resolve_network_path_label, run_click_latency_bench, run_client_passthrough_stream,
+    run_client_stream, run_host_stream, run_loopback_bench, should_use_native_h264_passthrough,
+    ReactiveClickFrameSource, SCHEMA_VERSION,
 };
 use quickmote_m2::sink::{
     FrameSink, PipeViewerSink, ViewerTelemetry, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME,
@@ -755,4 +762,80 @@ async fn client_stream_stops_cleanly_at_max_frames_with_decoupled_consumer() {
     assert!(host_report.frames_sent >= 5);
     assert_eq!(client_report.metrics.frames_rendered, 5);
     assert_eq!(client_report.metrics.frames_dropped_total, 0);
+}
+
+#[test]
+fn reactive_click_frame_source_flips_center_box_between_dark_and_green() {
+    let toggles = Arc::new(AtomicU64::new(0));
+    let mut source = ReactiveClickFrameSource::new(320, 180, 60, false, Arc::clone(&toggles))
+        .expect("reactive source creates cleanly");
+
+    let roi = PixelRegion::center_box(320, 180, 120).expect("valid center roi");
+    let frame0 = source.next_frame().expect("frame 0");
+    let dark = sample_bgra_region(&frame0.data, 320, 180, roi).expect("sample dark");
+    assert!((dark.r - 16.0).abs() < 1.0);
+    assert!((dark.g - 16.0).abs() < 1.0);
+    assert!((dark.b - 16.0).abs() < 1.0);
+
+    toggles.fetch_add(1, Ordering::Release);
+    let frame1 = source.next_frame().expect("frame 1");
+    let green = sample_bgra_region(&frame1.data, 320, 180, roi).expect("sample green");
+    assert!((green.r - 16.0).abs() < 1.0);
+    assert!((green.g - 240.0).abs() < 1.0);
+    assert!((green.b - 16.0).abs() < 1.0);
+    assert!(dark.euclidean_distance(&green) > 200.0);
+
+    source.stop();
+}
+
+#[tokio::test]
+async fn live_quic_loopback_click_latency_bench_verifies_m3_input_and_measures_all_clicks() {
+    let config = ClickLatencyBenchConfig {
+        width: 320,
+        height: 180,
+        fps: 60,
+        clicks: 6,
+        encoder: EncoderChoice::Fake,
+        decoder: DecoderChoice::Fake,
+        bitrate_kbps: 2000,
+        timeout_ms: 1000,
+        color_threshold: 80.0,
+        pace_realtime: false,
+        connect: None,
+        fingerprint: None,
+        allow_loopback: true,
+        output_format: OutputFormat::Json,
+    };
+
+    let report = run_click_latency_bench(&config)
+        .await
+        .expect("fake QUIC click-latency-bench must succeed");
+
+    assert_eq!(report.schema_version, SCHEMA_VERSION);
+    assert_eq!(report.mode, "click-latency-bench-loopback");
+    assert_eq!(report.protocol_version, "1.0");
+    assert_eq!(report.codec, "h264");
+    assert_eq!(report.encoder_backend, "fake");
+    assert_eq!(report.decoder_backend, "fake");
+    assert_eq!(report.network_path, "loopback");
+
+    let fc = report
+        .functional_checks
+        .as_ref()
+        .expect("loopback bench reports M3 functional checks");
+    assert!(fc.input_control_negotiated);
+    assert!(fc.pointer_datagrams_received >= 1);
+    assert!(fc.scroll_verified);
+    assert!(fc.polish_utf8_verified);
+    assert!(fc.cmd_to_ctrl_shortcut_verified);
+    assert!(fc.terminal_ctrl_preserved_verified);
+    assert!(fc.all_passed());
+
+    assert_eq!(report.click_latency.clicks_sent, 6);
+    assert_eq!(report.click_latency.clicks_detected, 6);
+    assert_eq!(report.click_latency.clicks_timed_out, 0);
+    assert!(report.click_latency.latency_ms.min >= 0.0);
+    assert!(report.click_latency.latency_ms.p50 > 0.0);
+    assert!(report.click_latency.mvp_targets.meets_all());
+    assert!(report.frames_decoded >= 7);
 }

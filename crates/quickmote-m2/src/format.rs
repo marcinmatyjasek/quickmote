@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use quickmote_media::{ClientVideoMetricsSummary, PercentileSummary};
 use quickmote_probe::sanitize::{json_quote, sanitize_text};
 
-use crate::runner::{HostRunReport, M2SessionReport};
+use crate::cli::OutputFormat;
+use crate::runner::{ClickLatencyBenchReport, HostRunReport, M2SessionReport};
 
 /// Formats a finite floating-point number to 3 decimal places, replacing non-finite values
 /// (`NaN`, `±Inf`) with `"0.000"` so emitted JSON always complies with RFC 8259.
@@ -199,6 +200,26 @@ pub fn render_host_report_json(report: &HostRunReport) -> String {
         report.keyframe_requests_handled
     );
     let _ = writeln!(out, "  \"rtt_ms\": {},", format_f64(report.rtt_ms));
+    let _ = writeln!(
+        out,
+        "  \"input_control_negotiated\": {},",
+        report.input_control_negotiated
+    );
+    let _ = writeln!(
+        out,
+        "  \"input_backend\": {},",
+        json_quote(&report.input_backend)
+    );
+    let _ = writeln!(
+        out,
+        "  \"pointer_events_received\": {},",
+        report.pointer_events_received
+    );
+    let _ = writeln!(
+        out,
+        "  \"input_events_received\": {},",
+        report.input_events_received
+    );
     write_warnings_json(&mut out, &report.warnings, 2);
     out.push_str("}\n");
     out
@@ -236,6 +257,255 @@ pub fn render_host_report_text(report: &HostRunReport) -> String {
         report.frames_sent, report.datagrams_sent, report.keyframe_requests_handled
     );
     let _ = writeln!(out, "RTT            : {} ms", format_f64(report.rtt_ms));
+    let _ = writeln!(
+        out,
+        "Input Control  : negotiated={}, backend={}, pointers={}, events={}",
+        report.input_control_negotiated,
+        sanitize_text(&report.input_backend),
+        report.pointer_events_received,
+        report.input_events_received
+    );
+
+    if !report.warnings.is_empty() {
+        out.push_str("\nWarnings\n");
+        out.push_str("--------\n");
+        for warning in &report.warnings {
+            let _ = writeln!(out, "- {}", sanitize_text(warning));
+        }
+    }
+
+    out
+}
+
+/// Formats a [`ClickLatencyBenchReport`] according to the requested [`OutputFormat`].
+#[must_use]
+pub fn format_click_latency_report(
+    report: &ClickLatencyBenchReport,
+    format: OutputFormat,
+) -> String {
+    match format {
+        OutputFormat::Text => render_click_latency_report_text(report),
+        OutputFormat::Json => render_click_latency_report_json(report),
+    }
+}
+
+/// Renders a [`ClickLatencyBenchReport`] as pretty-printed, sanitized RFC 8259 JSON.
+#[must_use]
+pub fn render_click_latency_report_json(report: &ClickLatencyBenchReport) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": {},", report.schema_version);
+    let _ = writeln!(out, "  \"mode\": {},", json_quote(&report.mode));
+    let _ = writeln!(out, "  \"platform\": {},", json_quote(&report.platform));
+    let _ = writeln!(
+        out,
+        "  \"protocol_version\": {},",
+        json_quote(&report.protocol_version)
+    );
+    let _ = writeln!(out, "  \"codec\": {},", json_quote(&report.codec));
+    let _ = writeln!(
+        out,
+        "  \"encoder_backend\": {},",
+        json_quote(&report.encoder_backend)
+    );
+    let _ = writeln!(
+        out,
+        "  \"encoder_hardware_accelerated\": {},",
+        report.encoder_hardware_accelerated
+    );
+    let _ = writeln!(
+        out,
+        "  \"decoder_backend\": {},",
+        json_quote(&report.decoder_backend)
+    );
+    let _ = writeln!(
+        out,
+        "  \"decoder_hardware_accelerated\": {},",
+        report.decoder_hardware_accelerated
+    );
+    let _ = writeln!(out, "  \"width\": {},", report.width);
+    let _ = writeln!(out, "  \"height\": {},", report.height);
+    let _ = writeln!(out, "  \"target_fps\": {},", report.target_fps);
+    let _ = writeln!(
+        out,
+        "  \"network_path\": {},",
+        json_quote(&report.network_path)
+    );
+    let _ = writeln!(out, "  \"frames_decoded\": {},", report.frames_decoded);
+
+    let cl = &report.click_latency;
+    out.push_str("  \"click_latency\": {\n");
+    let _ = writeln!(out, "    \"clicks_sent\": {},", cl.clicks_sent);
+    let _ = writeln!(out, "    \"clicks_detected\": {},", cl.clicks_detected);
+    let _ = writeln!(out, "    \"clicks_timed_out\": {},", cl.clicks_timed_out);
+    let _ = writeln!(
+        out,
+        "    \"longest_freeze_ms\": {},",
+        format_f64(cl.longest_freeze_ms)
+    );
+    out.push_str("    \"latency_ms\": {\n");
+    let _ = writeln!(out, "      \"min_ms\": {},", format_f64(cl.latency_ms.min));
+    let _ = writeln!(
+        out,
+        "      \"mean_ms\": {},",
+        format_f64(cl.latency_ms.mean)
+    );
+    let _ = writeln!(out, "      \"p50_ms\": {},", format_f64(cl.latency_ms.p50));
+    let _ = writeln!(out, "      \"p95_ms\": {},", format_f64(cl.latency_ms.p95));
+    let _ = writeln!(out, "      \"p99_ms\": {},", format_f64(cl.latency_ms.p99));
+    let _ = writeln!(out, "      \"max_ms\": {}", format_f64(cl.latency_ms.max));
+    out.push_str("    },\n");
+    out.push_str("    \"mvp_targets\": {\n");
+    let _ = writeln!(
+        out,
+        "      \"p50_target_ms\": {},",
+        format_f64(cl.mvp_targets.p50_target_ms)
+    );
+    let _ = writeln!(
+        out,
+        "      \"p95_target_ms\": {},",
+        format_f64(cl.mvp_targets.p95_target_ms)
+    );
+    let _ = writeln!(
+        out,
+        "      \"p99_target_ms\": {},",
+        format_f64(cl.mvp_targets.p99_target_ms)
+    );
+    let _ = writeln!(out, "      \"meets_p50\": {},", cl.mvp_targets.meets_p50);
+    let _ = writeln!(out, "      \"meets_p95\": {},", cl.mvp_targets.meets_p95);
+    let _ = writeln!(out, "      \"meets_p99\": {},", cl.mvp_targets.meets_p99);
+    let _ = writeln!(out, "      \"meets_all\": {}", cl.mvp_targets.meets_all());
+    out.push_str("    }\n");
+    out.push_str("  },\n");
+
+    match &report.functional_checks {
+        Some(fc) => {
+            out.push_str("  \"functional_checks\": {\n");
+            let _ = writeln!(
+                out,
+                "    \"input_control_negotiated\": {},",
+                fc.input_control_negotiated
+            );
+            let _ = writeln!(
+                out,
+                "    \"pointer_datagrams_received\": {},",
+                fc.pointer_datagrams_received
+            );
+            let _ = writeln!(out, "    \"scroll_verified\": {},", fc.scroll_verified);
+            let _ = writeln!(
+                out,
+                "    \"polish_utf8_verified\": {},",
+                fc.polish_utf8_verified
+            );
+            let _ = writeln!(
+                out,
+                "    \"cmd_to_ctrl_shortcut_verified\": {},",
+                fc.cmd_to_ctrl_shortcut_verified
+            );
+            let _ = writeln!(
+                out,
+                "    \"terminal_ctrl_preserved_verified\": {},",
+                fc.terminal_ctrl_preserved_verified
+            );
+            let _ = writeln!(out, "    \"all_passed\": {}", fc.all_passed());
+            out.push_str("  },\n");
+        }
+        None => {
+            out.push_str("  \"functional_checks\": null,\n");
+        }
+    }
+
+    write_warnings_json(&mut out, &report.warnings, 2);
+    out.push_str("}\n");
+    out
+}
+
+/// Renders a [`ClickLatencyBenchReport`] as a concise, sanitized human-readable text report.
+#[must_use]
+pub fn render_click_latency_report_text(report: &ClickLatencyBenchReport) -> String {
+    let mut out = String::new();
+    out.push_str("Quickmote M3 Click-to-Display Latency Report\n");
+    out.push_str("============================================\n");
+    let _ = writeln!(out, "Mode           : {}", sanitize_text(&report.mode));
+    let _ = writeln!(out, "Platform       : {}", sanitize_text(&report.platform));
+    let _ = writeln!(
+        out,
+        "Protocol       : v{}",
+        sanitize_text(&report.protocol_version)
+    );
+    let _ = writeln!(
+        out,
+        "Stream         : {} {}x{} @ {} fps ({} decoded)",
+        sanitize_text(&report.codec),
+        report.width,
+        report.height,
+        report.target_fps,
+        report.frames_decoded
+    );
+    let _ = writeln!(
+        out,
+        "Encoder        : {} (hardware={})",
+        sanitize_text(&report.encoder_backend),
+        report.encoder_hardware_accelerated
+    );
+    let _ = writeln!(
+        out,
+        "Decoder        : {} (hardware={})",
+        sanitize_text(&report.decoder_backend),
+        report.decoder_hardware_accelerated
+    );
+    let _ = writeln!(
+        out,
+        "Transport      : path={}",
+        sanitize_text(&report.network_path)
+    );
+
+    let cl = &report.click_latency;
+    let _ = writeln!(
+        out,
+        "Clicks         : sent={}, detected={}, timed_out={}",
+        cl.clicks_sent, cl.clicks_detected, cl.clicks_timed_out
+    );
+    let _ = writeln!(
+        out,
+        "Click Latency  : min={} ms | mean={} ms | p50={} ms | p95={} ms | p99={} ms | max={} ms",
+        format_f64(cl.latency_ms.min),
+        format_f64(cl.latency_ms.mean),
+        format_f64(cl.latency_ms.p50),
+        format_f64(cl.latency_ms.p95),
+        format_f64(cl.latency_ms.p99),
+        format_f64(cl.latency_ms.max)
+    );
+    let _ = writeln!(
+        out,
+        "Longest Freeze : {} ms",
+        format_f64(cl.longest_freeze_ms)
+    );
+    let _ = writeln!(
+        out,
+        "MVP Targets    : p50<={}ms({}) p95<={}ms({}) p99<={}ms({}) all={}",
+        format_f64(cl.mvp_targets.p50_target_ms),
+        cl.mvp_targets.meets_p50,
+        format_f64(cl.mvp_targets.p95_target_ms),
+        cl.mvp_targets.meets_p95,
+        format_f64(cl.mvp_targets.p99_target_ms),
+        cl.mvp_targets.meets_p99,
+        cl.mvp_targets.meets_all()
+    );
+
+    if let Some(fc) = &report.functional_checks {
+        let _ = writeln!(
+            out,
+            "M3 Functional  : negotiated={}, pointers={}, scroll={}, polish_utf8={}, cmd_to_ctrl={}, terminal_ctrl={}, all={}",
+            fc.input_control_negotiated,
+            fc.pointer_datagrams_received,
+            fc.scroll_verified,
+            fc.polish_utf8_verified,
+            fc.cmd_to_ctrl_shortcut_verified,
+            fc.terminal_ctrl_preserved_verified,
+            fc.all_passed()
+        );
+    }
 
     if !report.warnings.is_empty() {
         out.push_str("\nWarnings\n");

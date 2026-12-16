@@ -55,6 +55,9 @@ fn sample_telemetry() -> ViewerTelemetry {
         decode_p50_ms: 1.2,
         render_p50_ms: 0.4,
         status_text: "Streaming live".to_string(),
+        input_enabled: None,
+        input_events_sent: None,
+        click_to_display_p50_ms: None,
     }
 }
 
@@ -90,6 +93,17 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
             "missing expected fragment `{expected_key}` in JSON: {json}"
         );
     }
+    assert!(!json.contains("input_enabled"));
+    assert!(!json.contains("input_events_sent"));
+    assert!(!json.contains("click_to_display_p50_ms"));
+
+    telemetry.input_enabled = Some(true);
+    telemetry.input_events_sent = Some(42);
+    telemetry.click_to_display_p50_ms = Some(18.75);
+    let json_with_input = telemetry.to_json();
+    assert!(json_with_input.contains("\"input_enabled\":true"));
+    assert!(json_with_input.contains("\"input_events_sent\":42"));
+    assert!(json_with_input.contains("\"click_to_display_p50_ms\":18.750"));
 }
 
 #[test]

@@ -1,10 +1,15 @@
+use quickmote_input::{ClickLatencySummary, LatencyPercentilesMs, MvpLatencyTargetCheck};
 use quickmote_media::{ClientVideoMetricsSummary, PercentileSummary};
 use quickmote_probe::sanitize::parse_json;
 
+use quickmote_m2::cli::OutputFormat;
 use quickmote_m2::format::{
-    render_host_report_json, render_host_report_text, render_m2_report_json, render_m2_report_text,
+    format_click_latency_report, render_host_report_json, render_host_report_text,
+    render_m2_report_json, render_m2_report_text,
 };
-use quickmote_m2::runner::{HostRunReport, M2SessionReport, SCHEMA_VERSION};
+use quickmote_m2::runner::{
+    ClickLatencyBenchReport, HostRunReport, M2SessionReport, M3FunctionalChecks, SCHEMA_VERSION,
+};
 
 fn sample_pct(p50: f64) -> PercentileSummary {
     PercentileSummary {
@@ -85,6 +90,10 @@ fn sample_host_report() -> HostRunReport {
         datagrams_sent: 240,
         keyframe_requests_handled: 1,
         rtt_ms: 3.456,
+        input_control_negotiated: true,
+        input_backend: "mutter-remote-desktop".to_string(),
+        pointer_events_received: 55,
+        input_events_received: 12,
         warnings: vec![synthetic_sensitive_warning()],
     }
 }
@@ -190,6 +199,16 @@ fn host_report_json_and_text_are_valid_and_sanitized() {
         parsed.get("hardware_accelerated").and_then(|v| v.as_bool()),
         Some(true)
     );
+    assert_eq!(
+        parsed
+            .get("input_control_negotiated")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        parsed.get("input_backend").and_then(|v| v.as_str()),
+        Some("mutter-remote-desktop")
+    );
     assert!(!json.contains("alice"), "home path leaked in host JSON");
 
     let text = render_host_report_text(&report);
@@ -199,8 +218,99 @@ fn host_report_json_and_text_are_valid_and_sanitized() {
         "1280x720",
         "120",
         "240",
+        "mutter-remote-desktop",
     ] {
         assert!(text.contains(token), "host text missing `{token}`:\n{text}");
     }
     assert!(!text.contains("alice"), "home path leaked in host text");
+}
+
+#[test]
+fn click_latency_report_json_and_text_are_valid_sanitized_rfc8259() {
+    let latency_ms = LatencyPercentilesMs {
+        min: 10.2,
+        mean: 16.5,
+        p50: 15.0,
+        p95: 24.5,
+        p99: 28.1,
+        max: 28.1,
+    };
+    let report = ClickLatencyBenchReport {
+        schema_version: SCHEMA_VERSION,
+        mode: "click-latency-bench-loopback".to_string(),
+        platform: "macos-aarch64".to_string(),
+        protocol_version: "1.0".to_string(),
+        codec: "h264".to_string(),
+        encoder_backend: "videotoolbox".to_string(),
+        encoder_hardware_accelerated: true,
+        decoder_backend: "videotoolbox".to_string(),
+        decoder_hardware_accelerated: true,
+        width: 1280,
+        height: 720,
+        target_fps: 60,
+        network_path: "loopback".to_string(),
+        click_latency: ClickLatencySummary {
+            clicks_sent: 10,
+            clicks_detected: 10,
+            clicks_timed_out: 0,
+            latency_ms,
+            longest_freeze_ms: 17.4,
+            mvp_targets: MvpLatencyTargetCheck::evaluate(&latency_ms, true),
+        },
+        functional_checks: Some(M3FunctionalChecks {
+            input_control_negotiated: true,
+            pointer_datagrams_received: 5,
+            scroll_verified: true,
+            polish_utf8_verified: true,
+            cmd_to_ctrl_shortcut_verified: true,
+            terminal_ctrl_preserved_verified: true,
+        }),
+        frames_decoded: 64,
+        warnings: vec![synthetic_sensitive_warning()],
+    };
+
+    let json = format_click_latency_report(&report, OutputFormat::Json);
+    let parsed = parse_json(&json).expect("click latency report must be valid RFC 8259 JSON");
+    assert_eq!(
+        parsed.get("mode").and_then(|v| v.as_str()),
+        Some("click-latency-bench-loopback")
+    );
+    let cl = parsed.get("click_latency").expect("click_latency present");
+    assert_eq!(
+        cl.get("mvp_targets")
+            .and_then(|t| t.get("meets_all"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let fc = parsed
+        .get("functional_checks")
+        .expect("functional_checks present");
+    assert_eq!(fc.get("all_passed").and_then(|v| v.as_bool()), Some(true));
+    assert!(!json.contains("alice"), "home path leaked in click JSON");
+
+    let text = format_click_latency_report(&report, OutputFormat::Text);
+    for token in [
+        "Quickmote M3 Click-to-Display Latency Report",
+        "click-latency-bench-loopback",
+        "p50=15.000 ms",
+        "MVP Targets",
+        "M3 Functional",
+    ] {
+        assert!(
+            text.contains(token),
+            "click latency text missing `{token}`:\n{text}"
+        );
+    }
+    assert!(!text.contains("alice"), "home path leaked in click text");
+
+    // Remote mode emits functional_checks: null cleanly.
+    let mut remote = report;
+    remote.mode = "click-latency-bench-remote".to_string();
+    remote.functional_checks = None;
+    let remote_json = format_click_latency_report(&remote, OutputFormat::Json);
+    let parsed_remote = parse_json(&remote_json).expect("remote click report JSON valid");
+    assert_eq!(
+        parsed_remote.get("functional_checks"),
+        Some(&quickmote_probe::sanitize::JsonValue::Null)
+    );
 }
