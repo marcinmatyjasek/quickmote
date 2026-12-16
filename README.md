@@ -9,57 +9,57 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 - **Planned native UIs:** SwiftUI (macOS), GTK4 (Linux/Ubuntu), and Kotlin with Jetpack Compose (Android), with planned English and Polish localization.
 - **Primary performance target (unmeasured):** Cut RustDesk's median click-to-display latency in half at comparable visual quality. This is an unmeasured design target to be benchmarked in later milestones (M4), not a measured result.
 
-## Current Status (Milestone M0)
+## Current Status (Milestones M0 & M1)
 
-Milestone M0 establishes the Rust workspace, local verification Gate, and host feasibility baseline:
-
-- **`quickmote-probe`** (`crates/quickmote-probe`): A read-only, zero-dependency Rust CLI probe for macOS and Linux/Ubuntu hosts. It collects sanitized capability data without modifying OS configuration, prompting for permissions, or emitting private identifiers.
-- **Explicit status classification:** Every capability and session-state assessment distinguishes `confirmed`, `unavailable`, `missing_permission`, and `unknown` instead of assuming installed frameworks or packages work at runtime.
-- **5-state host session matrix:** Evaluates `active_desktop`, `locked_screen`, `no_signed_in_user`, `post_reboot_pre_login`, and `headless_no_monitor` for capture, input permissions, and local confirmation requirements.
-
-See [docs/m0-feasibility.md](docs/m0-feasibility.md) for the current M0 findings, baseline host observations, feasibility matrix, blockers, and pending M1/M5 experiments.
+- **Milestone M0 — Feasibility baseline (`quickmote-probe`):** Read-only, zero-dependency Rust CLI probe (`crates/quickmote-probe`) classifying host capabilities (`confirmed`, `unavailable`, `missing_permission`, `unknown`) and the 5-state host session matrix (`active_desktop`, `locked_screen`, `no_signed_in_user`, `post_reboot_pre_login`, `headless_no_monitor`). See [docs/m0-feasibility.md](docs/m0-feasibility.md).
+- **Milestone M1 — Capture & hardware-first H.264 encoding core:**
+  - **`quickmote-media`** (`crates/quickmote-media`): Hardware-first H.264 codec negotiation (`vaapi` -> `nvenc` -> `videotoolbox` -> `software-x264`), manual override, Annex-B NAL parser with multi-slice access-unit framing, FFmpeg H.264 encoder adapter, and exact nearest-rank latency/FPS/bitrate telemetry.
+  - **`quickmote-capture`** (`crates/quickmote-capture`): `FrameSource` abstraction, deterministic synthetic source, atomic `0600` `restore_token` store, Wayland `xdg-desktop-portal` ScreenCast lifecycle, Linux PipeWire/X11 capture plans, and 5-state Ubuntu M1 experiment matrix.
+  - **`quickmote-m1-bench`** (`crates/quickmote-m1-bench`): Capture-to-H.264 benchmark CLI (`run`) and deterministic Ubuntu verification CLI (`verify-ubuntu`). Live `<ubuntu-host>` 5-state capture and VA-API/NVENC measurements remain `UNVERIFIED` pending execution on the Ubuntu host. See [docs/m1-capture-encode.md](docs/m1-capture-encode.md).
 
 ## Prerequisites
 
 - **Rust toolchain (edition 2021):** `rustc`, `cargo`, `rustfmt`, and `clippy`.
-- **Tailscale:** Installed and logged into your tailnet if you want `quickmote-probe` to report live `network.tailscale` peer path status (`direct`, `relayed`, or `connected_no_peers`).
-- **Proofly CLI (optional):** `proofly` for running the full local verification Gate configured in `proofly.config.json`.
-- **Linux/Ubuntu inspection utilities (recommended on Ubuntu hosts):** `vainfo` (`libva-utils`), `lspci` (`pciutils`), and `nvidia-smi` (on NVIDIA hosts) improve hardware H.264 and GPU detection in `quickmote-probe`.
+- **FFmpeg (`ffmpeg`):** Required for live H.264 encoding benchmarks in `quickmote-m1-bench`.
+- **Tailscale:** Installed and logged into your tailnet for live `network.tailscale` peer path detection in `quickmote-probe`.
+- **Proofly CLI (optional):** `proofly` for running the local verification Gate configured in `proofly.config.json`.
+- **Linux/Ubuntu inspection & capture utilities (on Ubuntu hosts):** `vainfo` (`libva-utils`), `lspci` (`pciutils`), `nvidia-smi` (NVIDIA hosts), PipeWire, and `gstreamer1.0-tools` / `gstreamer1.0-pipewire`.
 
 ## Commands
 
-### Run the Capability Probe Locally
+### Run the M0 Capability Probe
 
 ```sh
-# Human-readable report (default)
+# Human-readable and RFC 8259 JSON reports (schema_version: 1)
 cargo run -p quickmote-probe -- --text
-
-# Machine-readable RFC 8259 JSON report (schema_version: 1)
 cargo run -p quickmote-probe -- --json
-
-# CLI help and version
 cargo run -p quickmote-probe -- --help
 cargo run -p quickmote-probe -- --version
 ```
 
-### Run the Probe on an Ubuntu Host
+### Run M1 Capture-to-H.264 Benchmarks & Ubuntu Verification
 
-Because M0 did not have non-interactive access to the target Ubuntu host, run the probe directly on the Ubuntu machine:
+```sh
+# Local synthetic capture -> hardware-first H.264 benchmark (unpaced and 60 FPS realtime-paced)
+cargo run -p quickmote-m1-bench -- run --source synthetic --encoder auto --width 1280 --height 720 --fps 60 --frames 30 --json
+cargo run -p quickmote-m1-bench -- run --source synthetic --encoder auto --width 1280 --height 720 --fps 60 --frames 30 --pace-realtime --json
 
-1. Clone or copy this repository onto the Ubuntu host and ensure the Rust toolchain (`cargo`, `rustc`) is installed.
-2. Run the probe from the workspace root inside an active desktop terminal (and optionally again over SSH or when locked/headless to compare session states):
+# Software libx264 baseline comparison
+cargo run -p quickmote-m1-bench -- run --source synthetic --encoder x264 --width 1280 --height 720 --fps 60 --frames 30 --pace-realtime --json
+
+# Ubuntu M1 5-state verification (reports UNVERIFIED honestly on non-Linux hosts)
+cargo run -p quickmote-m1-bench -- verify-ubuntu --json
+```
+
+### Run on an Ubuntu Host
+
+Because M0/M1 did not have non-interactive remote access to `<ubuntu-host>`, run directly on the Ubuntu machine (active desktop, then locked/headless/post-reboot states per [docs/m1-capture-encode.md](docs/m1-capture-encode.md)):
 
 ```sh
 cargo run -p quickmote-probe -- --text
 cargo run -p quickmote-probe -- --json
+cargo run -p quickmote-m1-bench -- verify-ubuntu --json
 ```
-
-3. Review the emitted capabilities and session matrix for:
-   - **Display server & session (`session.desktop_environment`):** Wayland vs. X11 (`XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`, `loginctl`).
-   - **Attached displays (`display.outputs`):** Connected vs. disconnected connectors under `/sys/class/drm` (or headless `0` connected outputs).
-   - **GPU & hardware H.264 (`graphics.gpu_render_node`, `encoder.h264_hardware`):** `/dev/dri/renderD*`, `lspci`, VA-API H.264 encode entrypoints (`vainfo`), and NVIDIA GPU detection (`nvidia-smi`).
-   - **Capture & input prerequisites (`capture.portal_prerequisites`, `input.remote_control_prerequisites`):** PipeWire, `xdg-desktop-portal`, `gnome-remote-desktop` / `grdctl`, and `/dev/uinput`.
-   - **Tailscale transport (`network.tailscale`):** Whether the peer path is `direct` or `relayed`.
 
 ### Local Verification
 
