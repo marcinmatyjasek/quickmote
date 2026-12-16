@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod negotiate;
 pub mod quality;
 pub mod types;
+pub mod videotoolbox;
 
 pub use adaptive::{
     AdaptationMode, AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget,
@@ -44,3 +45,8 @@ pub use types::{
     Codec, EncodedPacket, EncoderBackendKind, EncoderConfig, FrameTimestamps, MediaError,
     PixelFormat, RawFrame, VideoDimensions,
 };
+pub use videotoolbox::{
+    annexb_to_avcc, avcc_to_annexb, is_native_videotoolbox_available, AvccAccessUnit,
+};
+#[cfg(target_os = "macos")]
+pub use videotoolbox::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
