@@ -3,7 +3,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
-use quickmote_protocol::{ButtonState, InputEventPayload, KeyState, ModifierFlags, MouseButton};
+use quickmote_protocol::{
+    ButtonState, InputEventPayload, KeyState, ModifierFlags, MouseButton, TouchpadContact,
+};
 
 use crate::error::InputError;
 
@@ -94,6 +96,21 @@ pub trait InputInjector: Send {
     /// Cleanly tears down the injector backend and releases any held inputs.
     fn stop(&mut self);
 
+    /// Returns `true` when this injector supports native multitouch touchpad contact frames.
+    fn supports_touchpad_multitouch(&self) -> bool {
+        false
+    }
+
+    /// Injects an atomic snapshot of active multitouch touchpad contacts (`0..=5`; empty lifts
+    /// all fingers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError`] if the frame is invalid or host injection fails.
+    fn inject_touchpad_frame(&mut self, _contacts: &[TouchpadContact]) -> Result<(), InputError> {
+        Ok(())
+    }
+
     /// Dispatches a reliable wire [`InputEventPayload`] onto the appropriate injector method.
     ///
     /// # Errors
@@ -115,6 +132,7 @@ pub trait InputInjector: Send {
             } => self.key_event(*evdev_code, *state, *modifiers),
             InputEventPayload::UnicodeText { text } => self.unicode_text(text),
             InputEventPayload::ReleaseAll => self.release_all(),
+            InputEventPayload::TouchpadFrame { contacts } => self.inject_touchpad_frame(contacts),
         }
     }
 }
@@ -163,6 +181,11 @@ pub enum RecordedInputAction {
     },
     /// Explicit release of all currently held keys and buttons.
     ReleaseAll,
+    /// Atomic multitouch touchpad contact frame (`0..=5` contacts; empty lifts all fingers).
+    TouchpadFrame {
+        /// Active finger contacts in this frame.
+        contacts: Vec<TouchpadContact>,
+    },
 }
 
 type ClickCallback = Box<dyn FnMut(MouseButton, ButtonState, u16, u16) + Send>;
@@ -184,6 +207,7 @@ pub struct FakeInputInjector {
     key_events: u64,
     unicode_events: u64,
     release_alls: u64,
+    touchpad_frames: u64,
     stopped: bool,
     click_callback: Option<ClickCallback>,
 }
@@ -204,6 +228,7 @@ impl fmt::Debug for FakeInputInjector {
             .field("key_events", &self.key_events)
             .field("unicode_events", &self.unicode_events)
             .field("release_alls", &self.release_alls)
+            .field("touchpad_frames", &self.touchpad_frames)
             .field("stopped", &self.stopped)
             .field("has_click_callback", &self.click_callback.is_some())
             .finish()
@@ -300,6 +325,12 @@ impl FakeInputInjector {
     #[must_use]
     pub const fn release_alls(&self) -> u64 {
         self.release_alls
+    }
+
+    /// Returns the number of [`InputInjector::inject_touchpad_frame`] calls recorded.
+    #[must_use]
+    pub const fn touchpad_frames(&self) -> u64 {
+        self.touchpad_frames
     }
 
     /// Returns `true` after [`InputInjector::stop`] has been invoked.
@@ -410,6 +441,18 @@ impl InputInjector for FakeInputInjector {
         self.pressed_buttons.clear();
         self.pressed_keys.clear();
         self.stopped = true;
+    }
+
+    fn supports_touchpad_multitouch(&self) -> bool {
+        true
+    }
+
+    fn inject_touchpad_frame(&mut self, contacts: &[TouchpadContact]) -> Result<(), InputError> {
+        self.touchpad_frames = self.touchpad_frames.saturating_add(1);
+        self.actions.push(RecordedInputAction::TouchpadFrame {
+            contacts: contacts.to_vec(),
+        });
+        Ok(())
     }
 }
 

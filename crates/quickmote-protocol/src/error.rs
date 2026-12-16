@@ -89,6 +89,18 @@ pub enum ProtocolError {
         /// Description of the mismatch.
         reason: &'static str,
     },
+    /// Touchpad contact slot index was outside `0..max_slots`.
+    InvalidTouchpadSlot {
+        /// Out-of-range slot index.
+        slot: u8,
+        /// Exclusive upper bound on valid slot indices.
+        max_slots: usize,
+    },
+    /// Touchpad frame contained more than one contact using the same slot index.
+    DuplicateTouchpadSlot {
+        /// Repeated slot index.
+        slot: u8,
+    },
 }
 
 impl fmt::Display for ProtocolError {
@@ -158,6 +170,13 @@ impl fmt::Display for ProtocolError {
                 f,
                 "inconsistent fragment metadata for frame {frame_seq}: {reason}"
             ),
+            Self::InvalidTouchpadSlot { slot, max_slots } => write!(
+                f,
+                "invalid touchpad slot {slot}: must be less than {max_slots}"
+            ),
+            Self::DuplicateTouchpadSlot { slot } => {
+                write!(f, "duplicate touchpad slot {slot} in the same frame")
+            }
         }
     }
 }

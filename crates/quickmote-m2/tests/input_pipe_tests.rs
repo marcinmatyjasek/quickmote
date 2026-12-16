@@ -363,3 +363,107 @@ fn translate_viewer_input_handles_auto_translate_physical_polish_and_long_unicod
         }
     );
 }
+
+#[test]
+fn qm3t_touchpad_frames_round_trip_validate_and_translate() {
+    let lift = ViewerInputMessage::TouchpadFrame {
+        contacts: Vec::new(),
+        client_ts_us: 42_000,
+    };
+    let three_finger = ViewerInputMessage::TouchpadFrame {
+        contacts: vec![
+            quickmote_protocol::TouchpadContact {
+                slot: 0,
+                x_norm: 10_000,
+                y_norm: 20_000,
+            },
+            quickmote_protocol::TouchpadContact {
+                slot: 1,
+                x_norm: 30_000,
+                y_norm: 20_500,
+            },
+            quickmote_protocol::TouchpadContact {
+                slot: 2,
+                x_norm: 50_000,
+                y_norm: 21_000,
+            },
+        ],
+        client_ts_us: 43_000,
+    };
+
+    let mut wire = encode_viewer_input(&three_finger).expect("encode 3-finger QM3T");
+    assert_eq!(&wire[0..4], quickmote_m2::PIPE_MAGIC_INPUT_TOUCHPAD);
+    assert_eq!(u32::from_be_bytes([wire[4], wire[5], wire[6], wire[7]]), 24);
+    wire.extend_from_slice(&encode_viewer_input(&lift).expect("encode lift QM3T"));
+
+    let mut cursor = std::io::Cursor::new(wire);
+    let first = read_next_viewer_input(&mut cursor)
+        .expect("read 3-finger")
+        .expect("some first");
+    let second = read_next_viewer_input(&mut cursor)
+        .expect("read lift")
+        .expect("some second");
+    let eof = read_next_viewer_input(&mut cursor).expect("read eof");
+
+    assert_eq!(first, three_finger);
+    assert_eq!(second, lift);
+    assert_eq!(eof, None);
+
+    let mut translator = InputTranslator::new(KeyMappingMode::AutoTranslate);
+    let translated = translate_viewer_input(first, &mut translator);
+    assert_eq!(
+        translated,
+        TranslatedViewerInput::Events {
+            client_ts_us: 43_000,
+            payloads: vec![InputEventPayload::TouchpadFrame {
+                contacts: vec![
+                    quickmote_protocol::TouchpadContact {
+                        slot: 0,
+                        x_norm: 10_000,
+                        y_norm: 20_000,
+                    },
+                    quickmote_protocol::TouchpadContact {
+                        slot: 1,
+                        x_norm: 30_000,
+                        y_norm: 20_500,
+                    },
+                    quickmote_protocol::TouchpadContact {
+                        slot: 2,
+                        x_norm: 50_000,
+                        y_norm: 21_000,
+                    },
+                ],
+            }],
+        }
+    );
+
+    // Reject duplicate slot on encode.
+    let dup = ViewerInputMessage::TouchpadFrame {
+        contacts: vec![
+            quickmote_protocol::TouchpadContact {
+                slot: 1,
+                x_norm: 100,
+                y_norm: 200,
+            },
+            quickmote_protocol::TouchpadContact {
+                slot: 1,
+                x_norm: 300,
+                y_norm: 400,
+            },
+        ],
+        client_ts_us: 50_000,
+    };
+    assert!(encode_viewer_input(&dup).is_err());
+
+    // Reject out-of-range slot on decode.
+    let mut bad_slot = Vec::new();
+    bad_slot.extend_from_slice(quickmote_m2::PIPE_MAGIC_INPUT_TOUCHPAD);
+    bad_slot.extend_from_slice(&14u32.to_be_bytes());
+    bad_slot.extend_from_slice(&99u64.to_be_bytes());
+    bad_slot.push(1u8);
+    bad_slot.push(5u8); // invalid slot >= 5
+    bad_slot.extend_from_slice(&0u16.to_be_bytes());
+    bad_slot.extend_from_slice(&0u16.to_be_bytes());
+    let mut bad_cursor = std::io::Cursor::new(bad_slot);
+    assert!(read_next_viewer_input(&mut bad_cursor).is_err());
+}

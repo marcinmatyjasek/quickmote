@@ -53,6 +53,8 @@ impl FeatureFlags {
     pub const FILE_TRANSFER: Self = Self(1 << 7);
     /// Single/interleaved XOR Forward Error Correction for multi-fragment video frames.
     pub const VIDEO_FEC: Self = Self(1 << 8);
+    /// Native virtual multitouch touchpad passthrough (`NSTouch` -> `/dev/uinput`).
+    pub const TOUCHPAD_MULTITOUCH: Self = Self(1 << 9);
 
     /// Returns an empty feature set with no flags enabled.
     #[must_use]

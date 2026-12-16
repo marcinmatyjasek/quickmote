@@ -18,8 +18,8 @@ pub use input::{
     classify_datagram_channel, decode_input_event, decode_input_event_payload,
     decode_pointer_datagram, encode_input_event, encode_pointer_datagram, ButtonState,
     DatagramChannel, InputEvent, InputEventPayload, KeyState, ModifierFlags, MouseButton,
-    PointerOrderFilter, PointerPositionDatagram, MAX_INPUT_EVENT_BYTES, MAX_UNICODE_TEXT_BYTES,
-    POINTER_DATAGRAM_CHANNEL, POINTER_DATAGRAM_LEN,
+    PointerOrderFilter, PointerPositionDatagram, TouchpadContact, MAX_INPUT_EVENT_BYTES,
+    MAX_TOUCHPAD_CONTACTS, MAX_UNICODE_TEXT_BYTES, POINTER_DATAGRAM_CHANNEL, POINTER_DATAGRAM_LEN,
 };
 pub use priority::{TrafficClass, TransportKind};
 pub use reassembly::{

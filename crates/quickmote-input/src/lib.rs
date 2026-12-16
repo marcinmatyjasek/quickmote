@@ -7,6 +7,7 @@ pub mod error;
 pub mod injector;
 pub mod keymap;
 pub mod latency;
+pub mod uinput_touchpad;
 pub mod wayland_input;
 
 pub use error::InputError;
@@ -22,6 +23,10 @@ pub use latency::{
     sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, LatencyPercentilesMs,
     MvpLatencyTargetCheck, PixelRegion, RegionColorDetector, RgbColor, MVP_P50_TARGET_MS,
     MVP_P95_TARGET_MS, MVP_P99_TARGET_MS,
+};
+pub use uinput_touchpad::{
+    RawInputEvent, TouchpadSlotState, UinputTouchpad, TOUCHPAD_HEIGHT_UNITS,
+    TOUCHPAD_RESOLUTION_PER_MM, TOUCHPAD_WIDTH_UNITS,
 };
 pub use wayland_input::{
     format_bridge_command, normalized_to_pixel, parse_bridge_error_line, parse_bridge_ready_line,

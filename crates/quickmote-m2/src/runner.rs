@@ -230,12 +230,26 @@ pub fn current_platform_id() -> String {
 /// and optionally [`FeatureFlags::INPUT_CONTROL`] when `enable_input` is `true`.
 #[must_use]
 pub fn negotiation_offer(enable_input: bool) -> NegotiationOffer {
+    negotiation_offer_with_touchpad(enable_input, enable_input)
+}
+
+/// Builds a protocol negotiation offer supporting H.264, keyframe requests, diagnostics telemetry,
+/// video FEC, optional [`FeatureFlags::INPUT_CONTROL`], and optional
+/// [`FeatureFlags::TOUCHPAD_MULTITOUCH`].
+#[must_use]
+pub fn negotiation_offer_with_touchpad(
+    enable_input: bool,
+    enable_touchpad_multitouch: bool,
+) -> NegotiationOffer {
     let mut features = FeatureFlags::VIDEO_H264
         .union(FeatureFlags::KEYFRAME_REQUEST)
         .union(FeatureFlags::DIAGNOSTICS)
         .union(FeatureFlags::VIDEO_FEC);
     if enable_input {
         features = features.union(FeatureFlags::INPUT_CONTROL);
+        if enable_touchpad_multitouch {
+            features = features.union(FeatureFlags::TOUCHPAD_MULTITOUCH);
+        }
     }
     NegotiationOffer {
         min_version: ProtocolVersion::CURRENT,
@@ -1498,12 +1512,18 @@ fn spawn_macos_window_with_input(
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(MacOsWindowSink, Option<ClientInputBridge>), M2Error> {
-    let mut mac_sink = MacOsWindowSink::spawn_with_input(
+    let touchpad_passthrough = input_active
+        && session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
+    let mut mac_sink = MacOsWindowSink::spawn_with_input_options(
         config.lang.as_str(),
         None,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
+        touchpad_passthrough,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
@@ -2305,6 +2325,9 @@ fn build_host_input_injector(
         InputInjectorChoice::Fake => Ok((Box::new(FakeInputInjector::new()), warnings)),
         InputInjectorChoice::Wayland => {
             let injector = WaylandRemoteDesktopInjector::connect(build_wayland_cfg())?;
+            if let Some(warning) = injector.touchpad_warning() {
+                warnings.push(sanitize_text(warning));
+            }
             Ok((Box::new(injector), warnings))
         }
         InputInjectorChoice::Auto => {
@@ -2316,7 +2339,12 @@ fn build_host_input_injector(
                 Ok((Box::new(FakeInputInjector::new()), warnings))
             } else {
                 match WaylandRemoteDesktopInjector::connect(build_wayland_cfg()) {
-                    Ok(injector) => Ok((Box::new(injector), warnings)),
+                    Ok(injector) => {
+                        if let Some(warning) = injector.touchpad_warning() {
+                            warnings.push(sanitize_text(warning));
+                        }
+                        Ok((Box::new(injector), warnings))
+                    }
                     Err(err) => {
                         warnings.push(sanitize_text(&format!(
                             "Wayland RemoteDesktop input injection unavailable ({err}); selected fake input injector."
@@ -2796,11 +2824,12 @@ pub async fn run_host_cli(
         NetworkPolicy::TailscaleOnly
     };
     let offer_input = config.input != InputInjectorChoice::None;
+    let offer_touchpad = offer_input && injector.supports_touchpad_multitouch();
 
     let server = QuicVideoServer::bind(
         config.bind,
         HostStreamConfig {
-            offer: negotiation_offer(offer_input),
+            offer: negotiation_offer_with_touchpad(offer_input, offer_touchpad),
             video: video_params.clone(),
             network_policy,
         },
@@ -2808,7 +2837,12 @@ pub async fn run_host_cli(
 
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
-    eprintln!("Quickmote M2 host ready ({pipeline_label})");
+    let touchpad_label = if offer_touchpad {
+        "uinput-multitouch"
+    } else {
+        "fallback-gestures"
+    };
+    eprintln!("Quickmote M2 host ready ({pipeline_label}, touchpad={touchpad_label})");
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }

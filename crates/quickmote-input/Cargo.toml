@@ -12,3 +12,6 @@ path = "src/lib.rs"
 [dependencies]
 quickmote-capture = { path = "../quickmote-capture" }
 quickmote-protocol = { path = "../quickmote-protocol" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

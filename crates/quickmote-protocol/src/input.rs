@@ -17,7 +17,7 @@
 //! | 0..4   | 4    | `payload_len` (`u32`, `<= MAX_INPUT_EVENT_BYTES`) |
 //! | 4..12  | 8    | `sequence` (`u64`) |
 //! | 12..20 | 8    | `client_ts_us` (`u64`) |
-//! | 20     | 1    | `payload_tag` (`1..=5`) |
+//! | 20     | 1    | `payload_tag` (`1..=6`) |
 //! | 21..   | var  | Tag-specific payload fields |
 
 use crate::error::ProtocolError;
@@ -36,11 +36,17 @@ pub const MAX_INPUT_EVENT_BYTES: usize = 4096;
 /// Maximum permitted UTF-8 byte length of a [`InputEventPayload::UnicodeText`] string.
 pub const MAX_UNICODE_TEXT_BYTES: usize = 256;
 
+/// Maximum number of simultaneous finger contacts supported in a [`InputEventPayload::TouchpadFrame`].
+pub const MAX_TOUCHPAD_CONTACTS: usize = 5;
+
+const TOUCHPAD_CONTACT_WIRE_LEN: usize = 5;
+
 const TAG_MOUSE_BUTTON: u8 = 1;
 const TAG_MOUSE_SCROLL: u8 = 2;
 const TAG_KEY_EVENT: u8 = 3;
 const TAG_UNICODE_TEXT: u8 = 4;
 const TAG_RELEASE_ALL: u8 = 5;
+const TAG_TOUCHPAD_FRAME: u8 = 6;
 
 /// Multiplexed QUIC datagram channel identified by the leading channel byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -344,6 +350,18 @@ impl ModifierFlags {
     }
 }
 
+/// Single active finger contact on a virtual multitouch touchpad in top-left normalized
+/// coordinates (`0..=65535`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchpadContact {
+    /// Stable kernel multitouch slot index (`0..MAX_TOUCHPAD_CONTACTS`).
+    pub slot: u8,
+    /// Normalized horizontal coordinate (`0` = left edge, `65535` = right edge).
+    pub x_norm: u16,
+    /// Normalized vertical coordinate (`0` = top edge, `65535` = bottom edge).
+    pub y_norm: u16,
+}
+
 /// Payload variants transmitted over the reliable `InputEvents` QUIC stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEventPayload {
@@ -381,6 +399,11 @@ pub enum InputEventPayload {
     },
     /// Safety reset instructing the host to release all currently held keys and mouse buttons.
     ReleaseAll,
+    /// Atomic snapshot of active multitouch touchpad contacts (`0..=5`; empty lifts all fingers).
+    TouchpadFrame {
+        /// Active finger contacts in this frame; an empty slice releases all active slots.
+        contacts: Vec<TouchpadContact>,
+    },
 }
 
 /// Reliable input event envelope exchanged over the `InputEvents` QUIC stream.
@@ -403,8 +426,10 @@ pub struct InputEvent {
 ///
 /// Returns [`ProtocolError::EmptyPayload`] if a [`InputEventPayload::UnicodeText`] event has an
 /// empty string, [`ProtocolError::FieldTooLarge`] if `UnicodeText` exceeds
-/// [`MAX_UNICODE_TEXT_BYTES`], or [`ProtocolError::FrameTooLarge`] if the total encoded payload
-/// exceeds [`MAX_INPUT_EVENT_BYTES`].
+/// [`MAX_UNICODE_TEXT_BYTES`] or `TouchpadFrame` has more than [`MAX_TOUCHPAD_CONTACTS`] contacts,
+/// [`ProtocolError::InvalidTouchpadSlot`] if a contact slot is `>= MAX_TOUCHPAD_CONTACTS`,
+/// [`ProtocolError::DuplicateTouchpadSlot`] if two contacts in the same frame share a slot, or
+/// [`ProtocolError::FrameTooLarge`] if the total encoded payload exceeds [`MAX_INPUT_EVENT_BYTES`].
 pub fn encode_input_event(event: &InputEvent) -> Result<Vec<u8>, ProtocolError> {
     let mut payload = Vec::with_capacity(32);
     payload.extend_from_slice(&event.sequence.to_be_bytes());
@@ -460,6 +485,31 @@ pub fn encode_input_event(event: &InputEvent) -> Result<Vec<u8>, ProtocolError> 
         }
         InputEventPayload::ReleaseAll => {
             payload.push(TAG_RELEASE_ALL);
+        }
+        InputEventPayload::TouchpadFrame { contacts } => {
+            if contacts.len() > MAX_TOUCHPAD_CONTACTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "touchpad_contacts",
+                    len: contacts.len(),
+                    max_len: MAX_TOUCHPAD_CONTACTS,
+                });
+            }
+            let count = u8::try_from(contacts.len()).map_err(|_| ProtocolError::FieldTooLarge {
+                field: "touchpad_contacts",
+                len: contacts.len(),
+                max_len: MAX_TOUCHPAD_CONTACTS,
+            })?;
+            let mut seen_slots = 0u8;
+            for contact in contacts {
+                validate_touchpad_slot(contact.slot, &mut seen_slots)?;
+            }
+            payload.push(TAG_TOUCHPAD_FRAME);
+            payload.push(count);
+            for contact in contacts {
+                payload.push(contact.slot);
+                payload.extend_from_slice(&contact.x_norm.to_be_bytes());
+                payload.extend_from_slice(&contact.y_norm.to_be_bytes());
+            }
         }
     }
 
@@ -544,7 +594,8 @@ pub fn decode_input_event(frame_bytes: &[u8]) -> Result<InputEvent, ProtocolErro
 /// # Errors
 ///
 /// Returns [`ProtocolError`] when the payload is empty, oversized, truncated, contains trailing
-/// bytes, or holds invalid tags, empty/oversized `UnicodeText`, or invalid UTF-8.
+/// bytes, or holds invalid tags, empty/oversized `UnicodeText`, invalid UTF-8, or invalid/duplicate
+/// `TouchpadFrame` slots or contact counts.
 pub fn decode_input_event_payload(payload: &[u8]) -> Result<InputEvent, ProtocolError> {
     if payload.is_empty() {
         return Err(ProtocolError::EmptyPayload);
@@ -610,6 +661,42 @@ pub fn decode_input_event_payload(payload: &[u8]) -> Result<InputEvent, Protocol
             InputEventPayload::UnicodeText { text }
         }
         TAG_RELEASE_ALL => InputEventPayload::ReleaseAll,
+        TAG_TOUCHPAD_FRAME => {
+            let count = usize::from(reader.read_u8()?);
+            if count > MAX_TOUCHPAD_CONTACTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "touchpad_contacts",
+                    len: count,
+                    max_len: MAX_TOUCHPAD_CONTACTS,
+                });
+            }
+            let expected_bytes = count * TOUCHPAD_CONTACT_WIRE_LEN;
+            if reader.remaining() < expected_bytes {
+                return Err(ProtocolError::TruncatedFrame {
+                    expected_at_least: payload.len() + (expected_bytes - reader.remaining()),
+                    actual: payload.len(),
+                });
+            }
+            if reader.remaining() > expected_bytes {
+                return Err(ProtocolError::TrailingBytes {
+                    count: reader.remaining() - expected_bytes,
+                });
+            }
+            let mut contacts = Vec::with_capacity(count);
+            let mut seen_slots = 0u8;
+            for _ in 0..count {
+                let slot = reader.read_u8()?;
+                validate_touchpad_slot(slot, &mut seen_slots)?;
+                let x_norm = reader.read_u16()?;
+                let y_norm = reader.read_u16()?;
+                contacts.push(TouchpadContact {
+                    slot,
+                    x_norm,
+                    y_norm,
+                });
+            }
+            InputEventPayload::TouchpadFrame { contacts }
+        }
         other => {
             return Err(ProtocolError::InvalidTag {
                 kind: "input_event",
@@ -629,6 +716,21 @@ pub fn decode_input_event_payload(payload: &[u8]) -> Result<InputEvent, Protocol
         client_ts_us,
         payload: event_payload,
     })
+}
+
+const fn validate_touchpad_slot(slot: u8, seen_slots: &mut u8) -> Result<(), ProtocolError> {
+    if (slot as usize) >= MAX_TOUCHPAD_CONTACTS {
+        return Err(ProtocolError::InvalidTouchpadSlot {
+            slot,
+            max_slots: MAX_TOUCHPAD_CONTACTS,
+        });
+    }
+    let bit = 1u8 << slot;
+    if (*seen_slots & bit) != 0 {
+        return Err(ProtocolError::DuplicateTouchpadSlot { slot });
+    }
+    *seen_slots |= bit;
+    Ok(())
 }
 
 const fn encode_mouse_button(button: MouseButton) -> u8 {

@@ -616,6 +616,31 @@ impl MacOsWindowSink {
         enable_input: bool,
         input_mode: &str,
     ) -> Result<Self, M2Error> {
+        Self::spawn_with_input_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            false,
+        )
+    }
+
+    /// Resolves and spawns `QuickmoteViewer` with optional M3 remote input capture (`QM3P`/`QM3I`)
+    /// and optional native multitouch touchpad passthrough (`QM3T`, `--touchpad-passthrough`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not expose the expected stdin/stdout pipes.
+    pub fn spawn_with_input_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        touchpad_passthrough: bool,
+    ) -> Result<Self, M2Error> {
         let binary = resolve_viewer_binary(viewer_bin)?;
         let mut cmd = Command::new(&binary);
         cmd.args(["--lang", lang]);
@@ -627,6 +652,9 @@ impl MacOsWindowSink {
         if enable_input {
             cmd.arg("--enable-input");
             cmd.args(["--input-mode", input_mode]);
+            if touchpad_passthrough {
+                cmd.arg("--touchpad-passthrough");
+            }
             cmd.stdout(Stdio::piped());
         } else {
             cmd.stdout(Stdio::inherit());

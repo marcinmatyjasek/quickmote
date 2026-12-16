@@ -9,7 +9,7 @@ use quickmote_input::{InputTranslator, MacKeyInput};
 use quickmote_probe::sanitize::{json_quote, parse_json, JsonValue};
 use quickmote_protocol::{
     ButtonState, InputEventPayload, KeyState, ModifierFlags, MouseButton, PointerPositionDatagram,
-    MAX_UNICODE_TEXT_BYTES,
+    TouchpadContact, MAX_TOUCHPAD_CONTACTS, MAX_UNICODE_TEXT_BYTES,
 };
 
 use crate::error::M2Error;
@@ -23,8 +23,17 @@ pub const PIPE_MAGIC_INPUT_POINTER: &[u8; 4] = b"QM3P";
 /// Wire magic bytes for a discrete UTF-8 JSON input event packet (`"QM3I"`).
 pub const PIPE_MAGIC_INPUT_EVENT: &[u8; 4] = b"QM3I";
 
+/// Wire magic bytes for a binary multitouch touchpad contact snapshot (`"QM3T"`).
+pub const PIPE_MAGIC_INPUT_TOUCHPAD: &[u8; 4] = b"QM3T";
+
 /// Exact payload length for a `"QM3P"` pointer packet (`x_norm: u16 + y_norm: u16 + client_ts_us: u64`).
 pub const PIPE_INPUT_POINTER_PAYLOAD_BYTES: u32 = 12;
+
+/// Minimum payload length for a `"QM3T"` binary touchpad frame (`client_ts_us: u64 + count: u8`).
+pub const PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES: u32 = 9;
+
+/// Maximum payload length for a `"QM3T"` binary touchpad frame (`9 + MAX_TOUCHPAD_CONTACTS * 5`).
+pub const PIPE_INPUT_TOUCHPAD_MAX_PAYLOAD_BYTES: u32 = 34;
 
 /// Maximum permitted payload length for a `"QM3I"` JSON input event packet (64 KiB).
 pub const PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES: u32 = 65_536;
@@ -85,6 +94,13 @@ pub enum ViewerInputMessage {
     },
     /// Focus-loss safety release of all held keys and buttons (`QM3I` with `"kind": "release_all"`).
     ReleaseAll {
+        /// Client monotonic timestamp in microseconds.
+        client_ts_us: u64,
+    },
+    /// Atomic multitouch touchpad contact snapshot (`QM3T`, empty lifts all fingers).
+    TouchpadFrame {
+        /// Active finger contacts in top-left normalized coordinates (`0..=65535`).
+        contacts: Vec<TouchpadContact>,
         /// Client monotonic timestamp in microseconds.
         client_ts_us: u64,
     },
@@ -187,6 +203,13 @@ pub fn translate_viewer_input(
                 payloads: vec![InputEventPayload::ReleaseAll],
             }
         }
+        ViewerInputMessage::TouchpadFrame {
+            contacts,
+            client_ts_us,
+        } => TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads: vec![InputEventPayload::TouchpadFrame { contacts }],
+        },
     }
 }
 
@@ -313,7 +336,59 @@ pub fn encode_viewer_input(msg: &ViewerInputMessage) -> Result<Vec<u8>, M2Error>
             );
             frame_event_json(&json)
         }
+        ViewerInputMessage::TouchpadFrame {
+            contacts,
+            client_ts_us,
+        } => encode_touchpad_frame(contacts, *client_ts_us),
     }
+}
+
+fn encode_touchpad_frame(
+    contacts: &[TouchpadContact],
+    client_ts_us: u64,
+) -> Result<Vec<u8>, M2Error> {
+    if contacts.len() > MAX_TOUCHPAD_CONTACTS {
+        return Err(M2Error::Sink(format!(
+            "QM3T touchpad frame contact count ({}) exceeds limit ({MAX_TOUCHPAD_CONTACTS})",
+            contacts.len()
+        )));
+    }
+    let mut seen_slots = [false; MAX_TOUCHPAD_CONTACTS];
+    for contact in contacts {
+        let slot_idx = usize::from(contact.slot);
+        if slot_idx >= MAX_TOUCHPAD_CONTACTS {
+            return Err(M2Error::Sink(format!(
+                "QM3T touchpad slot {} exceeds max slot {}",
+                contact.slot,
+                MAX_TOUCHPAD_CONTACTS - 1
+            )));
+        }
+        if seen_slots[slot_idx] {
+            return Err(M2Error::Sink(format!(
+                "QM3T touchpad frame contains duplicate slot {}",
+                contact.slot
+            )));
+        }
+        seen_slots[slot_idx] = true;
+    }
+
+    let payload_len = 9usize + contacts.len() * 5;
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| M2Error::Sink("QM3T touchpad payload exceeds u32 length".to_string()))?;
+    let count_u8 = u8::try_from(contacts.len())
+        .map_err(|_| M2Error::Sink("QM3T touchpad count exceeds u8".to_string()))?;
+
+    let mut out = Vec::with_capacity(PIPE_INPUT_HEADER_BYTES + payload_len);
+    out.extend_from_slice(PIPE_MAGIC_INPUT_TOUCHPAD);
+    out.extend_from_slice(&payload_len_u32.to_be_bytes());
+    out.extend_from_slice(&client_ts_us.to_be_bytes());
+    out.push(count_u8);
+    for contact in contacts {
+        out.push(contact.slot);
+        out.extend_from_slice(&contact.x_norm.to_be_bytes());
+        out.extend_from_slice(&contact.y_norm.to_be_bytes());
+    }
+    Ok(out)
 }
 
 fn frame_event_json(json: &str) -> Result<Vec<u8>, M2Error> {
@@ -345,6 +420,7 @@ fn escape_json_string(input: &str) -> String {
 enum InputPacketKind {
     Pointer,
     Event,
+    Touchpad,
 }
 
 fn parse_and_validate_header(
@@ -372,6 +448,15 @@ fn parse_and_validate_header(
             )));
         }
         InputPacketKind::Event
+    } else if &magic == PIPE_MAGIC_INPUT_TOUCHPAD {
+        if !(PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES..=PIPE_INPUT_TOUCHPAD_MAX_PAYLOAD_BYTES)
+            .contains(&payload_len)
+        {
+            return Err(M2Error::Sink(format!(
+                "QM3T touchpad payload length ({payload_len} bytes) outside valid range {PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES}..={PIPE_INPUT_TOUCHPAD_MAX_PAYLOAD_BYTES}"
+            )));
+        }
+        InputPacketKind::Touchpad
     } else {
         return Err(M2Error::Sink(format!(
             "invalid input pipe magic bytes: {:02X}{:02X}{:02X}{:02X}",
@@ -389,7 +474,66 @@ fn decode_packet_payload(
     match kind {
         InputPacketKind::Pointer => decode_pointer_payload(payload),
         InputPacketKind::Event => decode_event_payload(payload),
+        InputPacketKind::Touchpad => decode_touchpad_payload(payload),
     }
+}
+
+fn decode_touchpad_payload(payload: &[u8]) -> Result<ViewerInputMessage, M2Error> {
+    if payload.len() < PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES as usize {
+        return Err(M2Error::Sink(format!(
+            "QM3T touchpad payload too short: {} bytes",
+            payload.len()
+        )));
+    }
+    let client_ts_us = u64::from_be_bytes([
+        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+        payload[7],
+    ]);
+    let count = usize::from(payload[8]);
+    if count > MAX_TOUCHPAD_CONTACTS {
+        return Err(M2Error::Sink(format!(
+            "QM3T touchpad contact count ({count}) exceeds limit ({MAX_TOUCHPAD_CONTACTS})"
+        )));
+    }
+    let expected_len = 9usize + count * 5;
+    if payload.len() != expected_len {
+        return Err(M2Error::Sink(format!(
+            "QM3T touchpad payload length mismatch: expected {expected_len} bytes for {count} contacts, got {}",
+            payload.len()
+        )));
+    }
+
+    let mut seen_slots = [false; MAX_TOUCHPAD_CONTACTS];
+    let mut contacts = Vec::with_capacity(count);
+    for idx in 0..count {
+        let base = 9 + idx * 5;
+        let slot = payload[base];
+        let slot_idx = usize::from(slot);
+        if slot_idx >= MAX_TOUCHPAD_CONTACTS {
+            return Err(M2Error::Sink(format!(
+                "QM3T touchpad slot {slot} exceeds max slot {}",
+                MAX_TOUCHPAD_CONTACTS - 1
+            )));
+        }
+        if seen_slots[slot_idx] {
+            return Err(M2Error::Sink(format!(
+                "QM3T touchpad frame contains duplicate slot {slot}"
+            )));
+        }
+        seen_slots[slot_idx] = true;
+        let x_norm = u16::from_be_bytes([payload[base + 1], payload[base + 2]]);
+        let y_norm = u16::from_be_bytes([payload[base + 3], payload[base + 4]]);
+        contacts.push(TouchpadContact {
+            slot,
+            x_norm,
+            y_norm,
+        });
+    }
+
+    Ok(ViewerInputMessage::TouchpadFrame {
+        contacts,
+        client_ts_us,
+    })
 }
 
 fn decode_pointer_payload(payload: &[u8]) -> Result<ViewerInputMessage, M2Error> {

@@ -23,11 +23,12 @@ use std::thread::{self, JoinHandle};
 use quickmote_capture::{default_restore_token_dir, DEFAULT_PORTAL_PROFILE};
 #[cfg(target_os = "linux")]
 use quickmote_capture::{FileTokenStore, RestoreTokenStore};
-use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton};
+use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
 use crate::error::InputError;
 use crate::injector::{InputBackendKind, InputInjector};
 use crate::keymap::{char_to_xkb_keysym, evdev};
+use crate::uinput_touchpad::UinputTouchpad;
 
 /// Preferred Wayland RemoteDesktop D-Bus backend strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1196,6 +1197,8 @@ pub struct WaylandRemoteDesktopInjector {
     display_width: u32,
     display_height: u32,
     ready_info: BridgeReadyInfo,
+    uinput_touchpad: Option<UinputTouchpad>,
+    touchpad_warning: Option<String>,
     #[cfg(target_os = "linux")]
     child: Option<Child>,
     #[cfg(target_os = "linux")]
@@ -1215,6 +1218,8 @@ impl std::fmt::Debug for WaylandRemoteDesktopInjector {
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
             .field("ready_info", &self.ready_info)
+            .field("has_uinput_touchpad", &self.uinput_touchpad.is_some())
+            .field("touchpad_warning", &self.touchpad_warning)
             .finish()
     }
 }
@@ -1255,6 +1260,13 @@ impl WaylandRemoteDesktopInjector {
     #[must_use]
     pub fn ready_info(&self) -> &BridgeReadyInfo {
         &self.ready_info
+    }
+
+    /// Returns a human-readable warning if native `/dev/uinput` multitouch touchpad injection
+    /// could not be initialized and the session fell back to scroll/shortcut gestures.
+    #[must_use]
+    pub fn touchpad_warning(&self) -> Option<&str> {
+        self.touchpad_warning.as_deref()
     }
 
     #[cfg(target_os = "linux")]
@@ -1365,11 +1377,23 @@ impl WaylandRemoteDesktopInjector {
             }
         }
 
+        let (uinput_touchpad, touchpad_warning) = match UinputTouchpad::open() {
+            Ok(tp) => (Some(tp), None),
+            Err(err) => (
+                None,
+                Some(format!(
+                    "Virtual multitouch touchpad unavailable ({err}); falling back to scroll/shortcut gestures. To enable native 1:1 gestures on Ubuntu, grant /dev/uinput access via udev."
+                )),
+            ),
+        };
+
         Ok(Self {
             backend_kind: ready_info.backend,
             display_width: config.display_width,
             display_height: config.display_height,
             ready_info,
+            uinput_touchpad,
+            touchpad_warning,
             child: Some(child),
             stdin: Some(stdin),
             stderr_thread: Some(stderr_thread),
@@ -1515,6 +1539,9 @@ impl InputInjector for WaylandRemoteDesktopInjector {
         {
             self.pressed_buttons.clear();
             self.pressed_keys.clear();
+            if let Some(tp) = self.uinput_touchpad.as_mut() {
+                let _ = tp.release_all();
+            }
             self.send_command(&BridgeCommand::ReleaseAll)
         }
         #[cfg(not(target_os = "linux"))]
@@ -1526,6 +1553,9 @@ impl InputInjector for WaylandRemoteDesktopInjector {
     }
 
     fn stop(&mut self) {
+        if let Some(tp) = self.uinput_touchpad.as_mut() {
+            let _ = tp.release_all();
+        }
         #[cfg(target_os = "linux")]
         {
             if self.stdin.is_some() {
@@ -1554,6 +1584,18 @@ impl InputInjector for WaylandRemoteDesktopInjector {
             if let Some(handle) = self.stderr_thread.take() {
                 let _ = handle.join();
             }
+        }
+    }
+
+    fn supports_touchpad_multitouch(&self) -> bool {
+        self.uinput_touchpad.is_some()
+    }
+
+    fn inject_touchpad_frame(&mut self, contacts: &[TouchpadContact]) -> Result<(), InputError> {
+        if let Some(tp) = self.uinput_touchpad.as_mut() {
+            tp.inject_frame(contacts)
+        } else {
+            Ok(())
         }
     }
 }

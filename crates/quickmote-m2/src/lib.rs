@@ -23,15 +23,16 @@ pub use format::{
 pub use input_pipe::{
     encode_viewer_input, read_next_viewer_input, translate_viewer_input, InputPipeDecoder,
     TranslatedViewerInput, ViewerInputMessage, PIPE_INPUT_HEADER_BYTES,
-    PIPE_INPUT_POINTER_PAYLOAD_BYTES, PIPE_MAGIC_INPUT_EVENT, PIPE_MAGIC_INPUT_POINTER,
-    PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES,
+    PIPE_INPUT_POINTER_PAYLOAD_BYTES, PIPE_INPUT_TOUCHPAD_MAX_PAYLOAD_BYTES,
+    PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES, PIPE_MAGIC_INPUT_EVENT, PIPE_MAGIC_INPUT_POINTER,
+    PIPE_MAGIC_INPUT_TOUCHPAD, PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES,
 };
 pub use runner::{
     build_decoder, build_encoder, current_platform_id, default_negotiation_offer,
-    host_keyframe_interval, negotiation_offer, parse_tailscale_peer_direct,
-    preferred_wayland_capture_format, resolve_network_path_label, run_click_latency_bench,
-    run_client_cli, run_client_passthrough_stream, run_client_stream, run_host_cli,
-    run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
+    host_keyframe_interval, negotiation_offer, negotiation_offer_with_touchpad,
+    parse_tailscale_peer_direct, preferred_wayland_capture_format, resolve_network_path_label,
+    run_click_latency_bench, run_client_cli, run_client_passthrough_stream, run_client_stream,
+    run_host_cli, run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
     run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport,
     HostRunReport, HostStreamRunParams, M2SessionReport, M3FunctionalChecks,
     ReactiveClickFrameSource, SCHEMA_VERSION,

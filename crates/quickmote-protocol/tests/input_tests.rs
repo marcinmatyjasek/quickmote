@@ -3,9 +3,9 @@ use quickmote_protocol::{
     classify_datagram_channel, decode_input_event, decode_input_event_payload,
     decode_pointer_datagram, encode_input_event, encode_pointer_datagram, fragment_encoded_packet,
     ButtonState, DatagramChannel, InputEvent, InputEventPayload, KeyState, ModifierFlags,
-    MouseButton, PointerOrderFilter, PointerPositionDatagram, ProtocolError, TrafficClass,
-    TransportKind, MAX_INPUT_EVENT_BYTES, MAX_UNICODE_TEXT_BYTES, POINTER_DATAGRAM_CHANNEL,
-    POINTER_DATAGRAM_LEN, VIDEO_DATAGRAM_CHANNEL,
+    MouseButton, PointerOrderFilter, PointerPositionDatagram, ProtocolError, TouchpadContact,
+    TrafficClass, TransportKind, MAX_INPUT_EVENT_BYTES, MAX_TOUCHPAD_CONTACTS,
+    MAX_UNICODE_TEXT_BYTES, POINTER_DATAGRAM_CHANNEL, POINTER_DATAGRAM_LEN, VIDEO_DATAGRAM_CHANNEL,
 };
 
 fn sample_events() -> Vec<InputEvent> {
@@ -49,6 +49,24 @@ fn sample_events() -> Vec<InputEvent> {
             client_ts_us: 120_000,
             payload: InputEventPayload::ReleaseAll,
         },
+        InputEvent {
+            sequence: 6,
+            client_ts_us: 125_000,
+            payload: InputEventPayload::TouchpadFrame {
+                contacts: vec![
+                    TouchpadContact {
+                        slot: 0,
+                        x_norm: 16_384,
+                        y_norm: 32_768,
+                    },
+                    TouchpadContact {
+                        slot: 1,
+                        x_norm: 49_152,
+                        y_norm: 40_000,
+                    },
+                ],
+            },
+        },
     ]
 }
 
@@ -66,6 +84,7 @@ fn pointer_datagram_constants_match_traffic_class_and_priority() {
     assert_eq!(POINTER_DATAGRAM_LEN, 21);
     assert_eq!(MAX_INPUT_EVENT_BYTES, 4096);
     assert_eq!(MAX_UNICODE_TEXT_BYTES, 256);
+    assert_eq!(MAX_TOUCHPAD_CONTACTS, 5);
 
     assert_eq!(
         TrafficClass::PointerPosition.datagram_channel_id(),
@@ -573,7 +592,7 @@ fn input_event_roundtrip_release_all() {
 
 #[test]
 fn input_event_wire_tags_match_specification() {
-    let expected_tags = [1u8, 2, 3, 4, 5];
+    let expected_tags = [1u8, 2, 3, 4, 5, 6];
     for (event, expected_tag) in sample_events().into_iter().zip(expected_tags) {
         let encoded = encode_input_event(&event).expect("sample event should encode");
         assert_eq!(&encoded[4..12], &event.sequence.to_be_bytes());
@@ -689,7 +708,7 @@ fn input_event_rejects_invalid_utf8_in_unicode_text() {
 
 #[test]
 fn input_event_rejects_invalid_payload_tag() {
-    for bad_tag in [0u8, 6, 42, 255] {
+    for bad_tag in [0u8, 7, 42, 255] {
         let raw_payload = raw_event_header(1, 2, bad_tag);
         assert_eq!(
             decode_input_event_payload(&raw_payload),
@@ -840,5 +859,326 @@ fn input_event_rejects_empty_and_oversized_frames_and_payloads() {
             len: MAX_INPUT_EVENT_BYTES + 1,
             max_len: MAX_INPUT_EVENT_BYTES,
         })
+    );
+}
+
+#[test]
+fn input_event_roundtrip_touchpad_frame_empty_and_multi_finger() {
+    let empty_lift = InputEvent {
+        sequence: 100,
+        client_ts_us: 200_000,
+        payload: InputEventPayload::TouchpadFrame {
+            contacts: Vec::new(),
+        },
+    };
+    let encoded_empty = encode_input_event(&empty_lift).expect("empty lift frame should encode");
+    assert_eq!(encoded_empty.len(), 4 + 8 + 8 + 2);
+    assert_eq!(encoded_empty[20], 6);
+    assert_eq!(encoded_empty[21], 0);
+    assert_eq!(decode_input_event(&encoded_empty), Ok(empty_lift.clone()));
+    assert_eq!(
+        decode_input_event_payload(&encoded_empty[4..]),
+        Ok(empty_lift)
+    );
+
+    let two_finger = InputEvent {
+        sequence: 101,
+        client_ts_us: 205_000,
+        payload: InputEventPayload::TouchpadFrame {
+            contacts: vec![
+                TouchpadContact {
+                    slot: 1,
+                    x_norm: 0x1234,
+                    y_norm: 0x5678,
+                },
+                TouchpadContact {
+                    slot: 4,
+                    x_norm: 0x9ABC,
+                    y_norm: 0xDEF0,
+                },
+            ],
+        },
+    };
+    let encoded_two = encode_input_event(&two_finger).expect("2-finger frame should encode");
+    assert_eq!(encoded_two.len(), 4 + 8 + 8 + 2 + 2 * 5);
+    assert_eq!(encoded_two[20], 6);
+    assert_eq!(encoded_two[21], 2);
+    assert_eq!(&encoded_two[22..27], &[1, 0x12, 0x34, 0x56, 0x78]);
+    assert_eq!(&encoded_two[27..32], &[4, 0x9A, 0xBC, 0xDE, 0xF0]);
+    assert_eq!(decode_input_event(&encoded_two), Ok(two_finger.clone()));
+    assert_eq!(
+        decode_input_event_payload(&encoded_two[4..]),
+        Ok(two_finger)
+    );
+
+    let three_finger = InputEvent {
+        sequence: 102,
+        client_ts_us: 210_000,
+        payload: InputEventPayload::TouchpadFrame {
+            contacts: vec![
+                TouchpadContact {
+                    slot: 0,
+                    x_norm: 10_000,
+                    y_norm: 20_000,
+                },
+                TouchpadContact {
+                    slot: 2,
+                    x_norm: 30_000,
+                    y_norm: 25_000,
+                },
+                TouchpadContact {
+                    slot: 3,
+                    x_norm: 50_000,
+                    y_norm: 30_000,
+                },
+            ],
+        },
+    };
+    let encoded_three = encode_input_event(&three_finger).expect("3-finger frame should encode");
+    assert_eq!(encoded_three.len(), 4 + 8 + 8 + 2 + 3 * 5);
+    assert_eq!(decode_input_event(&encoded_three), Ok(three_finger.clone()));
+    assert_eq!(
+        decode_input_event_payload(&encoded_three[4..]),
+        Ok(three_finger)
+    );
+
+    let five_finger = InputEvent {
+        sequence: 103,
+        client_ts_us: 215_000,
+        payload: InputEventPayload::TouchpadFrame {
+            contacts: vec![
+                TouchpadContact {
+                    slot: 0,
+                    x_norm: 0,
+                    y_norm: 0,
+                },
+                TouchpadContact {
+                    slot: 1,
+                    x_norm: 16_384,
+                    y_norm: 16_384,
+                },
+                TouchpadContact {
+                    slot: 2,
+                    x_norm: 32_768,
+                    y_norm: 32_768,
+                },
+                TouchpadContact {
+                    slot: 3,
+                    x_norm: 49_152,
+                    y_norm: 49_152,
+                },
+                TouchpadContact {
+                    slot: 4,
+                    x_norm: u16::MAX,
+                    y_norm: u16::MAX,
+                },
+            ],
+        },
+    };
+    let encoded_five = encode_input_event(&five_finger).expect("5-finger frame should encode");
+    assert_eq!(encoded_five.len(), 4 + 8 + 8 + 2 + 5 * 5);
+    assert_eq!(decode_input_event(&encoded_five), Ok(five_finger.clone()));
+    assert_eq!(
+        decode_input_event_payload(&encoded_five[4..]),
+        Ok(five_finger)
+    );
+}
+
+#[test]
+fn input_event_rejects_touchpad_frame_with_too_many_contacts() {
+    let six_contacts = InputEvent {
+        sequence: 1,
+        client_ts_us: 2,
+        payload: InputEventPayload::TouchpadFrame {
+            contacts: (0..6)
+                .map(|slot| TouchpadContact {
+                    slot,
+                    x_norm: 1000,
+                    y_norm: 2000,
+                })
+                .collect(),
+        },
+    };
+    assert_eq!(
+        encode_input_event(&six_contacts),
+        Err(ProtocolError::FieldTooLarge {
+            field: "touchpad_contacts",
+            len: 6,
+            max_len: MAX_TOUCHPAD_CONTACTS,
+        })
+    );
+
+    for bad_count in [6u8, 10, 255] {
+        let mut raw_payload = raw_event_header(1, 2, 6);
+        raw_payload.push(bad_count);
+        for slot in 0..bad_count.min(6) {
+            raw_payload.push(slot % 5);
+            raw_payload.extend_from_slice(&100u16.to_be_bytes());
+            raw_payload.extend_from_slice(&200u16.to_be_bytes());
+        }
+        assert_eq!(
+            decode_input_event_payload(&raw_payload),
+            Err(ProtocolError::FieldTooLarge {
+                field: "touchpad_contacts",
+                len: usize::from(bad_count),
+                max_len: MAX_TOUCHPAD_CONTACTS,
+            })
+        );
+    }
+}
+
+#[test]
+fn input_event_rejects_touchpad_frame_with_out_of_range_slot() {
+    for bad_slot in [5u8, 6, 255] {
+        let event = InputEvent {
+            sequence: 1,
+            client_ts_us: 2,
+            payload: InputEventPayload::TouchpadFrame {
+                contacts: vec![TouchpadContact {
+                    slot: bad_slot,
+                    x_norm: 1000,
+                    y_norm: 2000,
+                }],
+            },
+        };
+        assert_eq!(
+            encode_input_event(&event),
+            Err(ProtocolError::InvalidTouchpadSlot {
+                slot: bad_slot,
+                max_slots: MAX_TOUCHPAD_CONTACTS,
+            })
+        );
+
+        let mut raw_payload = raw_event_header(1, 2, 6);
+        raw_payload.push(1);
+        raw_payload.push(bad_slot);
+        raw_payload.extend_from_slice(&1000u16.to_be_bytes());
+        raw_payload.extend_from_slice(&2000u16.to_be_bytes());
+        assert_eq!(
+            decode_input_event_payload(&raw_payload),
+            Err(ProtocolError::InvalidTouchpadSlot {
+                slot: bad_slot,
+                max_slots: MAX_TOUCHPAD_CONTACTS,
+            })
+        );
+    }
+}
+
+#[test]
+fn input_event_rejects_touchpad_frame_with_duplicate_slots() {
+    let cases = [
+        (
+            vec![
+                TouchpadContact {
+                    slot: 0,
+                    x_norm: 10,
+                    y_norm: 20,
+                },
+                TouchpadContact {
+                    slot: 0,
+                    x_norm: 30,
+                    y_norm: 40,
+                },
+            ],
+            0u8,
+        ),
+        (
+            vec![
+                TouchpadContact {
+                    slot: 0,
+                    x_norm: 10,
+                    y_norm: 20,
+                },
+                TouchpadContact {
+                    slot: 2,
+                    x_norm: 30,
+                    y_norm: 40,
+                },
+                TouchpadContact {
+                    slot: 1,
+                    x_norm: 50,
+                    y_norm: 60,
+                },
+                TouchpadContact {
+                    slot: 2,
+                    x_norm: 70,
+                    y_norm: 80,
+                },
+            ],
+            2u8,
+        ),
+    ];
+
+    for (contacts, duplicate_slot) in cases {
+        let event = InputEvent {
+            sequence: 10,
+            client_ts_us: 20,
+            payload: InputEventPayload::TouchpadFrame {
+                contacts: contacts.clone(),
+            },
+        };
+        assert_eq!(
+            encode_input_event(&event),
+            Err(ProtocolError::DuplicateTouchpadSlot {
+                slot: duplicate_slot,
+            })
+        );
+
+        let mut raw_payload = raw_event_header(10, 20, 6);
+        raw_payload.push(contacts.len() as u8);
+        for contact in contacts {
+            raw_payload.push(contact.slot);
+            raw_payload.extend_from_slice(&contact.x_norm.to_be_bytes());
+            raw_payload.extend_from_slice(&contact.y_norm.to_be_bytes());
+        }
+        assert_eq!(
+            decode_input_event_payload(&raw_payload),
+            Err(ProtocolError::DuplicateTouchpadSlot {
+                slot: duplicate_slot,
+            })
+        );
+    }
+}
+
+#[test]
+fn input_event_rejects_truncated_and_trailing_touchpad_frame() {
+    // Missing count byte after tag 6.
+    let missing_count = raw_event_header(1, 2, 6);
+    assert_eq!(
+        decode_input_event_payload(&missing_count),
+        Err(ProtocolError::TruncatedFrame {
+            expected_at_least: 18,
+            actual: 17,
+        })
+    );
+
+    // Declares 2 contacts (needs 18 + 10 = 28 bytes), provides only 1 contact + 2 bytes (25 bytes).
+    let mut partial = raw_event_header(1, 2, 6);
+    partial.push(2);
+    partial.extend_from_slice(&[0, 0x10, 0x20, 0x30, 0x40, 1, 0x50]);
+    assert_eq!(
+        decode_input_event_payload(&partial),
+        Err(ProtocolError::TruncatedFrame {
+            expected_at_least: 28,
+            actual: 25,
+        })
+    );
+
+    // Declares 0 contacts with 1 trailing byte.
+    let mut extra_on_empty = raw_event_header(1, 2, 6);
+    extra_on_empty.push(0);
+    extra_on_empty.push(0xFF);
+    assert_eq!(
+        decode_input_event_payload(&extra_on_empty),
+        Err(ProtocolError::TrailingBytes { count: 1 })
+    );
+
+    // Declares 1 contact with 3 trailing bytes.
+    let mut extra_on_one = raw_event_header(1, 2, 6);
+    extra_on_one.push(1);
+    extra_on_one.extend_from_slice(&[0, 0x00, 0x01, 0x00, 0x02, 0xAA, 0xBB, 0xCC]);
+    assert_eq!(
+        decode_input_event_payload(&extra_on_one),
+        Err(ProtocolError::TrailingBytes { count: 3 })
     );
 }
