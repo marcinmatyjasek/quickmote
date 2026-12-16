@@ -12,14 +12,25 @@ final class VideoLayerNSView: NSView {
     private var lastCommittedSequence: UInt64 = 0
     private var lastImageResolution: (width: UInt32, height: UInt32)?
     private var trackingArea: NSTrackingArea?
+    private var pointerInsideVideoRect: Bool = false
+    private var isLocalCursorHidden: Bool = false
 
     var inputEnabled: Bool = false
+    var hideLocalCursor: Bool = false {
+        didSet {
+            updateLocalCursorVisibility()
+        }
+    }
     var videoResolution: (width: UInt32, height: UInt32)?
     var onPointerMove: ((UInt16, UInt16) -> Void)?
     var onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     var onMouseScroll: ((Int32, Int32) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -42,9 +53,50 @@ final class VideoLayerNSView: NSView {
         self.layer = targetLayer
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.didResignKeyNotification,
+            object: nil
+        )
+        NotificationCenter.default.removeObserver(
+            self,
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        if newWindow == nil {
+            pointerInsideVideoRect = false
+            updateLocalCursorVisibility()
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.acceptsMouseMovedEvents = true
+        guard let window else {
+            pointerInsideVideoRect = false
+            updateLocalCursorVisibility()
+            return
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowInactiveOrClose),
+            name: NSWindow.didResignKeyNotification,
+            object: window
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowInactiveOrClose),
+            name: NSWindow.willCloseNotification,
+            object: window
+        )
+        updateLocalCursorVisibility()
+    }
+
+    @objc private func handleWindowInactiveOrClose() {
+        pointerInsideVideoRect = false
+        updateLocalCursorVisibility()
     }
 
     override func updateTrackingAreas() {
@@ -54,12 +106,54 @@ final class VideoLayerNSView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingArea = area
+    }
+
+    private func updateLocalCursorVisibility() {
+        let shouldHide = hideLocalCursor
+            && inputEnabled
+            && pointerInsideVideoRect
+            && (window?.isKeyWindow ?? false)
+        if shouldHide != isLocalCursorHidden {
+            if shouldHide {
+                NSCursor.hide()
+            } else {
+                NSCursor.unhide()
+            }
+            isLocalCursorHidden = shouldHide
+        }
+    }
+
+    private func updatePointerInsideState(for event: NSEvent) {
+        guard let resolution = effectiveVideoResolution else {
+            pointerInsideVideoRect = false
+            updateLocalCursorVisibility()
+            return
+        }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let videoRect = VideoCoordinateMapper.renderedVideoRect(
+            in: bounds.size,
+            videoWidth: resolution.width,
+            videoHeight: resolution.height
+        )
+        pointerInsideVideoRect = videoRect.contains(localPoint)
+        updateLocalCursorVisibility()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updatePointerInsideState(for: event)
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerInsideVideoRect = false
+        updateLocalCursorVisibility()
+        super.mouseExited(with: event)
     }
 
     func present(image: CGImage?, sequence: UInt64, onRenderCommit: (UInt64) -> Void) {
@@ -95,6 +189,7 @@ final class VideoLayerNSView: NSView {
     // MARK: - Pointer, Mouse Button, and Scroll Capture
 
     override func mouseMoved(with event: NSEvent) {
+        updatePointerInsideState(for: event)
         guard inputEnabled else {
             super.mouseMoved(with: event)
             return
@@ -105,6 +200,7 @@ final class VideoLayerNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        updatePointerInsideState(for: event)
         guard inputEnabled else {
             super.mouseDragged(with: event)
             return
@@ -250,6 +346,7 @@ struct VideoSurfaceView: NSViewRepresentable {
     let image: CGImage?
     let sequence: UInt64
     let inputEnabled: Bool
+    let hideLocalCursor: Bool
     let videoResolution: (width: UInt32, height: UInt32)?
     let onRenderCommit: (UInt64) -> Void
     let onPointerMove: ((UInt16, UInt16) -> Void)?
@@ -260,6 +357,7 @@ struct VideoSurfaceView: NSViewRepresentable {
         image: CGImage?,
         sequence: UInt64,
         inputEnabled: Bool = false,
+        hideLocalCursor: Bool = false,
         videoResolution: (width: UInt32, height: UInt32)? = nil,
         onRenderCommit: @escaping (UInt64) -> Void,
         onPointerMove: ((UInt16, UInt16) -> Void)? = nil,
@@ -269,6 +367,7 @@ struct VideoSurfaceView: NSViewRepresentable {
         self.image = image
         self.sequence = sequence
         self.inputEnabled = inputEnabled
+        self.hideLocalCursor = hideLocalCursor
         self.videoResolution = videoResolution
         self.onRenderCommit = onRenderCommit
         self.onPointerMove = onPointerMove
@@ -289,6 +388,7 @@ struct VideoSurfaceView: NSViewRepresentable {
 
     private func applyInputConfiguration(to view: VideoLayerNSView) {
         view.inputEnabled = inputEnabled
+        view.hideLocalCursor = hideLocalCursor
         view.videoResolution = videoResolution
         view.onPointerMove = onPointerMove
         view.onMouseButton = onMouseButton

@@ -546,9 +546,10 @@ async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
-enum HostInputWork {
-    Pointer(PointerPositionDatagram),
-    Event(InputEvent),
+struct HostInputMailbox {
+    latest_pointer: Option<PointerPositionDatagram>,
+    events: std::collections::VecDeque<InputEvent>,
+    closed: bool,
 }
 
 fn spawn_host_input_pipeline(
@@ -558,26 +559,62 @@ fn spawn_host_input_pipeline(
     event_counter: Arc<AtomicU64>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<Vec<String>> {
-    let (work_tx, mut work_rx) = mpsc::channel::<HostInputWork>(256);
+    let mailbox = Arc::new((
+        Mutex::new(HostInputMailbox {
+            latest_pointer: None,
+            events: std::collections::VecDeque::new(),
+            closed: false,
+        }),
+        std::sync::Condvar::new(),
+    ));
+    let worker_mailbox = Arc::clone(&mailbox);
+
     let injector_worker = tokio::task::spawn_blocking(move || {
         let mut warnings = Vec::new();
-        while let Some(work) = work_rx.blocking_recv() {
-            let res = match work {
-                HostInputWork::Pointer(pos) => {
-                    pointer_counter.fetch_add(1, Ordering::Relaxed);
-                    injector.move_pointer_absolute(pos.x_norm, pos.y_norm)
+        let (lock, cvar) = &*worker_mailbox;
+        loop {
+            let (next_event, next_pointer, closed) = {
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while guard.events.is_empty() && guard.latest_pointer.is_none() && !guard.closed {
+                    guard = cvar
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                HostInputWork::Event(ev) => {
-                    event_counter.fetch_add(1, Ordering::Relaxed);
-                    injector.apply_event(&ev.payload)
-                }
+                let ev = guard.events.pop_front();
+                let ptr = if ev.is_none() {
+                    guard.latest_pointer.take()
+                } else {
+                    None
+                };
+                (ev, ptr, guard.closed)
             };
-            if let Err(err) = res {
-                if warnings.len() < 8 {
-                    warnings.push(sanitize_text(&format!(
-                        "Host input injection warning: {err}"
-                    )));
+
+            if let Some(ev) = next_event {
+                event_counter.fetch_add(1, Ordering::Relaxed);
+                if let Err(err) = injector.apply_event(&ev.payload) {
+                    if warnings.len() < 8 {
+                        warnings.push(sanitize_text(&format!(
+                            "Host input injection warning: {err}"
+                        )));
+                    }
                 }
+                continue;
+            }
+            if let Some(pos) = next_pointer {
+                pointer_counter.fetch_add(1, Ordering::Relaxed);
+                if let Err(err) = injector.move_pointer_absolute(pos.x_norm, pos.y_norm) {
+                    if warnings.len() < 8 {
+                        warnings.push(sanitize_text(&format!(
+                            "Host input injection warning: {err}"
+                        )));
+                    }
+                }
+                continue;
+            }
+            if closed {
+                break;
             }
         }
         let _ = injector.release_all();
@@ -587,18 +624,27 @@ fn spawn_host_input_pipeline(
 
     tokio::spawn(async move {
         let mut warnings = Vec::new();
+        let (lock, cvar) = &*mailbox;
         loop {
             tokio::select! {
                 res = input_rx.recv_input() => {
                     match res {
                         Ok(HostInputEvent::Pointer(pos)) => {
-                            // Pointer datagrams are high-frequency: drop stale samples if the injector queue is full.
-                            let _ = work_tx.try_send(HostInputWork::Pointer(pos));
+                            // Latest-value-wins coalescing: stale pointer datagrams never queue behind newer positions.
+                            let mut guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.latest_pointer = Some(pos);
+                            drop(guard);
+                            cvar.notify_one();
                         }
                         Ok(HostInputEvent::Event(ev)) => {
-                            if work_tx.send(HostInputWork::Event(ev)).await.is_err() {
-                                break;
-                            }
+                            let mut guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.events.push_back(ev);
+                            drop(guard);
+                            cvar.notify_one();
                         }
                         Ok(HostInputEvent::Closed { .. }) => break,
                         Err(err) => {
@@ -616,7 +662,13 @@ fn spawn_host_input_pipeline(
                 }
             }
         }
-        drop(work_tx);
+        {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+        }
+        cvar.notify_one();
         if let Ok(worker_warnings) = injector_worker.await {
             warnings.extend(worker_warnings);
         }
@@ -1122,12 +1174,17 @@ impl ClientInputBridge {
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
     ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<TranslatedViewerInput>(256);
+        let (event_tx, mut event_rx) = mpsc::channel::<(u64, Vec<InputEventPayload>)>(256);
+        let latest_pointer: Arc<Mutex<Option<PointerPositionDatagram>>> =
+            Arc::new(Mutex::new(None));
+        let pointer_notify = Arc::new(Notify::new());
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let events_sent = Arc::new(AtomicU64::new(0));
         let sent_counter = Arc::clone(&events_sent);
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let reader_warnings = Arc::clone(&warnings);
+        let reader_pointer = Arc::clone(&latest_pointer);
+        let reader_notify = Arc::clone(&pointer_notify);
 
         let key_mode = match mode {
             InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
@@ -1138,12 +1195,22 @@ impl ClientInputBridge {
             let mut translator = InputTranslator::new(key_mode);
             loop {
                 match read_next_viewer_input(&mut stdout) {
-                    Ok(Some(msg)) => {
-                        let translated = translate_viewer_input(msg, &mut translator);
-                        if tx.blocking_send(translated).is_err() {
-                            break;
+                    Ok(Some(msg)) => match translate_viewer_input(msg, &mut translator) {
+                        TranslatedViewerInput::Pointer(pos) => {
+                            *reader_pointer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pos);
+                            reader_notify.notify_one();
                         }
-                    }
+                        TranslatedViewerInput::Events {
+                            client_ts_us,
+                            payloads,
+                        } => {
+                            if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
+                                break;
+                            }
+                        }
+                    },
                     Ok(None) => break,
                     Err(err) => {
                         let mut guard = reader_warnings
@@ -1163,33 +1230,36 @@ impl ClientInputBridge {
             let mut event_seq = 1u64;
             loop {
                 tokio::select! {
-                    maybe_item = rx.recv() => {
-                        let Some(item) = maybe_item else {
+                    biased;
+                    maybe_events = event_rx.recv() => {
+                        let Some((client_ts_us, payloads)) = maybe_events else {
                             break;
                         };
-                        match item {
-                            TranslatedViewerInput::Pointer(mut pos) => {
-                                pos.sequence = pointer_seq;
-                                pointer_seq = pointer_seq.saturating_add(1);
-                                if input_sender.send_pointer_position(pos).is_ok() {
-                                    sent_counter.fetch_add(1, Ordering::Relaxed);
-                                }
+                        for payload in payloads {
+                            let ev = InputEvent {
+                                sequence: event_seq,
+                                client_ts_us,
+                                payload,
+                            };
+                            event_seq = event_seq.saturating_add(1);
+                            if input_sender.send_input_event(&ev).await.is_ok() {
+                                sent_counter.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                input_sender.finish();
+                                return;
                             }
-                            TranslatedViewerInput::Events { client_ts_us, payloads } => {
-                                for payload in payloads {
-                                    let ev = InputEvent {
-                                        sequence: event_seq,
-                                        client_ts_us,
-                                        payload,
-                                    };
-                                    event_seq = event_seq.saturating_add(1);
-                                    if input_sender.send_input_event(&ev).await.is_ok() {
-                                        sent_counter.fetch_add(1, Ordering::Relaxed);
-                                    } else {
-                                        input_sender.finish();
-                                        return;
-                                    }
-                                }
+                        }
+                    }
+                    () = pointer_notify.notified() => {
+                        let maybe_pos = latest_pointer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some(mut pos) = maybe_pos {
+                            pos.sequence = pointer_seq;
+                            pointer_seq = pointer_seq.saturating_add(1);
+                            if input_sender.send_pointer_position(pos).is_ok() {
+                                sent_counter.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }

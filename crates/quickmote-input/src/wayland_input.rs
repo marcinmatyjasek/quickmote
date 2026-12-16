@@ -360,6 +360,7 @@ fn map_bridge_error(code: &str, msg: String) -> InputError {
 #[cfg(target_os = "linux")]
 const WAYLAND_INPUT_BRIDGE_SCRIPT: &str = r#"
 import os
+import select
 import signal
 import sys
 import time
@@ -392,7 +393,7 @@ def emit_error(code, message):
     sys.stdout.flush()
 
 
-def resolve_primary_connector(bus):
+def resolve_primary_monitor(bus):
     try:
         state = bus.call_sync(
             MUTTER_DC_BUS,
@@ -407,22 +408,50 @@ def resolve_primary_connector(bus):
         ).unpack()
         monitors = state[1]
         logical_monitors = state[2] if len(state) > 2 else []
+
+        def find_mode_size(connector_name):
+            for mon in monitors:
+                if not mon or not mon[0] or mon[0][0] != connector_name:
+                    continue
+                for mode in mon[1]:
+                    props = mode[6] if len(mode) > 6 and isinstance(mode[6], dict) else {}
+                    if props.get("is-current"):
+                        return (float(mode[1]), float(mode[2]))
+                if mon[1]:
+                    return (float(mon[1][0][1]), float(mon[1][0][2]))
+            return None
+
         for lm in logical_monitors:
+            # (x, y, scale, transform, primary, monitors_list, props)
             if len(lm) >= 6 and bool(lm[4]) and lm[5]:
-                return lm[5][0][0]
+                connector = lm[5][0][0]
+                scale = float(lm[2]) if lm[2] and float(lm[2]) > 0.0 else 1.0
+                phys = find_mode_size(connector)
+                if phys:
+                    return (connector, phys[0] / scale, phys[1] / scale, phys[0], phys[1])
+                return (connector, None, None, None, None)
         if monitors and monitors[0] and monitors[0][0]:
-            return monitors[0][0][0]
+            connector = monitors[0][0][0]
+            phys = find_mode_size(connector)
+            if phys:
+                return (connector, phys[0], phys[1], phys[0], phys[1])
+            return (connector, None, None, None, None)
     except Exception:
-        return None
-    return None
+        return (None, None, None, None, None)
+    return (None, None, None, None, None)
 
 
 class MutterBackend:
-    def __init__(self, bus):
+    def __init__(self, bus, coord_w, coord_h):
         self.bus = bus
+        self.coord_w = max(1.0, float(coord_w))
+        self.coord_h = max(1.0, float(coord_h))
+        self.stream_w = self.coord_w
+        self.stream_h = self.coord_h
         self.session_path = None
         self.sc_session_path = None
         self.stream_path = None
+        self.abs_stream_id = None
         self.last_x = 0.0
         self.last_y = 0.0
         self.has_pos = False
@@ -456,7 +485,13 @@ class MutterBackend:
                 None,
             )
             self.sc_session_path = sc_reply.unpack()[0]
-            connector = resolve_primary_connector(self.bus)
+            connector, logical_w, logical_h, phys_w, phys_h = resolve_primary_monitor(self.bus)
+            if logical_w and logical_h:
+                self.stream_w = logical_w
+                self.stream_h = logical_h
+            elif phys_w and phys_h:
+                self.stream_w = phys_w
+                self.stream_h = phys_h
             if connector:
                 stream_reply = self.bus.call_sync(
                     MUTTER_SC_BUS,
@@ -474,6 +509,67 @@ class MutterBackend:
             sys.stderr.write(f"WARN mutter-abs-stream: {exc}\n")
             sys.stderr.flush()
             self.stream_path = None
+
+    def _resolve_stream_abs_params(self):
+        if not self.stream_path:
+            return
+        mapping_id = None
+        try:
+            params_reply = self.bus.call_sync(
+                MUTTER_SC_BUS,
+                self.stream_path,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.gnome.Mutter.ScreenCast.Stream", "Parameters")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+            )
+            params = params_reply.unpack()[0]
+            if isinstance(params, dict):
+                size = params.get("size")
+                if size and len(size) == 2 and size[0] > 0 and size[1] > 0:
+                    self.stream_w = float(size[0])
+                    self.stream_h = float(size[1])
+                mid = params.get("mapping-id")
+                if isinstance(mid, str) and mid:
+                    mapping_id = mid
+        except Exception as exc:
+            sys.stderr.write(f"WARN mutter-stream-params: {exc}\n")
+            sys.stderr.flush()
+
+        # Probe NotifyPointerMotionAbsolute once to pick the accepted stream identifier
+        # (stream object path vs mapping-id) cleanly across GNOME Mutter versions.
+        candidates = []
+        if self.stream_path:
+            candidates.append(self.stream_path)
+        if mapping_id and mapping_id not in candidates:
+            candidates.append(mapping_id)
+
+        for candidate in candidates:
+            try:
+                self._call(
+                    "NotifyPointerMotionAbsolute",
+                    GLib.Variant("(sdd)", (candidate, self.stream_w * 0.5, self.stream_h * 0.5)),
+                )
+                self.abs_stream_id = candidate
+                sys.stderr.write(
+                    f"INFO mutter-abs active stream_size={int(self.stream_w)}x{int(self.stream_h)} "
+                    f"coord_size={int(self.coord_w)}x{int(self.coord_h)}\n"
+                )
+                sys.stderr.flush()
+                return
+            except Exception as exc:
+                sys.stderr.write(f"WARN mutter-abs-probe: {exc}\n")
+                sys.stderr.flush()
+
+        self.abs_stream_id = None
+
+    def _scale_xy(self, x, y):
+        nx = max(0.0, min(1.0, float(x) / max(1.0, self.coord_w - 1.0)))
+        ny = max(0.0, min(1.0, float(y) / max(1.0, self.coord_h - 1.0)))
+        return (nx * max(1.0, self.stream_w - 1.0), ny * max(1.0, self.stream_h - 1.0))
 
     def start(self):
         reply = self.bus.call_sync(
@@ -500,6 +596,7 @@ class MutterBackend:
             5000,
             None,
         )
+        self._resolve_stream_abs_params()
         return "READY backend=mutter-remote-desktop used_restore_token=false restore_token="
 
     def _call(self, method, variant):
@@ -515,25 +612,41 @@ class MutterBackend:
             None,
         )
 
+    def _call_async(self, method, variant):
+        self.bus.call(
+            MUTTER_RD_BUS,
+            self.session_path,
+            MUTTER_RD_SESSION_IFACE,
+            method,
+            variant,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            -1,
+            None,
+            None,
+            None,
+        )
+
     def move(self, x, y):
-        if self.stream_path:
-            self.last_x, self.last_y = x, y
+        sx, sy = self._scale_xy(x, y)
+        if self.abs_stream_id:
+            self.last_x, self.last_y = sx, sy
             self.has_pos = True
-            self._call(
+            self._call_async(
                 "NotifyPointerMotionAbsolute",
-                GLib.Variant("(sdd)", (self.stream_path, float(x), float(y))),
+                GLib.Variant("(sdd)", (self.abs_stream_id, float(sx), float(sy))),
             )
             return
         if not self.has_pos:
             # Home cursor to top-left origin when absolute stream binding is unavailable.
-            self._call("NotifyPointerMotionRelative", GLib.Variant("(dd)", (-16384.0, -16384.0)))
-            dx, dy = x, y
+            self._call_async("NotifyPointerMotionRelative", GLib.Variant("(dd)", (-16384.0, -16384.0)))
+            dx, dy = sx, sy
             self.has_pos = True
         else:
-            dx = x - self.last_x
-            dy = y - self.last_y
-        self.last_x, self.last_y = x, y
-        self._call("NotifyPointerMotionRelative", GLib.Variant("(dd)", (float(dx), float(dy))))
+            dx = sx - self.last_x
+            dy = sy - self.last_y
+        self.last_x, self.last_y = sx, sy
+        self._call_async("NotifyPointerMotionRelative", GLib.Variant("(dd)", (float(dx), float(dy))))
 
     def button(self, code, pressed, x, y):
         self.move(x, y)
@@ -542,13 +655,13 @@ class MutterBackend:
             self.pressed_buttons.add(code)
         else:
             self.pressed_buttons.discard(code)
-        self._call("NotifyPointerButton", GLib.Variant("(ib)", (int(code), is_pressed)))
+        self._call_async("NotifyPointerButton", GLib.Variant("(ib)", (int(code), is_pressed)))
 
     def scroll(self, dx_120, dy_120):
         # AppKit scrollingDeltaY is positive-up; Wayland NotifyPointerAxis is positive-down.
         dx = float(dx_120) / 12.0
         dy = -float(dy_120) / 12.0
-        self._call("NotifyPointerAxis", GLib.Variant("(ddu)", (dx, dy, 0)))
+        self._call_async("NotifyPointerAxis", GLib.Variant("(ddu)", (dx, dy, 0)))
 
     def key(self, evdev_code, pressed):
         is_pressed = bool(pressed)
@@ -556,7 +669,7 @@ class MutterBackend:
             self.pressed_keys.add(evdev_code)
         else:
             self.pressed_keys.discard(evdev_code)
-        self._call("NotifyKeyboardKeycode", GLib.Variant("(ub)", (int(evdev_code), is_pressed)))
+        self._call_async("NotifyKeyboardKeycode", GLib.Variant("(ub)", (int(evdev_code), is_pressed)))
 
     def keysym(self, sym, pressed):
         is_pressed = bool(pressed)
@@ -564,7 +677,7 @@ class MutterBackend:
             self.pressed_keysyms.add(sym)
         else:
             self.pressed_keysyms.discard(sym)
-        self._call("NotifyKeyboardKeysym", GLib.Variant("(ub)", (int(sym), is_pressed)))
+        self._call_async("NotifyKeyboardKeysym", GLib.Variant("(ub)", (int(sym), is_pressed)))
 
     def release_all(self):
         for code in list(self.pressed_buttons):
@@ -614,11 +727,15 @@ class MutterBackend:
 
 
 class PortalBackend:
-    def __init__(self, bus, allow_interactive, start_timeout_secs, existing_token):
+    def __init__(self, bus, allow_interactive, start_timeout_secs, existing_token, coord_w, coord_h):
         self.bus = bus
         self.allow_interactive = allow_interactive
         self.start_timeout_secs = start_timeout_secs
         self.existing_token = existing_token
+        self.coord_w = max(1.0, float(coord_w))
+        self.coord_h = max(1.0, float(coord_h))
+        self.stream_w = self.coord_w
+        self.stream_h = self.coord_h
         self.session_handle = None
         self.stream_node_id = None
         self.last_x = 0.0
@@ -748,6 +865,11 @@ class PortalBackend:
         streams = res["results"].get("streams") or []
         if streams and len(streams[0]) >= 1:
             self.stream_node_id = int(streams[0][0])
+            if len(streams[0]) >= 2 and isinstance(streams[0][1], dict):
+                size = streams[0][1].get("size")
+                if size and len(size) == 2 and size[0] > 0 and size[1] > 0:
+                    self.stream_w = float(size[0])
+                    self.stream_h = float(size[1])
 
         new_token = res["results"].get("restore_token") or ""
         return (
@@ -769,30 +891,51 @@ class PortalBackend:
             None,
         )
 
+    def _call_async(self, method, variant):
+        self.bus.call(
+            PORTAL_BUS,
+            PORTAL_PATH,
+            PORTAL_RD_IFACE,
+            method,
+            variant,
+            None,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            -1,
+            None,
+            None,
+            None,
+        )
+
+    def _scale_xy(self, x, y):
+        nx = max(0.0, min(1.0, float(x) / max(1.0, self.coord_w - 1.0)))
+        ny = max(0.0, min(1.0, float(y) / max(1.0, self.coord_h - 1.0)))
+        return (nx * max(1.0, self.stream_w - 1.0), ny * max(1.0, self.stream_h - 1.0))
+
     def move(self, x, y):
+        sx, sy = self._scale_xy(x, y)
         if self.stream_node_id is not None:
-            self.last_x, self.last_y = x, y
+            self.last_x, self.last_y = sx, sy
             self.has_pos = True
-            self._call(
+            self._call_async(
                 "NotifyPointerMotionAbsolute",
                 GLib.Variant(
                     "(oa{sv}udd)",
-                    (self.session_handle, {}, int(self.stream_node_id), float(x), float(y)),
+                    (self.session_handle, {}, int(self.stream_node_id), float(sx), float(sy)),
                 ),
             )
             return
         if not self.has_pos:
-            self._call(
+            self._call_async(
                 "NotifyPointerMotion",
                 GLib.Variant("(oa{sv}dd)", (self.session_handle, {}, -16384.0, -16384.0)),
             )
-            dx, dy = x, y
+            dx, dy = sx, sy
             self.has_pos = True
         else:
-            dx = x - self.last_x
-            dy = y - self.last_y
-        self.last_x, self.last_y = x, y
-        self._call(
+            dx = sx - self.last_x
+            dy = sy - self.last_y
+        self.last_x, self.last_y = sx, sy
+        self._call_async(
             "NotifyPointerMotion",
             GLib.Variant("(oa{sv}dd)", (self.session_handle, {}, float(dx), float(dy))),
         )
@@ -804,7 +947,7 @@ class PortalBackend:
             self.pressed_buttons.add(code)
         else:
             self.pressed_buttons.discard(code)
-        self._call(
+        self._call_async(
             "NotifyPointerButton",
             GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, int(code), state)),
         )
@@ -813,7 +956,7 @@ class PortalBackend:
         # AppKit scrollingDeltaY is positive-up; Wayland NotifyPointerAxis is positive-down.
         dx = float(dx_120) / 12.0
         dy = -float(dy_120) / 12.0
-        self._call(
+        self._call_async(
             "NotifyPointerAxis",
             GLib.Variant("(oa{sv}dd)", (self.session_handle, {}, dx, dy)),
         )
@@ -824,7 +967,7 @@ class PortalBackend:
             self.pressed_keys.add(evdev_code)
         else:
             self.pressed_keys.discard(evdev_code)
-        self._call(
+        self._call_async(
             "NotifyKeyboardKeycode",
             GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, int(evdev_code), state)),
         )
@@ -835,7 +978,7 @@ class PortalBackend:
             self.pressed_keysyms.add(sym)
         else:
             self.pressed_keysyms.discard(sym)
-        self._call(
+        self._call_async(
             "NotifyKeyboardKeysym",
             GLib.Variant("(oa{sv}iu)", (self.session_handle, {}, int(sym), state)),
         )
@@ -898,6 +1041,8 @@ def main():
     allow_interactive = sys.argv[2] == "1"
     start_timeout_secs = int(sys.argv[3])
     existing_token = os.environ.get("QUICKMOTE_INPUT_RESTORE_TOKEN", "").strip()
+    coord_w = int(os.environ.get("QUICKMOTE_INPUT_COORD_WIDTH", "1920") or "1920")
+    coord_h = int(os.environ.get("QUICKMOTE_INPUT_COORD_HEIGHT", "1080") or "1080")
 
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -910,19 +1055,19 @@ def main():
 
     try:
         if backend_pref == "mutter":
-            backend = MutterBackend(bus)
+            backend = MutterBackend(bus, coord_w, coord_h)
             ready_line = backend.start()
         elif backend_pref == "portal":
-            backend = PortalBackend(bus, allow_interactive, start_timeout_secs, existing_token)
+            backend = PortalBackend(bus, allow_interactive, start_timeout_secs, existing_token, coord_w, coord_h)
             ready_line = backend.start()
         else:
             try:
-                backend = MutterBackend(bus)
+                backend = MutterBackend(bus, coord_w, coord_h)
                 ready_line = backend.start()
             except Exception as mutter_exc:
                 sys.stderr.write(f"FALLBACK mutter->portal: {mutter_exc}\n")
                 sys.stderr.flush()
-                backend = PortalBackend(bus, allow_interactive, start_timeout_secs, existing_token)
+                backend = PortalBackend(bus, allow_interactive, start_timeout_secs, existing_token, coord_w, coord_h)
                 ready_line = backend.start()
     except PermissionError as exc:
         if backend:
@@ -945,24 +1090,51 @@ def main():
     sys.stdout.flush()
 
     try:
-        for raw_line in sys.stdin:
-            parts = raw_line.strip().split()
-            if not parts:
-                continue
-            op = parts[0]
-            if op == "MOVE" and len(parts) == 3:
-                backend.move(float(parts[1]), float(parts[2]))
-            elif op == "BUTTON" and len(parts) == 5:
-                backend.button(int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4]))
-            elif op == "SCROLL" and len(parts) == 3:
-                backend.scroll(int(parts[1]), int(parts[2]))
-            elif op == "KEY" and len(parts) == 3:
-                backend.key(int(parts[1]), int(parts[2]))
-            elif op == "KEYSYM" and len(parts) == 3:
-                backend.keysym(int(parts[1]), int(parts[2]))
-            elif op == "RELEASE_ALL":
-                backend.release_all()
-            elif op == "QUIT":
+        fd = sys.stdin.fileno()
+        buf = b""
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            buf += chunk
+            # Drain any additional buffered bytes immediately so stale MOVE commands coalesce.
+            while select.select([fd], [], [], 0)[0]:
+                more = os.read(fd, 8192)
+                if not more:
+                    break
+                buf += more
+
+            lines = buf.split(b"\n")
+            buf = lines.pop()
+            pending_move = None
+            should_quit = False
+            for raw_bytes in lines:
+                parts = raw_bytes.decode("utf-8", errors="replace").strip().split()
+                if not parts:
+                    continue
+                op = parts[0]
+                if op == "MOVE" and len(parts) == 3:
+                    pending_move = (float(parts[1]), float(parts[2]))
+                    continue
+                if pending_move is not None:
+                    backend.move(pending_move[0], pending_move[1])
+                    pending_move = None
+                if op == "BUTTON" and len(parts) == 5:
+                    backend.button(int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4]))
+                elif op == "SCROLL" and len(parts) == 3:
+                    backend.scroll(int(parts[1]), int(parts[2]))
+                elif op == "KEY" and len(parts) == 3:
+                    backend.key(int(parts[1]), int(parts[2]))
+                elif op == "KEYSYM" and len(parts) == 3:
+                    backend.keysym(int(parts[1]), int(parts[2]))
+                elif op == "RELEASE_ALL":
+                    backend.release_all()
+                elif op == "QUIT":
+                    should_quit = True
+                    break
+            if pending_move is not None and not should_quit:
+                backend.move(pending_move[0], pending_move[1])
+            if should_quit:
                 break
     except Exception as exc:
         sys.stderr.write(f"ERROR code=injection_failed msg={exc}\n")
@@ -1068,6 +1240,14 @@ impl WaylandRemoteDesktopInjector {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        cmd.env(
+            "QUICKMOTE_INPUT_COORD_WIDTH",
+            config.display_width.to_string(),
+        )
+        .env(
+            "QUICKMOTE_INPUT_COORD_HEIGHT",
+            config.display_height.to_string(),
+        );
         if let Some(token) = existing_token {
             cmd.env("QUICKMOTE_INPUT_RESTORE_TOKEN", token);
         } else {

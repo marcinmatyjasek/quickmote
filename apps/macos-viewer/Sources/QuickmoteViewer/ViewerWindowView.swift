@@ -21,6 +21,10 @@ struct ViewerWindowView: View {
                 image: state.currentImage,
                 sequence: state.currentFrameSequence,
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
+                hideLocalCursor: state.inputEnabled
+                    && state.inputCaptureActive
+                    && !hoveringToolbar
+                    && state.currentImage != nil,
                 videoResolution: state.currentResolution,
                 onRenderCommit: { durationUs in
                     state.recordRenderCommit(durationUs: durationUs)
