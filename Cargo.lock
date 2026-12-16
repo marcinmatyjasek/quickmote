@@ -3,5 +3,22 @@
 version = 4
 
 [[package]]
+name = "quickmote-capture"
+version = "0.1.0"
+
+[[package]]
+name = "quickmote-m1-bench"
+version = "0.1.0"
+dependencies = [
+ "quickmote-capture",
+ "quickmote-media",
+ "quickmote-probe",
+]
+
+[[package]]
+name = "quickmote-media"
+version = "0.1.0"
+
+[[package]]
 name = "quickmote-probe"
 version = "0.1.0"
