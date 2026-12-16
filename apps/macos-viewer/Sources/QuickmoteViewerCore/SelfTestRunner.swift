@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Dispatch
 import Foundation
 
@@ -208,7 +209,9 @@ public enum SelfTestRunner {
                     guard let decodedSurface = try vtDecoder.decodeSurface(packet),
                           decodedSurface.width == packet.width,
                           decodedSurface.height == packet.height,
-                          decodedSurface.ioSurfaceObject != nil
+                          decodedSurface.ioSurfaceObject != nil,
+                          CVPixelBufferGetPixelFormatType(decodedSurface.pixelBuffer)
+                            == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                     else {
                         return SelfTestReport(
                             status: "FAIL",

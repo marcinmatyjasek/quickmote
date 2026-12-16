@@ -5,6 +5,20 @@ import Dispatch
 import Foundation
 import VideoToolbox
 
+/// Zero-copy slice descriptor referencing a single NAL unit payload (excluding start code)
+/// inside an Annex-B byte buffer.
+public struct AnnexBNalSlice: Equatable, Sendable {
+    public let offset: Int
+    public let length: Int
+    public let nalType: UInt8
+
+    public init(offset: Int, length: Int, nalType: UInt8) {
+        self.offset = offset
+        self.length = length
+        self.nalType = nalType
+    }
+}
+
 /// Utilities for parsing H.264 Annex-B byte streams and building AVCC length-prefixed
 /// sample payloads expected by Apple `VideoToolbox`.
 public struct AnnexBNalParser {
@@ -81,6 +95,89 @@ public struct AnnexBNalParser {
             out.append(nal)
         }
         return out
+    }
+
+    /// Scans an Annex-B byte stream (supporting both 3-byte `00 00 01` and 4-byte
+    /// `00 00 00 01` start codes) and returns slice descriptors without copying NAL bytes.
+    public static func scanNalSlices(_ annexB: Data) -> [AnnexBNalSlice] {
+        guard annexB.count >= 3 else {
+            return []
+        }
+
+        return annexB.withUnsafeBytes { rawBuffer -> [AnnexBNalSlice] in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return []
+            }
+            var slices: [AnnexBNalSlice] = []
+            forEachNalSlice(base: base, count: rawBuffer.count) { slice in
+                slices.append(slice)
+            }
+            return slices
+        }
+    }
+
+    /// Zero-allocation Annex-B NAL slice scanner over a raw byte buffer.
+    ///
+    /// Uses `memchr` to jump across non-zero entropy-coded bitstream runs and invokes `body`
+    /// once per non-empty NAL payload (excluding start codes).
+    static func forEachNalSlice(
+        base: UnsafePointer<UInt8>,
+        count: Int,
+        _ body: (AnnexBNalSlice) -> Void
+    ) {
+        guard count >= 3 else {
+            return
+        }
+
+        let baseRaw = UnsafeRawPointer(base)
+        var currentNalStart: Int?
+        var i = 0
+
+        while i < count {
+            guard let zeroPtr = memchr(base.advanced(by: i), 0, count - i) else {
+                break
+            }
+            i = baseRaw.distance(to: UnsafeRawPointer(zeroPtr))
+            if i + 3 > count {
+                break
+            }
+
+            let startCodeLength: Int
+            if i + 4 <= count
+                && base[i + 1] == 0x00
+                && base[i + 2] == 0x00
+                && base[i + 3] == 0x01
+            {
+                startCodeLength = 4
+            } else if base[i + 1] == 0x00 && base[i + 2] == 0x01 {
+                startCodeLength = 3
+            } else {
+                i += 1
+                continue
+            }
+
+            if let nalStart = currentNalStart, i > nalStart {
+                body(
+                    AnnexBNalSlice(
+                        offset: nalStart,
+                        length: i - nalStart,
+                        nalType: base[nalStart] & 0x1F
+                    )
+                )
+            }
+            i += startCodeLength
+            currentNalStart = i
+        }
+
+        if let nalStart = currentNalStart, count > nalStart {
+            body(
+                AnnexBNalSlice(
+                    offset: nalStart,
+                    length: count - nalStart,
+                    nalType: base[nalStart] & 0x1F
+                )
+            )
+        }
     }
 }
 
@@ -191,6 +288,7 @@ public final class VideoToolboxH264Decoder {
     private var formatDescription: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
     private var seenKeyframe = false
+    private var vclSlices: [AnnexBNalSlice] = []
 
     public init() {}
 
@@ -208,6 +306,7 @@ public final class VideoToolboxH264Decoder {
         sps = nil
         pps = nil
         seenKeyframe = false
+        vclSlices.removeAll(keepingCapacity: false)
     }
 
     /// Resets keyframe synchronization so non-IDR slices are skipped until the next IDR.
@@ -223,65 +322,94 @@ public final class VideoToolboxH264Decoder {
     public func decodeSurface(_ packet: H264FramePacket) throws -> DecodedVideoSurface? {
         let startNs = DispatchTime.now().uptimeNanoseconds
 
-        let nals = AnnexBNalParser.parseNalUnits(packet.annexBData)
-        guard !nals.isEmpty else {
+        guard packet.annexBData.count >= 3 else {
             return nil
         }
 
-        var vclNals: [Data] = []
-        var parameterSetsChanged = false
-        var hasIdr = false
-
-        for nal in nals {
-            let nalType = AnnexBNalParser.nalUnitType(nal)
-            switch nalType {
-            case 7: // SPS
-                if sps != nal {
-                    sps = nal
-                    parameterSetsChanged = true
-                }
-            case 8: // PPS
-                if pps != nal {
-                    pps = nal
-                    parameterSetsChanged = true
-                }
-            case 5: // IDR slice
-                hasIdr = true
-                vclNals.append(nal)
-            case 1...4: // Non-IDR VCL slice
-                vclNals.append(nal)
-            default:
-                // Skip non-VCL NAL units (SEI=6, AUD=9, filler=12, etc.)
-                break
+        // Scan Annex-B NAL slices in one pass without allocating per-NAL Data arrays,
+        // update cached SPS/PPS only on byte mismatch, and copy VCL slices directly
+        // into a single AVCC CMBlockBuffer.
+        let prepared: (
+            blockBuffer: CMBlockBuffer,
+            sampleSize: Int,
+            formatDescription: CMVideoFormatDescription,
+            session: VTDecompressionSession,
+            hasIdr: Bool
+        )? = try packet.annexBData.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return nil
             }
+
+            vclSlices.removeAll(keepingCapacity: true)
+            var parameterSetsChanged = false
+            var hasIdr = false
+            var sawAnyNal = false
+            var totalAvccBytes = 0
+
+            AnnexBNalParser.forEachNalSlice(base: base, count: rawBuffer.count) { slice in
+                sawAnyNal = true
+                switch slice.nalType {
+                case 7: // SPS
+                    let slicePtr = base.advanced(by: slice.offset)
+                    if !Self.dataMatchesBytes(sps, base: slicePtr, length: slice.length) {
+                        sps = Data(bytes: slicePtr, count: slice.length)
+                        parameterSetsChanged = true
+                    }
+                case 8: // PPS
+                    let slicePtr = base.advanced(by: slice.offset)
+                    if !Self.dataMatchesBytes(pps, base: slicePtr, length: slice.length) {
+                        pps = Data(bytes: slicePtr, count: slice.length)
+                        parameterSetsChanged = true
+                    }
+                case 5: // IDR slice
+                    hasIdr = true
+                    vclSlices.append(slice)
+                    totalAvccBytes += 4 + slice.length
+                case 1...4: // Non-IDR VCL slice
+                    vclSlices.append(slice)
+                    totalAvccBytes += 4 + slice.length
+                default:
+                    // Skip non-VCL NAL units (SEI=6, AUD=9, filler=12, etc.)
+                    break
+                }
+            }
+
+            guard sawAnyNal else {
+                return nil
+            }
+
+            if let currentSps = sps, let currentPps = pps, parameterSetsChanged || session == nil {
+                try rebuildSession(sps: currentSps, pps: currentPps)
+            }
+
+            guard !vclSlices.isEmpty, totalAvccBytes > 0 else {
+                return nil
+            }
+
+            if !seenKeyframe && !hasIdr {
+                return nil
+            }
+
+            guard let activeFormatDescription = formatDescription, let activeSession = session else {
+                return nil
+            }
+
+            let blockBuffer = try makeBlockBuffer(
+                from: base,
+                vclSlices: vclSlices,
+                totalAvccBytes: totalAvccBytes
+            )
+            return (blockBuffer, totalAvccBytes, activeFormatDescription, activeSession, hasIdr)
         }
 
-        if let currentSps = sps, let currentPps = pps, parameterSetsChanged || session == nil {
-            try rebuildSession(sps: currentSps, pps: currentPps)
-        }
-
-        guard !vclNals.isEmpty else {
+        guard let prepared else {
             return nil
         }
 
-        if !seenKeyframe && !hasIdr {
-            return nil
-        }
-
-        guard let activeFormatDescription = formatDescription, let activeSession = session else {
-            return nil
-        }
-
-        let avccData = AnnexBNalParser.buildAvccSampleData(from: vclNals)
-        guard !avccData.isEmpty else {
-            return nil
-        }
-
-        let blockBuffer = try makeBlockBuffer(from: avccData)
         let sampleBuffer = try makeSampleBuffer(
-            blockBuffer: blockBuffer,
-            sampleSize: avccData.count,
-            formatDescription: activeFormatDescription,
+            blockBuffer: prepared.blockBuffer,
+            sampleSize: prepared.sampleSize,
+            formatDescription: prepared.formatDescription,
             sequence: packet.sequence
         )
 
@@ -289,7 +417,7 @@ public final class VideoToolboxH264Decoder {
         var infoFlags = VTDecodeInfoFlags()
 
         let decodeStatus = VTDecompressionSessionDecodeFrame(
-            activeSession,
+            prepared.session,
             sampleBuffer: sampleBuffer,
             flags: [],
             infoFlagsOut: &infoFlags
@@ -317,7 +445,7 @@ public final class VideoToolboxH264Decoder {
             return nil
         }
 
-        if hasIdr {
+        if prepared.hasIdr {
             seenKeyframe = true
         }
 
@@ -405,7 +533,7 @@ public final class VideoToolboxH264Decoder {
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any,
         ]
         let destinationAttributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
         ]
 
@@ -433,36 +561,82 @@ public final class VideoToolboxH264Decoder {
         self.session = createdSession
     }
 
-    private func makeBlockBuffer(from avccData: Data) throws -> CMBlockBuffer {
+    private static func dataMatchesBytes(
+        _ existing: Data?,
+        base: UnsafePointer<UInt8>,
+        length: Int
+    ) -> Bool {
+        guard let existing, existing.count == length else {
+            return false
+        }
+        if length == 0 {
+            return true
+        }
+        return existing.withUnsafeBytes { existingRaw in
+            guard let existingBase = existingRaw.baseAddress else {
+                return false
+            }
+            return memcmp(existingBase, base, length) == 0
+        }
+    }
+
+    private func makeBlockBuffer(
+        from annexBBase: UnsafePointer<UInt8>,
+        vclSlices: [AnnexBNalSlice],
+        totalAvccBytes: Int
+    ) throws -> CMBlockBuffer {
         var blockBufferOut: CMBlockBuffer?
         let createStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
             memoryBlock: nil,
-            blockLength: avccData.count,
+            blockLength: totalAvccBytes,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: avccData.count,
-            flags: 0,
+            dataLength: totalAvccBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBufferOut
         )
         guard createStatus == kCMBlockBufferNoErr, let blockBuffer = blockBufferOut else {
             throw VideoToolboxDecoderError.blockBufferFailed(createStatus)
         }
 
-        let copyStatus: OSStatus = avccData.withUnsafeBytes { rawBytes in
-            guard let baseAddress = rawBytes.baseAddress else {
-                return kCMBlockBufferBadLengthParameterErr
-            }
-            return CMBlockBufferReplaceDataBytes(
-                with: baseAddress,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: avccData.count
+        var lengthAtOffset = 0
+        var totalLength = 0
+        var dataPointerOut: UnsafeMutablePointer<CChar>?
+        let pointerStatus = CMBlockBufferGetDataPointer(
+            blockBuffer,
+            atOffset: 0,
+            lengthAtOffsetOut: &lengthAtOffset,
+            totalLengthOut: &totalLength,
+            dataPointerOut: &dataPointerOut
+        )
+        guard pointerStatus == kCMBlockBufferNoErr,
+              let rawDest = dataPointerOut,
+              lengthAtOffset >= totalAvccBytes
+        else {
+            throw VideoToolboxDecoderError.blockBufferFailed(
+                pointerStatus == kCMBlockBufferNoErr ? kCMBlockBufferBadLengthParameterErr : pointerStatus
             )
         }
-        guard copyStatus == kCMBlockBufferNoErr else {
-            throw VideoToolboxDecoderError.blockBufferFailed(copyStatus)
+
+        try rawDest.withMemoryRebound(to: UInt8.self, capacity: totalAvccBytes) { destBase in
+            var writeOffset = 0
+            for slice in vclSlices {
+                guard slice.length > 0, let nalLength = UInt32(exactly: slice.length) else {
+                    throw VideoToolboxDecoderError.blockBufferFailed(kCMBlockBufferBadLengthParameterErr)
+                }
+                destBase[writeOffset] = UInt8(truncatingIfNeeded: nalLength >> 24)
+                destBase[writeOffset + 1] = UInt8(truncatingIfNeeded: nalLength >> 16)
+                destBase[writeOffset + 2] = UInt8(truncatingIfNeeded: nalLength >> 8)
+                destBase[writeOffset + 3] = UInt8(truncatingIfNeeded: nalLength)
+                memcpy(
+                    destBase.advanced(by: writeOffset + 4),
+                    annexBBase.advanced(by: slice.offset),
+                    slice.length
+                )
+                writeOffset += 4 + slice.length
+            }
         }
 
         return blockBuffer
