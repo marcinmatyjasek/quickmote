@@ -357,7 +357,12 @@ fn map_bridge_error(code: &str, msg: String) -> InputError {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// Returns the embedded Python `gi` Wayland RemoteDesktop D-Bus bridge script.
+#[must_use]
+pub const fn wayland_bridge_script() -> &'static str {
+    WAYLAND_INPUT_BRIDGE_SCRIPT
+}
+
 const WAYLAND_INPUT_BRIDGE_SCRIPT: &str = r#"
 import os
 import select
@@ -613,19 +618,16 @@ class MutterBackend:
         )
 
     def _call_async(self, method, variant):
-        self.bus.call(
+        msg = Gio.DBusMessage.new_method_call(
             MUTTER_RD_BUS,
             self.session_path,
             MUTTER_RD_SESSION_IFACE,
             method,
-            variant,
-            None,
-            Gio.DBusCallFlags.NO_AUTO_START,
-            -1,
-            None,
-            None,
-            None,
         )
+        msg.set_flags(Gio.DBusMessageFlags.NO_REPLY_EXPECTED)
+        if variant is not None:
+            msg.set_body(variant)
+        self.bus.send_message(msg, Gio.DBusSendMessageFlags.NONE)
 
     def move(self, x, y):
         sx, sy = self._scale_xy(x, y)
@@ -892,19 +894,16 @@ class PortalBackend:
         )
 
     def _call_async(self, method, variant):
-        self.bus.call(
+        msg = Gio.DBusMessage.new_method_call(
             PORTAL_BUS,
             PORTAL_PATH,
             PORTAL_RD_IFACE,
             method,
-            variant,
-            None,
-            Gio.DBusCallFlags.NO_AUTO_START,
-            -1,
-            None,
-            None,
-            None,
         )
+        msg.set_flags(Gio.DBusMessageFlags.NO_REPLY_EXPECTED)
+        if variant is not None:
+            msg.set_body(variant)
+        self.bus.send_message(msg, Gio.DBusSendMessageFlags.NONE)
 
     def _scale_xy(self, x, y):
         nx = max(0.0, min(1.0, float(x) / max(1.0, self.coord_w - 1.0)))

@@ -302,6 +302,7 @@ impl FrameSink for HeadlessBenchSink {
 /// compatible with `apps/macos-viewer/Sources/QuickmoteViewerCore/PipeProtocol.swift`.
 pub struct PipeViewerSink<W: Write + Send> {
     writer: W,
+    scratch: Vec<u8>,
     frames_written: u64,
     telemetry_written: u64,
     finished: bool,
@@ -323,6 +324,7 @@ impl<W: Write + Send> PipeViewerSink<W> {
     pub const fn new(writer: W) -> Self {
         Self {
             writer,
+            scratch: Vec::new(),
             frames_written: 0,
             telemetry_written: 0,
             finished: false,
@@ -385,18 +387,27 @@ impl<W: Write + Send> PipeViewerSink<W> {
             0u32
         };
 
-        let mut header = [0u8; 8 + PIPE_H264_SUBHEADER_BYTES];
-        header[0..4].copy_from_slice(PIPE_MAGIC_H264);
-        header[4..8].copy_from_slice(&payload_len.to_be_bytes());
-        header[8..16].copy_from_slice(&packet.sequence.to_be_bytes());
-        header[16..20].copy_from_slice(&dimensions.width.to_be_bytes());
-        header[20..24].copy_from_slice(&dimensions.height.to_be_bytes());
-        header[24..28].copy_from_slice(&flags.to_be_bytes());
-        header[28..36].copy_from_slice(&packet.capture_duration_us().to_be_bytes());
-        header[36..44].copy_from_slice(&packet.encode_duration_us().to_be_bytes());
+        let total_len = 8 + PIPE_H264_SUBHEADER_BYTES + packet.payload.len();
+        self.scratch.clear();
+        if self.scratch.capacity() < total_len {
+            self.scratch.reserve(total_len - self.scratch.capacity());
+        }
+        self.scratch.extend_from_slice(PIPE_MAGIC_H264);
+        self.scratch.extend_from_slice(&payload_len.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.sequence.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&dimensions.width.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&dimensions.height.to_be_bytes());
+        self.scratch.extend_from_slice(&flags.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.capture_duration_us().to_be_bytes());
+        self.scratch
+            .extend_from_slice(&packet.encode_duration_us().to_be_bytes());
+        self.scratch.extend_from_slice(&packet.payload);
 
-        self.writer.write_all(&header)?;
-        self.writer.write_all(&packet.payload)?;
+        self.writer.write_all(&self.scratch)?;
         self.writer.flush()?;
 
         self.frames_written = self.frames_written.saturating_add(1);

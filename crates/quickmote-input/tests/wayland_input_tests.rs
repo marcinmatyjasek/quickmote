@@ -265,3 +265,61 @@ fn wayland_injector_connect_rejects_zero_dimensions_and_non_linux_honestly() {
         );
     }
 }
+
+#[test]
+fn wayland_bridge_script_parses_cleanly_and_dispatches_no_reply_expected() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let script = quickmote_input::wayland_input::wayland_bridge_script();
+    assert!(script.contains("Gio.DBusMessage.new_method_call"));
+    assert!(script.contains("Gio.DBusMessageFlags.NO_REPLY_EXPECTED"));
+    assert!(script.contains("self.bus.send_message(msg, Gio.DBusSendMessageFlags.NONE)"));
+    assert!(
+        !script.contains("self.bus.call("),
+        "async hot path must not call self.bus.call(...) which expects a D-Bus reply"
+    );
+
+    let checker = r#"
+import ast, sys
+src = sys.stdin.read()
+tree = ast.parse(src)
+classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+for cls_name in ("MutterBackend", "PortalBackend"):
+    cls = classes[cls_name]
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    async_src = ast.get_source_segment(src, methods["_call_async"])
+    assert "Gio.DBusMessage.new_method_call" in async_src, cls_name
+    assert "NO_REPLY_EXPECTED" in async_src, cls_name
+    assert "set_body" in async_src, cls_name
+    assert "send_message" in async_src, cls_name
+    sync_src = ast.get_source_segment(src, methods["_call"])
+    assert "call_sync" in sync_src, cls_name
+"#;
+
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(checker)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 to validate embedded Wayland bridge script");
+
+    child
+        .stdin
+        .as_mut()
+        .expect("python3 stdin")
+        .write_all(script.as_bytes())
+        .expect("write embedded script to python3 stdin");
+
+    let output = child
+        .wait_with_output()
+        .expect("wait for python3 AST check");
+    assert!(
+        output.status.success(),
+        "python3 AST validation failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

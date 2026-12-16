@@ -10,9 +10,10 @@ use quickmote_protocol::{
 };
 use quickmote_transport::{
     build_client_crypto_config, build_server_crypto_config, build_transport_config,
-    write_input_event, ClientConnectConfig, ClientRecvEvent, ClientVideoSession, EphemeralIdentity,
-    HostInputEvent, HostStreamConfig, HostVideoSession, InputStreamReader, NetworkPolicy,
-    QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
+    write_input_event, ClientConnectConfig, ClientPointerSender, ClientRecvEvent,
+    ClientVideoSession, EphemeralIdentity, HostInputEvent, HostStreamConfig, HostVideoSession,
+    InputStreamReader, NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy,
+    VideoStreamParams,
 };
 
 fn default_offer(features: FeatureFlags) -> NegotiationOffer {
@@ -900,4 +901,110 @@ async fn input_stream_reader_and_write_input_event_validate_framing_and_bounds()
     server_task.await.expect("server task joined");
     conn.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn client_pointer_sender_sends_from_os_thread_concurrently_with_reliable_events() {
+    fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+    assert_send_sync_clone::<ClientPointerSender>();
+
+    let features = FeatureFlags::VIDEO_H264.union(FeatureFlags::INPUT_CONTROL);
+    let (server, mut host, mut client) = connect_pair(features, features).await;
+
+    let mut receiver = host.take_input_receiver().expect("take receiver");
+    let mut sender = client.take_input_sender().expect("take sender");
+    let pointer_sender = sender.pointer_sender();
+    assert!(pointer_sender.is_enabled());
+
+    let host_task = tokio::spawn(async move {
+        let mut pointers = Vec::new();
+        let mut events = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), receiver.recv_input())
+                .await
+                .expect("host recv_input timeout")
+                .expect("host recv_input ok")
+            {
+                HostInputEvent::Pointer(pos) => pointers.push(pos),
+                HostInputEvent::Event(ev) => events.push(ev),
+                HostInputEvent::Closed { .. } => break,
+            }
+        }
+        (pointers, events, receiver.dropped_out_of_order_pointers())
+    });
+
+    // Spawn a plain OS thread (no Tokio runtime handle) to exercise the zero-hop datagram path
+    // concurrently with reliable InputEvents from this Tokio task.
+    let thread_pointer_sender = pointer_sender.clone();
+    let pointer_thread = std::thread::spawn(move || {
+        let mut assigned_sequences = Vec::with_capacity(20);
+        for i in 1u16..=20 {
+            let seq = thread_pointer_sender
+                .send_pointer_position(i * 2_000, i * 1_500, u64::from(i) * 1_000)
+                .expect("send pointer datagram from OS thread");
+            assigned_sequences.push(seq);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assigned_sequences
+    });
+
+    let mut expected_events = Vec::with_capacity(10);
+    for i in 1u64..=10 {
+        let ev = InputEvent {
+            sequence: i,
+            client_ts_us: i * 2_000,
+            payload: if i % 2 == 0 {
+                InputEventPayload::UnicodeText {
+                    text: format!("żółć-{i}"),
+                }
+            } else {
+                InputEventPayload::MouseButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed,
+                    x_norm: (i as u16) * 4_000,
+                    y_norm: (i as u16) * 3_000,
+                }
+            },
+        };
+        sender
+            .send_input_event(&ev)
+            .await
+            .expect("send reliable input event");
+        expected_events.push(ev);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let os_thread_sequences = pointer_thread.join().expect("pointer OS thread joined");
+    assert_eq!(os_thread_sequences, (1u64..=20).collect::<Vec<_>>());
+
+    // Sending an explicit pointer via ClientInputSender advances the shared atomic sequence counter
+    // so subsequent ClientPointerSender datagrams remain strictly monotonic.
+    sender
+        .send_pointer_position(PointerPositionDatagram {
+            sequence: 50,
+            x_norm: 40_000,
+            y_norm: 30_000,
+            client_ts_us: 999_000,
+        })
+        .expect("send explicit pointer via ClientInputSender");
+    let next_seq = pointer_sender
+        .send_pointer_position(41_000, 31_000, 999_500)
+        .expect("send follow-up pointer via ClientPointerSender");
+    assert_eq!(next_seq, 51);
+
+    // Wait briefly so loopback datagrams arrive before stream FIN triggers Closed.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    sender.finish();
+
+    let (pointers, events, dropped) = host_task.await.expect("host task joined");
+    assert_eq!(events, expected_events);
+    assert_eq!(pointers.len(), 22);
+    assert!(pointers.windows(2).all(|w| w[0].sequence < w[1].sequence));
+    assert_eq!(pointers.first().expect("first pointer").sequence, 1);
+    assert_eq!(pointers.last().expect("last pointer").sequence, 51);
+    assert_eq!(dropped, 0);
+
+    client.close();
+    host.close();
+    server.close();
 }

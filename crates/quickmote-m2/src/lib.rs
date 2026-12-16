@@ -31,10 +31,10 @@ pub use runner::{
     host_keyframe_interval, negotiation_offer, parse_tailscale_peer_direct,
     preferred_wayland_capture_format, resolve_network_path_label, run_click_latency_bench,
     run_client_cli, run_client_passthrough_stream, run_client_stream, run_host_cli,
-    run_host_stream, run_host_stream_with_input, run_loopback_bench,
-    should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport, HostRunReport,
-    HostStreamRunParams, M2SessionReport, M3FunctionalChecks, ReactiveClickFrameSource,
-    SCHEMA_VERSION,
+    run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
+    run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport,
+    HostRunReport, HostStreamRunParams, M2SessionReport, M3FunctionalChecks,
+    ReactiveClickFrameSource, SCHEMA_VERSION,
 };
 pub use sink::{
     resolve_viewer_binary, FrameSink, HeadlessBenchSink, MacOsWindowSink, PipeViewerSink,

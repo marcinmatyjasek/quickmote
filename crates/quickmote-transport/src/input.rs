@@ -9,6 +9,8 @@
 //!   length-prefixed [`InputEvent`] frames.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use quickmote_protocol::{
     classify_datagram_channel, decode_input_event_payload, decode_pointer_datagram,
@@ -122,6 +124,72 @@ impl InputStreamReader {
     }
 }
 
+/// Lock-free, cloneable client-side sender for unreliable pointer position datagrams.
+///
+/// Obtained from [`ClientInputSender::pointer_sender`], this handle is `Send + Sync` and calls
+/// [`quinn::Connection::send_datagram`] directly from any OS thread (such as a UI main thread)
+/// without acquiring a mutex or hopping through an async runtime. Sequence numbers are assigned
+/// from a shared atomic counter so they remain strictly monotonic across [`ClientInputSender`] and
+/// all cloned [`ClientPointerSender`] handles.
+#[derive(Clone)]
+pub struct ClientPointerSender {
+    connection: quinn::Connection,
+    enabled: bool,
+    next_sequence: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for ClientPointerSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientPointerSender")
+            .field("remote_addr", &self.connection.remote_address())
+            .field("enabled", &self.enabled)
+            .field("next_sequence", &self.next_sequence.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl ClientPointerSender {
+    /// Returns `true` when remote input control is enabled on this pointer sender.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Assigns the next strictly monotonic sequence number, encodes a [`PointerPositionDatagram`]
+    /// onto datagram channel `1` ([`TrafficClass::PointerPosition`]), and sends it directly as an
+    /// unreliable QUIC datagram without locking or async runtime hops.
+    ///
+    /// Returns the assigned pointer sequence number on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InputDisabled`] if input control is disabled, or
+    /// [`TransportError::Datagram`] if sending the QUIC datagram fails.
+    pub fn send_pointer_position(
+        &self,
+        x_norm: u16,
+        y_norm: u16,
+        client_ts_us: u64,
+    ) -> Result<u64, TransportError> {
+        if !self.enabled {
+            return Err(TransportError::InputDisabled);
+        }
+
+        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let pos = PointerPositionDatagram {
+            sequence,
+            x_norm,
+            y_norm,
+            client_ts_us,
+        };
+        let encoded = encode_pointer_datagram(&pos);
+        self.connection
+            .send_datagram(encoded.to_vec().into())
+            .map_err(|err| TransportError::Datagram(err.to_string()))?;
+        Ok(sequence)
+    }
+}
+
 /// Client-side sender for remote pointer datagrams and reliable discrete input events.
 ///
 /// Obtained from [`crate::ClientVideoSession::take_input_sender`] when
@@ -131,6 +199,7 @@ pub struct ClientInputSender {
     input_send: Option<quinn::SendStream>,
     enabled: bool,
     finished: bool,
+    next_sequence: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for ClientInputSender {
@@ -145,12 +214,24 @@ impl fmt::Debug for ClientInputSender {
 }
 
 impl ClientInputSender {
-    pub(crate) const fn new(connection: quinn::Connection, enabled: bool) -> Self {
+    pub(crate) fn new(connection: quinn::Connection, enabled: bool) -> Self {
         Self {
             connection,
             input_send: None,
             enabled,
             finished: false,
+            next_sequence: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Returns a cloneable, lock-free [`ClientPointerSender`] sharing this sender's underlying
+    /// QUIC connection and atomic pointer sequence counter.
+    #[must_use]
+    pub fn pointer_sender(&self) -> ClientPointerSender {
+        ClientPointerSender {
+            connection: self.connection.clone(),
+            enabled: self.enabled,
+            next_sequence: Arc::clone(&self.next_sequence),
         }
     }
 
@@ -184,6 +265,8 @@ impl ClientInputSender {
             return Err(TransportError::InputDisabled);
         }
 
+        self.next_sequence
+            .fetch_max(pos.sequence.saturating_add(1), Ordering::Relaxed);
         let encoded = encode_pointer_datagram(&pos);
         self.connection
             .send_datagram(encoded.to_vec().into())

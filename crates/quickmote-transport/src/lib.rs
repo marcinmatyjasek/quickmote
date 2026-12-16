@@ -10,7 +10,8 @@ pub mod tls;
 
 pub use error::TransportError;
 pub use input::{
-    write_input_event, ClientInputSender, HostInputEvent, HostInputReceiver, InputStreamReader,
+    write_input_event, ClientInputSender, ClientPointerSender, HostInputEvent, HostInputReceiver,
+    InputStreamReader,
 };
 pub use quic::{
     build_transport_config, read_control_message, write_control_message,

@@ -978,3 +978,236 @@ async fn host_stream_forces_immediate_keyframe_on_client_keyframe_request() {
     server.close();
     assert!(host_report.keyframe_requests_handled >= 1);
 }
+
+struct FakeEncodedFrameSource {
+    info: quickmote_capture::CaptureSourceInfo,
+    sequence: u64,
+    next_is_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    trigger_hits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stop_hits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl quickmote_capture::EncodedFrameSource for FakeEncodedFrameSource {
+    fn info(&self) -> &quickmote_capture::CaptureSourceInfo {
+        &self.info
+    }
+
+    fn encoder_kind(&self) -> quickmote_capture::DirectEncoderKind {
+        quickmote_capture::DirectEncoderKind::NvencCuda
+    }
+
+    fn next_encoded_frame(
+        &mut self,
+    ) -> Result<quickmote_capture::EncodedCaptureFrame, quickmote_capture::CaptureError> {
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(quickmote_capture::CaptureError::EndOfStream);
+        }
+        if self.sequence > 0 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(quickmote_capture::CaptureError::EndOfStream);
+        }
+        let seq = self.sequence;
+        self.sequence = self.sequence.saturating_add(1);
+        let forced = self
+            .next_is_keyframe
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let is_keyframe = seq == 0 || forced;
+        let payload = if is_keyframe {
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]
+        } else {
+            vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22]
+        };
+        Ok(quickmote_capture::EncodedCaptureFrame {
+            sequence: seq,
+            is_keyframe,
+            capture_start_us: seq * 16_000,
+            capture_done_us: seq * 16_000 + 500,
+            encode_start_us: seq * 16_000 + 500,
+            encode_done_us: seq * 16_000 + 1_200,
+            payload,
+        })
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), quickmote_capture::CaptureError> {
+        self.next_is_keyframe
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn keyframe_trigger(
+        &self,
+    ) -> Option<std::sync::Arc<dyn Fn() -> Result<(), quickmote_capture::CaptureError> + Send + Sync>>
+    {
+        let flag = std::sync::Arc::clone(&self.next_is_keyframe);
+        let hits = std::sync::Arc::clone(&self.trigger_hits);
+        Some(std::sync::Arc::new(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }))
+    }
+
+    fn stop_trigger(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let stopped = std::sync::Arc::clone(&self.stopped);
+        let hits = std::sync::Arc::clone(&self.stop_hits);
+        Some(std::sync::Arc::new(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            stopped.store(true, std::sync::atomic::Ordering::Release);
+        }))
+    }
+
+    fn stop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[tokio::test]
+async fn host_encoded_stream_streams_h264_and_handles_direct_keyframe_trigger() {
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features: FeatureFlags::VIDEO_H264
+            .union(FeatureFlags::KEYFRAME_REQUEST)
+            .union(FeatureFlags::DIAGNOSTICS),
+        codecs: vec![Codec::H264],
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let video = VideoStreamParams {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Nvenc,
+        hardware_accelerated: true,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    let trigger_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop_hits = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let source = FakeEncodedFrameSource {
+        info: quickmote_capture::CaptureSourceInfo {
+            kind: quickmote_capture::CaptureSourceKind::WaylandPortalPipeWire,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            pixel_format: CapturePixelFormat::Nv12,
+            display_id: "fake:direct:nvenc-cuda".to_string(),
+            used_restore_token: false,
+            display_picker_shown: false,
+        },
+        sequence: 0,
+        next_is_keyframe: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        trigger_hits: std::sync::Arc::clone(&trigger_hits),
+        stop_hits: std::sync::Arc::clone(&stop_hits),
+        stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let (host_session, mut client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 1920,
+                preferred_height: 1080,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let host_task = tokio::spawn(quickmote_m2::run_host_encoded_stream_with_input(
+        host_session,
+        Box::new(source),
+        quickmote_m2::HostStreamRunParams {
+            video,
+            max_frames: 0,
+            warnings: Vec::new(),
+        },
+        Box::new(quickmote_input::NoopInputInjector::new()),
+        None,
+    ));
+
+    let first = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+        .await
+        .expect("initial frame timeout")
+        .expect("initial frame ok");
+    assert!(matches!(
+        first,
+        quickmote_transport::ClientRecvEvent::Frame { frame, .. } if frame.is_keyframe
+    ));
+
+    let second = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+        .await
+        .expect("second frame timeout")
+        .expect("second frame ok");
+    assert!(matches!(
+        second,
+        quickmote_transport::ClientRecvEvent::Frame { frame, .. } if !frame.is_keyframe
+    ));
+
+    client_session
+        .send_keyframe_request(
+            quickmote_protocol::KeyframeRequestReason::PacketLoss,
+            Some(1),
+        )
+        .await
+        .expect("send keyframe request");
+
+    let mut saw_forced_idr = false;
+    for _ in 0..30 {
+        let evt = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+            .await
+            .expect("forced IDR wait timeout")
+            .expect("recv frame ok");
+        if let quickmote_transport::ClientRecvEvent::Frame { frame, .. } = evt {
+            if frame.is_keyframe {
+                saw_forced_idr = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_forced_idr,
+        "direct encoded host stream must emit a forced IDR promptly after KeyframeRequest"
+    );
+    assert!(
+        trigger_hits.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "direct keyframe_trigger must be invoked for out-of-band KeyframeRequest"
+    );
+
+    client_session
+        .send_session_end("direct encoded test done")
+        .await
+        .expect("send session end");
+    client_session.close();
+
+    let host_report = host_task
+        .await
+        .expect("host task join")
+        .expect("host encoded stream ok");
+    server.close();
+    assert!(host_report.keyframe_requests_handled >= 1);
+    assert!(host_report.hardware_accelerated);
+    assert_eq!(host_report.encoder_backend, "nvenc");
+    assert!(
+        stop_hits.load(std::sync::atomic::Ordering::Acquire) >= 1,
+        "direct stop_trigger must be invoked on session shutdown"
+    );
+}
