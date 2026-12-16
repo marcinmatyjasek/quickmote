@@ -1,0 +1,10 @@
+[package]
+name = "quickmote-capture"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Desktop capture sources, Wayland portal restore_token lifecycle, and Ubuntu M1 session-state modeling for Quickmote"
+
+[lib]
+name = "quickmote_capture"
+path = "src/lib.rs"

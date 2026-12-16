@@ -1,0 +1,305 @@
+//! H.264 Annex-B NAL unit parsing and incremental Access Unit framing.
+
+/// H.264 NAL unit type extracted from the low 5 bits (`header & 0x1F`) of a NAL header byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NalUnitType {
+    /// Coded slice of a non-IDR picture (type 1).
+    NonIdrSlice,
+    /// Coded slice of an IDR picture / keyframe (type 5).
+    IdrSlice,
+    /// Supplemental Enhancement Information (type 6).
+    Sei,
+    /// Sequence Parameter Set (type 7).
+    Sps,
+    /// Picture Parameter Set (type 8).
+    Pps,
+    /// Access Unit Delimiter (type 9).
+    Aud,
+    /// Any other NAL unit type value (`0..=31`).
+    Other(u8),
+}
+
+impl NalUnitType {
+    /// Parses a [`NalUnitType`] from an H.264 NAL unit header byte.
+    #[must_use]
+    pub const fn from_nal_header(header: u8) -> Self {
+        match header & 0x1F {
+            1 => Self::NonIdrSlice,
+            5 => Self::IdrSlice,
+            6 => Self::Sei,
+            7 => Self::Sps,
+            8 => Self::Pps,
+            9 => Self::Aud,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the numeric 5-bit NAL unit type value.
+    #[must_use]
+    pub const fn raw_type(self) -> u8 {
+        match self {
+            Self::NonIdrSlice => 1,
+            Self::IdrSlice => 5,
+            Self::Sei => 6,
+            Self::Sps => 7,
+            Self::Pps => 8,
+            Self::Aud => 9,
+            Self::Other(v) => v,
+        }
+    }
+
+    /// Returns `true` if this NAL unit is a Video Coding Layer (VCL) slice.
+    #[must_use]
+    pub const fn is_vcl(self) -> bool {
+        matches!(self, Self::NonIdrSlice | Self::IdrSlice)
+    }
+}
+
+/// Borrowed view of a single H.264 NAL unit parsed from an Annex-B byte stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NalUnit<'a> {
+    /// Parsed NAL unit type.
+    pub nal_type: NalUnitType,
+    /// NAL unit bytes starting at the NAL header byte (excluding the Annex-B start code).
+    pub payload: &'a [u8],
+}
+
+/// Finds the first Annex-B start code (`0x00 0x00 0x01` or `0x00 0x00 0x00 0x01`) at or after
+/// `from`, returning `(start_index, start_code_len)`.
+fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0x00 && bytes[i + 1] == 0x00 {
+            if bytes[i + 2] == 0x01 {
+                return Some((i, 3));
+            }
+            if i + 3 < bytes.len() && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns the start-code length (3 or 4) if `bytes` begins with an Annex-B start code.
+fn leading_start_code_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() >= 4
+        && bytes[0] == 0x00
+        && bytes[1] == 0x00
+        && bytes[2] == 0x00
+        && bytes[3] == 0x01
+    {
+        Some(4)
+    } else if bytes.len() >= 3 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0x01 {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Parses all H.264 NAL units from an Annex-B byte stream.
+///
+/// Supports both 3-byte (`0x00 0x00 0x01`) and 4-byte (`0x00 0x00 0x00 0x01`) start codes and
+/// ignores any leading bytes preceding the first start code.
+#[must_use]
+pub fn parse_annex_b_nals(bytes: &[u8]) -> Vec<NalUnit<'_>> {
+    let mut nals = Vec::new();
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return nals;
+    };
+
+    loop {
+        let payload_start = sc_start + sc_len;
+        let next = find_start_code(bytes, payload_start);
+        let payload_end = next.map_or(bytes.len(), |(next_pos, _)| next_pos);
+
+        if payload_start < payload_end {
+            let payload = &bytes[payload_start..payload_end];
+            let nal_type = NalUnitType::from_nal_header(payload[0]);
+            nals.push(NalUnit { nal_type, payload });
+        }
+
+        match next {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => break,
+        }
+    }
+
+    nals
+}
+
+/// Returns `true` if `bytes` contains at least one H.264 IDR slice (NAL unit type 5).
+#[must_use]
+pub fn contains_keyframe(bytes: &[u8]) -> bool {
+    parse_annex_b_nals(bytes)
+        .iter()
+        .any(|nal| nal.nal_type == NalUnitType::IdrSlice)
+}
+
+/// Returns `true` if `bytes` contains both an SPS (type 7) and a PPS (type 8) NAL unit.
+#[must_use]
+pub fn contains_parameter_sets(bytes: &[u8]) -> bool {
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for nal in parse_annex_b_nals(bytes) {
+        match nal.nal_type {
+            NalUnitType::Sps => has_sps = true,
+            NalUnitType::Pps => has_pps = true,
+            _ => {}
+        }
+        if has_sps && has_pps {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `nal_type` begins a new Access Unit given whether the in-progress Access Unit
+/// already contains a VCL slice and the optional first byte after the NAL header (used to check
+/// `first_mb_in_slice == 0` in Exp-Golomb encoding, i.e., MSB == 1, for multi-slice pictures).
+const fn starts_new_access_unit(
+    nal_type: NalUnitType,
+    slice_first_byte: Option<u8>,
+    current_au_has_vcl: bool,
+) -> bool {
+    match nal_type {
+        NalUnitType::Aud => true,
+        NalUnitType::Sps | NalUnitType::Pps | NalUnitType::Sei => current_au_has_vcl,
+        NalUnitType::NonIdrSlice | NalUnitType::IdrSlice => {
+            if !current_au_has_vcl {
+                return false;
+            }
+            match slice_first_byte {
+                Some(b) => (b & 0x80) != 0,
+                None => true,
+            }
+        }
+        NalUnitType::Other(_) => false,
+    }
+}
+
+/// Incremental H.264 Annex-B byte-stream splitter that groups NAL units into complete Access Units
+/// (encoded video frames).
+#[derive(Debug, Default)]
+pub struct AnnexBAccessUnitSplitter {
+    pending: Vec<u8>,
+    synchronized: bool,
+    current_au: Vec<u8>,
+    current_au_has_vcl: bool,
+}
+
+impl AnnexBAccessUnitSplitter {
+    /// Creates an empty [`AnnexBAccessUnitSplitter`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds an arbitrary chunk of raw Annex-B bytes and returns any Access Units completed by
+    /// this chunk.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.pending.extend_from_slice(chunk);
+
+        if !self.synchronized {
+            if let Some((start_pos, _)) = find_start_code(&self.pending, 0) {
+                if start_pos > 0 {
+                    self.pending.drain(..start_pos);
+                }
+                self.synchronized = true;
+            } else {
+                // Keep at most 3 trailing bytes in case a start code spans chunk boundaries.
+                let keep_from = self.pending.len().saturating_sub(3);
+                if keep_from > 0 {
+                    self.pending.drain(..keep_from);
+                }
+                return Vec::new();
+            }
+        }
+
+        let mut completed = Vec::new();
+
+        while let Some(sc_len) = leading_start_code_len(&self.pending) {
+            let Some((next_sc_pos, _)) = find_start_code(&self.pending, sc_len) else {
+                break;
+            };
+
+            if next_sc_pos > sc_len {
+                let nal_type = NalUnitType::from_nal_header(self.pending[sc_len]);
+                let slice_first_byte = if next_sc_pos > sc_len + 1 {
+                    Some(self.pending[sc_len + 1])
+                } else {
+                    None
+                };
+                if !self.current_au.is_empty()
+                    && starts_new_access_unit(nal_type, slice_first_byte, self.current_au_has_vcl)
+                {
+                    completed.push(std::mem::take(&mut self.current_au));
+                    self.current_au_has_vcl = false;
+                }
+                self.current_au
+                    .extend_from_slice(&self.pending[..next_sc_pos]);
+                if nal_type.is_vcl() {
+                    self.current_au_has_vcl = true;
+                }
+            }
+
+            self.pending.drain(..next_sc_pos);
+        }
+
+        // Eagerly emit the completed Access Unit as soon as the next NAL header (and for VCL
+        // slices, the first slice-header byte carrying `first_mb_in_slice`) arrives so live
+        // streams do not incur an extra frame of framing latency.
+        if !self.current_au.is_empty() {
+            if let Some(sc_len) = leading_start_code_len(&self.pending) {
+                if self.pending.len() > sc_len {
+                    let next_nal_type = NalUnitType::from_nal_header(self.pending[sc_len]);
+                    let has_enough_bytes =
+                        !next_nal_type.is_vcl() || self.pending.len() > sc_len + 1;
+                    if has_enough_bytes {
+                        let slice_first_byte = self.pending.get(sc_len + 1).copied();
+                        if starts_new_access_unit(
+                            next_nal_type,
+                            slice_first_byte,
+                            self.current_au_has_vcl,
+                        ) {
+                            completed.push(std::mem::take(&mut self.current_au));
+                            self.current_au_has_vcl = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        completed
+    }
+
+    /// Flushes the final buffered Access Unit at end-of-stream, if any valid NAL data remains.
+    pub fn flush(&mut self) -> Option<Vec<u8>> {
+        if !self.synchronized {
+            self.pending.clear();
+            return None;
+        }
+
+        if let Some(sc_len) = leading_start_code_len(&self.pending) {
+            if self.pending.len() > sc_len {
+                self.current_au.extend_from_slice(&self.pending);
+            }
+        }
+        self.pending.clear();
+        self.synchronized = false;
+        self.current_au_has_vcl = false;
+
+        if self.current_au.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.current_au))
+        }
+    }
+}

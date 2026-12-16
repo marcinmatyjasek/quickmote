@@ -31,6 +31,8 @@ Checks configured in `proofly.config.json`:
 - `test` — `cargo test --workspace`
 - `rust-doc` — `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
 - `m0-verify` — runtime M0 deliverables & Change Goal verification (`scripts/proofly/m0-verify.mjs`, runs after all core checks pass)
+- `m1-verify` — runtime M1 capture/media/benchmark deliverables & Change Goal verification (`scripts/proofly/m1-verify.mjs`, runs after all core checks pass)
+- `m1-ubuntu-live` — warning-mode live Ubuntu 5-state capture & H.264 verification (`scripts/proofly/m1-ubuntu-live.mjs`; reports `UNVERIFIED` honestly on non-Ubuntu hosts)
 
 Treat `UNVERIFIED` honestly — report it with the reason instead of treating it as a pass.
 
