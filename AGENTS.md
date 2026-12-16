@@ -30,6 +30,7 @@ Checks configured in `proofly.config.json`:
 - `clippy` — `cargo clippy --workspace --all-targets --message-format=json -- -D warnings`
 - `test` — `cargo test --workspace`
 - `rust-doc` — `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`
+- `m0-verify` — runtime M0 deliverables & Change Goal verification (`scripts/proofly/m0-verify.mjs`, runs after all core checks pass)
 
 Treat `UNVERIFIED` honestly — report it with the reason instead of treating it as a pass.
 

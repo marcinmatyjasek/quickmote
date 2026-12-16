@@ -69,6 +69,14 @@
       "unverifiedIf": ["could not find `Cargo\\.toml`"],
       "evidenceName": "Rustdoc Output",
       "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
+    },
+    "m0-verify": {
+      "description": "Verify M0 runtime probe output, feasibility report, English README, and Gate hygiene with structured assertions",
+      "command": ["node", "scripts/proofly/m0-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M0 Verification Log"
     }
   },
   "gates": {
@@ -79,7 +87,8 @@
         "format": { "mode": "blocking" },
         "clippy": { "mode": "blocking" },
         "test": { "mode": "blocking" },
-        "rust-doc": { "mode": "blocking" }
+        "rust-doc": { "mode": "blocking" },
+        "m0-verify": { "mode": "blocking" }
       }
     }
   }
