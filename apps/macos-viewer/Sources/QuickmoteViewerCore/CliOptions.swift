@@ -36,6 +36,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
     public var hudVisible: Bool
     public var enableInput: Bool
     public var inputModeLabel: String
+    public var touchpadPassthrough: Bool
     public var selfTest: Bool
     public var showHelp: Bool
     public var showVersion: Bool
@@ -46,6 +47,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
         hudVisible: Bool = true,
         enableInput: Bool = false,
         inputModeLabel: String = "auto-translate",
+        touchpadPassthrough: Bool = false,
         selfTest: Bool = false,
         showHelp: Bool = false,
         showVersion: Bool = false
@@ -55,6 +57,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
         self.hudVisible = hudVisible
         self.enableInput = enableInput
         self.inputModeLabel = inputModeLabel
+        self.touchpadPassthrough = touchpadPassthrough
         self.selfTest = selfTest
         self.showHelp = showHelp
         self.showVersion = showVersion
@@ -70,9 +73,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
       --lang <en|pl>                        UI language (default: en)
       --title <string>                      Custom window title
       --hud <on|off>                        Initial diagnostics HUD visibility (default: on)
-      --enable-input                        Enable mouse and keyboard capture over stdout (QM3P/QM3I)
+      --enable-input                        Enable mouse and keyboard capture over stdout (QM3P/QM3I/QM3T)
       --input-mode <auto-translate|physical>
                                             Input mapping mode label (default: auto-translate)
+      --touchpad-passthrough                Enable native multitouch trackpad passthrough over stdout (QM3T)
       --self-test                           Run headless binary protocol, CGImage, localization, and latency self-test
       -h, --help                            Show this help message and exit
       -V, --version                         Show version information and exit
@@ -144,6 +148,12 @@ public struct ViewerCliOptions: Equatable, Sendable {
                 default:
                     throw CliParseError.invalidInputMode(raw)
                 }
+
+            case "--touchpad-passthrough":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.touchpadPassthrough = true
 
             case "--self-test":
                 if inlineValue != nil {

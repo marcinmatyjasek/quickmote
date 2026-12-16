@@ -1,10 +1,13 @@
 import AppKit
 import Combine
+import CoreGraphics
+import Dispatch
+import Foundation
 import QuickmoteViewerCore
 import SwiftUI
 
 /// AppKit lifecycle delegate creating the native macOS window, menu bar,
-/// local shortcut & M3 keyboard capture monitor, and stdin/stdout pipe lifecycle.
+/// local shortcut & M3 keyboard/touchpad capture monitors, and stdin/stdout pipe lifecycle.
 @MainActor
 final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // IOKit device-dependent modifier masks (IOLLEvent.h).
@@ -17,6 +20,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private static let rightOptionMask: UInt = 0x0000_0040 // NX_DEVICERALTKEYMASK (AltGr)
     private static let rightControlMask: UInt = 0x0000_2000
 
+    private static let touchpadGestureEventMask: CGEventMask = CGEventMask(1 << 29)
+    private static let touchpadScrollSuppressionTailNs: UInt64 = 220_000_000
+
     private let state: ViewerState
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -24,6 +30,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pressedModifierKeyCodes: Set<UInt16> = []
     private var swallowedShortcutKeyCodes: Set<UInt16> = []
     private var gestureTranslator = TrackpadGestureTranslator()
+    private var touchpadTracker = TouchpadContactTracker()
+    private var lastMultitouchActiveNs: UInt64 = 0
+    private var touchpadEventTap: CFMachPort?
+    private var touchpadEventTapSource: CFRunLoopSource?
 
     init(options: ViewerCliOptions) {
         self.state = ViewerState(options: options)
@@ -59,6 +69,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         state.onToggleFullscreen = { [weak window] in
             window?.toggleFullScreen(nil)
         }
+        state.onTrackpadTouches = { [weak self] touches in
+            self?.handleTrackpadTouches(touches)
+        }
+        state.onInputCaptureDeactivated = { [weak self] in
+            self?.cancelActiveTouchpad()
+        }
 
         titleCancellable = state.$language.sink { [weak self] _ in
             guard let self else { return }
@@ -66,12 +82,16 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
 
         installKeyboardMonitor()
+        if state.inputEnabled && state.touchpadPassthroughEnabled {
+            installTouchpadEventTap()
+        }
         NSApp.activate(ignoringOtherApps: true)
         state.startPipeReader()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         releaseTrackedKeys()
+        removeTouchpadEventTap()
         state.stopPipeReader()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -89,6 +109,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
         releaseTrackedKeys()
+        removeTouchpadEventTap()
         state.stopPipeReader()
     }
 
@@ -108,7 +129,121 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         pressedModifierKeyCodes.removeAll()
         swallowedShortcutKeyCodes.removeAll()
         _ = gestureTranslator.cancelActiveGestures()
+        cancelActiveTouchpad()
         state.emitReleaseAll()
+    }
+
+    private func cancelActiveTouchpad() {
+        TrackpadTouchIdentityMapper.shared.reset()
+        if let lift = touchpadTracker.cancel() {
+            lastMultitouchActiveNs = DispatchTime.now().uptimeNanoseconds
+            state.emitTouchpadFrame(contacts: lift)
+        }
+    }
+
+    func handleTrackpadTouches(_ touches: [RawTrackpadTouch]) {
+        guard state.inputEnabled, state.inputCaptureActive, state.touchpadPassthroughEnabled else {
+            return
+        }
+        let wasActive = touchpadTracker.isMultitouchActive
+        if let contacts = touchpadTracker.update(touching: touches) {
+            if touchpadTracker.isMultitouchActive || wasActive {
+                lastMultitouchActiveNs = DispatchTime.now().uptimeNanoseconds
+            }
+            state.emitTouchpadFrame(contacts: contacts)
+        }
+    }
+
+    private func installTouchpadEventTap() {
+        guard touchpadEventTap == nil else { return }
+
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: Self.touchpadGestureEventMask,
+            callback: Self.touchpadEventTapCallback,
+            userInfo: userInfo
+        ) else {
+            let note = "touchpad: CGEventTap unavailable (grant Accessibility to capture 3/4-finger macOS system gestures); 2-finger native touchpad passthrough remains active\n"
+            FileHandle.standardError.write(Data(note.utf8))
+            return
+        }
+
+        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        touchpadEventTap = tap
+        touchpadEventTapSource = source
+    }
+
+    private func removeTouchpadEventTap() {
+        if let tap = touchpadEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let source = touchpadEventTapSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            touchpadEventTapSource = nil
+        }
+        if let tap = touchpadEventTap {
+            CFMachPortInvalidate(tap)
+            touchpadEventTap = nil
+        }
+    }
+
+    /// Synchronous main-run-loop bridge for `CGEventTapCallBack` arguments into `@MainActor`.
+    private struct MainThreadEventTapContext: @unchecked Sendable {
+        let userInfo: UnsafeMutableRawPointer
+        let event: CGEvent
+    }
+
+    private nonisolated static let touchpadEventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
+        guard let userInfo else {
+            return Unmanaged.passUnretained(event)
+        }
+        let context = MainThreadEventTapContext(userInfo: userInfo, event: event)
+        let shouldConsume = MainActor.assumeIsolated {
+            let delegate = Unmanaged<ViewerAppDelegate>.fromOpaque(context.userInfo).takeUnretainedValue()
+            return delegate.handleTouchpadEventTap(type: type, event: context.event)
+        }
+        return shouldConsume ? nil : Unmanaged.passUnretained(event)
+    }
+
+    private func handleTouchpadEventTap(type: CGEventType, event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap = touchpadEventTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return false
+        }
+
+        guard window?.isKeyWindow == true,
+              state.inputEnabled,
+              state.inputCaptureActive,
+              state.touchpadPassthroughEnabled,
+              let nsEvent = NSEvent(cgEvent: event)
+        else {
+            return false
+        }
+
+        let allIndirect = nsEvent.allTouches().filter { $0.type == .indirect }
+        guard !allIndirect.isEmpty else {
+            return false
+        }
+
+        let touching = allIndirect.filter { !$0.phase.intersection(.touching).isEmpty }
+        if touching.count >= 3 {
+            let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
+            handleTrackpadTouches(samples)
+            return true
+        }
+
+        if touchpadTracker.isMultitouchActive {
+            let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
+            handleTrackpadTouches(samples)
+        }
+        return false
     }
 
     private func installKeyboardMonitor() {
@@ -133,6 +268,18 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if let eventWindow = event.window, let targetWindow = window, eventWindow !== targetWindow {
             return event
+        }
+
+        if state.touchpadPassthroughEnabled {
+            switch event.type {
+            case .magnify, .swipe:
+                return nil
+            case .smartMagnify:
+                emitGestureActions(gestureTranslator.handleSmartMagnify())
+                return nil
+            default:
+                return event
+            }
         }
 
         let actions: [TrackpadGestureAction]
@@ -198,6 +345,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if let eventWindow = event.window, let targetWindow = window, eventWindow !== targetWindow {
             return event
+        }
+        if state.touchpadPassthroughEnabled && event.hasPreciseScrollingDeltas {
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let withinTail = lastMultitouchActiveNs != 0
+                && (nowNs &- lastMultitouchActiveNs) <= Self.touchpadScrollSuppressionTailNs
+            if touchpadTracker.isMultitouchActive || withinTail || !event.momentumPhase.isEmpty {
+                return nil
+            }
         }
         let (dx120, dy120) = VideoCoordinateMapper.scaleScrollDeltaTo120(
             deltaX: event.scrollingDeltaX,

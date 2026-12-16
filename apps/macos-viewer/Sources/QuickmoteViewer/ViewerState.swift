@@ -58,9 +58,12 @@ final class ViewerState: ObservableObject {
 
     let customTitle: String?
     let inputModeLabel: String
+    let touchpadPassthroughEnabled: Bool
     var localShortcuts: LocalShortcutProfile = .default
     var onRequestClose: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
+    var onTrackpadTouches: (([RawTrackpadTouch]) -> Void)?
+    var onInputCaptureDeactivated: (() -> Void)?
 
     private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()
@@ -95,6 +98,7 @@ final class ViewerState: ObservableObject {
         self.inputEnabled = options.enableInput
         self.inputCaptureActive = options.enableInput
         self.inputModeLabel = options.inputModeLabel
+        self.touchpadPassthroughEnabled = options.touchpadPassthrough
         self.inputWriter = options.enableInput ? InputPipeWriter(fileDescriptor: STDOUT_FILENO) : nil
     }
 
@@ -110,6 +114,7 @@ final class ViewerState: ObservableObject {
         guard inputEnabled else { return }
         if inputCaptureActive {
             inputCaptureActive = false
+            onInputCaptureDeactivated?()
             emitReleaseAll()
         } else {
             inputCaptureActive = true
@@ -205,6 +210,21 @@ final class ViewerState: ObservableObject {
         writer.enqueueDiscrete(.releaseAll(clientTsUs: ts))
         rawInputEventsEmitted &+= 1
         inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitTouchpadFrame(contacts: [TouchpadContact]) {
+        guard inputEnabled, touchpadPassthroughEnabled, let writer = inputWriter else { return }
+        if !contacts.isEmpty && !inputCaptureActive {
+            return
+        }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.touchpadFrame(contacts: contacts, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if contacts.isEmpty || rawInputEventsEmitted == 1 || (nowNs &- lastPointerCountPublishNs) >= 100_000_000 {
+            lastPointerCountPublishNs = nowNs
+            inputEventsEmitted = rawInputEventsEmitted
+        }
     }
 
     private static func monotonicTimestampUs() -> UInt64 {

@@ -5,9 +5,77 @@ import QuartzCore
 import QuickmoteViewerCore
 import SwiftUI
 
+/// Shared main-actor mapper assigning stable integer IDs to `NSTouch.identity` objects across
+/// both `VideoLayerNSView` (`NSTouch` responder callbacks) and `CGEventTap` (`NSEvent(cgEvent:)`).
+@MainActor
+final class TrackpadTouchIdentityMapper {
+    static let shared = TrackpadTouchIdentityMapper()
+
+    private var table = NSMapTable<AnyObject, NSNumber>(
+        keyOptions: .strongMemory,
+        valueOptions: .strongMemory
+    )
+    private var nextId: Int = 1
+
+    func mapIndirectTouches(_ touches: [NSTouch]) -> [RawTrackpadTouch] {
+        let indirect = touches
+            .filter { $0.type == .indirect }
+            .sorted { lhs, rhs in
+                if lhs.normalizedPosition.x != rhs.normalizedPosition.x {
+                    return lhs.normalizedPosition.x < rhs.normalizedPosition.x
+                }
+                return lhs.normalizedPosition.y < rhs.normalizedPosition.y
+            }
+
+        if indirect.isEmpty {
+            table.removeAllObjects()
+            return []
+        }
+
+        let nextTable = NSMapTable<AnyObject, NSNumber>(
+            keyOptions: .strongMemory,
+            valueOptions: .strongMemory
+        )
+        var samples: [RawTrackpadTouch] = []
+        samples.reserveCapacity(indirect.count)
+
+        for touch in indirect {
+            let key: AnyObject = touch.identity as AnyObject
+            let id: Int
+            if let existing = table.object(forKey: key) {
+                id = existing.intValue
+            } else if let alreadyAssigned = nextTable.object(forKey: key) {
+                id = alreadyAssigned.intValue
+            } else {
+                id = nextId
+                nextId &+= 1
+                if nextId == 0 {
+                    nextId = 1
+                }
+            }
+            nextTable.setObject(NSNumber(value: id), forKey: key)
+            let position = touch.normalizedPosition
+            samples.append(
+                RawTrackpadTouch(
+                    id: id,
+                    normalizedX: Double(position.x),
+                    normalizedY: Double(position.y)
+                )
+            )
+        }
+
+        table = nextTable
+        return samples
+    }
+
+    func reset() {
+        table.removeAllObjects()
+    }
+}
+
 /// Layer-backed `NSView` that renders zero-copy `IOSurface` or `CGImage` frames directly via
 /// `CALayer.contents` with aspect-fit scaling, zero SwiftUI image-copy overhead, and optional M3
-/// pointer, mouse-button, and scroll capture mapped through `VideoCoordinateMapper`.
+/// pointer, mouse-button, scroll, and native indirect trackpad touch capture.
 final class VideoLayerNSView: NSView {
     private var lastCommittedSequence: UInt64?
     private var lastFrameResolution: (width: UInt32, height: UInt32)?
@@ -17,6 +85,7 @@ final class VideoLayerNSView: NSView {
     private var isLocalCursorHidden: Bool = false
 
     var inputEnabled: Bool = false
+    var touchpadPassthrough: Bool = false
     var hideLocalCursor: Bool = false {
         didSet {
             updateLocalCursorVisibility()
@@ -26,6 +95,7 @@ final class VideoLayerNSView: NSView {
     var onPointerMove: ((UInt16, UInt16) -> Void)?
     var onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     var onMouseScroll: ((Int32, Int32) -> Void)?
+    var onTouchpadTouches: (([RawTrackpadTouch]) -> Void)?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -45,6 +115,8 @@ final class VideoLayerNSView: NSView {
 
     private func configureLayer() {
         wantsLayer = true
+        allowedTouchTypes = [.indirect]
+        wantsRestingTouches = false
         let targetLayer = CALayer()
         targetLayer.contentsGravity = .resizeAspect
         targetLayer.backgroundColor = NSColor.black.cgColor
@@ -317,6 +389,47 @@ final class VideoLayerNSView: NSView {
         }
     }
 
+    // MARK: - Indirect Trackpad Multitouch Capture
+
+    override func touchesBegan(with event: NSEvent) {
+        guard inputEnabled, touchpadPassthrough else {
+            super.touchesBegan(with: event)
+            return
+        }
+        forwardIndirectTouches(from: event)
+    }
+
+    override func touchesMoved(with event: NSEvent) {
+        guard inputEnabled, touchpadPassthrough else {
+            super.touchesMoved(with: event)
+            return
+        }
+        forwardIndirectTouches(from: event)
+    }
+
+    override func touchesEnded(with event: NSEvent) {
+        guard inputEnabled, touchpadPassthrough else {
+            super.touchesEnded(with: event)
+            return
+        }
+        forwardIndirectTouches(from: event)
+    }
+
+    override func touchesCancelled(with event: NSEvent) {
+        guard inputEnabled, touchpadPassthrough else {
+            super.touchesCancelled(with: event)
+            return
+        }
+        TrackpadTouchIdentityMapper.shared.reset()
+        onTouchpadTouches?([])
+    }
+
+    private func forwardIndirectTouches(from event: NSEvent) {
+        let touching = event.touches(matching: .touching, in: self)
+        let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
+        onTouchpadTouches?(samples)
+    }
+
     private var effectiveVideoResolution: (width: UInt32, height: UInt32)? {
         videoResolution ?? lastFrameResolution
     }
@@ -352,29 +465,35 @@ final class VideoLayerNSView: NSView {
 /// (`CALayer.contents`), avoiding SwiftUI view-tree diffing during steady-state 60/120 FPS streaming.
 struct VideoSurfaceView: NSViewRepresentable {
     let inputEnabled: Bool
+    let touchpadPassthrough: Bool
     let hideLocalCursor: Bool
     let videoResolution: (width: UInt32, height: UInt32)?
     let onAttachView: (VideoLayerNSView) -> Void
     let onPointerMove: ((UInt16, UInt16) -> Void)?
     let onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     let onMouseScroll: ((Int32, Int32) -> Void)?
+    let onTouchpadTouches: (([RawTrackpadTouch]) -> Void)?
 
     init(
         inputEnabled: Bool = false,
+        touchpadPassthrough: Bool = false,
         hideLocalCursor: Bool = false,
         videoResolution: (width: UInt32, height: UInt32)? = nil,
         onAttachView: @escaping (VideoLayerNSView) -> Void,
         onPointerMove: ((UInt16, UInt16) -> Void)? = nil,
         onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)? = nil,
-        onMouseScroll: ((Int32, Int32) -> Void)? = nil
+        onMouseScroll: ((Int32, Int32) -> Void)? = nil,
+        onTouchpadTouches: (([RawTrackpadTouch]) -> Void)? = nil
     ) {
         self.inputEnabled = inputEnabled
+        self.touchpadPassthrough = touchpadPassthrough
         self.hideLocalCursor = hideLocalCursor
         self.videoResolution = videoResolution
         self.onAttachView = onAttachView
         self.onPointerMove = onPointerMove
         self.onMouseButton = onMouseButton
         self.onMouseScroll = onMouseScroll
+        self.onTouchpadTouches = onTouchpadTouches
     }
 
     func makeNSView(context: Context) -> VideoLayerNSView {
@@ -390,10 +509,12 @@ struct VideoSurfaceView: NSViewRepresentable {
 
     private func applyInputConfiguration(to view: VideoLayerNSView) {
         view.inputEnabled = inputEnabled
+        view.touchpadPassthrough = touchpadPassthrough
         view.hideLocalCursor = hideLocalCursor
         view.videoResolution = videoResolution
         view.onPointerMove = onPointerMove
         view.onMouseButton = onMouseButton
         view.onMouseScroll = onMouseScroll
+        view.onTouchpadTouches = onTouchpadTouches
     }
 }

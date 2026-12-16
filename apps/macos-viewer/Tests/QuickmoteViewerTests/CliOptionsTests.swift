@@ -10,6 +10,7 @@ final class CliOptionsTests: XCTestCase {
         XCTAssertTrue(options.hudVisible)
         XCTAssertFalse(options.enableInput)
         XCTAssertEqual(options.inputModeLabel, "auto-translate")
+        XCTAssertFalse(options.touchpadPassthrough)
         XCTAssertFalse(options.selfTest)
         XCTAssertFalse(options.showHelp)
         XCTAssertFalse(options.showVersion)
@@ -22,6 +23,7 @@ final class CliOptionsTests: XCTestCase {
             "--hud", "off",
             "--enable-input",
             "--input-mode", "physical",
+            "--touchpad-passthrough",
             "--self-test",
         ])
 
@@ -30,6 +32,7 @@ final class CliOptionsTests: XCTestCase {
         XCTAssertFalse(options.hudVisible)
         XCTAssertTrue(options.enableInput)
         XCTAssertEqual(options.inputModeLabel, "physical")
+        XCTAssertTrue(options.touchpadPassthrough)
         XCTAssertTrue(options.selfTest)
     }
 
@@ -89,6 +92,10 @@ final class CliOptionsTests: XCTestCase {
             XCTAssertEqual(error as? CliParseError, .unknownOption("--enable-input=true"))
         }
 
+        XCTAssertThrowsError(try ViewerCliOptions.parse(["--touchpad-passthrough=true"])) { error in
+            XCTAssertEqual(error as? CliParseError, .unknownOption("--touchpad-passthrough=true"))
+        }
+
         XCTAssertThrowsError(try ViewerCliOptions.parse(["--title"])) { error in
             XCTAssertEqual(error as? CliParseError, .missingValue("--title"))
         }
@@ -105,6 +112,7 @@ final class CliOptionsTests: XCTestCase {
         XCTAssertTrue(usage.contains("--hud"))
         XCTAssertTrue(usage.contains("--enable-input"))
         XCTAssertTrue(usage.contains("--input-mode"))
+        XCTAssertTrue(usage.contains("--touchpad-passthrough"))
         XCTAssertTrue(usage.contains("--self-test"))
         XCTAssertTrue(usage.contains("--help"))
         XCTAssertTrue(usage.contains("--version"))

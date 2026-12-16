@@ -256,4 +256,190 @@ final class InputPipeProtocolTests: XCTestCase {
             }
         }
     }
+
+    func testTouchpadFrameMatchesExactBigEndianWireFormatForZeroTwoAndFiveContacts() throws {
+        XCTAssertEqual(InputPipeConstants.touchpadMagic, [0x51, 0x4D, 0x33, 0x54])
+        XCTAssertEqual(InputPipeConstants.maxTouchpadContacts, 5)
+
+        // 1. Empty lift frame (0 contacts -> payloadLen = 9, total = 17)
+        let liftMessage = InputPipeMessage.touchpadFrame(
+            contacts: [],
+            clientTsUs: 0x1122_3344_5566_7788
+        )
+        let encodedLift = try InputPipeEncoder.encode(liftMessage)
+        XCTAssertEqual(encodedLift.count, 17)
+
+        var expectedLift = Data([0x51, 0x4D, 0x33, 0x54]) // "QM3T"
+        appendBigEndianUInt32(9, to: &expectedLift)
+        appendBigEndianUInt64(0x1122_3344_5566_7788, to: &expectedLift)
+        expectedLift.append(0)
+        XCTAssertEqual(encodedLift, expectedLift)
+
+        // 2. Two contacts (payloadLen = 19, total = 27)
+        let twoContacts = [
+            TouchpadContact(slot: 0, xNorm: 0x1234, yNorm: 0x5678),
+            TouchpadContact(slot: 3, xNorm: 0x9ABC, yNorm: 0xDEF0),
+        ]
+        let twoMessage = InputPipeMessage.touchpadFrame(
+            contacts: twoContacts,
+            clientTsUs: 0x0102_0304_0506_0708
+        )
+        let encodedTwo = try InputPipeEncoder.encode(twoMessage)
+        XCTAssertEqual(encodedTwo.count, 27)
+
+        var expectedTwo = Data([0x51, 0x4D, 0x33, 0x54]) // "QM3T"
+        appendBigEndianUInt32(19, to: &expectedTwo)
+        appendBigEndianUInt64(0x0102_0304_0506_0708, to: &expectedTwo)
+        expectedTwo.append(2)
+        expectedTwo.append(0)
+        appendBigEndianUInt16(0x1234, to: &expectedTwo)
+        appendBigEndianUInt16(0x5678, to: &expectedTwo)
+        expectedTwo.append(3)
+        appendBigEndianUInt16(0x9ABC, to: &expectedTwo)
+        appendBigEndianUInt16(0xDEF0, to: &expectedTwo)
+        XCTAssertEqual(encodedTwo, expectedTwo)
+
+        // 3. Five contacts (max: payloadLen = 34, total = 42)
+        let fiveContacts: [TouchpadContact] = (0..<5).map { (idx: Int) in
+            let step = UInt16(idx * 10_000)
+            return TouchpadContact(
+                slot: UInt8(idx),
+                xNorm: step,
+                yNorm: UInt16.max - step
+            )
+        }
+        let fiveMessage = InputPipeMessage.touchpadFrame(contacts: fiveContacts, clientTsUs: 999_999)
+        let encodedFive = try InputPipeEncoder.encode(fiveMessage)
+        XCTAssertEqual(encodedFive.count, 42)
+
+        // Streaming round-trip mixed with pointer + discrete events byte-by-byte.
+        let mixed: [InputPipeMessage] = [
+            .pointer(xNorm: 100, yNorm: 200, clientTsUs: 1),
+            twoMessage,
+            fiveMessage,
+            liftMessage,
+            .releaseAll(clientTsUs: 2),
+        ]
+        var stream = Data()
+        for msg in mixed {
+            stream.append(try InputPipeEncoder.encode(msg))
+        }
+        var decoder = InputPipeDecoder()
+        var decoded: [InputPipeMessage] = []
+        for byte in stream {
+            decoded.append(contentsOf: try decoder.append(Data([byte])))
+        }
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+        XCTAssertEqual(decoded, mixed)
+    }
+
+    func testTouchpadValidationRejectsInvalidContactsOnEncodeAndDecode() {
+        // Encode: > 5 contacts
+        let sixContacts = (0..<6).map { TouchpadContact(slot: UInt8($0 % 5), xNorm: 0, yNorm: 0) }
+        XCTAssertThrowsError(
+            try InputPipeEncoder.encode(.touchpadFrame(contacts: sixContacts, clientTsUs: 1))
+        ) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .tooManyTouchpadContacts(count: 6, limit: 5))
+        }
+
+        // Encode: slot >= 5
+        XCTAssertThrowsError(
+            try InputPipeEncoder.encode(
+                .touchpadFrame(contacts: [TouchpadContact(slot: 5, xNorm: 1, yNorm: 2)], clientTsUs: 1)
+            )
+        ) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .invalidTouchpadSlot(slot: 5, limit: 5))
+        }
+
+        // Encode: duplicate slot
+        XCTAssertThrowsError(
+            try InputPipeEncoder.encode(
+                .touchpadFrame(
+                    contacts: [
+                        TouchpadContact(slot: 2, xNorm: 10, yNorm: 20),
+                        TouchpadContact(slot: 2, xNorm: 30, yNorm: 40),
+                    ],
+                    clientTsUs: 1
+                )
+            )
+        ) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .duplicateTouchpadSlot(slot: 2))
+        }
+
+        // Decode: payload length < 9
+        var tooShort = Data("QM3T".utf8)
+        appendBigEndianUInt32(8, to: &tooShort)
+        var d1 = InputPipeDecoder()
+        XCTAssertThrowsError(try d1.append(tooShort)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .invalidTouchpadPayloadLength(actual: 8))
+        }
+
+        // Decode: payload length > 34
+        var tooLong = Data("QM3T".utf8)
+        appendBigEndianUInt32(39, to: &tooLong)
+        var d2 = InputPipeDecoder()
+        XCTAssertThrowsError(try d2.append(tooLong)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .invalidTouchpadPayloadLength(actual: 39))
+        }
+
+        // Decode: payload length not matching 9 + 5 * k (e.g. 10)
+        var unaligned = Data("QM3T".utf8)
+        appendBigEndianUInt32(10, to: &unaligned)
+        var d3 = InputPipeDecoder()
+        XCTAssertThrowsError(try d3.append(unaligned)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .invalidTouchpadPayloadLength(actual: 10))
+        }
+
+        // Decode: declared count > 5
+        var badCount = Data("QM3T".utf8)
+        appendBigEndianUInt32(14, to: &badCount)
+        appendBigEndianUInt64(123, to: &badCount)
+        badCount.append(6)
+        badCount.append(contentsOf: [0, 0, 0, 0, 0])
+        var d4 = InputPipeDecoder()
+        XCTAssertThrowsError(try d4.append(badCount)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .tooManyTouchpadContacts(count: 6, limit: 5))
+        }
+
+        // Decode: declared count mismatches payloadLen (payloadLen=14 expects count=1, but count=0)
+        var mismatch = Data("QM3T".utf8)
+        appendBigEndianUInt32(14, to: &mismatch)
+        appendBigEndianUInt64(123, to: &mismatch)
+        mismatch.append(0)
+        mismatch.append(contentsOf: [0, 0, 0, 0, 0])
+        var d5 = InputPipeDecoder()
+        XCTAssertThrowsError(try d5.append(mismatch)) { error in
+            XCTAssertEqual(
+                error as? InputPipeProtocolError,
+                .touchpadPayloadCountMismatch(
+                    declaredCount: 0,
+                    expectedPayloadLength: 9,
+                    actualPayloadLength: 14
+                )
+            )
+        }
+
+        // Decode: slot >= 5
+        var badSlot = Data("QM3T".utf8)
+        appendBigEndianUInt32(14, to: &badSlot)
+        appendBigEndianUInt64(123, to: &badSlot)
+        badSlot.append(1)
+        badSlot.append(contentsOf: [5, 0x00, 0x01, 0x00, 0x02])
+        var d6 = InputPipeDecoder()
+        XCTAssertThrowsError(try d6.append(badSlot)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .invalidTouchpadSlot(slot: 5, limit: 5))
+        }
+
+        // Decode: duplicate slot
+        var dupSlot = Data("QM3T".utf8)
+        appendBigEndianUInt32(19, to: &dupSlot)
+        appendBigEndianUInt64(123, to: &dupSlot)
+        dupSlot.append(2)
+        dupSlot.append(contentsOf: [1, 0x00, 0x01, 0x00, 0x02])
+        dupSlot.append(contentsOf: [1, 0x00, 0x03, 0x00, 0x04])
+        var d7 = InputPipeDecoder()
+        XCTAssertThrowsError(try d7.append(dupSlot)) { error in
+            XCTAssertEqual(error as? InputPipeProtocolError, .duplicateTouchpadSlot(slot: 1))
+        }
+    }
 }

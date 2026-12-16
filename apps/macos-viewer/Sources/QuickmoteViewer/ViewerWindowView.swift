@@ -19,6 +19,7 @@ struct ViewerWindowView: View {
             // Live video canvas
             VideoSurfaceView(
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
+                touchpadPassthrough: state.touchpadPassthroughEnabled,
                 hideLocalCursor: state.inputEnabled
                     && state.inputCaptureActive
                     && !hoveringToolbar
@@ -40,6 +41,9 @@ struct ViewerWindowView: View {
                 },
                 onMouseScroll: { dx120, dy120 in
                     state.emitMouseScroll(dx120: dx120, dy120: dy120)
+                },
+                onTouchpadTouches: { touches in
+                    state.onTrackpadTouches?(touches)
                 }
             )
             .ignoresSafeArea()

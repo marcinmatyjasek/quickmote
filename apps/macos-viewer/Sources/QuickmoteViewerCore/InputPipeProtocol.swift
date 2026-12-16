@@ -1,13 +1,31 @@
 import Foundation
 
-/// Wire-format constants for the Quickmote M3 stdout binary input pipe protocol (`QM3P` / `QM3I`).
+/// Wire-format constants for the Quickmote M3 stdout binary input pipe protocol (`QM3P` / `QM3I` / `QM3T`).
 public enum InputPipeConstants {
     public static let headerByteCount = 8
     public static let pointerMagic = "QM3P"
     public static let eventMagic = "QM3I"
+    public static let touchpadMagic: [UInt8] = Array("QM3T".utf8)
+    public static let maxTouchpadContacts = 5
+    public static let touchpadMinPayloadBytes: UInt32 = 9
+    public static let touchpadContactByteCount: UInt32 = 5
+    public static let touchpadMaxPayloadBytes: UInt32 = 34
     public static let pointerPayloadBytes: UInt32 = 12
     public static let pointerTotalByteCount = 20
     public static let maxEventPayloadBytes: UInt32 = 65_536
+}
+
+/// A single active contact point carried in `"QM3T"` native multitouch touchpad frames.
+public struct TouchpadContact: Equatable, Hashable, Sendable {
+    public let slot: UInt8
+    public let xNorm: UInt16
+    public let yNorm: UInt16
+
+    public init(slot: UInt8, xNorm: UInt16, yNorm: UInt16) {
+        self.slot = slot
+        self.xNorm = xNorm
+        self.yNorm = yNorm
+    }
 }
 
 /// Mouse button identifiers carried in `"QM3I"` `mouse_button` events.
@@ -65,7 +83,7 @@ public struct InputModifiers: OptionSet, Codable, Equatable, Hashable, Sendable 
     }
 }
 
-/// Input messages sent from `QuickmoteViewer` to the Rust client over stdout (`QM3P` / `QM3I`).
+/// Input messages sent from `QuickmoteViewer` to the Rust client over stdout (`QM3P` / `QM3I` / `QM3T`).
 public enum InputPipeMessage: Equatable, Sendable {
     case pointer(xNorm: UInt16, yNorm: UInt16, clientTsUs: UInt64)
     case mouseButton(
@@ -85,12 +103,18 @@ public enum InputPipeMessage: Equatable, Sendable {
     )
     case unicodeText(text: String, clientTsUs: UInt64)
     case releaseAll(clientTsUs: UInt64)
+    case touchpadFrame(contacts: [TouchpadContact], clientTsUs: UInt64)
 }
 
 /// Protocol violations detected while encoding or decoding stdout input frames.
 public enum InputPipeProtocolError: Error, Equatable, CustomStringConvertible, Sendable {
     case invalidMagic(String)
     case invalidPointerPayloadLength(expected: UInt32, actual: UInt32)
+    case invalidTouchpadPayloadLength(actual: UInt32)
+    case tooManyTouchpadContacts(count: Int, limit: Int)
+    case invalidTouchpadSlot(slot: UInt8, limit: Int)
+    case duplicateTouchpadSlot(slot: UInt8)
+    case touchpadPayloadCountMismatch(declaredCount: Int, expectedPayloadLength: UInt32, actualPayloadLength: UInt32)
     case emptyEventPayload
     case payloadTooLarge(magic: String, length: UInt32, limit: UInt32)
     case invalidEventJson(String)
@@ -102,6 +126,16 @@ public enum InputPipeProtocolError: Error, Equatable, CustomStringConvertible, S
             return "Invalid input pipe message magic: '\(magic)'"
         case .invalidPointerPayloadLength(let expected, let actual):
             return "Pointer packet 'QM3P' payload length must be \(expected) bytes, got \(actual)"
+        case .invalidTouchpadPayloadLength(let actual):
+            return "Touchpad packet 'QM3T' payload length must be 9..=34 and match 9 + 5 * count, got \(actual)"
+        case .tooManyTouchpadContacts(let count, let limit):
+            return "Touchpad packet 'QM3T' has \(count) contacts, exceeding maximum \(limit)"
+        case .invalidTouchpadSlot(let slot, let limit):
+            return "Touchpad packet 'QM3T' slot \(slot) out of range (must be < \(limit))"
+        case .duplicateTouchpadSlot(let slot):
+            return "Touchpad packet 'QM3T' contains duplicate slot \(slot)"
+        case .touchpadPayloadCountMismatch(let declaredCount, let expected, let actual):
+            return "Touchpad packet 'QM3T' declares \(declaredCount) contacts (expected \(expected) payload bytes), got \(actual)"
         case .emptyEventPayload:
             return "Discrete input packet 'QM3I' must have non-empty JSON payload"
         case .payloadTooLarge(let magic, let length, let limit):
@@ -295,6 +329,46 @@ public enum InputPipeEncoder {
                     clientTsUs: clientTsUs
                 )
             )
+
+        case .touchpadFrame(let contacts, let clientTsUs):
+            try validateTouchpadContacts(contacts)
+            let payloadLen = InputPipeConstants.touchpadMinPayloadBytes
+                + UInt32(contacts.count) * InputPipeConstants.touchpadContactByteCount
+            var out = Data()
+            out.reserveCapacity(InputPipeConstants.headerByteCount + Int(payloadLen))
+            out.append(contentsOf: InputPipeConstants.touchpadMagic)
+            appendBigEndian(payloadLen, to: &out)
+            appendBigEndian(clientTsUs, to: &out)
+            out.append(UInt8(contacts.count))
+            for contact in contacts {
+                out.append(contact.slot)
+                appendBigEndian(contact.xNorm, to: &out)
+                appendBigEndian(contact.yNorm, to: &out)
+            }
+            return out
+        }
+    }
+
+    private static func validateTouchpadContacts(_ contacts: [TouchpadContact]) throws {
+        guard contacts.count <= InputPipeConstants.maxTouchpadContacts else {
+            throw InputPipeProtocolError.tooManyTouchpadContacts(
+                count: contacts.count,
+                limit: InputPipeConstants.maxTouchpadContacts
+            )
+        }
+        var seenSlots: UInt8 = 0
+        for contact in contacts {
+            guard Int(contact.slot) < InputPipeConstants.maxTouchpadContacts else {
+                throw InputPipeProtocolError.invalidTouchpadSlot(
+                    slot: contact.slot,
+                    limit: InputPipeConstants.maxTouchpadContacts
+                )
+            }
+            let mask: UInt8 = 1 << contact.slot
+            if (seenSlots & mask) != 0 {
+                throw InputPipeProtocolError.duplicateTouchpadSlot(slot: contact.slot)
+            }
+            seenSlots |= mask
         }
     }
 
@@ -344,11 +418,12 @@ public enum InputPipeEncoder {
 
 // MARK: - Incremental Streaming Decoder
 
-/// Incremental streaming parser for the Quickmote M3 stdout input pipe protocol (`QM3P` / `QM3I`).
+/// Incremental streaming parser for the Quickmote M3 stdout input pipe protocol (`QM3P` / `QM3I` / `QM3T`).
 public struct InputPipeDecoder: Sendable {
     private enum PacketKind {
         case pointer
         case event
+        case touchpad
     }
 
     private var buffer = Data()
@@ -393,6 +468,8 @@ public struct InputPipeDecoder: Sendable {
             case .event:
                 let jsonSlice = buffer.subdata(in: payloadStart..<payloadEnd)
                 message = try decodeEventPayload(jsonSlice)
+            case .touchpad:
+                message = try decodeTouchpadPayload(start: payloadStart, payloadLength: payloadLen)
             }
 
             readOffset = payloadEnd
@@ -416,6 +493,8 @@ public struct InputPipeDecoder: Sendable {
                 return .pointer
             case 0x49: // 'I'
                 return .event
+            case 0x54: // 'T'
+                return .touchpad
             default:
                 break
             }
@@ -447,6 +526,14 @@ public struct InputPipeDecoder: Sendable {
                     limit: InputPipeConstants.maxEventPayloadBytes
                 )
             }
+        case .touchpad:
+            if payloadLength < InputPipeConstants.touchpadMinPayloadBytes
+                || payloadLength > InputPipeConstants.touchpadMaxPayloadBytes
+                || (payloadLength - InputPipeConstants.touchpadMinPayloadBytes)
+                    % InputPipeConstants.touchpadContactByteCount != 0
+            {
+                throw InputPipeProtocolError.invalidTouchpadPayloadLength(actual: payloadLength)
+            }
         }
     }
 
@@ -455,6 +542,50 @@ public struct InputPipeDecoder: Sendable {
         let yNorm = readBigEndianUInt16(at: start + 2)
         let clientTsUs = readBigEndianUInt64(at: start + 4)
         return .pointer(xNorm: xNorm, yNorm: yNorm, clientTsUs: clientTsUs)
+    }
+
+    private func decodeTouchpadPayload(start: Int, payloadLength: UInt32) throws -> InputPipeMessage {
+        let clientTsUs = readBigEndianUInt64(at: start)
+        let count = Int(buffer[start + 8])
+        guard count <= InputPipeConstants.maxTouchpadContacts else {
+            throw InputPipeProtocolError.tooManyTouchpadContacts(
+                count: count,
+                limit: InputPipeConstants.maxTouchpadContacts
+            )
+        }
+        let expectedLen = InputPipeConstants.touchpadMinPayloadBytes
+            + UInt32(count) * InputPipeConstants.touchpadContactByteCount
+        guard expectedLen == payloadLength else {
+            throw InputPipeProtocolError.touchpadPayloadCountMismatch(
+                declaredCount: count,
+                expectedPayloadLength: expectedLen,
+                actualPayloadLength: payloadLength
+            )
+        }
+
+        var contacts: [TouchpadContact] = []
+        contacts.reserveCapacity(count)
+        var seenSlots: UInt8 = 0
+        for index in 0..<count {
+            let offset = start + 9 + index * Int(InputPipeConstants.touchpadContactByteCount)
+            let slot = buffer[offset]
+            guard Int(slot) < InputPipeConstants.maxTouchpadContacts else {
+                throw InputPipeProtocolError.invalidTouchpadSlot(
+                    slot: slot,
+                    limit: InputPipeConstants.maxTouchpadContacts
+                )
+            }
+            let mask: UInt8 = 1 << slot
+            if (seenSlots & mask) != 0 {
+                throw InputPipeProtocolError.duplicateTouchpadSlot(slot: slot)
+            }
+            seenSlots |= mask
+            let xNorm = readBigEndianUInt16(at: offset + 1)
+            let yNorm = readBigEndianUInt16(at: offset + 3)
+            contacts.append(TouchpadContact(slot: slot, xNorm: xNorm, yNorm: yNorm))
+        }
+
+        return .touchpadFrame(contacts: contacts, clientTsUs: clientTsUs)
     }
 
     private func decodeEventPayload(_ data: Data) throws -> InputPipeMessage {
