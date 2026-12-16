@@ -7,6 +7,7 @@ pub mod matrix;
 pub mod portal;
 pub mod synthetic;
 pub mod token_store;
+pub mod wayland_live;
 
 pub use frame::{
     CaptureError, CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame,
@@ -24,3 +25,8 @@ pub use portal::{
 };
 pub use synthetic::{SyntheticFrameSource, SyntheticSourceConfig};
 pub use token_store::{FileTokenStore, InMemoryTokenStore, RestoreTokenRecord, RestoreTokenStore};
+pub use wayland_live::{
+    build_wayland_gstreamer_caps, default_restore_token_dir, has_persisted_restore_token,
+    parse_wayland_bridge_control_line, WaylandBridgeReady, WaylandPortalCaptureConfig,
+    WaylandPortalFrameSource, DEFAULT_PORTAL_PROFILE, TOKEN_DIR_ENV,
+};

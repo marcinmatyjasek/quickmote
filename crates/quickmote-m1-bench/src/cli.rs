@@ -6,8 +6,10 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use quickmote_capture::{
-    select_linux_capture_strategy, CapturePixelFormat, LinuxSessionContext, SyntheticFrameSource,
-    SyntheticSourceConfig,
+    default_restore_token_dir, has_persisted_restore_token, select_linux_capture_strategy,
+    CapturePixelFormat, FrameSource, LinuxSessionContext, PortalCursorMode, PortalSourceType,
+    SyntheticFrameSource, SyntheticSourceConfig, WaylandPortalCaptureConfig,
+    WaylandPortalFrameSource, DEFAULT_PORTAL_PROFILE,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, Codec, CodecNegotiator, EncoderBackendKind,
@@ -61,6 +63,15 @@ pub enum EncoderChoice {
     Fake,
 }
 
+/// Wayland ScreenCast portal source type selection for `--source wayland`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalSourceChoice {
+    /// Physical monitor output (`PortalSourceType::Monitor`).
+    Monitor,
+    /// Compositor-created virtual monitor (`PortalSourceType::Virtual`).
+    Virtual,
+}
+
 /// Parsed options for the `run` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunOptions {
@@ -80,6 +91,13 @@ pub struct RunOptions {
     pub bitrate_kbps: u32,
     /// When `true`, pace synthetic capture to real-time `fps` intervals (default: `false`).
     pub pace_realtime: bool,
+    /// When `true`, forbid interactive Wayland portal pickers and require a persisted
+    /// `restore_token` (default: `false`).
+    pub unattended: bool,
+    /// Portal source type requested for `--source wayland` (default: `Monitor`).
+    pub portal_source: PortalSourceChoice,
+    /// Logical restore-token store profile name (default: `"default"`).
+    pub profile: String,
     /// Optional filesystem path to write the raw Annex-B H.264 bitstream.
     pub output_h264: Option<PathBuf>,
     /// Output format (`Text` or `Json`; default: [`OutputFormat::Text`]).
@@ -97,6 +115,9 @@ impl Default for RunOptions {
             frames: 30,
             bitrate_kbps: 6000,
             pace_realtime: false,
+            unattended: false,
+            portal_source: PortalSourceChoice::Monitor,
+            profile: DEFAULT_PORTAL_PROFILE.to_string(),
             output_h264: None,
             output_format: OutputFormat::Text,
         }
@@ -155,6 +176,9 @@ RUN OPTIONS:\n\
     --frames <u64>                                   Frames to encode (default: 30)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 6000)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --unattended                                     Require persisted restore_token without picker\n\
+    --portal-source <monitor|virtual>                Wayland portal source type (default: monitor)\n\
+    --profile <name>                                 Restore token store profile (default: default)\n\
     --output-h264 <path>                             Write raw Annex-B H.264 stream to path\n\
     --text                                           Emit human-readable text report (default)\n\
     --json                                           Emit sanitized RFC 8259 JSON report\n\
@@ -264,6 +288,28 @@ fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
             "--pace-realtime" => {
                 opts.pace_realtime = true;
             }
+            "--unattended" => {
+                opts.unattended = true;
+            }
+            "--portal-source" => {
+                let val = next_value(args, &mut idx, "--portal-source")?;
+                opts.portal_source = match val {
+                    "monitor" => PortalSourceChoice::Monitor,
+                    "virtual" => PortalSourceChoice::Virtual,
+                    other => {
+                        return Err(format!(
+                            "invalid `--portal-source` value `{other}` (expected monitor|virtual)"
+                        ));
+                    }
+                };
+            }
+            "--profile" => {
+                let val = next_value(args, &mut idx, "--profile")?;
+                if val.trim().is_empty() {
+                    return Err("`--profile` must not be empty".to_string());
+                }
+                opts.profile = val.to_string();
+            }
             "--output-h264" => {
                 let val = next_value(args, &mut idx, "--output-h264")?;
                 if val.trim().is_empty() {
@@ -362,15 +408,15 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
     let platform = Platform::current();
     let mut pre_warnings = Vec::new();
 
-    let mut source = match opts.source {
-        SourceChoice::Synthetic => SyntheticFrameSource::new(SyntheticSourceConfig {
+    let mut source: Box<dyn FrameSource> = match opts.source {
+        SourceChoice::Synthetic => Box::new(SyntheticFrameSource::new(SyntheticSourceConfig {
             width: opts.width,
             height: opts.height,
             fps: opts.fps,
             pixel_format: CapturePixelFormat::Bgra8,
             max_frames: Some(opts.frames),
             pace_realtime: opts.pace_realtime,
-        })?,
+        })?),
         SourceChoice::Wayland => {
             if platform != Platform::Linux {
                 return Err(BenchError::UnsupportedSource(
@@ -378,10 +424,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
                         .to_string(),
                 ));
             }
-            return Err(BenchError::UnsupportedSource(
-                "Direct live Wayland ScreenCast portal capture requires an interactive desktop portal session; use `verify-ubuntu` or `--source synthetic` for headless benchmarks."
-                    .to_string(),
-            ));
+            Box::new(connect_wayland_source(opts, !opts.unattended)?)
         }
         SourceChoice::X11 => {
             if platform != Platform::Linux {
@@ -401,20 +444,30 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
                     "Live Ubuntu desktop capture is unavailable on `{}`; selected synthetic frame source instead.",
                     platform.as_str()
                 ));
+                Box::new(SyntheticFrameSource::new(SyntheticSourceConfig {
+                    width: opts.width,
+                    height: opts.height,
+                    fps: opts.fps,
+                    pixel_format: CapturePixelFormat::Bgra8,
+                    max_frames: Some(opts.frames),
+                    pace_realtime: opts.pace_realtime,
+                })?)
+            } else if has_default_restore_token(&opts.profile) {
+                Box::new(connect_wayland_source(opts, false)?)
             } else {
                 pre_warnings.push(
-                    "Auto source selected synthetic frame source for deterministic pipeline execution."
+                    "No persisted Wayland ScreenCast restore_token found; selected synthetic frame source. Run with `--source wayland` once to grant ScreenCast permission."
                         .to_string(),
                 );
+                Box::new(SyntheticFrameSource::new(SyntheticSourceConfig {
+                    width: opts.width,
+                    height: opts.height,
+                    fps: opts.fps,
+                    pixel_format: CapturePixelFormat::Bgra8,
+                    max_frames: Some(opts.frames),
+                    pace_realtime: opts.pace_realtime,
+                })?)
             }
-            SyntheticFrameSource::new(SyntheticSourceConfig {
-                width: opts.width,
-                height: opts.height,
-                fps: opts.fps,
-                pixel_format: CapturePixelFormat::Bgra8,
-                max_frames: Some(opts.frames),
-                pace_realtime: opts.pace_realtime,
-            })?
         }
     };
 
@@ -489,7 +542,7 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
             None => None,
         };
         run_capture_encode_pipeline(
-            &mut source,
+            source.as_mut(),
             encoder.as_mut(),
             &negotiated,
             opts.fps,
@@ -530,9 +583,15 @@ pub fn execute_verify_ubuntu(opts: &VerifyOptions) -> UbuntuVerificationReport {
     );
 
     let bench_result = if select_linux_capture_strategy(&linux_ctx).is_ok() {
+        let use_live_wayland = has_default_restore_token(DEFAULT_PORTAL_PROFILE);
         let run_opts = RunOptions {
-            source: SourceChoice::Synthetic,
+            source: if use_live_wayland {
+                SourceChoice::Wayland
+            } else {
+                SourceChoice::Synthetic
+            },
             encoder: EncoderChoice::Auto,
+            unattended: use_live_wayland,
             frames: opts.frames,
             ..RunOptions::default()
         };
@@ -645,4 +704,36 @@ fn parse_evidence_bool(evidence: &str, key: &str) -> Option<bool> {
 
 fn parse_evidence_usize(evidence: &str, key: &str) -> Option<usize> {
     parse_evidence_field(evidence, key)?.parse::<usize>().ok()
+}
+
+fn has_default_restore_token(profile: &str) -> bool {
+    default_restore_token_dir()
+        .ok()
+        .and_then(|dir| has_persisted_restore_token(&dir, profile).ok())
+        .unwrap_or(false)
+}
+
+fn connect_wayland_source(
+    opts: &RunOptions,
+    allow_interactive: bool,
+) -> Result<WaylandPortalFrameSource, BenchError> {
+    let token_store_dir = default_restore_token_dir()?;
+    let source_types = match opts.portal_source {
+        PortalSourceChoice::Monitor => vec![PortalSourceType::Monitor],
+        PortalSourceChoice::Virtual => vec![PortalSourceType::Virtual],
+    };
+    let config = WaylandPortalCaptureConfig {
+        width: opts.width,
+        height: opts.height,
+        fps: opts.fps,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: Some(opts.frames),
+        profile: opts.profile.clone(),
+        token_store_dir,
+        source_types,
+        cursor_mode: PortalCursorMode::Embedded,
+        allow_interactive,
+        start_timeout_secs: if allow_interactive { 120 } else { 5 },
+    };
+    Ok(WaylandPortalFrameSource::connect(config)?)
 }

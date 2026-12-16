@@ -13,7 +13,8 @@ pub mod verify;
 
 pub use cli::{
     build_linux_session_context, execute_run, execute_verify_ubuntu, help_text, parse_args,
-    version_text, CliCommand, EncoderChoice, OutputFormat, RunOptions, SourceChoice, VerifyOptions,
+    version_text, CliCommand, EncoderChoice, OutputFormat, PortalSourceChoice, RunOptions,
+    SourceChoice, VerifyOptions,
 };
 pub use format::{
     render_pipeline_json, render_pipeline_text, render_ubuntu_verify_json,

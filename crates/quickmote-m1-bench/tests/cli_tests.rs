@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use quickmote_m1_bench::cli::{
-    help_text, parse_args, version_text, CliCommand, EncoderChoice, OutputFormat, RunOptions,
-    SourceChoice, VerifyOptions,
+    help_text, parse_args, version_text, CliCommand, EncoderChoice, OutputFormat,
+    PortalSourceChoice, RunOptions, SourceChoice, VerifyOptions,
 };
 use quickmote_media::{contains_keyframe, contains_parameter_sets};
 use quickmote_probe::sanitize::{parse_json, JsonValue};
@@ -22,6 +22,9 @@ fn parses_run_defaults_and_full_option_set() {
             frames: 30,
             bitrate_kbps: 6000,
             pace_realtime: false,
+            unattended: false,
+            portal_source: PortalSourceChoice::Monitor,
+            profile: "default".to_string(),
             output_h264: None,
             output_format: OutputFormat::Text,
         }))
@@ -45,6 +48,11 @@ fn parses_run_defaults_and_full_option_set() {
             "--bitrate-kbps",
             "8000",
             "--pace-realtime",
+            "--unattended",
+            "--portal-source",
+            "virtual",
+            "--profile",
+            "headless-test",
             "--output-h264",
             "out.h264",
             "--json",
@@ -58,6 +66,9 @@ fn parses_run_defaults_and_full_option_set() {
             frames: 120,
             bitrate_kbps: 8000,
             pace_realtime: true,
+            unattended: true,
+            portal_source: PortalSourceChoice::Virtual,
+            profile: "headless-test".to_string(),
             output_h264: Some(PathBuf::from("out.h264")),
             output_format: OutputFormat::Json,
         }))
@@ -135,6 +146,8 @@ fn parses_verify_ubuntu_help_version_and_rejects_invalid_args() {
     assert!(parse_args(["run", "--frames", "0"]).is_err());
     assert!(parse_args(["run", "--bitrate-kbps", "0"]).is_err());
     assert!(parse_args(["run", "--output-h264"]).is_err());
+    assert!(parse_args(["run", "--portal-source", "invalid"]).is_err());
+    assert!(parse_args(["run", "--profile", "   "]).is_err());
     assert!(parse_args(["run", "--bogus"]).is_err());
     assert!(parse_args(["verify-ubuntu", "--frames", "0"]).is_err());
     assert!(parse_args(["verify-ubuntu", "--bogus"]).is_err());
