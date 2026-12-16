@@ -280,6 +280,47 @@ impl AnnexBAccessUnitSplitter {
         completed
     }
 
+    /// Returns `true` when the splitter currently buffers a VCL slice belonging to an unemitted
+    /// Access Unit (either in `current_au` or as the trailing NAL in `pending`).
+    #[must_use]
+    pub fn has_pending_vcl_frame(&self) -> bool {
+        if !self.synchronized {
+            return false;
+        }
+        if self.current_au_has_vcl {
+            return true;
+        }
+        if let Some(sc_len) = leading_start_code_len(&self.pending) {
+            if self.pending.len() > sc_len {
+                return NalUnitType::from_nal_header(self.pending[sc_len]).is_vcl();
+            }
+        }
+        false
+    }
+
+    /// Emits the currently buffered VCL Access Unit when the encoder pipe goes idle between
+    /// frames, keeping stream synchronization intact for subsequent frames.
+    ///
+    /// Returns `None` if no VCL slice is currently buffered (e.g. only SPS/PPS parameter sets
+    /// have arrived so far).
+    pub fn flush_idle_access_unit(&mut self) -> Option<Vec<u8>> {
+        if !self.has_pending_vcl_frame() {
+            return None;
+        }
+        if let Some(sc_len) = leading_start_code_len(&self.pending) {
+            if self.pending.len() > sc_len {
+                self.current_au.extend_from_slice(&self.pending);
+            }
+        }
+        self.pending.clear();
+        self.current_au_has_vcl = false;
+        if self.current_au.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.current_au))
+        }
+    }
+
     /// Flushes the final buffered Access Unit at end-of-stream, if any valid NAL data remains.
     pub fn flush(&mut self) -> Option<Vec<u8>> {
         if !self.synchronized {
