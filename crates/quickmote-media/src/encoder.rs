@@ -10,7 +10,10 @@ use std::time::Instant;
 
 use crate::h264::{contains_keyframe, AnnexBAccessUnitSplitter};
 use crate::negotiate::HostEncoderCapabilities;
-use crate::types::{Codec, EncodedPacket, EncoderBackendKind, EncoderConfig, MediaError, RawFrame};
+use crate::types::{
+    Codec, EncodedPacket, EncoderBackendKind, EncoderConfig, FrameTimestamps, MediaError,
+    PixelFormat, RawFrame, VideoDimensions,
+};
 
 /// Default Linux VA-API DRM render node path used when [`EncoderConfig::vaapi_device`] is `None`.
 const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
@@ -378,6 +381,65 @@ pub fn probe_ffmpeg_encoders() -> HostEncoderCapabilities {
     parse_ffmpeg_encoders_output(&stdout)
 }
 
+/// Runs a lightweight single-frame H.264 encode probe through `ffmpeg` to verify that `backend`
+/// can initialize and emit Annex-B output at runtime on the current host.
+///
+/// This distinguishes encoders compiled into `ffmpeg` (such as `h264_vaapi` on stock Linux
+/// packages) from backends whose GPU drivers and render nodes are actually usable at runtime.
+///
+/// # Errors
+///
+/// Returns [`MediaError`] if `backend` is [`EncoderBackendKind::Fake`], if `ffmpeg` cannot
+/// initialize the backend, or if no encoded Annex-B output is produced.
+pub fn probe_ffmpeg_backend_usable(
+    backend: EncoderBackendKind,
+    config: &EncoderConfig,
+) -> Result<(), MediaError> {
+    if backend == EncoderBackendKind::Fake {
+        return Err(MediaError::UnsupportedBackend {
+            backend,
+            reason: "fake encoder does not use ffmpeg".to_string(),
+        });
+    }
+
+    let dimensions = VideoDimensions::new(320, 180)?;
+    let probe_config = EncoderConfig {
+        dimensions,
+        fps: 30,
+        bitrate_kbps: 800,
+        keyframe_interval: 30,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: config.vaapi_device.clone(),
+    };
+    let byte_len = PixelFormat::Bgra8
+        .bytes_per_frame(dimensions.width, dimensions.height)
+        .ok_or_else(|| MediaError::InvalidConfig {
+            reason: "failed computing probe frame size".to_string(),
+        })?;
+    let frame = RawFrame::new(
+        0,
+        dimensions,
+        PixelFormat::Bgra8,
+        FrameTimestamps {
+            capture_start_us: 0,
+            capture_done_us: 0,
+        },
+        vec![0u8; byte_len],
+    )?;
+
+    let mut encoder = FfmpegH264Encoder::new(backend, probe_config)?;
+    let mut packets = encoder.encode(&frame)?;
+    packets.extend(encoder.finish()?);
+
+    if packets.iter().all(|pkt| pkt.payload.is_empty()) {
+        return Err(MediaError::EncoderProcess {
+            message: format!("ffmpeg ({backend}) probe produced no H.264 output"),
+        });
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingFrame {
     sequence: u64,
@@ -569,6 +631,64 @@ impl FfmpegH264Encoder {
             payload: au.payload,
         }
     }
+
+    fn collect_stdin_write_failure(
+        &mut self,
+        write_err: &std::io::Error,
+        sequence: u64,
+    ) -> MediaError {
+        self.finished = true;
+        drop(self.stdin.take());
+
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        let stderr_text = self
+            .stderr_thread
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
+        let status = self.child.take().and_then(|mut child| child.wait().ok());
+        let detail = compact_ffmpeg_stderr(&stderr_text);
+
+        if let Some(exit_status) = status {
+            if !exit_status.success() {
+                return MediaError::EncoderProcess {
+                    message: if detail.is_empty() {
+                        format!(
+                            "ffmpeg ({}) failed ({exit_status}) while writing frame {sequence}: {write_err}",
+                            self.backend
+                        )
+                    } else {
+                        format!("ffmpeg ({}) failed ({exit_status}): {detail}", self.backend)
+                    },
+                };
+            }
+        }
+
+        if !detail.is_empty() {
+            return MediaError::EncoderProcess {
+                message: format!(
+                    "ffmpeg ({}) failed on frame {sequence}: {detail}",
+                    self.backend
+                ),
+            };
+        }
+
+        MediaError::Io {
+            message: format!("failed writing frame {sequence} to ffmpeg stdin: {write_err}"),
+        }
+    }
+}
+
+fn compact_ffmpeg_stderr(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 impl VideoEncoder for FfmpegH264Encoder {
@@ -602,12 +722,7 @@ impl VideoEncoder for FfmpegH264Encoder {
         };
 
         if let Err(err) = stdin.write_all(&frame.data).and_then(|()| stdin.flush()) {
-            return Err(MediaError::Io {
-                message: format!(
-                    "failed writing frame {} to ffmpeg stdin: {err}",
-                    frame.sequence
-                ),
-            });
+            return Err(self.collect_stdin_write_failure(&err, frame.sequence));
         }
 
         self.pending_frames.push_back(pending);

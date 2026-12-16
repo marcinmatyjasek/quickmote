@@ -10,12 +10,13 @@ use quickmote_capture::{
     SyntheticSourceConfig,
 };
 use quickmote_media::{
-    probe_ffmpeg_encoders, Codec, CodecNegotiator, EncoderBackendKind, EncoderConfig,
-    EncoderSelectionPolicy, FakeVideoEncoder, FfmpegH264Encoder, NegotiatedEncoder, PixelFormat,
-    VideoDimensions, VideoEncoder,
+    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, Codec, CodecNegotiator, EncoderBackendKind,
+    EncoderConfig, EncoderSelectionPolicy, FakeVideoEncoder, FfmpegH264Encoder, NegotiatedEncoder,
+    PixelFormat, VideoDimensions, VideoEncoder,
 };
 use quickmote_probe::model::{Platform, ProbeReport, SupportStatus};
 use quickmote_probe::run_live_probe;
+use quickmote_probe::sanitize::sanitize_text;
 
 use crate::pipeline::{run_capture_encode_pipeline, PipelineRunReport};
 use crate::verify::{evaluate_ubuntu_verification, UbuntuVerificationReport};
@@ -439,11 +440,16 @@ pub fn execute_run(opts: &RunOptions) -> Result<PipelineRunReport, BenchError> {
         }
         EncoderChoice::Auto => {
             let caps = probe_ffmpeg_encoders();
-            let negotiated = CodecNegotiator::negotiate(
+            let (negotiated, probe_warnings) = CodecNegotiator::negotiate_with_probe(
                 &caps,
                 &[Codec::H264],
                 &EncoderSelectionPolicy::AutoHardwareFirst,
+                |backend| {
+                    probe_ffmpeg_backend_usable(backend, &enc_config)
+                        .map_err(|err| sanitize_text(&err.to_string()))
+                },
             )?;
+            pre_warnings.extend(probe_warnings);
             let ffmpeg = FfmpegH264Encoder::new(negotiated.backend, enc_config)?;
             (Box::new(ffmpeg), negotiated)
         }

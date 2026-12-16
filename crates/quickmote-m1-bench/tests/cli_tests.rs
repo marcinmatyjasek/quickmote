@@ -325,3 +325,54 @@ fn binary_writes_valid_annex_b_output_file_and_handles_platform_sources_honestly
             .all(|item| item.get("status").and_then(|v| v.as_str()) == Some("UNVERIFIED")));
     }
 }
+
+#[test]
+fn binary_auto_encoder_falls_back_cleanly_to_usable_h264_backend() {
+    if quickmote_media::probe_ffmpeg_encoders()
+        .available_backends
+        .is_empty()
+    {
+        return;
+    }
+
+    let auto_run = bench_bin()
+        .args([
+            "run",
+            "--source",
+            "synthetic",
+            "--encoder",
+            "auto",
+            "--width",
+            "320",
+            "--height",
+            "180",
+            "--fps",
+            "30",
+            "--frames",
+            "5",
+            "--json",
+        ])
+        .output()
+        .expect("run synthetic auto json");
+    assert!(
+        auto_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&auto_run.stderr)
+    );
+    let stdout = String::from_utf8(auto_run.stdout).expect("utf8 stdout");
+    let parsed = parse_json(&stdout).expect("CLI run --encoder auto --json must emit valid JSON");
+    assert_eq!(
+        parsed.get("valid_annex_b_stream").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        parsed
+            .get("metrics")
+            .and_then(|m| m.get("frames_encoded"))
+            .and_then(|v| match v {
+                JsonValue::Number(n) => Some(n.as_str()),
+                _ => None,
+            }),
+        Some("5")
+    );
+}

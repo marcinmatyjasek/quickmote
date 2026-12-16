@@ -106,28 +106,35 @@ async function main() {
     cwd,
   );
 
-  if (!run.ok) {
-    emit({
-      status: "FAIL",
-      summary: `quickmote-m1-bench verify-ubuntu exited with status ${run.exitCode}.`,
-      findings: [
-        {
-          severity: "error",
-          rule: "m1/ubuntu-live-exec",
-          message: `Failed to execute quickmote-m1-bench verify-ubuntu: ${run.stderr.trim() || "unknown error"}`,
-          location: { file: "crates/quickmote-m1-bench/src/verify.rs", line: 1 },
-        },
-      ],
-      evidence,
-    });
-    return;
+  let report = null;
+  let parseError = null;
+  if (run.stdout.trim() !== "") {
+    try {
+      report = JSON.parse(run.stdout);
+    } catch (error) {
+      parseError = error instanceof Error ? error.message : String(error);
+    }
   }
 
-  let report;
-  try {
-    report = JSON.parse(run.stdout);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+  if (report === null) {
+    if (!run.ok) {
+      const detail = run.stderr.trim() || run.stdout.trim() || "unknown error";
+      emit({
+        status: "FAIL",
+        summary: `quickmote-m1-bench verify-ubuntu exited with status ${run.exitCode}.`,
+        findings: [
+          {
+            severity: "error",
+            rule: "m1/ubuntu-live-exec",
+            message: `Failed to execute quickmote-m1-bench verify-ubuntu: ${detail}`,
+            location: { file: "crates/quickmote-m1-bench/src/verify.rs", line: 1 },
+          },
+        ],
+        evidence,
+      });
+      return;
+    }
+
     emit({
       status: "FAIL",
       summary: "quickmote-m1-bench verify-ubuntu did not emit valid JSON.",
@@ -135,7 +142,7 @@ async function main() {
         {
           severity: "error",
           rule: "m1/ubuntu-live-json",
-          message: `Invalid JSON output from quickmote-m1-bench verify-ubuntu: ${message}`,
+          message: `Invalid JSON output from quickmote-m1-bench verify-ubuntu: ${parseError ?? "empty stdout"}`,
           location: { file: "crates/quickmote-m1-bench/src/format.rs", line: 1 },
         },
       ],
@@ -207,7 +214,7 @@ async function main() {
     });
   }
 
-  if (report.status === "UNVERIFIED") {
+  if (report.status === "UNVERIFIED" && run.ok) {
     emit({
       status: "UNVERIFIED",
       reason:
@@ -219,7 +226,7 @@ async function main() {
     return;
   }
 
-  if (report.status === "PASS") {
+  if (report.status === "PASS" && run.ok) {
     const passedScenarios = matrix.filter((entry) => entry?.status === "PASSED").length;
     emit({
       status: "PASS",

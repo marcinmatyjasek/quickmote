@@ -1,8 +1,8 @@
 use quickmote_media::{
     build_ffmpeg_args, contains_keyframe, contains_parameter_sets, parse_ffmpeg_encoders_output,
-    probe_ffmpeg_encoders, Codec, EncoderBackendKind, EncoderConfig, FakeVideoEncoder,
-    FfmpegH264Encoder, FrameTimestamps, MediaError, MetricsCollector, PixelFormat, RawFrame,
-    VideoDimensions, VideoEncoder,
+    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, Codec, EncoderBackendKind, EncoderConfig,
+    FakeVideoEncoder, FfmpegH264Encoder, FrameTimestamps, MediaError, MetricsCollector,
+    PixelFormat, RawFrame, VideoDimensions, VideoEncoder,
 };
 
 fn base_config() -> EncoderConfig {
@@ -314,6 +314,43 @@ fn ffmpeg_encoder_rejects_fake_backend() {
     let err = FfmpegH264Encoder::new(EncoderBackendKind::Fake, base_config())
         .expect_err("FfmpegH264Encoder must reject Fake backend");
     assert!(matches!(err, MediaError::UnsupportedBackend { .. }));
+
+    let probe_err = probe_ffmpeg_backend_usable(EncoderBackendKind::Fake, &base_config())
+        .expect_err("probe_ffmpeg_backend_usable must reject Fake backend");
+    assert!(matches!(probe_err, MediaError::UnsupportedBackend { .. }));
+}
+
+#[test]
+fn probe_ffmpeg_backend_usable_validates_live_software_and_invalid_vaapi_device() {
+    let caps = probe_ffmpeg_encoders();
+    if caps.available_backends.is_empty() {
+        return;
+    }
+
+    let cfg = base_config();
+    if caps
+        .available_backends
+        .contains(&EncoderBackendKind::SoftwareX264)
+    {
+        probe_ffmpeg_backend_usable(EncoderBackendKind::SoftwareX264, &cfg)
+            .expect("libx264 probe should succeed when listed by ffmpeg");
+    }
+
+    if caps.available_backends.contains(&EncoderBackendKind::VaApi) {
+        let invalid_vaapi_cfg = EncoderConfig {
+            vaapi_device: Some("/dev/dri/nonexistent_quickmote_probe_node".to_string()),
+            ..cfg
+        };
+        let err = probe_ffmpeg_backend_usable(EncoderBackendKind::VaApi, &invalid_vaapi_cfg)
+            .expect_err("invalid VA-API render node must fail runtime probe");
+        assert!(
+            matches!(
+                err,
+                MediaError::EncoderProcess { .. } | MediaError::Io { .. }
+            ),
+            "unexpected error variant: {err:?}"
+        );
+    }
 }
 
 #[test]

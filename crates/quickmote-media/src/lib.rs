@@ -7,8 +7,8 @@ pub mod negotiate;
 pub mod types;
 
 pub use encoder::{
-    build_ffmpeg_args, parse_ffmpeg_encoders_output, probe_ffmpeg_encoders, FakeVideoEncoder,
-    FfmpegH264Encoder, VideoEncoder,
+    build_ffmpeg_args, parse_ffmpeg_encoders_output, probe_ffmpeg_backend_usable,
+    probe_ffmpeg_encoders, FakeVideoEncoder, FfmpegH264Encoder, VideoEncoder,
 };
 pub use h264::{
     contains_keyframe, contains_parameter_sets, parse_annex_b_nals, AnnexBAccessUnitSplitter,
