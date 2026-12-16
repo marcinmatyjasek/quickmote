@@ -23,6 +23,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var titleCancellable: AnyCancellable?
     private var pressedModifierKeyCodes: Set<UInt16> = []
     private var swallowedShortcutKeyCodes: Set<UInt16> = []
+    private var gestureTranslator = TrackpadGestureTranslator()
 
     init(options: ViewerCliOptions) {
         self.state = ViewerState(options: options)
@@ -106,19 +107,89 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func releaseTrackedKeys() {
         pressedModifierKeyCodes.removeAll()
         swallowedShortcutKeyCodes.removeAll()
+        _ = gestureTranslator.cancelActiveGestures()
         state.emitReleaseAll()
     }
 
     private func installKeyboardMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.keyDown, .keyUp, .flagsChanged, .scrollWheel]
+            matching: [.keyDown, .keyUp, .flagsChanged, .scrollWheel, .magnify, .smartMagnify, .swipe]
         ) { [weak self] event in
             guard let self else { return event }
-            if event.type == .scrollWheel {
+            switch event.type {
+            case .scrollWheel:
                 return self.handleScrollEvent(event)
+            case .magnify, .smartMagnify, .swipe:
+                return self.handleTrackpadGestureEvent(event)
+            default:
+                return self.handleKeyboardEvent(event)
             }
-            return self.handleKeyboardEvent(event)
         }
+    }
+
+    private func handleTrackpadGestureEvent(_ event: NSEvent) -> NSEvent? {
+        guard state.inputEnabled, state.inputCaptureActive else {
+            return event
+        }
+        if let eventWindow = event.window, let targetWindow = window, eventWindow !== targetWindow {
+            return event
+        }
+
+        let actions: [TrackpadGestureAction]
+        switch event.type {
+        case .magnify:
+            let phase = Self.mapGesturePhase(event.phase)
+            actions = gestureTranslator.handleMagnify(
+                magnification: Double(event.magnification),
+                phase: phase
+            )
+        case .smartMagnify:
+            actions = gestureTranslator.handleSmartMagnify()
+        case .swipe:
+            let optionHeld = event.modifierFlags.contains(.option)
+            actions = gestureTranslator.handleSwipe(
+                deltaX: Double(event.deltaX),
+                deltaY: Double(event.deltaY),
+                optionHeld: optionHeld
+            )
+        default:
+            return event
+        }
+
+        emitGestureActions(actions)
+        return nil
+    }
+
+    private func emitGestureActions(_ actions: [TrackpadGestureAction]) {
+        for action in actions {
+            switch action {
+            case .key(let macKeycode, let keyState, let modifiers):
+                state.emitKeyEvent(
+                    macKeycode: macKeycode,
+                    state: keyState,
+                    modifiers: modifiers,
+                    characters: nil
+                )
+            case .scroll(let dx120, let dy120):
+                state.emitMouseScroll(dx120: dx120, dy120: dy120)
+            }
+        }
+    }
+
+    private static func mapGesturePhase(_ phase: NSEvent.Phase) -> TrackpadGesturePhase {
+        if phase.contains(.began) {
+            return .began
+        }
+        if phase.contains(.ended) {
+            return .ended
+        }
+        if phase.contains(.cancelled) {
+            return .cancelled
+        }
+        if phase.contains(.changed) || phase.contains(.stationary) {
+            return .changed
+        }
+        return .discrete
     }
 
     private func handleScrollEvent(_ event: NSEvent) -> NSEvent? {
