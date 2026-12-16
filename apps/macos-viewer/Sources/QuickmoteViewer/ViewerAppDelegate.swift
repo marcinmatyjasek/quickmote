@@ -20,7 +20,14 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private static let rightOptionMask: UInt = 0x0000_0040 // NX_DEVICERALTKEYMASK (AltGr)
     private static let rightControlMask: UInt = 0x0000_2000
 
-    private static let touchpadGestureEventMask: CGEventMask = CGEventMask(1 << 29)
+    private static let gestureEventTypeRaw: UInt32 = 29 // NSEvent.EventType.gesture (touches + Dock fluid swipes)
+    private static let touchpadGestureEventMask: CGEventMask =
+        (CGEventMask(1) << UInt64(NSEvent.EventType.gesture.rawValue))
+        | (CGEventMask(1) << UInt64(NSEvent.EventType.magnify.rawValue))
+        | (CGEventMask(1) << UInt64(NSEvent.EventType.swipe.rawValue))
+        | (CGEventMask(1) << UInt64(NSEvent.EventType.rotate.rawValue))
+        | (CGEventMask(1) << UInt64(NSEvent.EventType.beginGesture.rawValue))
+        | (CGEventMask(1) << UInt64(NSEvent.EventType.endGesture.rawValue))
     private static let touchpadScrollSuppressionTailNs: UInt64 = 220_000_000
 
     private let state: ViewerState
@@ -158,15 +165,28 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard touchpadEventTap == nil else { return }
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: Self.touchpadGestureEventMask,
-            callback: Self.touchpadEventTapCallback,
-            userInfo: userInfo
-        ) else {
-            let note = "touchpad: CGEventTap unavailable (grant Accessibility to capture 3/4-finger macOS system gestures); 2-finger native touchpad passthrough remains active\n"
+        // Prefer .cghidEventTap so Quickmote intercepts Dock/Mission Control/Spaces gestures
+        // BEFORE macOS WindowServer processes them; fall back to .cgSessionEventTap if unavailable.
+        let createdTap =
+            CGEvent.tapCreate(
+                tap: .cghidEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: Self.touchpadGestureEventMask,
+                callback: Self.touchpadEventTapCallback,
+                userInfo: userInfo
+            )
+            ?? CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: Self.touchpadGestureEventMask,
+                callback: Self.touchpadEventTapCallback,
+                userInfo: userInfo
+            )
+
+        guard let tap = createdTap else {
+            let note = "touchpad: CGEventTap unavailable (grant Accessibility / Input Monitoring to block macOS 3/4-finger system gestures); 2-finger native touchpad passthrough remains active\n"
             FileHandle.standardError.write(Data(note.utf8))
             return
         }
@@ -218,22 +238,42 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             return false
         }
 
-        guard window?.isKeyWindow == true,
+        guard let targetWindow = window,
+              targetWindow.isKeyWindow,
               state.inputEnabled,
               state.inputCaptureActive,
-              state.touchpadPassthroughEnabled,
-              let nsEvent = NSEvent(cgEvent: event)
+              state.touchpadPassthroughEnabled
         else {
             return false
         }
 
-        let allIndirect = nsEvent.allTouches().filter { $0.type == .indirect }
-        guard !allIndirect.isEmpty else {
+        let isFullscreen = targetWindow.styleMask.contains(.fullScreen)
+        let pointerInsideWindow = targetWindow.frame.contains(NSEvent.mouseLocation)
+        guard isFullscreen || pointerInsideWindow else {
             return false
         }
 
+        // High-level AppKit gesture events (.magnify, .swipe, .rotate, .beginGesture, .endGesture)
+        // are always consumed while the cursor is inside the active Quickmote window or fullscreen
+        // so macOS never fires system gestures alongside Ubuntu's native libinput gestures.
+        if type.rawValue != Self.gestureEventTypeRaw {
+            return true
+        }
+
+        // CGEvent type 29 carries BOTH raw NSTouch frames and private macOS Dock/Mission Control/
+        // Spaces fluid-swipe events (which either have nil NSEvent conversion or empty allTouches()).
+        guard let nsEvent = NSEvent(cgEvent: event) else {
+            return true
+        }
+
+        let allIndirect = nsEvent.allTouches().filter { $0.type == .indirect }
+        if allIndirect.isEmpty {
+            // Private macOS Dock / Spaces / Mission Control gesture control event -> swallow!
+            return true
+        }
+
         let touching = allIndirect.filter { !$0.phase.intersection(.touching).isEmpty }
-        if touching.count >= 3 {
+        if touching.count >= 2 {
             let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
             handleTrackpadTouches(samples)
             return true
@@ -242,7 +282,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if touchpadTracker.isMultitouchActive {
             let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
             handleTrackpadTouches(samples)
+            return true
         }
+
         return false
     }
 
