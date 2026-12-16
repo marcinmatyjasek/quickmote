@@ -1,13 +1,17 @@
 //! Quinn QUIC transport, Tailscale-only address validation, ephemeral TLS identity,
-//! and host/client video session streaming for Quickmote.
+//! remote input channels, and host/client video session streaming for Quickmote.
 
 pub mod error;
+pub mod input;
 pub mod quic;
 pub mod session;
 pub mod tailscale;
 pub mod tls;
 
 pub use error::TransportError;
+pub use input::{
+    write_input_event, ClientInputSender, HostInputEvent, HostInputReceiver, InputStreamReader,
+};
 pub use quic::{
     build_transport_config, read_control_message, write_control_message,
     TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,

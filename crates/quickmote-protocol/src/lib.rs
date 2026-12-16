@@ -1,8 +1,9 @@
-//! Versioned Quickmote wire protocol, QUIC traffic priority mapping, video datagram
-//! fragmentation, and dependency-aware stale-frame reassembly.
+//! Versioned Quickmote wire protocol, QUIC traffic priority mapping, input framing,
+//! video datagram fragmentation, and dependency-aware stale-frame reassembly.
 
 pub mod control;
 pub mod error;
+pub mod input;
 pub mod priority;
 pub mod reassembly;
 pub mod version;
@@ -13,6 +14,13 @@ pub use control::{
     KeyframeRequestReason, MAX_CONTROL_MESSAGE_BYTES,
 };
 pub use error::ProtocolError;
+pub use input::{
+    classify_datagram_channel, decode_input_event, decode_input_event_payload,
+    decode_pointer_datagram, encode_input_event, encode_pointer_datagram, ButtonState,
+    DatagramChannel, InputEvent, InputEventPayload, KeyState, ModifierFlags, MouseButton,
+    PointerOrderFilter, PointerPositionDatagram, MAX_INPUT_EVENT_BYTES, MAX_UNICODE_TEXT_BYTES,
+    POINTER_DATAGRAM_CHANNEL, POINTER_DATAGRAM_LEN,
+};
 pub use priority::{TrafficClass, TransportKind};
 pub use reassembly::{
     DropReason, FrameReassembler, FrameReassemblerConfig, ReassembledFrame, ReassemblyOutput,

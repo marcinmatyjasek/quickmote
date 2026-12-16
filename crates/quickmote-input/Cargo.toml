@@ -1,0 +1,14 @@
+[package]
+name = "quickmote-input"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "macOS-to-Linux input translation, Polish diacritics, Wayland RemoteDesktop host injection, and click-to-display latency measurement for Quickmote"
+
+[lib]
+name = "quickmote_input"
+path = "src/lib.rs"
+
+[dependencies]
+quickmote-capture = { path = "../quickmote-capture" }
+quickmote-protocol = { path = "../quickmote-protocol" }

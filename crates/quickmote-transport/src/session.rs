@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    fragment_encoded_packet, negotiate_session, ControlMessage, DropReason, FrameReassembler,
-    FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
-    NegotiationOffer, ReassembledFrame, TrafficClass,
+    classify_datagram_channel, fragment_encoded_packet, negotiate_session, ControlMessage,
+    DatagramChannel, DropReason, FeatureFlags, FrameReassembler, FrameReassemblerConfig,
+    KeyframeRequestReason, NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame,
+    TrafficClass,
 };
 
 use crate::error::TransportError;
+use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
     build_transport_config, read_control_message, write_control_message, ControlStreamReader,
     TAILSCALE_SAFE_DATAGRAM_BYTES,
@@ -279,6 +281,7 @@ impl QuicVideoServer {
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
             negotiated,
+            input_receiver_taken: false,
         })
     }
 
@@ -294,6 +297,7 @@ pub struct HostVideoSession {
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
     negotiated: NegotiatedSession,
+    input_receiver_taken: bool,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -310,6 +314,36 @@ impl HostVideoSession {
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
         &self.negotiated
+    }
+
+    /// Returns `true` when [`FeatureFlags::INPUT_CONTROL`] was negotiated for this session.
+    #[must_use]
+    pub const fn input_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::INPUT_CONTROL)
+    }
+
+    /// Takes exclusive ownership of the host-side [`HostInputReceiver`] for this session.
+    ///
+    /// Taking the receiver allows remote input handling to run concurrently with video streaming
+    /// and `SessionControl` message processing on a separate Tokio task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InputDisabled`] if [`FeatureFlags::INPUT_CONTROL`] was not
+    /// negotiated, or [`TransportError::InputStream`] if the input receiver was already taken.
+    pub fn take_input_receiver(&mut self) -> Result<HostInputReceiver, TransportError> {
+        if !self.input_enabled() {
+            return Err(TransportError::InputDisabled);
+        }
+        if self.input_receiver_taken {
+            return Err(TransportError::InputStream(
+                "host input receiver was already taken".to_string(),
+            ));
+        }
+        self.input_receiver_taken = true;
+        Ok(HostInputReceiver::new(self.connection.clone(), true))
     }
 
     /// Returns the remote peer's socket address.
@@ -492,6 +526,7 @@ pub struct ClientVideoSession {
     ready_frames: VecDeque<ReassembledFrame>,
     started_at: Instant,
     pending_end_reason: Option<String>,
+    input_sender_taken: bool,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -577,6 +612,7 @@ impl ClientVideoSession {
                 ready_frames: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
+                input_sender_taken: false,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -612,6 +648,36 @@ impl ClientVideoSession {
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
         &self.negotiated
+    }
+
+    /// Returns `true` when [`FeatureFlags::INPUT_CONTROL`] was negotiated for this session.
+    #[must_use]
+    pub const fn input_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::INPUT_CONTROL)
+    }
+
+    /// Takes exclusive ownership of the client-side [`ClientInputSender`] for this session.
+    ///
+    /// Taking the sender allows remote input transmission to run concurrently with video frame
+    /// reception on a separate Tokio task while preventing duplicate `InputEvents` streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::InputDisabled`] if [`FeatureFlags::INPUT_CONTROL`] was not
+    /// negotiated, or [`TransportError::InputStream`] if the input sender was already taken.
+    pub fn take_input_sender(&mut self) -> Result<ClientInputSender, TransportError> {
+        if !self.input_enabled() {
+            return Err(TransportError::InputDisabled);
+        }
+        if self.input_sender_taken {
+            return Err(TransportError::InputStream(
+                "client input sender was already taken".to_string(),
+            ));
+        }
+        self.input_sender_taken = true;
+        Ok(ClientInputSender::new(self.connection.clone(), true))
     }
 
     /// Returns the host's active video stream parameters advertised in `Welcome`.
@@ -731,6 +797,12 @@ impl ClientVideoSession {
                 datagram_res = self.connection.read_datagram() => {
                     match datagram_res {
                         Ok(bytes) => {
+                            if matches!(
+                                classify_datagram_channel(&bytes),
+                                Ok(DatagramChannel::PointerPosition)
+                            ) {
+                                continue;
+                            }
                             datagrams_received += 1;
                             bytes_received += bytes.len();
                             let now_us = self.elapsed_us();
