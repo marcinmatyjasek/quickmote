@@ -1055,13 +1055,50 @@ mod macos {
         }));
     }
 
+    /// Heap-allocated callback state owned via a raw [`NonNull`] pointer rather than [`Box`] so
+    /// moving the owning session or taking `&mut self` never asserts LLVM `noalias` uniqueness
+    /// against the `ref_con` pointer held by VideoToolbox callbacks.
+    struct RawBoxState<T> {
+        ptr: NonNull<T>,
+    }
+
+    impl<T> RawBoxState<T> {
+        fn new(value: T) -> Self {
+            let raw = Box::into_raw(Box::new(value));
+            // SAFETY: `Box::into_raw` never returns a null pointer.
+            let ptr = unsafe { NonNull::new_unchecked(raw) };
+            Self { ptr }
+        }
+
+        const fn as_ref_con(&self) -> *mut c_void {
+            self.ptr.as_ptr().cast::<c_void>()
+        }
+
+        const fn get(&self) -> &T {
+            // SAFETY: `self.ptr` points to a valid heap allocation created by `Box::into_raw`
+            // that stays alive until `Drop` runs after the VideoToolbox session is invalidated.
+            // Shared references are sound because inner fields are synchronized behind a `Mutex`.
+            unsafe { self.ptr.as_ref() }
+        }
+    }
+
+    impl<T> Drop for RawBoxState<T> {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated via `Box::into_raw` and is reclaimed exactly once,
+            // strictly after any VideoToolbox session referencing `ref_con` has been invalidated.
+            unsafe {
+                drop(Box::from_raw(self.ptr.as_ptr()));
+            }
+        }
+    }
+
     /// In-process Apple VideoToolbox H.264 hardware encoder implementing [`VideoEncoder`] with
     /// synchronous per-frame completion and zero multi-frame buffering.
     pub struct NativeVideoToolboxEncoder {
         config: EncoderConfig,
         // `session` must be invalidated and released before `callback_state` is dropped.
         session: Option<CompressionSessionGuard>,
-        callback_state: Box<EncoderCallbackState>,
+        callback_state: RawBoxState<EncoderCallbackState>,
         frames_encoded: u64,
         force_next_keyframe: bool,
     }
@@ -1115,10 +1152,8 @@ mod macos {
                 }
             })?;
 
-            let callback_state = Box::new(EncoderCallbackState::new());
-            let ref_con = ptr::from_ref(callback_state.as_ref())
-                .cast_mut()
-                .cast::<c_void>();
+            let callback_state = RawBoxState::new(EncoderCallbackState::new());
+            let ref_con = callback_state.as_ref_con();
 
             let mut session_raw: VtCompressionSessionRef = ptr::null_mut();
             // SAFETY: All pointers are valid; `ref_con` points to the heap-allocated
@@ -1373,13 +1408,11 @@ mod macos {
             let mut info_flags: VtEncodeInfoFlags = 0;
 
             {
-                let mut guard =
-                    self.callback_state
-                        .buffer
-                        .lock()
-                        .map_err(|_| MediaError::EncoderProcess {
-                            message: "VideoToolbox encoder callback mutex poisoned".to_string(),
-                        })?;
+                let mut guard = self.callback_state.get().buffer.lock().map_err(|_| {
+                    MediaError::EncoderProcess {
+                        message: "VideoToolbox encoder callback mutex poisoned".to_string(),
+                    }
+                })?;
                 guard.samples.clear();
                 guard.error = None;
             }
@@ -1428,15 +1461,14 @@ mod macos {
             self.force_next_keyframe = false;
             self.frames_encoded = self.frames_encoded.saturating_add(1);
 
-            let (samples, callback_error) =
-                {
-                    let mut guard = self.callback_state.buffer.lock().map_err(|_| {
-                        MediaError::EncoderProcess {
-                            message: "VideoToolbox encoder callback mutex poisoned".to_string(),
-                        }
-                    })?;
-                    (std::mem::take(&mut guard.samples), guard.error.take())
-                };
+            let (samples, callback_error) = {
+                let mut guard = self.callback_state.get().buffer.lock().map_err(|_| {
+                    MediaError::EncoderProcess {
+                        message: "VideoToolbox encoder callback mutex poisoned".to_string(),
+                    }
+                })?;
+                (std::mem::take(&mut guard.samples), guard.error.take())
+            };
 
             if let Some(err_msg) = callback_error {
                 return Err(MediaError::EncoderProcess { message: err_msg });
@@ -1484,15 +1516,14 @@ mod macos {
                     ),
                 });
             }
-            let (samples, callback_error) =
-                {
-                    let mut guard = self.callback_state.buffer.lock().map_err(|_| {
-                        MediaError::EncoderProcess {
-                            message: "VideoToolbox encoder callback mutex poisoned".to_string(),
-                        }
-                    })?;
-                    (std::mem::take(&mut guard.samples), guard.error.take())
-                };
+            let (samples, callback_error) = {
+                let mut guard = self.callback_state.get().buffer.lock().map_err(|_| {
+                    MediaError::EncoderProcess {
+                        message: "VideoToolbox encoder callback mutex poisoned".to_string(),
+                    }
+                })?;
+                (std::mem::take(&mut guard.samples), guard.error.take())
+            };
             if let Some(err_msg) = callback_error {
                 return Err(MediaError::EncoderProcess { message: err_msg });
             }
@@ -1516,6 +1547,10 @@ mod macos {
         fn request_keyframe(&mut self) -> Result<(), MediaError> {
             self.force_next_keyframe = true;
             Ok(())
+        }
+
+        fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), MediaError> {
+            Self::set_bitrate_kbps(self, bitrate_kbps)
         }
     }
 
@@ -1750,7 +1785,7 @@ mod macos {
         // `callback_state` are dropped.
         session: Option<DecompressionSessionGuard>,
         format_description: Option<OwnedCf>,
-        callback_state: Box<DecoderCallbackState>,
+        callback_state: RawBoxState<DecoderCallbackState>,
         seen_keyframe: bool,
     }
 
@@ -1792,7 +1827,7 @@ mod macos {
         /// Returns [`MediaError::InvalidDimensions`] if `config.validate()` fails.
         pub fn new(config: DecoderConfig) -> Result<Self, MediaError> {
             config.validate()?;
-            let callback_state = Box::new(DecoderCallbackState::new(config.output_format));
+            let callback_state = RawBoxState::new(DecoderCallbackState::new(config.output_format));
             Ok(Self {
                 config,
                 base_instant: Instant::now(),
@@ -1860,9 +1895,7 @@ mod macos {
 
             let callback_record = VtDecompressionOutputCallbackRecord {
                 decompression_output_callback: Some(decompression_output_callback),
-                decompression_output_ref_con: ptr::from_ref(self.callback_state.as_ref())
-                    .cast_mut()
-                    .cast::<c_void>(),
+                decompression_output_ref_con: self.callback_state.as_ref_con(),
             };
 
             let mut session_raw: VtDecompressionSessionRef = ptr::null_mut();
@@ -2080,13 +2113,11 @@ mod macos {
             )?;
 
             {
-                let mut guard =
-                    self.callback_state
-                        .buffer
-                        .lock()
-                        .map_err(|_| MediaError::EncoderProcess {
-                            message: "VideoToolbox decoder callback mutex poisoned".to_string(),
-                        })?;
+                let mut guard = self.callback_state.get().buffer.lock().map_err(|_| {
+                    MediaError::EncoderProcess {
+                        message: "VideoToolbox decoder callback mutex poisoned".to_string(),
+                    }
+                })?;
                 guard.frame = None;
                 guard.error = None;
             }
@@ -2114,15 +2145,14 @@ mod macos {
                 });
             }
 
-            let (decoded_sample, callback_error) =
-                {
-                    let mut guard = self.callback_state.buffer.lock().map_err(|_| {
-                        MediaError::EncoderProcess {
-                            message: "VideoToolbox decoder callback mutex poisoned".to_string(),
-                        }
-                    })?;
-                    (guard.frame.take(), guard.error.take())
-                };
+            let (decoded_sample, callback_error) = {
+                let mut guard = self.callback_state.get().buffer.lock().map_err(|_| {
+                    MediaError::EncoderProcess {
+                        message: "VideoToolbox decoder callback mutex poisoned".to_string(),
+                    }
+                })?;
+                (guard.frame.take(), guard.error.take())
+            };
 
             if let Some(err_msg) = callback_error {
                 self.seen_keyframe = false;

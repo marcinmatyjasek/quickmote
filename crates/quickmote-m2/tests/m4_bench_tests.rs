@@ -432,14 +432,73 @@ mod cli_and_rustdesk_comparison {
         assert!(pass_report.meets_absolute_p99_target);
         assert!(pass_report.meets_all_latency_targets);
         assert_eq!(pass_report.quality_comparable, Some(true));
+        assert!((pass_report.quickmote_longest_freeze_ms - 41.0).abs() < 1e-6);
+        assert!((pass_report.rustdesk_longest_freeze_ms - 95.0).abs() < 1e-6);
+        assert!((pass_report.longest_freeze_delta_ms - (-54.0)).abs() < 1e-6);
         assert_eq!(pass_report.verdict, "PASS");
 
         let json = format_rustdesk_comparison_json(&pass_report);
         let parsed = parse_json(&json).expect("valid JSON");
         assert_eq!(parsed.get("verdict").and_then(|v| v.as_str()), Some("PASS"));
+        assert!(parsed.get("longest_freeze_delta_ms").is_some());
         let text = format_rustdesk_comparison_text(&pass_report);
         assert!(text.contains("PASS"));
         assert!(text.contains("0.375"));
+        assert!(text.contains("Freeze="));
+
+        // 1b. LATENCY_PASS_QUALITY_UNVERIFIED: meets all latency targets, but quality omitted.
+        let latency_only = compare_quickmote_vs_rustdesk(
+            &sample_quickmote(
+                [18.0, 28.0, 40.0],
+                (1920, 1080, 60),
+                "tailscale-direct",
+                None,
+            ),
+            &sample_rustdesk(
+                [48.0, 65.0, 90.0],
+                (1920, 1080, 60),
+                "tailscale-direct",
+                None,
+            ),
+            &thresholds,
+        )
+        .expect("LATENCY_PASS_QUALITY_UNVERIFIED report");
+        assert!(latency_only.meets_all_latency_targets);
+        assert_eq!(latency_only.quality_comparable, None);
+        assert_eq!(latency_only.verdict, "LATENCY_PASS_QUALITY_UNVERIFIED");
+
+        // Reject invalid RustDesk P95/P99/freeze metrics
+        let mut bad_rd = sample_rustdesk(
+            [48.0, 65.0, 90.0],
+            (1920, 1080, 60),
+            "tailscale-direct",
+            None,
+        );
+        bad_rd.p95_ms = -1.0;
+        assert!(compare_quickmote_vs_rustdesk(
+            &sample_quickmote(
+                [18.0, 28.0, 40.0],
+                (1920, 1080, 60),
+                "tailscale-direct",
+                None
+            ),
+            &bad_rd,
+            &thresholds,
+        )
+        .is_err());
+        bad_rd.p95_ms = 65.0;
+        bad_rd.p99_ms = f64::NAN;
+        assert!(compare_quickmote_vs_rustdesk(
+            &sample_quickmote(
+                [18.0, 28.0, 40.0],
+                (1920, 1080, 60),
+                "tailscale-direct",
+                None
+            ),
+            &bad_rd,
+            &thresholds,
+        )
+        .is_err());
 
         // 2. RELATIVE_ONLY_MISSES_ABSOLUTE: 80 ms -> 40 ms halves RustDesk (0.50x) but misses
         // absolute P50 < 30 ms target!

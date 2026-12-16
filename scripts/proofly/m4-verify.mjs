@@ -192,76 +192,62 @@ async function main() {
     );
 
     const isMacOs = process.platform === "darwin";
-    const clickArgs = isMacOs
-      ? [
-          "run",
-          "-q",
-          "-p",
-          "quickmote-m2",
-          "--",
-          "click-latency-bench",
-          "--encoder",
-          "videotoolbox",
-          "--decoder",
-          "videotoolbox",
-          "--width",
-          "1280",
-          "--height",
-          "720",
-          "--fps",
-          "60",
-          "--clicks",
-          "5",
-          "--pace-realtime",
-          "--json",
-        ]
-      : [
-          "run",
-          "-q",
-          "-p",
-          "quickmote-m2",
-          "--",
-          "click-latency-bench",
-          "--encoder",
-          "fake",
-          "--decoder",
-          "fake",
-          "--width",
-          "640",
-          "--height",
-          "360",
-          "--fps",
-          "60",
-          "--clicks",
-          "5",
-          "--json",
-        ];
-
-    const benchRun = runCommand("cargo", clickArgs, cwd);
+    let benchRun = { ok: false, stdout: "" };
     let benchReport = null;
     let benchValid = false;
     let benchClean = false;
     let p50Ms = null;
+    let p95Ms = null;
+    let p99Ms = null;
 
-    if (benchRun.ok) {
-      try {
-        benchReport = JSON.parse(benchRun.stdout);
-        p50Ms = benchReport?.click_latency?.latency_ms?.p50_ms;
-        const baseOk =
-          benchReport?.schema_version === 1 &&
-          benchReport?.click_latency?.clicks_sent === 5 &&
-          benchReport?.click_latency?.clicks_detected === 5 &&
-          benchReport?.click_latency?.clicks_timed_out === 0 &&
-          isFiniteNonNegativeNumber(p50Ms);
-        benchValid = isMacOs
-          ? baseOk &&
+    if (isMacOs) {
+      const clickArgs = [
+        "run",
+        "-q",
+        "-p",
+        "quickmote-m2",
+        "--",
+        "click-latency-bench",
+        "--encoder",
+        "videotoolbox",
+        "--decoder",
+        "videotoolbox",
+        "--width",
+        "1280",
+        "--height",
+        "720",
+        "--fps",
+        "60",
+        "--clicks",
+        "5",
+        "--pace-realtime",
+        "--json",
+      ];
+      benchRun = runCommand("cargo", clickArgs, cwd);
+      if (benchRun.ok) {
+        try {
+          benchReport = JSON.parse(benchRun.stdout);
+          p50Ms = benchReport?.click_latency?.latency_ms?.p50_ms;
+          p95Ms = benchReport?.click_latency?.latency_ms?.p95_ms;
+          p99Ms = benchReport?.click_latency?.latency_ms?.p99_ms;
+          benchValid =
+            benchReport?.schema_version === 1 &&
             benchReport?.encoder_backend === "videotoolbox" &&
             benchReport?.decoder_backend === "videotoolbox" &&
-            p50Ms < 30.0
-          : baseOk;
-        benchClean = findSensitiveData(benchRun.stdout).length === 0;
-      } catch {
-        benchValid = false;
+            benchReport?.click_latency?.clicks_sent === 5 &&
+            benchReport?.click_latency?.clicks_detected === 5 &&
+            benchReport?.click_latency?.clicks_timed_out === 0 &&
+            isFiniteNonNegativeNumber(p50Ms) &&
+            isFiniteNonNegativeNumber(p95Ms) &&
+            isFiniteNonNegativeNumber(p99Ms) &&
+            p50Ms < 30.0 &&
+            p95Ms < 50.0 &&
+            p99Ms < 80.0 &&
+            benchReport?.click_latency?.mvp_targets?.meets_all === true;
+          benchClean = findSensitiveData(benchRun.stdout).length === 0;
+        } catch {
+          benchValid = false;
+        }
       }
     }
 
@@ -270,8 +256,8 @@ async function main() {
         ["click_bench_codecs", `${benchReport.encoder_backend} -> ${benchReport.decoder_backend}`],
         ["click_bench_resolution", `${benchReport.width}x${benchReport.height}@${benchReport.target_fps}fps`],
         [
-          "click_bench_p50_p95_ms",
-          `${benchReport.click_latency?.latency_ms?.p50_ms ?? "n/a"} / ${benchReport.click_latency?.latency_ms?.p95_ms ?? "n/a"}`,
+          "click_bench_p50_p95_p99_ms",
+          `${p50Ms ?? "n/a"} / ${p95Ms ?? "n/a"} / ${p99Ms ?? "n/a"}`,
         ],
         [
           "click_bench_detected_timeouts",
@@ -280,6 +266,7 @@ async function main() {
       );
     }
 
+    const vtTestsPassed = vtList.ok && vtTestsCount > 0 && vtRun.ok;
     const assertions = [
       makeAssertion({
         criterionId: "goal-1",
@@ -287,46 +274,56 @@ async function main() {
         target: "quickmoteMedia.videoToolboxTestsPassed",
         matcher: "toEqual",
         expected: "true",
-        passed: vtList.ok && vtTestsCount > 0 && vtRun.ok,
+        passed: vtTestsPassed,
         file: "crates/quickmote-media/tests/videotoolbox_tests.rs",
         line: 1,
       }),
-      makeAssertion({
-        criterionId: "goal-1",
-        step: isMacOs
-          ? "[#goal-1] Run live click-latency-bench (in-process videotoolbox 1280x720@60fps, 5 clicks, --pace-realtime) and verify p50_ms < 30.0, 0 timeouts, sanitized JSON"
-          : "[#goal-1] Run fallback click-latency-bench on non-macOS host and verify 5/5 clicks detected, 0 timeouts, sanitized JSON",
-        target: "m4ClickLatencyBench.inProcessVideoToolboxUnder30ms",
-        matcher: "toEqual",
-        expected: "true",
-        passed: benchRun.ok && benchValid && benchClean,
-        file: "crates/quickmote-m2/src/runner.rs",
-        line: 309,
-      }),
     ];
+    if (isMacOs) {
+      assertions.push(
+        makeAssertion({
+          criterionId: "goal-1",
+          step: "[#goal-1] Run live click-latency-bench (in-process videotoolbox 1280x720@60fps, 5 clicks, --pace-realtime) and verify P50 < 30 ms, P95 < 50 ms, P99 < 80 ms, 0 timeouts, sanitized JSON",
+          target: "m4ClickLatencyBench.inProcessVideoToolboxMeetsMvpLatency",
+          matcher: "toEqual",
+          expected: "true",
+          passed: benchRun.ok && benchValid && benchClean,
+          file: "crates/quickmote-m2/src/runner.rs",
+          line: 332,
+        }),
+      );
+    }
 
-    const passed = assertions.every((a) => a.passed);
-    if (!passed) {
+    const goal1Status = !vtTestsPassed
+      ? "FAIL"
+      : !isMacOs
+        ? "UNVERIFIED"
+        : assertions.every((a) => a.passed)
+          ? "PASS"
+          : "FAIL";
+    if (goal1Status === "FAIL") {
       findings.push({
         severity: "error",
         rule: "m4/goal-1-in-process-videotoolbox",
-        message: `M4 VideoToolbox / click-latency verification failed (vtTests=${vtTestsCount}, vtOk=${vtRun.ok}, benchOk=${benchRun.ok}, benchValid=${benchValid}, p50=${p50Ms}, clean=${benchClean}).`,
-        location: { file: "crates/quickmote-m2/src/runner.rs", line: 309 },
+        message: `M4 VideoToolbox / click-latency verification failed (vtTests=${vtTestsCount}, vtOk=${vtRun.ok}, benchOk=${benchRun.ok}, benchValid=${benchValid}, p50=${p50Ms}, p95=${p95Ms}, p99=${p99Ms}, clean=${benchClean}).`,
+        location: { file: "crates/quickmote-m2/src/runner.rs", line: 332 },
       });
     }
     scenarios.push({
       scenario: "m4-goal-1-in-process-videotoolbox-latency",
-      title: "[#goal-1] In-process Apple VideoToolbox tests and < 30 ms P50 click-to-display latency verification",
+      title: "[#goal-1] In-process Apple VideoToolbox tests and < 30 ms P50 / < 50 ms P95 / < 80 ms P99 click-to-display latency verification",
       file: "scripts/proofly/m4-verify.mjs",
-      line: 185,
-      status: passed ? "PASS" : "FAIL",
-      attempts: [passed ? "PASS" : "FAIL"],
+      line: 194,
+      status: goal1Status,
+      attempts: [goal1Status],
       executedAssertions: assertions,
     });
     criteriaRows.push([
       "goal-1",
-      passed ? "PASS" : "FAIL",
-      `vtTests=${vtTestsCount}, macOS=${isMacOs}, p50=${p50Ms ?? "n/a"}ms, timeouts=${benchReport?.click_latency?.clicks_timed_out ?? -1}`,
+      goal1Status,
+      isMacOs
+        ? `vtTests=${vtTestsCount}, p50=${p50Ms ?? "n/a"}ms, p95=${p95Ms ?? "n/a"}ms, p99=${p99Ms ?? "n/a"}ms, timeouts=${benchReport?.click_latency?.clicks_timed_out ?? -1}`
+        : `vtTests=${vtTestsCount}, UNVERIFIED on non-macOS (${process.platform}): Apple VideoToolbox requires macOS`,
     ]);
   }
 
@@ -417,6 +414,9 @@ async function main() {
       cwd,
     );
 
+    const matrixCodec = process.platform === "darwin" ? "videotoolbox" : "fake";
+    const matrixWidth = process.platform === "darwin" ? "640" : "320";
+    const matrixHeight = process.platform === "darwin" ? "360" : "180";
     const matrixRun = runCommand(
       "cargo",
       [
@@ -427,13 +427,13 @@ async function main() {
         "--",
         "m4-matrix-bench",
         "--encoder",
-        "fake",
+        matrixCodec,
         "--decoder",
-        "fake",
+        matrixCodec,
         "--width",
-        "320",
+        matrixWidth,
         "--height",
-        "180",
+        matrixHeight,
         "--fps",
         "60",
         "--clicks",
@@ -450,6 +450,7 @@ async function main() {
     if (matrixRun.ok) {
       try {
         matrixReport = JSON.parse(matrixRun.stdout);
+        const cb = matrixReport?.clean_baseline;
         const pl = matrixReport?.packet_loss_isolated;
         const rb = matrixReport?.reduced_bandwidth_isolated;
         const bt = matrixReport?.concurrent_bulk_transfer;
@@ -457,6 +458,9 @@ async function main() {
         matrixValid =
           matrixReport?.schema_version === 1 &&
           matrixReport?.mode === "m4-matrix-bench" &&
+          cb?.motion_mode_entered === true &&
+          cb?.still_sharpness_restored === true &&
+          cb?.sharp_refresh_requested === true &&
           pl?.fec_recovered_frames > 0 &&
           pl?.fec_dropped_frames === 0 &&
           rb?.datagrams_dropped === 0 &&
@@ -576,7 +580,11 @@ async function main() {
 
       if (templateValid) {
         const rdPath = join(workTmp, "rd.json");
-        const qmPath = join(workTmp, "qm.json");
+        const qmPassPath = join(workTmp, "qm-pass.json");
+        const qmNoQualPath = join(workTmp, "qm-noqual.json");
+        const qmRelOnlyPath = join(workTmp, "qm-relonly.json");
+        const rdRelOnlyPath = join(workTmp, "rd-relonly.json");
+
         const rdObj = JSON.parse(templateRun.stdout);
         rdObj.config.width = 1280;
         rdObj.config.height = 720;
@@ -587,7 +595,24 @@ async function main() {
         rdObj.p99_ms = 90.0;
         writeFileSync(rdPath, JSON.stringify(rdObj, null, 2));
 
-        const qmObj = {
+        const qmPassObj = {
+          schema_version: 1,
+          mode: "m4-matrix-bench",
+          width: 1280,
+          height: 720,
+          target_fps: 60,
+          network_path: "tailscale-direct",
+          clean_baseline: {
+            click_latency: {
+              longest_freeze_ms: 22.0,
+              latency_ms: { p50_ms: 18.0, p95_ms: 24.0, p99_ms: 30.0 },
+            },
+            quality: rdObj.quality,
+          },
+        };
+        writeFileSync(qmPassPath, JSON.stringify(qmPassObj, null, 2));
+
+        const qmNoQualObj = {
           schema_version: 1,
           mode: "click-latency-bench-remote",
           width: 1280,
@@ -599,34 +624,62 @@ async function main() {
             latency_ms: { p50_ms: 18.0, p95_ms: 24.0, p99_ms: 30.0 },
           },
         };
-        writeFileSync(qmPath, JSON.stringify(qmObj, null, 2));
+        writeFileSync(qmNoQualPath, JSON.stringify(qmNoQualObj, null, 2));
 
-        const cmpRun = runCommand(
-          "cargo",
-          [
-            "run",
-            "-q",
-            "-p",
-            "quickmote-m2",
-            "--",
-            "compare-rustdesk",
-            "--quickmote",
-            qmPath,
-            "--rustdesk",
-            rdPath,
-            "--json",
-          ],
-          cwd,
-        );
-        if (cmpRun.ok) {
+        const rdRelOnly = structuredClone(rdObj);
+        rdRelOnly.p50_ms = 80.0;
+        rdRelOnly.p95_ms = 110.0;
+        rdRelOnly.p99_ms = 140.0;
+        writeFileSync(rdRelOnlyPath, JSON.stringify(rdRelOnly, null, 2));
+
+        const qmRelOnly = structuredClone(qmPassObj);
+        qmRelOnly.clean_baseline.click_latency.latency_ms.p50_ms = 40.0;
+        qmRelOnly.clean_baseline.click_latency.latency_ms.p95_ms = 48.0;
+        qmRelOnly.clean_baseline.click_latency.latency_ms.p99_ms = 60.0;
+        writeFileSync(qmRelOnlyPath, JSON.stringify(qmRelOnly, null, 2));
+
+        const runCmp = (qmFile, rdFile) =>
+          runCommand(
+            "cargo",
+            [
+              "run",
+              "-q",
+              "-p",
+              "quickmote-m2",
+              "--",
+              "compare-rustdesk",
+              "--quickmote",
+              qmFile,
+              "--rustdesk",
+              rdFile,
+              "--json",
+            ],
+            cwd,
+          );
+
+        const cmpPass = runCmp(qmPassPath, rdPath);
+        const cmpNoQual = runCmp(qmNoQualPath, rdPath);
+        const cmpRelOnly = runCmp(qmRelOnlyPath, rdRelOnlyPath);
+        if (cmpPass.ok && cmpNoQual.ok && cmpRelOnly.ok) {
           try {
-            const cmpReport = JSON.parse(cmpRun.stdout);
+            const passRep = JSON.parse(cmpPass.stdout);
+            const noQualRep = JSON.parse(cmpNoQual.stdout);
+            const relOnlyRep = JSON.parse(cmpRelOnly.stdout);
             compareEvalValid =
-              cmpReport?.conditions_identical === true &&
-              cmpReport?.meets_relative_half_target === true &&
-              cmpReport?.meets_all_latency_targets === true &&
-              cmpReport?.verdict === "PASS";
-            compareClean = findSensitiveData(cmpRun.stdout).length === 0;
+              passRep?.conditions_identical === true &&
+              passRep?.meets_relative_half_target === true &&
+              passRep?.meets_all_latency_targets === true &&
+              passRep?.quality_comparable === true &&
+              typeof passRep?.longest_freeze_delta_ms === "number" &&
+              passRep?.verdict === "PASS" &&
+              noQualRep?.verdict === "LATENCY_PASS_QUALITY_UNVERIFIED" &&
+              relOnlyRep?.meets_relative_half_target === true &&
+              relOnlyRep?.meets_absolute_p50_target === false &&
+              relOnlyRep?.verdict === "RELATIVE_ONLY_MISSES_ABSOLUTE";
+            compareClean =
+              findSensitiveData(cmpPass.stdout).length === 0 &&
+              findSensitiveData(cmpNoQual.stdout).length === 0 &&
+              findSensitiveData(cmpRelOnly.stdout).length === 0;
           } catch {
             compareEvalValid = false;
           }
@@ -889,10 +942,23 @@ async function main() {
   }
 
   const passedCount = scenarios.filter((s) => s.status === "PASS").length;
-  if (findings.length === 0) {
+  const unverifiedCount = scenarios.filter((s) => s.status === "UNVERIFIED").length;
+  if (findings.length === 0 && unverifiedCount === 0) {
     emit({
       status: "PASS",
       summary: `Verified ${passedCount}/${scenarios.length} M4 runtime criteria.`,
+      findings: [],
+      evidence,
+      scenarios,
+    });
+    return;
+  }
+
+  if (findings.length === 0 && unverifiedCount > 0) {
+    emit({
+      status: "UNVERIFIED",
+      reason: `${unverifiedCount} M4 runtime criterion requires macOS Apple VideoToolbox (${passedCount}/${scenarios.length} passed on ${process.platform}).`,
+      summary: `Verified ${passedCount}/${scenarios.length} M4 criteria (${unverifiedCount} UNVERIFIED on ${process.platform}).`,
       findings: [],
       evidence,
       scenarios,

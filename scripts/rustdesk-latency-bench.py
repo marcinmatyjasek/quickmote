@@ -97,6 +97,8 @@ def build_measurement_from_samples(
         raise ValueError("width, height, and fps must be greater than zero")
     ordered = sorted(samples_ms)
     p50 = round(nearest_rank_percentile(ordered, 50.0), 3)
+    if p50 <= 0.0:
+        raise ValueError("computed p50_ms must be greater than zero")
     p95 = round(nearest_rank_percentile(ordered, 95.0), 3)
     p99 = round(nearest_rank_percentile(ordered, 99.0), 3)
     freeze = round(
@@ -165,15 +167,34 @@ def run_self_test() -> dict[str, Any]:
     assert record["p99_ms"] == 82.0, f"unexpected p99: {record['p99_ms']}"
     assert record["longest_freeze_ms"] == 82.0
 
-    # Round-trip JSON serialization check
-    encoded = json.dumps(record, indent=2)
+    # Round-trip JSON serialization check (strict RFC 8259: allow_nan=False)
+    encoded = json.dumps(record, indent=2, allow_nan=False)
     decoded = json.loads(encoded)
     assert decoded == record
+
+    # Verify non-positive p50 is rejected consistently with Rust parser
+    try:
+        build_measurement_from_samples(
+            [0.0, 0.0],
+            app_version="1.3.8",
+            codec="h264",
+            quality_mode="balanced",
+            hardware_encode=True,
+            hardware_decode=True,
+            network_path="tailscale-direct",
+            width=1280,
+            height=720,
+            fps=60,
+            notes="zero-check",
+        )
+        raise AssertionError("expected ValueError for zero p50_ms")
+    except ValueError:
+        pass
 
     return {
         "status": "PASS",
         "schema_version": SCHEMA_VERSION,
-        "checks_passed": 4,
+        "checks_passed": 5,
     }
 
 
@@ -281,11 +302,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         result = run_self_test()
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, allow_nan=False))
         return 0
 
     if args.template:
-        payload = json.dumps(build_template_measurement(), indent=2) + "\n"
+        payload = json.dumps(build_template_measurement(), indent=2, allow_nan=False) + "\n"
         if args.output is not None:
             args.output.write_text(payload, encoding="utf-8")
         else:
@@ -310,18 +331,29 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     "when providing visual quality, specify all of --psnr-db, --ssim, and --sharpness-ratio"
                 )
+            psnr_db = float(args.psnr_db)
+            ssim = float(args.ssim)
+            sharpness_ratio = float(args.sharpness_ratio)
             retention = (
-                args.edge_contrast_retention
+                float(args.edge_contrast_retention)
                 if args.edge_contrast_retention is not None
-                else max(0.0, min(1.0, float(args.sharpness_ratio)))
+                else max(0.0, min(1.0, sharpness_ratio))
             )
+            if not math.isfinite(psnr_db) or psnr_db < 0.0:
+                raise ValueError("--psnr-db must be finite and >= 0")
+            if not math.isfinite(ssim) or not (-1.0 <= ssim <= 1.0):
+                raise ValueError("--ssim must be finite and within [-1.0, 1.0]")
+            if not math.isfinite(sharpness_ratio) or sharpness_ratio < 0.0:
+                raise ValueError("--sharpness-ratio must be finite and >= 0")
+            if not math.isfinite(retention) or not (0.0 <= retention <= 1.0):
+                raise ValueError("--edge-contrast-retention must be finite and within [0.0, 1.0]")
             quality = {
-                "psnr_db": round(float(args.psnr_db), 3),
-                "ssim": round(float(args.ssim), 3),
+                "psnr_db": round(psnr_db, 3),
+                "ssim": round(ssim, 3),
                 "reference_edge_energy": 0.0,
                 "candidate_edge_energy": 0.0,
-                "sharpness_ratio": round(float(args.sharpness_ratio), 3),
-                "edge_contrast_retention": round(float(retention), 3),
+                "sharpness_ratio": round(sharpness_ratio, 3),
+                "edge_contrast_retention": round(retention, 3),
             }
 
         measurement = build_measurement_from_samples(
@@ -343,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
-    payload = json.dumps(measurement, indent=2) + "\n"
+    payload = json.dumps(measurement, indent=2, allow_nan=False) + "\n"
     if args.output is not None:
         args.output.write_text(payload, encoding="utf-8")
     else:

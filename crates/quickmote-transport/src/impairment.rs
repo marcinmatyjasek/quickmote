@@ -308,11 +308,10 @@ impl ImpairedDatagramShaper {
             return 0;
         }
         let max_jitter_us = self.config.jitter_ms.saturating_mul(1_000);
-        let span = max_jitter_us.saturating_add(1);
-        if span == 0 {
-            return self.next_u64();
+        match max_jitter_us.checked_add(1) {
+            Some(span) => self.next_u64() % span,
+            None => self.next_u64(),
         }
-        self.next_u64() % span
     }
 
     fn next_u64(&mut self) -> u64 {

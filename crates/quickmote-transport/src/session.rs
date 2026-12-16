@@ -384,12 +384,12 @@ impl HostVideoSession {
         self.connection.rtt()
     }
 
-    /// Accepts the next host-initiated unidirectional QUIC bulk file-transfer stream on this
+    /// Accepts the next client-initiated unidirectional QUIC bulk file-transfer stream on this
     /// connection.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::SessionEnded`] when the host closes the connection cleanly, or
+    /// Returns [`TransportError::SessionEnded`] when the client closes the connection cleanly, or
     /// [`TransportError::QuicConnection`] on unexpected transport errors.
     pub async fn accept_bulk_transfer_stream(&self) -> Result<quinn::RecvStream, TransportError> {
         self.connection

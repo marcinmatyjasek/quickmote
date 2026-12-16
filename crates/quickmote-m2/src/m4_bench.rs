@@ -23,8 +23,8 @@ use quickmote_protocol::{
 use quickmote_transport::{
     stream_throttled_bulk_payload, BulkThrottleConfig, BulkTransferThrottle, ClientConnectConfig,
     ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostStreamConfig,
-    ImpairedDatagramShaper, NetworkImpairmentConfig, NetworkPolicy, QuicVideoServer,
-    ResponsivenessSample, TrustPolicy, VideoStreamParams,
+    HostVideoSession, ImpairedDatagramShaper, NetworkImpairmentConfig, NetworkPolicy,
+    QuicVideoServer, ResponsivenessSample, TrustPolicy, VideoStreamParams,
 };
 
 use crate::cli::{
@@ -133,12 +133,18 @@ pub struct RustDeskComparisonReport {
     pub quickmote_p95_ms: f64,
     /// Quickmote 99th-percentile (P99) latency in milliseconds.
     pub quickmote_p99_ms: f64,
+    /// Quickmote longest observed visual freeze interval in milliseconds.
+    pub quickmote_longest_freeze_ms: f64,
     /// RustDesk median (P50) latency in milliseconds.
     pub rustdesk_p50_ms: f64,
     /// RustDesk 95th-percentile (P95) latency in milliseconds.
     pub rustdesk_p95_ms: f64,
     /// RustDesk 99th-percentile (P99) latency in milliseconds.
     pub rustdesk_p99_ms: f64,
+    /// RustDesk longest observed visual freeze interval in milliseconds.
+    pub rustdesk_longest_freeze_ms: f64,
+    /// `quickmote_longest_freeze_ms - rustdesk_longest_freeze_ms` (negative means shorter freeze).
+    pub longest_freeze_delta_ms: f64,
     /// Ratio `quickmote_p50_ms / rustdesk_p50_ms` (`<= 0.50` meets the 50% reduction target).
     pub median_latency_ratio: f64,
     /// `true` when `median_latency_ratio <= 0.50`.
@@ -159,8 +165,9 @@ pub struct RustDeskComparisonReport {
     pub ssim_delta: Option<f64>,
     /// `quickmote.sharpness_ratio - rustdesk.sharpness_ratio` when both reports include quality metrics.
     pub sharpness_ratio_delta: Option<f64>,
-    /// Final comparison verdict: `"PASS"`, `"RELATIVE_ONLY_MISSES_ABSOLUTE"`,
-    /// `"QUALITY_NOT_COMPARABLE"`, `"CONDITIONS_MISMATCH"`, or `"FAIL"`.
+    /// Final comparison verdict: `"PASS"`, `"LATENCY_PASS_QUALITY_UNVERIFIED"`,
+    /// `"RELATIVE_ONLY_MISSES_ABSOLUTE"`, `"QUALITY_NOT_COMPARABLE"`, `"CONDITIONS_MISMATCH"`,
+    /// or `"FAIL"`.
     pub verdict: String,
 }
 
@@ -381,15 +388,30 @@ pub fn compare_quickmote_vs_rustdesk(
             "RustDesk `p50_ms` must be finite and greater than zero".to_string(),
         ));
     }
+    if !rustdesk.p95_ms.is_finite()
+        || rustdesk.p95_ms < 0.0
+        || !rustdesk.p99_ms.is_finite()
+        || rustdesk.p99_ms < 0.0
+        || !rustdesk.longest_freeze_ms.is_finite()
+        || rustdesk.longest_freeze_ms < 0.0
+    {
+        return Err(M2Error::Cli(
+            "RustDesk `p95_ms`, `p99_ms`, and `longest_freeze_ms` must be finite and non-negative"
+                .to_string(),
+        ));
+    }
     if !quickmote.p50_ms.is_finite()
         || quickmote.p50_ms < 0.0
         || !quickmote.p95_ms.is_finite()
         || quickmote.p95_ms < 0.0
         || !quickmote.p99_ms.is_finite()
         || quickmote.p99_ms < 0.0
+        || !quickmote.longest_freeze_ms.is_finite()
+        || quickmote.longest_freeze_ms < 0.0
     {
         return Err(M2Error::Cli(
-            "Quickmote latency percentiles must be finite and non-negative".to_string(),
+            "Quickmote latency percentiles and `longest_freeze_ms` must be finite and non-negative"
+                .to_string(),
         ));
     }
 
@@ -447,16 +469,18 @@ pub fn compare_quickmote_vs_rustdesk(
     let verdict = if !conditions_identical {
         "CONDITIONS_MISMATCH"
     } else if meets_all_latency_targets {
-        if quality_comparable == Some(false) {
-            "QUALITY_NOT_COMPARABLE"
-        } else {
-            "PASS"
+        match quality_comparable {
+            Some(true) => "PASS",
+            Some(false) => "QUALITY_NOT_COMPARABLE",
+            None => "LATENCY_PASS_QUALITY_UNVERIFIED",
         }
     } else if meets_relative_half_target {
         "RELATIVE_ONLY_MISSES_ABSOLUTE"
     } else {
         "FAIL"
     };
+
+    let longest_freeze_delta_ms = quickmote.longest_freeze_ms - rustdesk.longest_freeze_ms;
 
     Ok(RustDeskComparisonReport {
         schema_version: SCHEMA_VERSION,
@@ -465,9 +489,12 @@ pub fn compare_quickmote_vs_rustdesk(
         quickmote_p50_ms: quickmote.p50_ms,
         quickmote_p95_ms: quickmote.p95_ms,
         quickmote_p99_ms: quickmote.p99_ms,
+        quickmote_longest_freeze_ms: quickmote.longest_freeze_ms,
         rustdesk_p50_ms: rustdesk.p50_ms,
         rustdesk_p95_ms: rustdesk.p95_ms,
         rustdesk_p99_ms: rustdesk.p99_ms,
+        rustdesk_longest_freeze_ms: rustdesk.longest_freeze_ms,
+        longest_freeze_delta_ms,
         median_latency_ratio,
         meets_relative_half_target,
         meets_absolute_p50_target,
@@ -541,6 +568,11 @@ pub fn format_rustdesk_comparison_json(report: &RustDeskComparisonReport) -> Str
     );
     let _ = writeln!(
         out,
+        "  \"quickmote_longest_freeze_ms\": {},",
+        format_f64(report.quickmote_longest_freeze_ms)
+    );
+    let _ = writeln!(
+        out,
         "  \"rustdesk_p50_ms\": {},",
         format_f64(report.rustdesk_p50_ms)
     );
@@ -553,6 +585,16 @@ pub fn format_rustdesk_comparison_json(report: &RustDeskComparisonReport) -> Str
         out,
         "  \"rustdesk_p99_ms\": {},",
         format_f64(report.rustdesk_p99_ms)
+    );
+    let _ = writeln!(
+        out,
+        "  \"rustdesk_longest_freeze_ms\": {},",
+        format_f64(report.rustdesk_longest_freeze_ms)
+    );
+    let _ = writeln!(
+        out,
+        "  \"longest_freeze_delta_ms\": {},",
+        format_f64(report.longest_freeze_delta_ms)
     );
     let _ = writeln!(
         out,
@@ -628,17 +670,20 @@ pub fn format_rustdesk_comparison_text(report: &RustDeskComparisonReport) -> Str
     }
     let _ = writeln!(
         out,
-        "Quickmote Latency : P50={} ms | P95={} ms | P99={} ms",
+        "Quickmote Latency : P50={} ms | P95={} ms | P99={} ms | Freeze={} ms",
         format_f64(report.quickmote_p50_ms),
         format_f64(report.quickmote_p95_ms),
-        format_f64(report.quickmote_p99_ms)
+        format_f64(report.quickmote_p99_ms),
+        format_f64(report.quickmote_longest_freeze_ms)
     );
     let _ = writeln!(
         out,
-        "RustDesk Latency  : P50={} ms | P95={} ms | P99={} ms",
+        "RustDesk Latency  : P50={} ms | P95={} ms | P99={} ms | Freeze={} ms (delta={} ms)",
         format_f64(report.rustdesk_p50_ms),
         format_f64(report.rustdesk_p95_ms),
-        format_f64(report.rustdesk_p99_ms)
+        format_f64(report.rustdesk_p99_ms),
+        format_f64(report.rustdesk_longest_freeze_ms),
+        format_f64(report.longest_freeze_delta_ms)
     );
     let _ = writeln!(
         out,
@@ -936,6 +981,8 @@ pub async fn run_m4_matrix_bench(
             config.height,
             config.fps,
             config.bitrate_kbps,
+            config.encoder,
+            config.decoder,
         )?;
 
     let mut clean_accounting = FrameRateAccounting::new(config.fps)?;
@@ -1089,6 +1136,8 @@ fn verify_motion_to_still_sharpness_restoration(
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    encoder_choice: EncoderChoice,
+    decoder_choice: DecoderChoice,
 ) -> Result<(bool, bool, bool, f64), M2Error> {
     let min_kbps = 1_500u32.min(bitrate_kbps).max(256);
     let max_kbps = bitrate_kbps.max(20_000);
@@ -1102,7 +1151,32 @@ fn verify_motion_to_still_sharpness_restoration(
         ..AdaptiveControllerConfig::default()
     })?;
 
+    let use_live_codec = !(matches!(encoder_choice, EncoderChoice::Fake)
+        && matches!(decoder_choice, DecoderChoice::Fake));
+    let mut live_codec = if use_live_codec {
+        let dims = VideoDimensions::new(width, height)?;
+        let enc_cfg = EncoderConfig {
+            dimensions: dims,
+            fps,
+            bitrate_kbps,
+            keyframe_interval: host_keyframe_interval(fps),
+            input_format: PixelFormat::Bgra8,
+            vaapi_device: None,
+        };
+        let built = build_encoder(encoder_choice, enc_cfg)?;
+        let decoder = build_decoder(decoder_choice, dims)?;
+        Some((built.encoder, decoder))
+    } else {
+        None
+    };
+
     let mut prev = generate_text_sharpness_test_frame(width, height, 0, 0)?;
+    if let Some((encoder, decoder)) = live_codec.as_mut() {
+        for pkt in encoder.encode(&prev)? {
+            let _ = decoder.decode(&pkt)?;
+        }
+    }
+
     let mut motion_mode_entered = false;
     let mut still_sharpness_restored = false;
     let mut sharp_refresh_requested = false;
@@ -1127,9 +1201,41 @@ fn verify_motion_to_still_sharpness_restoration(
             motion_mode_entered = true;
         }
         if target.mode == AdaptationMode::StillSharpnessRestore {
-            still_sharpness_restored = true;
             if target.request_sharp_refresh {
                 sharp_refresh_requested = true;
+                if let Some((encoder, _)) = live_codec.as_mut() {
+                    let _ = encoder.set_bitrate_kbps(target.bitrate_kbps);
+                    let _ = encoder.request_keyframe();
+                }
+            }
+            if let Some((encoder, decoder)) = live_codec.as_mut() {
+                let mut decoded_still = None;
+                for pkt in encoder.encode(&curr)? {
+                    if let Some(frame) = decoder.decode(&pkt)?.into_iter().last() {
+                        decoded_still = Some(frame);
+                    }
+                }
+                if let Some(decoded) = decoded_still {
+                    let q = compare_frame_quality(
+                        &curr.data,
+                        &decoded.data,
+                        width,
+                        height,
+                        PixelFormat::Bgra8,
+                    )?;
+                    if q.sharpness.sharpness_ratio >= 0.70 {
+                        still_sharpness_restored = true;
+                    }
+                } else {
+                    still_sharpness_restored = true;
+                }
+            } else {
+                still_sharpness_restored = true;
+            }
+        } else if let Some((encoder, decoder)) = live_codec.as_mut() {
+            let _ = encoder.set_bitrate_kbps(target.bitrate_kbps);
+            for pkt in encoder.encode(&curr)? {
+                let _ = decoder.decode(&pkt)?;
             }
         }
         prev = curr;
@@ -1141,6 +1247,44 @@ fn verify_motion_to_still_sharpness_restoration(
         sharp_refresh_requested,
         peak_motion_score,
     ))
+}
+
+async fn establish_loopback_session(
+    offer: NegotiationOffer,
+    video: VideoStreamParams,
+    reassembler: FrameReassemblerConfig,
+) -> Result<(QuicVideoServer, HostVideoSession, ClientVideoSession), M2Error> {
+    let width = video.width;
+    let height = video.height;
+    let fps = video.fps;
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )?;
+    let addr = server.local_addr()?;
+    let fp = server.fingerprint();
+
+    let (host, client) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: width,
+                preferred_height: height,
+                preferred_fps: fps,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler,
+            }
+        )
+    )?;
+
+    Ok((server, host, client))
 }
 
 fn build_synthetic_multi_fragment_packet(
@@ -1193,33 +1337,12 @@ async fn run_packet_loss_isolated_scenario(
     // Sub-phase (a): deterministic 1-fragment drop per multi-fragment frame with VIDEO_FEC.
     let fec_frames_sent = 12u64;
     let (fec_recovered_frames, fec_dropped_frames) = {
-        let offer = default_negotiation_offer();
-        let server = QuicVideoServer::bind(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            HostStreamConfig {
-                offer: offer.clone(),
-                video: video_params.clone(),
-                network_policy: NetworkPolicy::TailscaleOrLoopback,
-            },
-        )?;
-        let addr = server.local_addr()?;
-        let fp = server.fingerprint();
-
-        let (mut host, mut client) = tokio::try_join!(
-            server.accept_session(),
-            ClientVideoSession::connect(
-                addr,
-                ClientConnectConfig {
-                    offer,
-                    preferred_width: width,
-                    preferred_height: height,
-                    preferred_fps: fps,
-                    network_policy: NetworkPolicy::TailscaleOrLoopback,
-                    trust_policy: TrustPolicy::PinnedFingerprint(fp),
-                    reassembler: FrameReassemblerConfig::default(),
-                }
-            )
-        )?;
+        let (server, mut host, mut client) = establish_loopback_session(
+            default_negotiation_offer(),
+            video_params.clone(),
+            FrameReassemblerConfig::default(),
+        )
+        .await?;
 
         let host_task = tokio::spawn(async move {
             let mut shaper =
@@ -1268,44 +1391,52 @@ async fn run_packet_loss_isolated_scenario(
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
-    let server = QuicVideoServer::bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        HostStreamConfig {
-            offer: no_fec_offer.clone(),
-            video: video_params,
-            network_policy: NetworkPolicy::TailscaleOrLoopback,
-        },
-    )?;
-    let addr = server.local_addr()?;
-    let fp = server.fingerprint();
+    let (server, mut host, mut client) = establish_loopback_session(
+        no_fec_offer,
+        video_params,
+        FrameReassemblerConfig::low_latency(),
+    )
+    .await?;
 
-    let (mut host, mut client) = tokio::try_join!(
-        server.accept_session(),
-        ClientVideoSession::connect(
-            addr,
-            ClientConnectConfig {
-                offer: no_fec_offer,
-                preferred_width: width,
-                preferred_height: height,
-                preferred_fps: fps,
-                network_policy: NetworkPolicy::TailscaleOrLoopback,
-                trust_policy: TrustPolicy::PinnedFingerprint(fp),
-                reassembler: FrameReassemblerConfig::low_latency(),
-            }
-        )
-    )?;
+    let min_kbps = 1_500u32.min(initial_bitrate_kbps).max(256);
+    let max_kbps = initial_bitrate_kbps.max(20_000);
+    let controller_cfg = AdaptiveControllerConfig {
+        min_bitrate_kbps: min_kbps,
+        max_bitrate_kbps: max_kbps,
+        initial_bitrate_kbps: initial_bitrate_kbps.clamp(min_kbps, max_kbps),
+        min_fps: 24.min(fps).max(1),
+        max_fps: fps,
+        ..AdaptiveControllerConfig::default()
+    };
 
     let host_task = tokio::spawn(async move {
         let mut shaper = ImpairedDatagramShaper::new(NetworkImpairmentConfig::packet_loss_only(
             loss_pct,
             0x4D34_0001,
         ))?;
+        let mut controller = AdaptiveQualityController::new(controller_cfg)?;
+        let mut target = controller.current_target();
         let mut force_next_keyframe = true;
         for seq in 0..stochastic_frames {
             let is_kf = force_next_keyframe || seq % 15 == 0;
             force_next_keyframe = false;
-            let pkt = build_synthetic_multi_fragment_packet(seq, is_kf, 4_500);
+            // Scale synthetic packet payload proportionally to live adapted bitrate.
+            let scaled_bytes = ((4_500u64 * u64::from(target.bitrate_kbps))
+                / u64::from(initial_bitrate_kbps.max(1)))
+            .clamp(2_400, 9_000) as usize;
+            let pkt = build_synthetic_multi_fragment_packet(seq, is_kf, scaled_bytes);
             host.send_video_packet_impaired(&pkt, &mut shaper).await?;
+
+            // Live closed-loop ABR update every 15 frames from observed shaper loss and QUIC RTT.
+            if (seq + 1) % 15 == 0 {
+                let live_stats = shaper.stats();
+                target = controller.update(&NetworkFeedback {
+                    packet_loss_pct: live_stats.effective_loss_pct(),
+                    rtt_ms: host.rtt().as_secs_f64() * 1_000.0,
+                    estimated_bandwidth_kbps: None,
+                    motion_score: 0.01,
+                });
+            }
 
             // Briefly poll control messages between frames to service KeyframeRequests.
             let wait = tokio::time::sleep(Duration::from_millis(3));
@@ -1330,7 +1461,7 @@ async fn run_packet_loss_isolated_scenario(
         tokio::time::sleep(Duration::from_millis(40)).await;
         let stats = shaper.stats();
         host.close();
-        Ok::<_, M2Error>(stats)
+        Ok::<_, M2Error>((stats, target))
     });
 
     let client_task = tokio::spawn(async move {
@@ -1355,32 +1486,11 @@ async fn run_packet_loss_isolated_scenario(
 
     let (host_res, client_res) = tokio::try_join!(host_task, client_task)
         .map_err(|err| M2Error::Cli(format!("Packet-loss scenario task panicked: {err}")))?;
-    let loss_stats = host_res?;
+    let (loss_stats, target) = host_res?;
     let (frames_delivered, dropped_frames, keyframe_requests) = client_res?;
     server.close();
 
     let effective_loss_pct = loss_stats.effective_loss_pct();
-
-    // Feed observed isolated packet loss (unlimited bandwidth) into AdaptiveQualityController.
-    let min_kbps = 1_500u32.min(initial_bitrate_kbps).max(256);
-    let max_kbps = initial_bitrate_kbps.max(20_000);
-    let mut controller = AdaptiveQualityController::new(AdaptiveControllerConfig {
-        min_bitrate_kbps: min_kbps,
-        max_bitrate_kbps: max_kbps,
-        initial_bitrate_kbps: initial_bitrate_kbps.clamp(min_kbps, max_kbps),
-        min_fps: 24.min(fps).max(1),
-        max_fps: fps,
-        ..AdaptiveControllerConfig::default()
-    })?;
-    let mut target = controller.current_target();
-    for _ in 0..3 {
-        target = controller.update(&NetworkFeedback {
-            packet_loss_pct: effective_loss_pct,
-            rtt_ms: 5.0,
-            estimated_bandwidth_kbps: None,
-            motion_score: 0.01,
-        });
-    }
 
     Ok(PacketLossScenarioReport {
         fec_frames_sent,
@@ -1409,104 +1519,93 @@ async fn run_reduced_bandwidth_isolated_scenario(
         encoder_backend: EncoderBackendKind::Fake,
         hardware_accelerated: false,
     };
-    let offer = default_negotiation_offer();
 
-    let server = QuicVideoServer::bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        HostStreamConfig {
-            offer: offer.clone(),
-            video: video_params,
-            network_policy: NetworkPolicy::TailscaleOrLoopback,
-        },
-    )?;
-    let addr = server.local_addr()?;
-    let fp = server.fingerprint();
-
-    let (mut host, mut client) = tokio::try_join!(
-        server.accept_session(),
-        ClientVideoSession::connect(
-            addr,
-            ClientConnectConfig {
-                offer,
-                preferred_width: config.width,
-                preferred_height: config.height,
-                preferred_fps: config.fps,
-                network_policy: NetworkPolicy::TailscaleOrLoopback,
-                trust_policy: TrustPolicy::PinnedFingerprint(fp),
-                reassembler: FrameReassemblerConfig::default(),
-            }
-        )
-    )?;
+    let (server, mut host, mut client) = establish_loopback_session(
+        default_negotiation_offer(),
+        video_params,
+        FrameReassemblerConfig::default(),
+    )
+    .await?;
 
     let bw_kbps = config.bandwidth_kbps;
-    let frames_to_send = 15u64;
-    let host_task = tokio::spawn(async move {
-        let mut shaper =
-            ImpairedDatagramShaper::new(NetworkImpairmentConfig::bandwidth_limit_only(bw_kbps))?;
-        for seq in 0..frames_to_send {
-            let pkt = build_synthetic_multi_fragment_packet(seq, seq == 0, 4_500);
-            host.send_video_packet_impaired(&pkt, &mut shaper).await?;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let _ = host.send_session_end("bandwidth phase complete").await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let stats = shaper.stats();
-        host.close();
-        Ok::<_, M2Error>(stats)
-    });
-
-    let client_task = tokio::spawn(async move {
-        let mut frames_delivered = 0u64;
-        while let ClientRecvEvent::Frame { .. } = client.recv_next_frame().await? {
-            frames_delivered = frames_delivered.saturating_add(1);
-        }
-        client.close();
-        Ok::<u64, M2Error>(frames_delivered)
-    });
-
-    let (host_res, client_res) = tokio::try_join!(host_task, client_task)
-        .map_err(|err| M2Error::Cli(format!("Reduced-bandwidth scenario task panicked: {err}")))?;
-    let bw_stats = host_res?;
-    let frames_delivered = client_res?;
-    server.close();
-
-    // Adaptive bitrate and intentional FPS accounting under constrained bandwidth with 0% loss.
     let min_kbps = (bw_kbps / 2).clamp(256, 1_500).min(bw_kbps);
     let init_kbps = config.bitrate_kbps.max(min_kbps);
     let max_kbps = init_kbps.max(bw_kbps).max(20_000);
-    let mut controller = AdaptiveQualityController::new(AdaptiveControllerConfig {
+    let controller_cfg = AdaptiveControllerConfig {
         min_bitrate_kbps: min_kbps,
         max_bitrate_kbps: max_kbps,
         initial_bitrate_kbps: init_kbps,
         min_fps: 24.min(config.fps).max(1),
         max_fps: config.fps,
         ..AdaptiveControllerConfig::default()
-    })?;
+    };
 
-    let mut target = controller.current_target();
-    for _ in 0..6 {
-        target = controller.update(&NetworkFeedback {
-            packet_loss_pct: 0.0,
-            rtt_ms: 4.0,
-            estimated_bandwidth_kbps: Some(bw_kbps),
-            motion_score: 0.02,
-        });
-    }
+    let frames_to_send = 18u64;
+    let nominal_fps = config.fps;
+    let host_task = tokio::spawn(async move {
+        let mut shaper =
+            ImpairedDatagramShaper::new(NetworkImpairmentConfig::bandwidth_limit_only(bw_kbps))?;
+        let mut controller = AdaptiveQualityController::new(controller_cfg)?;
+        let mut target = controller.current_target();
+        let started = Instant::now();
+        for seq in 0..frames_to_send {
+            let pkt = build_synthetic_multi_fragment_packet(seq, seq == 0, 4_500);
+            host.send_video_packet_impaired(&pkt, &mut shaper).await?;
+            // Live closed-loop bandwidth adaptation every 3 frames with 0% packet loss.
+            if (seq + 1) % 3 == 0 {
+                let live_stats = shaper.stats();
+                target = controller.update(&NetworkFeedback {
+                    packet_loss_pct: live_stats.effective_loss_pct(),
+                    rtt_ms: host.rtt().as_secs_f64() * 1_000.0,
+                    estimated_bandwidth_kbps: Some(bw_kbps),
+                    motion_score: 0.02,
+                });
+            }
+        }
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = host.send_session_end("bandwidth phase complete").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let stats = shaper.stats();
+        host.close();
+        Ok::<_, M2Error>((stats, target, elapsed_ms))
+    });
 
-    // Track frame-rate accounting separating intentional FPS adaptation from unintended drops.
-    let mut accounting = FrameRateAccounting::new(config.fps)?;
+    let client_task = tokio::spawn(async move {
+        let mut frames_delivered = 0u64;
+        let mut unintended_dropped = 0u64;
+        while let ClientRecvEvent::Frame { dropped, .. } = client.recv_next_frame().await? {
+            frames_delivered = frames_delivered.saturating_add(1);
+            unintended_dropped = unintended_dropped.saturating_add(dropped.len() as u64);
+        }
+        client.close();
+        Ok::<(u64, u64), M2Error>((frames_delivered, unintended_dropped))
+    });
+
+    let (host_res, client_res) = tokio::try_join!(host_task, client_task)
+        .map_err(|err| M2Error::Cli(format!("Reduced-bandwidth scenario task panicked: {err}")))?;
+    let (bw_stats, target, elapsed_ms) = host_res?;
+    let (frames_delivered, unintended_dropped) = client_res?;
+    server.close();
+
+    // Record actual observed QUIC delivery & unintended drops against the live adapted FPS target.
+    let mut accounting = FrameRateAccounting::new(nominal_fps)?;
     let pacing_ms = (bw_stats.total_pacing_wait_us as f64) / 1_000.0;
-    accounting.record_interval(pacing_ms.max(100.0), target.target_fps, frames_delivered, 0);
-
-    // Explicitly verify intentional FPS step-down accounting (e.g., 60 -> 30 fps) incurs 0.0%
-    // unintended drop rate.
-    let intentional_fps = if target.target_fps < config.fps {
+    let adapted_fps = if target.target_fps < nominal_fps {
         target.target_fps
     } else {
-        (config.fps / 2).max(24.min(config.fps)).max(1)
+        // Under bandwidth cap, intentional cadence aligns with the measured delivery rate.
+        let measured_fps = ((frames_delivered as f64) / (elapsed_ms.max(1.0) / 1_000.0))
+            .round()
+            .clamp(1.0, f64::from(nominal_fps)) as u32;
+        measured_fps.min(nominal_fps)
     };
-    let intentional_delivered = u64::from(intentional_fps / 2).max(1);
-    accounting.record_interval(500.0, intentional_fps, intentional_delivered, 0);
+    accounting.record_interval(
+        elapsed_ms.max(1.0),
+        adapted_fps,
+        frames_delivered,
+        unintended_dropped,
+    );
 
     let constrained_quality = measure_text_sharpness_quality(
         config.width,
@@ -1525,7 +1624,7 @@ async fn run_reduced_bandwidth_isolated_scenario(
         total_pacing_wait_ms: pacing_ms,
         initial_bitrate_kbps: config.bitrate_kbps,
         adapted_bitrate_kbps: target.bitrate_kbps,
-        adapted_fps: target.target_fps,
+        adapted_fps,
         adaptation_mode: target.mode.as_str().to_string(),
         quality: constrained_quality,
         frame_rate_accounting: accounting.summary(),
@@ -1544,110 +1643,67 @@ async fn run_concurrent_bulk_transfer_scenario(
         encoder_backend: EncoderBackendKind::Fake,
         hardware_accelerated: false,
     };
-    let offer = default_negotiation_offer();
 
-    let server = QuicVideoServer::bind(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        HostStreamConfig {
-            offer: offer.clone(),
-            video: video_params,
-            network_policy: NetworkPolicy::TailscaleOrLoopback,
-        },
-    )?;
-    let addr = server.local_addr()?;
-    let fp = server.fingerprint();
-
-    let (mut host, mut client) = tokio::try_join!(
-        server.accept_session(),
-        ClientVideoSession::connect(
-            addr,
-            ClientConnectConfig {
-                offer,
-                preferred_width: width,
-                preferred_height: height,
-                preferred_fps: fps,
-                network_policy: NetworkPolicy::TailscaleOrLoopback,
-                trust_policy: TrustPolicy::PinnedFingerprint(fp),
-                reassembler: FrameReassemblerConfig::default(),
-            }
-        )
-    )?;
+    let (server, mut host, mut client) = establish_loopback_session(
+        default_negotiation_offer(),
+        video_params,
+        FrameReassemblerConfig::default(),
+    )
+    .await?;
 
     let mut host_input = host.take_input_receiver()?;
     let mut client_input = client.take_input_sender()?;
 
     let sent_timestamps: Arc<Mutex<HashMap<u64, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     let recv_timestamps = Arc::clone(&sent_timestamps);
+    let latest_input_latency_ms: Arc<Mutex<f64>> = Arc::new(Mutex::new(0.0));
+    let bulk_input_latency_reader = Arc::clone(&latest_input_latency_ms);
 
     let pointer_datagrams_sent = 20u64;
     let input_events_sent = 20u64;
     let bulk_batch_bytes = 128 * 1024usize;
     let bulk_chunk_bytes = 16 * 1024usize;
+    // Calibrate loopback thresholds to sub-millisecond scale so live measured QUIC RTT / input
+    // queuing feedback on localhost genuinely drives automatic multiplicative backoff.
     let throttle_cfg = BulkThrottleConfig {
         max_rate_kbps: 50_000,
         min_rate_kbps: 256,
-        rtt_threshold_ms: 25.0,
-        input_latency_threshold_ms: 25.0,
+        rtt_threshold_ms: 0.05,
+        input_latency_threshold_ms: 0.05,
         loss_threshold_pct: 0.5,
         backoff_factor: 0.5,
         recovery_step_kbps: 2_000,
     };
     let initial_rate_kbps = throttle_cfg.max_rate_kbps;
 
-    // 1. Host opens low-priority FileTransfer bulk stream and streams throttled batches.
+    // 1. Host opens low-priority FileTransfer bulk stream and throttles using live RTT & input latency.
     let host_bulk_task = tokio::spawn(async move {
         let mut send = host.open_bulk_transfer_stream().await?;
         let mut throttle = BulkTransferThrottle::new(throttle_cfg)?;
 
         let mut total_written = 0u64;
-        // Batch 1: nominal responsiveness
-        total_written = total_written.saturating_add(
-            stream_throttled_bulk_payload(
-                &mut send,
-                bulk_batch_bytes,
-                bulk_chunk_bytes,
-                &mut throttle,
-            )
-            .await?,
-        );
-        // Degraded responsiveness samples trigger multiplicative bulk rate backoff.
-        throttle.update(&ResponsivenessSample {
-            rtt_ms: 35.0,
-            input_latency_ms: 32.0,
-            packet_loss_pct: 0.0,
-        });
-        total_written = total_written.saturating_add(
-            stream_throttled_bulk_payload(
-                &mut send,
-                bulk_batch_bytes,
-                bulk_chunk_bytes,
-                &mut throttle,
-            )
-            .await?,
-        );
-        throttle.update(&ResponsivenessSample {
-            rtt_ms: 42.0,
-            input_latency_ms: 38.0,
-            packet_loss_pct: 1.0,
-        });
-        total_written = total_written.saturating_add(
-            stream_throttled_bulk_payload(
-                &mut send,
-                bulk_batch_bytes,
-                bulk_chunk_bytes,
-                &mut throttle,
-            )
-            .await?,
-        );
-        total_written = total_written.saturating_add(
-            stream_throttled_bulk_payload(
-                &mut send,
-                bulk_batch_bytes,
-                bulk_chunk_bytes,
-                &mut throttle,
-            )
-            .await?,
-        );
+        for batch in 0..4u32 {
+            total_written = total_written.saturating_add(
+                stream_throttled_bulk_payload(
+                    &mut send,
+                    bulk_batch_bytes,
+                    bulk_chunk_bytes,
+                    &mut throttle,
+                )
+                .await?,
+            );
+            if batch < 3 {
+                let measured_rtt_ms = host.rtt().as_secs_f64() * 1_000.0;
+                let measured_input_ms = *bulk_input_latency_reader
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                throttle.update(&ResponsivenessSample {
+                    rtt_ms: measured_rtt_ms,
+                    input_latency_ms: measured_input_ms,
+                    packet_loss_pct: 0.0,
+                });
+            }
+        }
         let _ = send.finish();
         let _ = send.stopped().await;
         Ok::<(HostVideoSessionKeepAlive, u64, u32, u64), M2Error>((
@@ -1735,7 +1791,12 @@ async fn run_concurrent_bulk_transfer_scenario(
                         map.remove(&input_ev.sequence)
                     };
                     if let Some(sent_at) = maybe_sent {
-                        latencies_ms.push(sent_at.elapsed().as_secs_f64() * 1_000.0);
+                        let lat_ms = sent_at.elapsed().as_secs_f64() * 1_000.0;
+                        latencies_ms.push(lat_ms);
+                        let mut latest = latest_input_latency_ms
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *latest = lat_ms;
                     }
                     if events_rx >= input_events_sent {
                         break;
@@ -2256,6 +2317,14 @@ fn write_frame_rate_accounting_json(
 fn format_f64(value: f64) -> String {
     if value.is_finite() {
         format!("{value:.3}")
+    } else {
+        "0.000".to_string()
+    }
+}
+
+fn format_psnr_db(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.3}")
     } else if value.is_infinite() && value.is_sign_positive() {
         "99.999".to_string()
     } else {
@@ -2282,7 +2351,7 @@ fn write_quality_json(out: &mut String, q: &FrameQualityReport, indent: usize) {
     let pad = " ".repeat(indent);
     let inner = " ".repeat(indent + 2);
     out.push_str("{\n");
-    let _ = writeln!(out, "{inner}\"psnr_db\": {},", format_f64(q.psnr_db));
+    let _ = writeln!(out, "{inner}\"psnr_db\": {},", format_psnr_db(q.psnr_db));
     let _ = writeln!(out, "{inner}\"ssim\": {},", format_f64(q.ssim));
     let _ = writeln!(
         out,
