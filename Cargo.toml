@@ -5,6 +5,9 @@ members = [
     "crates/quickmote-media",
     "crates/quickmote-capture",
     "crates/quickmote-m1-bench",
+    "crates/quickmote-protocol",
+    "crates/quickmote-transport",
+    "crates/quickmote-m2",
 ]
 
 [workspace.package]

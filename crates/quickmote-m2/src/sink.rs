@@ -1,0 +1,663 @@
+//! Client frame presentation sinks: headless benchmark validator, binary pipe protocol writer,
+//! and native macOS SwiftUI viewer subprocess bridge.
+
+use std::fmt::{self, Write as _};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use quickmote_media::{Codec, DecodedFrame, EncodedPacket, PixelFormat, VideoDimensions};
+use quickmote_probe::sanitize::json_quote;
+
+use crate::error::M2Error;
+
+/// Wire magic bytes for a decoded BGRA8 video frame packet (`"QM2F"`).
+pub const PIPE_MAGIC_FRAME: &[u8; 4] = b"QM2F";
+/// Wire magic bytes for a compressed H.264 Annex-B Access Unit packet (`"QM2H"`).
+pub const PIPE_MAGIC_H264: &[u8; 4] = b"QM2H";
+/// Wire magic bytes for a UTF-8 JSON telemetry snapshot packet (`"QM2M"`).
+pub const PIPE_MAGIC_TELEMETRY: &[u8; 4] = b"QM2M";
+/// Wire magic bytes for a zero-length end-of-stream packet (`"QM2E"`).
+pub const PIPE_MAGIC_END_OF_STREAM: &[u8; 4] = b"QM2E";
+
+/// Fixed byte length of the `QM2F` frame subheader (`sequence` + `width` + `height` + `capture_to_decode_us`).
+pub const PIPE_FRAME_SUBHEADER_BYTES: usize = 24;
+/// Fixed byte length of the `QM2H` subheader (`sequence` + `width` + `height` + `flags` + `capture_us` + `encode_us`).
+pub const PIPE_H264_SUBHEADER_BYTES: usize = 36;
+/// Flag bit in `QM2H` subheader `flags` indicating an IDR keyframe Access Unit.
+pub const PIPE_H264_FLAG_KEYFRAME: u32 = 0x01;
+/// Maximum permitted `QM2F` payload size (64 MiB), matching `PipeProtocol.swift`.
+pub const PIPE_MAX_FRAME_PAYLOAD_BYTES: u32 = 64 * 1024 * 1024;
+/// Maximum permitted `QM2H` payload size (16 MiB), matching `PipeProtocol.swift`.
+pub const PIPE_MAX_H264_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum permitted `QM2M` JSON payload size (1 MiB), matching `PipeProtocol.swift`.
+pub const PIPE_MAX_JSON_PAYLOAD_BYTES: u32 = 1024 * 1024;
+
+/// Formats a finite floating-point number to 3 decimal places, replacing non-finite values
+/// (`NaN`, `±Inf`) with `"0.000"` so emitted JSON complies with RFC 8259.
+fn format_json_f64(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.3}")
+    } else {
+        "0.000".to_string()
+    }
+}
+
+/// Live telemetry snapshot serialized into `"QM2M"` JSON packets for the native viewer HUD.
+///
+/// Field names match `TelemetrySnapshot.CodingKeys` in `apps/macos-viewer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewerTelemetry {
+    /// Active stream width in pixels.
+    pub width: u32,
+    /// Active stream height in pixels.
+    pub height: u32,
+    /// Current rendered frame rate in frames per second.
+    pub fps: f64,
+    /// Active video codec identifier (e.g. `"h264"`).
+    pub codec: String,
+    /// Active client decoder backend identifier (e.g. `"videotoolbox"`, `"software-h264"`).
+    pub decoder_backend: String,
+    /// Whether the active client decoder backend uses hardware acceleration.
+    pub hardware_accelerated: bool,
+    /// Average received video bitrate in kilobits per second.
+    pub bitrate_kbps: f64,
+    /// Transport network path classification (e.g. `"loopback"`, `"tailscale-direct"`).
+    pub network_path: String,
+    /// Current smoothed transport RTT in milliseconds.
+    pub rtt_ms: f64,
+    /// Cumulative dropped frame count across network, dependency, and render categories.
+    pub dropped_frames: u64,
+    /// Median host capture latency in milliseconds.
+    pub capture_p50_ms: f64,
+    /// Median host encode latency in milliseconds.
+    pub encode_p50_ms: f64,
+    /// Median client decode latency in milliseconds.
+    pub decode_p50_ms: f64,
+    /// Median client render/presentation latency in milliseconds.
+    pub render_p50_ms: f64,
+    /// Human-readable session status text displayed in the viewer HUD.
+    pub status_text: String,
+}
+
+impl ViewerTelemetry {
+    /// Serializes this telemetry snapshot into compact, sanitized RFC 8259 JSON matching
+    /// `apps/macos-viewer`'s `TelemetrySnapshot` schema.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(320);
+        out.push('{');
+        let _ = write!(out, "\"width\":{},", self.width);
+        let _ = write!(out, "\"height\":{},", self.height);
+        let _ = write!(out, "\"fps\":{},", format_json_f64(self.fps));
+        let _ = write!(out, "\"codec\":{},", json_quote(&self.codec));
+        let _ = write!(
+            out,
+            "\"decoder_backend\":{},",
+            json_quote(&self.decoder_backend)
+        );
+        let _ = write!(
+            out,
+            "\"hardware_accelerated\":{},",
+            self.hardware_accelerated
+        );
+        let _ = write!(
+            out,
+            "\"bitrate_kbps\":{},",
+            format_json_f64(self.bitrate_kbps)
+        );
+        let _ = write!(out, "\"network_path\":{},", json_quote(&self.network_path));
+        let _ = write!(out, "\"rtt_ms\":{},", format_json_f64(self.rtt_ms));
+        let _ = write!(out, "\"dropped_frames\":{},", self.dropped_frames);
+        let _ = write!(
+            out,
+            "\"capture_p50_ms\":{},",
+            format_json_f64(self.capture_p50_ms)
+        );
+        let _ = write!(
+            out,
+            "\"encode_p50_ms\":{},",
+            format_json_f64(self.encode_p50_ms)
+        );
+        let _ = write!(
+            out,
+            "\"decode_p50_ms\":{},",
+            format_json_f64(self.decode_p50_ms)
+        );
+        let _ = write!(
+            out,
+            "\"render_p50_ms\":{},",
+            format_json_f64(self.render_p50_ms)
+        );
+        let _ = write!(out, "\"status_text\":{}", json_quote(&self.status_text));
+        out.push('}');
+        out
+    }
+}
+
+/// Sink seam receiving decoded video frames and periodic telemetry updates on the client.
+pub trait FrameSink: Send {
+    /// Returns the canonical lowercase identifier for this frame sink.
+    fn name(&self) -> &'static str;
+
+    /// Presents a decoded frame and returns the measured presentation/render duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if frame validation fails or writing/presenting to the sink fails.
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error>;
+
+    /// Returns `true` when this sink accepts compressed Annex-B H.264 Access Units directly via
+    /// [`FrameSink::present_encoded`] (bypassing client-side FFmpeg decoding).
+    fn supports_encoded_h264(&self) -> bool {
+        false
+    }
+
+    /// Presents a compressed H.264 Annex-B Access Unit directly to the sink and returns the
+    /// measured presentation/write duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] when the sink does not support compressed H.264 passthrough or
+    /// when packet validation or I/O fails.
+    fn present_encoded(
+        &mut self,
+        _packet: &EncodedPacket,
+        _dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        Err(M2Error::Sink(format!(
+            "sink `{}` does not support compressed QM2H H.264 presentation",
+            self.name()
+        )))
+    }
+
+    /// Publishes a periodic telemetry snapshot to the sink (e.g. for HUD display).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if publishing telemetry fails.
+    fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error>;
+
+    /// Signals end-of-stream and flushes/cleans up any underlying sink resources.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if flushing or reaping sink resources fails.
+    fn finish(&mut self) -> Result<(), M2Error>;
+}
+
+/// Headless frame sink for automated benchmarks and CI verification.
+///
+/// Validates every decoded frame's dimensions and pixel buffer length, touches the pixel buffer
+/// to measure real memory-commit/validation duration and detect non-zero content, and tracks
+/// presentation counters.
+#[derive(Debug, Default, Clone)]
+pub struct HeadlessBenchSink {
+    frames_presented: u64,
+    last_sequence: Option<u64>,
+    non_zero_pixel_frames: u64,
+    telemetry_updates: u64,
+    finished: bool,
+    checksum_sink: u8,
+}
+
+impl HeadlessBenchSink {
+    /// Creates a new [`HeadlessBenchSink`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the total number of frames successfully validated and presented.
+    #[must_use]
+    pub const fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    /// Returns the sequence number of the most recently presented frame, if any.
+    #[must_use]
+    pub const fn last_sequence(&self) -> Option<u64> {
+        self.last_sequence
+    }
+
+    /// Returns the number of presented frames whose pixel buffer contained at least one non-zero byte.
+    #[must_use]
+    pub const fn non_zero_pixel_frames(&self) -> u64 {
+        self.non_zero_pixel_frames
+    }
+
+    /// Returns the number of telemetry snapshots published to this sink.
+    #[must_use]
+    pub const fn telemetry_updates(&self) -> u64 {
+        self.telemetry_updates
+    }
+
+    /// Returns `true` after [`FrameSink::finish`] has been called.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+impl FrameSink for HeadlessBenchSink {
+    fn name(&self) -> &'static str {
+        "headless"
+    }
+
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        let start = Instant::now();
+        frame.validate()?;
+
+        let mut acc = 0u8;
+        let mut any_non_zero = false;
+        for &byte in &frame.data {
+            acc ^= byte;
+            if byte != 0 {
+                any_non_zero = true;
+            }
+        }
+        self.checksum_sink = self.checksum_sink.wrapping_add(acc);
+
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        self.last_sequence = Some(frame.sequence);
+        if any_non_zero {
+            self.non_zero_pixel_frames = self.non_zero_pixel_frames.saturating_add(1);
+        }
+
+        Ok(start.elapsed())
+    }
+
+    fn publish_telemetry(&mut self, _telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        self.telemetry_updates = self.telemetry_updates.saturating_add(1);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Binary pipe frame sink writing big-endian `QM2F` / `QM2H` / `QM2M` / `QM2E` packets
+/// compatible with `apps/macos-viewer/Sources/QuickmoteViewerCore/PipeProtocol.swift`.
+pub struct PipeViewerSink<W: Write + Send> {
+    writer: W,
+    frames_written: u64,
+    telemetry_written: u64,
+    finished: bool,
+}
+
+impl<W: Write + Send> fmt::Debug for PipeViewerSink<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipeViewerSink")
+            .field("frames_written", &self.frames_written)
+            .field("telemetry_written", &self.telemetry_written)
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: Write + Send> PipeViewerSink<W> {
+    /// Wraps `writer` in a [`PipeViewerSink`].
+    #[must_use]
+    pub const fn new(writer: W) -> Self {
+        Self {
+            writer,
+            frames_written: 0,
+            telemetry_written: 0,
+            finished: false,
+        }
+    }
+
+    /// Returns the number of `QM2F` or `QM2H` frame packets written so far.
+    #[must_use]
+    pub const fn frames_written(&self) -> u64 {
+        self.frames_written
+    }
+
+    /// Returns the number of `QM2M` telemetry packets written so far.
+    #[must_use]
+    pub const fn telemetry_written(&self) -> u64 {
+        self.telemetry_written
+    }
+
+    /// Writes a compressed H.264 Annex-B Access Unit (`QM2H`) packet to the pipe and returns the
+    /// measured write/flush duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if dimensions, codec, or payload size are invalid, or if writing fails.
+    pub fn present_h264(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        let start = Instant::now();
+        VideoDimensions::new(dimensions.width, dimensions.height)?;
+
+        if packet.codec != Codec::H264 {
+            return Err(M2Error::Sink(format!(
+                "QM2H pipe protocol requires h264 codec, got `{}`",
+                packet.codec.as_str()
+            )));
+        }
+
+        if packet.payload.is_empty() {
+            return Err(M2Error::Sink(
+                "QM2H packet payload must not be empty".to_string(),
+            ));
+        }
+
+        let payload_len_usize = PIPE_H264_SUBHEADER_BYTES
+            .checked_add(packet.payload.len())
+            .ok_or_else(|| M2Error::Sink("QM2H payload size overflow".to_string()))?;
+        let payload_len = u32::try_from(payload_len_usize)
+            .map_err(|_| M2Error::Sink("QM2H payload exceeds u32 length".to_string()))?;
+        if payload_len > PIPE_MAX_H264_PAYLOAD_BYTES {
+            return Err(M2Error::Sink(format!(
+                "QM2H payload size ({payload_len} bytes) exceeds limit ({PIPE_MAX_H264_PAYLOAD_BYTES} bytes)"
+            )));
+        }
+
+        let flags = if packet.is_keyframe {
+            PIPE_H264_FLAG_KEYFRAME
+        } else {
+            0u32
+        };
+
+        let mut header = [0u8; 8 + PIPE_H264_SUBHEADER_BYTES];
+        header[0..4].copy_from_slice(PIPE_MAGIC_H264);
+        header[4..8].copy_from_slice(&payload_len.to_be_bytes());
+        header[8..16].copy_from_slice(&packet.sequence.to_be_bytes());
+        header[16..20].copy_from_slice(&dimensions.width.to_be_bytes());
+        header[20..24].copy_from_slice(&dimensions.height.to_be_bytes());
+        header[24..28].copy_from_slice(&flags.to_be_bytes());
+        header[28..36].copy_from_slice(&packet.capture_duration_us().to_be_bytes());
+        header[36..44].copy_from_slice(&packet.encode_duration_us().to_be_bytes());
+
+        self.writer.write_all(&header)?;
+        self.writer.write_all(&packet.payload)?;
+        self.writer.flush()?;
+
+        self.frames_written = self.frames_written.saturating_add(1);
+        Ok(start.elapsed())
+    }
+
+    /// Consumes the sink and returns the underlying writer.
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.writer
+    }
+}
+
+impl<W: Write + Send> FrameSink for PipeViewerSink<W> {
+    fn name(&self) -> &'static str {
+        "pipe-viewer"
+    }
+
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        let start = Instant::now();
+        frame.validate()?;
+
+        if frame.pixel_format != PixelFormat::Bgra8 {
+            return Err(M2Error::Sink(format!(
+                "QM2F pipe protocol requires bgra pixel format, got `{}`",
+                frame.pixel_format.ffmpeg_pix_fmt()
+            )));
+        }
+
+        let payload_len_usize = PIPE_FRAME_SUBHEADER_BYTES
+            .checked_add(frame.data.len())
+            .ok_or_else(|| M2Error::Sink("QM2F payload size overflow".to_string()))?;
+        let payload_len = u32::try_from(payload_len_usize)
+            .map_err(|_| M2Error::Sink("QM2F payload exceeds u32 length".to_string()))?;
+        if payload_len > PIPE_MAX_FRAME_PAYLOAD_BYTES {
+            return Err(M2Error::Sink(format!(
+                "QM2F payload size ({payload_len} bytes) exceeds limit ({PIPE_MAX_FRAME_PAYLOAD_BYTES} bytes)"
+            )));
+        }
+
+        let capture_to_decode_us = frame
+            .capture_duration_us()
+            .saturating_add(frame.encode_duration_us())
+            .saturating_add(frame.decode_duration_us());
+
+        let mut header = [0u8; 8 + PIPE_FRAME_SUBHEADER_BYTES];
+        header[0..4].copy_from_slice(PIPE_MAGIC_FRAME);
+        header[4..8].copy_from_slice(&payload_len.to_be_bytes());
+        header[8..16].copy_from_slice(&frame.sequence.to_be_bytes());
+        header[16..20].copy_from_slice(&frame.dimensions.width.to_be_bytes());
+        header[20..24].copy_from_slice(&frame.dimensions.height.to_be_bytes());
+        header[24..32].copy_from_slice(&capture_to_decode_us.to_be_bytes());
+
+        self.writer.write_all(&header)?;
+        self.writer.write_all(&frame.data)?;
+        self.writer.flush()?;
+
+        self.frames_written = self.frames_written.saturating_add(1);
+        Ok(start.elapsed())
+    }
+
+    fn supports_encoded_h264(&self) -> bool {
+        true
+    }
+
+    fn present_encoded(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        self.present_h264(packet, dimensions)
+    }
+
+    fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        let json = telemetry.to_json();
+        let json_bytes = json.as_bytes();
+        let payload_len = u32::try_from(json_bytes.len())
+            .map_err(|_| M2Error::Sink("QM2M JSON payload exceeds u32 length".to_string()))?;
+        if payload_len > PIPE_MAX_JSON_PAYLOAD_BYTES {
+            return Err(M2Error::Sink(format!(
+                "QM2M JSON payload size ({payload_len} bytes) exceeds limit ({PIPE_MAX_JSON_PAYLOAD_BYTES} bytes)"
+            )));
+        }
+
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(PIPE_MAGIC_TELEMETRY);
+        header[4..8].copy_from_slice(&payload_len.to_be_bytes());
+
+        self.writer.write_all(&header)?;
+        self.writer.write_all(json_bytes)?;
+        self.writer.flush()?;
+
+        self.telemetry_written = self.telemetry_written.saturating_add(1);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        if self.finished {
+            return Ok(());
+        }
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(PIPE_MAGIC_END_OF_STREAM);
+        header[4..8].copy_from_slice(&0u32.to_be_bytes());
+        self.writer.write_all(&header)?;
+        self.writer.flush()?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+/// Resolves the native macOS SwiftUI `QuickmoteViewer` binary path.
+///
+/// Search order:
+/// 1. Explicit `--viewer-bin <path>` when supplied.
+/// 2. `apps/macos-viewer/.build/release/QuickmoteViewer` (relative to current directory or workspace root).
+/// 3. `apps/macos-viewer/.build/debug/QuickmoteViewer` (relative to current directory or workspace root).
+///
+/// # Errors
+///
+/// Returns [`M2Error::Sink`] if no matching executable file is found.
+pub fn resolve_viewer_binary(explicit: Option<&Path>) -> Result<PathBuf, M2Error> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(M2Error::Sink(
+            "specified --viewer-bin path does not exist or is not a regular file".to_string(),
+        ));
+    }
+
+    let relative_candidates = [
+        "apps/macos-viewer/.build/release/QuickmoteViewer",
+        "apps/macos-viewer/.build/debug/QuickmoteViewer",
+    ];
+
+    for rel in relative_candidates {
+        let candidate = PathBuf::from(rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().skip(1).take(4) {
+            for rel in relative_candidates {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+
+    Err(M2Error::Sink(
+        "could not find QuickmoteViewer binary (build `apps/macos-viewer` with `swift build` or pass `--viewer-bin <path>`)"
+            .to_string(),
+    ))
+}
+
+/// Frame sink that spawns the native macOS SwiftUI `QuickmoteViewer` executable and streams
+/// `QM2F` / `QM2H` / `QM2M` / `QM2E` packets into its standard input via [`PipeViewerSink`].
+pub struct MacOsWindowSink {
+    pipe: Option<PipeViewerSink<ChildStdin>>,
+    child: Option<Child>,
+}
+
+impl fmt::Debug for MacOsWindowSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacOsWindowSink")
+            .field("pipe_open", &self.pipe.is_some())
+            .field("child_active", &self.child.is_some())
+            .finish()
+    }
+}
+
+impl MacOsWindowSink {
+    /// Resolves and spawns `QuickmoteViewer` with `--lang <lang>` and attaches its `stdin` pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not provide a writable stdin pipe.
+    pub fn spawn(viewer_bin: Option<&Path>, lang: &str) -> Result<Self, M2Error> {
+        let binary = resolve_viewer_binary(viewer_bin)?;
+        let mut child = Command::new(&binary)
+            .args(["--lang", lang])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| M2Error::Sink(format!("failed to spawn QuickmoteViewer: {err}")))?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            M2Error::Sink("failed to acquire QuickmoteViewer stdin pipe".to_string())
+        })?;
+
+        Ok(Self {
+            pipe: Some(PipeViewerSink::new(stdin)),
+            child: Some(child),
+        })
+    }
+
+    /// Writes a compressed H.264 Annex-B Access Unit (`QM2H`) directly to `QuickmoteViewer`'s
+    /// stdin pipe for in-process hardware decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if the pipe is already closed, validation fails, or writing fails.
+    pub fn present_h264(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("QuickmoteViewer pipe is already closed".to_string()))?;
+        pipe.present_h264(packet, dimensions)
+    }
+}
+
+impl FrameSink for MacOsWindowSink {
+    fn name(&self) -> &'static str {
+        "macos-window"
+    }
+
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("QuickmoteViewer pipe is already closed".to_string()))?;
+        pipe.present(frame)
+    }
+
+    fn supports_encoded_h264(&self) -> bool {
+        true
+    }
+
+    fn present_encoded(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        self.present_h264(packet, dimensions)
+    }
+
+    fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("QuickmoteViewer pipe is already closed".to_string()))?;
+        pipe.publish_telemetry(telemetry)
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        if let Some(mut pipe) = self.pipe.take() {
+            let _ = pipe.finish();
+            drop(pipe);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MacOsWindowSink {
+    fn drop(&mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            let _ = pipe.finish();
+            drop(pipe);
+        }
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}

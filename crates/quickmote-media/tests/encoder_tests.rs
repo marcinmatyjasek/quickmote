@@ -43,12 +43,18 @@ fn build_ffmpeg_args_generates_expected_flags_for_each_backend() {
             "ultrafast",
             "-tune",
             "zerolatency",
+            "-bf",
+            "0",
+            "-x264-params",
+            "repeat-headers=1:annexb=1",
             "-pix_fmt",
             "yuv420p",
             "-g",
             "120",
             "-b:v",
             "4500k",
+            "-flush_packets",
+            "1",
             "-f",
             "h264",
             "pipe:1",
@@ -78,12 +84,16 @@ fn build_ffmpeg_args_generates_expected_flags_for_each_backend() {
             "true",
             "-allow_sw",
             "1",
+            "-bf",
+            "0",
             "-pix_fmt",
             "nv12",
             "-g",
             "120",
             "-b:v",
             "4500k",
+            "-flush_packets",
+            "1",
             "-f",
             "h264",
             "pipe:1",
@@ -110,20 +120,54 @@ fn build_ffmpeg_args_generates_expected_flags_for_each_backend() {
             "-c:v",
             "h264_nvenc",
             "-preset",
-            "p1",
+            "p3",
             "-tune",
             "ull",
+            "-zerolatency",
+            "1",
+            "-delay",
+            "0",
+            "-bf",
+            "0",
+            "-no-scenecut",
+            "1",
+            "-forced-idr",
+            "1",
+            "-repeat-headers",
+            "1",
+            "-rc",
+            "vbr",
+            "-cq",
+            "23",
+            "-maxrate",
+            "4500k",
+            "-bufsize",
+            "1125k",
             "-pix_fmt",
             "nv12",
             "-g",
             "120",
             "-b:v",
             "4500k",
+            "-flush_packets",
+            "1",
             "-f",
             "h264",
             "pipe:1",
         ]
     );
+
+    let low_bitrate_cfg = EncoderConfig {
+        bitrate_kbps: 600,
+        ..cfg.clone()
+    };
+    let nvenc_low =
+        build_ffmpeg_args(EncoderBackendKind::Nvenc, &low_bitrate_cfg).expect("low bitrate nvenc");
+    let bufsize_pos = nvenc_low
+        .iter()
+        .position(|arg| arg == "-bufsize")
+        .expect("-bufsize flag present");
+    assert_eq!(nvenc_low[bufsize_pos + 1], "500k");
 
     let vaapi_cfg = EncoderConfig {
         vaapi_device: Some("/dev/dri/renderD129".to_string()),
@@ -152,10 +196,14 @@ fn build_ffmpeg_args_generates_expected_flags_for_each_backend() {
             "format=nv12,hwupload",
             "-c:v",
             "h264_vaapi",
+            "-bf",
+            "0",
             "-g",
             "120",
             "-b:v",
             "4500k",
+            "-flush_packets",
+            "1",
             "-f",
             "h264",
             "pipe:1",
@@ -165,6 +213,48 @@ fn build_ffmpeg_args_generates_expected_flags_for_each_backend() {
     let fake_err = build_ffmpeg_args(EncoderBackendKind::Fake, &cfg)
         .expect_err("fake backend has no ffmpeg args");
     assert!(matches!(fake_err, MediaError::UnsupportedBackend { .. }));
+}
+
+#[test]
+fn build_ffmpeg_args_nvenc_accepts_nv12_input_directly() {
+    let cfg = EncoderConfig {
+        dimensions: VideoDimensions::new(1920, 1200).expect("valid 1920x1200"),
+        fps: 60,
+        bitrate_kbps: 8000,
+        keyframe_interval: 120,
+        input_format: PixelFormat::Nv12,
+        vaapi_device: None,
+    };
+
+    let args = build_ffmpeg_args(EncoderBackendKind::Nvenc, &cfg).expect("nvenc nv12 args");
+    let input_pos = args
+        .iter()
+        .position(|arg| arg == "-i")
+        .expect("-i flag present");
+    let input_pix_fmt_pos = args[..input_pos]
+        .iter()
+        .position(|arg| arg == "-pix_fmt")
+        .expect("input -pix_fmt flag present");
+    assert_eq!(args[input_pix_fmt_pos + 1], "nv12");
+
+    let output_pix_fmt_pos = args[input_pos..]
+        .iter()
+        .position(|arg| arg == "-pix_fmt")
+        .map(|offset| input_pos + offset)
+        .expect("output -pix_fmt flag present");
+    assert_eq!(args[output_pix_fmt_pos + 1], "nv12");
+
+    let cq_pos = args
+        .iter()
+        .position(|arg| arg == "-cq")
+        .expect("-cq flag present");
+    assert_eq!(args[cq_pos + 1], "23");
+
+    let bufsize_pos = args
+        .iter()
+        .position(|arg| arg == "-bufsize")
+        .expect("-bufsize flag present");
+    assert_eq!(args[bufsize_pos + 1], "2000k");
 }
 
 #[test]

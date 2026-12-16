@@ -1,0 +1,67 @@
+import Foundation
+import XCTest
+@testable import QuickmoteViewerCore
+
+final class TelemetrySnapshotTests: XCTestCase {
+    func testDecodesFullJsonSchema() throws {
+        let json = """
+        {
+          "width": 1920,
+          "height": 1080,
+          "fps": 59.94,
+          "codec": "H.264",
+          "decoder_backend": "VideoToolbox",
+          "hardware_accelerated": true,
+          "bitrate_kbps": 8450.5,
+          "network_path": "direct (LAN)",
+          "rtt_ms": 2.4,
+          "dropped_frames": 1,
+          "capture_p50_ms": 3.2,
+          "encode_p50_ms": 4.1,
+          "decode_p50_ms": 1.8,
+          "render_p50_ms": 0.6,
+          "status_text": "Streaming"
+        }
+        """
+
+        let snapshot = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(json.utf8))
+
+        XCTAssertEqual(snapshot.width, 1920)
+        XCTAssertEqual(snapshot.height, 1080)
+        XCTAssertEqual(snapshot.fps, 59.94)
+        XCTAssertEqual(snapshot.codec, "H.264")
+        XCTAssertEqual(snapshot.decoderBackend, "VideoToolbox")
+        XCTAssertEqual(snapshot.hardwareAccelerated, true)
+        XCTAssertEqual(snapshot.bitrateKbps, 8450.5)
+        XCTAssertEqual(snapshot.networkPath, "direct (LAN)")
+        XCTAssertEqual(snapshot.rttMs, 2.4)
+        XCTAssertEqual(snapshot.droppedFrames, 1)
+        XCTAssertEqual(snapshot.captureP50Ms, 3.2)
+        XCTAssertEqual(snapshot.encodeP50Ms, 4.1)
+        XCTAssertEqual(snapshot.decodeP50Ms, 1.8)
+        XCTAssertEqual(snapshot.renderP50Ms, 0.6)
+        XCTAssertEqual(snapshot.statusText, "Streaming")
+
+        // Round-trip encode/decode preserves equality.
+        let encoded = try JSONEncoder().encode(snapshot)
+        let roundTripped = try JSONDecoder().decode(TelemetrySnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, snapshot)
+    }
+
+    func testDecodesPartialOptionalJsonFields() throws {
+        let json = """
+        {
+          "fps": 30.0,
+          "status_text": "Connecting..."
+        }
+        """
+
+        let snapshot = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(json.utf8))
+
+        XCTAssertNil(snapshot.width)
+        XCTAssertNil(snapshot.height)
+        XCTAssertEqual(snapshot.fps, 30.0)
+        XCTAssertNil(snapshot.hardwareAccelerated)
+        XCTAssertEqual(snapshot.statusText, "Connecting...")
+    }
+}

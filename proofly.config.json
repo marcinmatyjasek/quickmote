@@ -93,6 +93,14 @@
       "cache": false,
       "dependsOn": ["test"],
       "evidenceName": "M1 Ubuntu Live Verification Log"
+    },
+    "m2-verify": {
+      "description": "Verify M2 protocol/decoder/QUIC TDD suites, live Quinn QUIC loopback benchmark telemetry, native SwiftUI macOS viewer, M2 docs, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m2-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M2 Verification Log"
     }
   },
   "gates": {
@@ -106,7 +114,8 @@
         "rust-doc": { "mode": "blocking" },
         "m0-verify": { "mode": "blocking" },
         "m1-verify": { "mode": "blocking" },
-        "m1-ubuntu-live": { "mode": "warning" }
+        "m1-ubuntu-live": { "mode": "warning" },
+        "m2-verify": { "mode": "blocking" }
       }
     }
   }

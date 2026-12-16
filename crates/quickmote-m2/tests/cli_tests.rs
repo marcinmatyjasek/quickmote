@@ -1,0 +1,233 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+
+use quickmote_m2::cli::{
+    help_text, parse_args, version_text, CliAction, DecoderChoice, EncoderChoice, HostSourceChoice,
+    OutputFormat, PortalSourceChoice, RenderSinkChoice, ViewerLang, WaylandBackendChoice,
+};
+use quickmote_m2::error::M2Error;
+
+fn s(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_string()).collect()
+}
+
+#[test]
+fn help_and_version_flags_work() {
+    assert_eq!(parse_args(&s(&["--help"])).unwrap(), CliAction::Help);
+    assert_eq!(parse_args(&s(&["-h"])).unwrap(), CliAction::Help);
+    assert_eq!(parse_args(&s(&["--version"])).unwrap(), CliAction::Version);
+    assert_eq!(parse_args(&s(&["-V"])).unwrap(), CliAction::Version);
+
+    let help = help_text();
+    for token in [
+        "host",
+        "client",
+        "loopback-bench",
+        "--bind",
+        "--connect",
+        "--allow-loopback",
+        "--fingerprint",
+        "--render",
+        "--lang",
+    ] {
+        assert!(help.contains(token), "help_text missing `{token}`");
+    }
+    assert!(version_text().starts_with("quickmote-m2 "));
+}
+
+#[test]
+fn missing_or_unknown_subcommand_returns_cli_error() {
+    assert!(matches!(parse_args(&[]), Err(M2Error::Cli(_))));
+    assert!(matches!(parse_args(&s(&["bogus"])), Err(M2Error::Cli(_))));
+}
+
+#[test]
+fn host_subcommand_parses_defaults_and_all_flags() {
+    // Missing --bind must fail
+    assert!(matches!(parse_args(&s(&["host"])), Err(M2Error::Cli(_))));
+
+    let action = parse_args(&s(&["host", "--bind", "127.0.0.1:4433"])).unwrap();
+    let CliAction::Host(cfg) = action else {
+        panic!("expected CliAction::Host");
+    };
+    assert_eq!(
+        cfg.bind,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433)
+    );
+    assert!(!cfg.allow_loopback);
+    assert_eq!(cfg.source, HostSourceChoice::Auto);
+    assert_eq!(cfg.wayland_backend, WaylandBackendChoice::Auto);
+    assert!(!cfg.unattended);
+    assert_eq!(cfg.portal_source, PortalSourceChoice::Monitor);
+    assert_eq!(cfg.encoder, EncoderChoice::Auto);
+    assert_eq!(cfg.width, 1280);
+    assert_eq!(cfg.height, 720);
+    assert_eq!(cfg.fps, 60);
+    assert_eq!(cfg.bitrate_kbps, 12_000);
+    assert_eq!(cfg.frames, 0);
+    assert!(!cfg.pace_realtime);
+    assert_eq!(cfg.output_format, OutputFormat::Text);
+    assert!(help_text().contains("default: 12000"));
+
+    let full = parse_args(&s(&[
+        "host",
+        "--bind",
+        "127.0.0.1:5001",
+        "--allow-loopback",
+        "--source",
+        "wayland",
+        "--wayland-backend",
+        "mutter",
+        "--unattended",
+        "--portal-source",
+        "virtual",
+        "--encoder",
+        "x264",
+        "--width",
+        "1920",
+        "--height",
+        "1080",
+        "--fps",
+        "30",
+        "--bitrate-kbps",
+        "8000",
+        "--frames",
+        "120",
+        "--pace-realtime",
+        "--json",
+    ]))
+    .unwrap();
+    let CliAction::Host(cfg) = full else {
+        panic!("expected CliAction::Host");
+    };
+    assert!(cfg.allow_loopback);
+    assert_eq!(cfg.source, HostSourceChoice::Wayland);
+    assert_eq!(cfg.wayland_backend, WaylandBackendChoice::Mutter);
+    assert!(cfg.unattended);
+    assert_eq!(cfg.portal_source, PortalSourceChoice::Virtual);
+    assert_eq!(cfg.encoder, EncoderChoice::X264);
+    assert_eq!(cfg.width, 1920);
+    assert_eq!(cfg.height, 1080);
+    assert_eq!(cfg.fps, 30);
+    assert_eq!(cfg.bitrate_kbps, 8000);
+    assert_eq!(cfg.frames, 120);
+    assert!(cfg.pace_realtime);
+    assert_eq!(cfg.output_format, OutputFormat::Json);
+}
+
+#[test]
+fn client_subcommand_parses_defaults_fingerprint_and_viewer_options() {
+    // Missing --connect must fail
+    assert!(matches!(parse_args(&s(&["client"])), Err(M2Error::Cli(_))));
+
+    let hex_fp = "00".repeat(32);
+    let action = parse_args(&s(&[
+        "client",
+        "--connect",
+        "127.0.0.1:4433",
+        "--allow-loopback",
+        "--fingerprint",
+        &hex_fp,
+        "--decoder",
+        "videotoolbox",
+        "--render",
+        "macos-window",
+        "--viewer-bin",
+        "QuickmoteViewer",
+        "--lang",
+        "pl",
+        "--max-frames",
+        "45",
+        "--json",
+    ]))
+    .unwrap();
+
+    let CliAction::Client(cfg) = action else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(
+        cfg.connect,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433)
+    );
+    assert!(cfg.allow_loopback);
+    assert!(cfg.fingerprint.is_some());
+    assert_eq!(cfg.decoder, DecoderChoice::VideoToolbox);
+    assert_eq!(cfg.render, RenderSinkChoice::MacOsWindow);
+    assert_eq!(cfg.viewer_bin, Some(PathBuf::from("QuickmoteViewer")));
+    assert_eq!(cfg.lang, ViewerLang::Pl);
+    assert_eq!(cfg.max_frames, 45);
+    assert_eq!(cfg.output_format, OutputFormat::Json);
+
+    // Invalid fingerprint fails
+    assert!(matches!(
+        parse_args(&s(&[
+            "client",
+            "--connect",
+            "127.0.0.1:4433",
+            "--fingerprint",
+            "not-valid-hex"
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+}
+
+#[test]
+fn loopback_bench_subcommand_parses_defaults_and_rejects_conflicting_flags() {
+    let action = parse_args(&s(&["loopback-bench"])).unwrap();
+    let CliAction::LoopbackBench(cfg) = action else {
+        panic!("expected CliAction::LoopbackBench");
+    };
+    assert_eq!(cfg.width, 640);
+    assert_eq!(cfg.height, 360);
+    assert_eq!(cfg.fps, 60);
+    assert_eq!(cfg.bitrate_kbps, 4000);
+    assert_eq!(cfg.frames, 30);
+    assert_eq!(cfg.encoder, EncoderChoice::Auto);
+    assert_eq!(cfg.decoder, DecoderChoice::Auto);
+    assert!(!cfg.pace_realtime);
+    assert_eq!(cfg.output_format, OutputFormat::Text);
+
+    let custom = parse_args(&s(&[
+        "loopback-bench",
+        "--width",
+        "320",
+        "--height",
+        "180",
+        "--fps",
+        "30",
+        "--bitrate-kbps",
+        "1500",
+        "--frames",
+        "15",
+        "--encoder",
+        "fake",
+        "--decoder",
+        "fake",
+        "--pace-realtime",
+        "--json",
+    ]))
+    .unwrap();
+    let CliAction::LoopbackBench(cfg) = custom else {
+        panic!("expected CliAction::LoopbackBench");
+    };
+    assert_eq!(cfg.width, 320);
+    assert_eq!(cfg.height, 180);
+    assert_eq!(cfg.fps, 30);
+    assert_eq!(cfg.bitrate_kbps, 1500);
+    assert_eq!(cfg.frames, 15);
+    assert_eq!(cfg.encoder, EncoderChoice::Fake);
+    assert_eq!(cfg.decoder, DecoderChoice::Fake);
+    assert!(cfg.pace_realtime);
+    assert_eq!(cfg.output_format, OutputFormat::Json);
+
+    // Zero frames rejected in loopback-bench
+    assert!(matches!(
+        parse_args(&s(&["loopback-bench", "--frames", "0"])),
+        Err(M2Error::Cli(_))
+    ));
+    // Conflicting --text and --json rejected
+    assert!(matches!(
+        parse_args(&s(&["loopback-bench", "--text", "--json"])),
+        Err(M2Error::Cli(_))
+    ));
+}

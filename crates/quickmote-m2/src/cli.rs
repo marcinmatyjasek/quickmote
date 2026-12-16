@@ -1,0 +1,662 @@
+//! Command-line argument parsing and configuration types for `quickmote-m2`.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use quickmote_capture::DEFAULT_PORTAL_PROFILE;
+use quickmote_transport::CertificateFingerprint;
+
+use crate::error::M2Error;
+
+/// Output serialization format selected on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Human-readable plain text report.
+    Text,
+    /// Machine-readable RFC 8259 JSON report.
+    Json,
+}
+
+/// Capture source selection for the `host` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSourceChoice {
+    /// Deterministic in-process test-pattern generator.
+    Synthetic,
+    /// Linux Wayland ScreenCast portal + PipeWire capture.
+    Wayland,
+    /// Automatic selection for the current host platform.
+    Auto,
+}
+
+/// Encoder backend selection for `host` and `loopback-bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderChoice {
+    /// Hardware-first negotiation with software `libx264` fallback.
+    Auto,
+    /// Linux VA-API hardware H.264 encoder (`h264_vaapi`).
+    VaApi,
+    /// NVIDIA NVENC hardware H.264 encoder (`h264_nvenc`).
+    Nvenc,
+    /// macOS VideoToolbox hardware H.264 encoder (`h264_videotoolbox`).
+    VideoToolbox,
+    /// Software x264 H.264 encoder (`libx264`).
+    X264,
+    /// Deterministic in-memory fake H.264 encoder.
+    Fake,
+}
+
+/// Decoder backend selection for `client` and `loopback-bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderChoice {
+    /// Hardware-first selection with CPU software H.264 fallback.
+    Auto,
+    /// macOS VideoToolbox hardware H.264 decoder.
+    VideoToolbox,
+    /// CPU software H.264 decoder.
+    Software,
+    /// Deterministic in-memory fake H.264 decoder.
+    Fake,
+}
+
+/// Frame presentation sink selection for the `client` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderSinkChoice {
+    /// Headless pixel validation and benchmark sink.
+    Headless,
+    /// Native macOS SwiftUI viewer window spawned over `QM2F`/`QM2H`/`QM2M`/`QM2E` stdin pipe.
+    MacOsWindow,
+}
+
+/// UI language for the native macOS viewer window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerLang {
+    /// English (`"en"`).
+    En,
+    /// Polish (`"pl"`).
+    Pl,
+}
+
+impl ViewerLang {
+    /// Returns the canonical lowercase BCP-47 short language code (`"en"` or `"pl"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Pl => "pl",
+        }
+    }
+}
+
+/// Wayland ScreenCast D-Bus backend preference for `--source wayland`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaylandBackendChoice {
+    /// Try direct GNOME Mutter ScreenCast first (zero picker), falling back to `xdg-desktop-portal`.
+    Auto,
+    /// Require direct GNOME `org.gnome.Mutter.ScreenCast`.
+    Mutter,
+    /// Require `org.freedesktop.portal.ScreenCast` (`restore_token` lifecycle).
+    Portal,
+}
+
+/// Wayland ScreenCast portal source type selection for `--source wayland`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortalSourceChoice {
+    /// Physical monitor output (`PortalSourceType::Monitor`).
+    Monitor,
+    /// Compositor-created virtual monitor (`PortalSourceType::Virtual`).
+    Virtual,
+}
+
+/// Parsed options for the `host` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCliConfig {
+    /// Explicit socket address to bind the QUIC server on (Tailscale IP, or loopback with `--allow-loopback`).
+    pub bind: SocketAddr,
+    /// Permit explicit loopback bind addresses (`127.0.0.1` / `::1`) in addition to Tailscale IPs.
+    pub allow_loopback: bool,
+    /// Capture source selection (default: [`HostSourceChoice::Auto`]).
+    pub source: HostSourceChoice,
+    /// Wayland ScreenCast D-Bus backend preference (default: [`WaylandBackendChoice::Auto`]).
+    pub wayland_backend: WaylandBackendChoice,
+    /// When `true`, forbid interactive Wayland portal pickers (default: `false`).
+    pub unattended: bool,
+    /// Wayland ScreenCast source type (default: [`PortalSourceChoice::Monitor`]).
+    pub portal_source: PortalSourceChoice,
+    /// Logical restore-token store profile name (default: `"default"`).
+    pub profile: String,
+    /// Video encoder backend choice (default: [`EncoderChoice::Auto`]).
+    pub encoder: EncoderChoice,
+    /// Frame width in pixels (default: `1280`).
+    pub width: u32,
+    /// Frame height in pixels (default: `720`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Target average encoding bitrate in kilobits per second (default: `12000`).
+    pub bitrate_kbps: u32,
+    /// Maximum frames to stream (`0` = stream continuously until client disconnects or Ctrl+C).
+    pub frames: u64,
+    /// Pace synthetic frame generation to real-time `fps` intervals (default: `false`).
+    pub pace_realtime: bool,
+    /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `client` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCliConfig {
+    /// Target Quickmote host socket address to connect to over QUIC.
+    pub connect: SocketAddr,
+    /// Permit explicit loopback target addresses (`127.0.0.1` / `::1`) in addition to Tailscale IPs.
+    pub allow_loopback: bool,
+    /// Optional pinned SHA-256 TLS certificate fingerprint; when `None`, uses prototype TOFU.
+    pub fingerprint: Option<CertificateFingerprint>,
+    /// Video decoder backend selection (default: [`DecoderChoice::Auto`]).
+    pub decoder: DecoderChoice,
+    /// Presentation sink choice (default: [`RenderSinkChoice::Headless`]).
+    pub render: RenderSinkChoice,
+    /// Optional explicit path to the native `QuickmoteViewer` binary.
+    pub viewer_bin: Option<PathBuf>,
+    /// Viewer UI language (`en` or `pl`; default: [`ViewerLang::En`]).
+    pub lang: ViewerLang,
+    /// Maximum frames to render (`0` = continue until the host ends the stream or Ctrl+C).
+    pub max_frames: u64,
+    /// Output format for the final client session report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `loopback-bench` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackBenchConfig {
+    /// Frame width in pixels (default: `640`).
+    pub width: u32,
+    /// Frame height in pixels (default: `360`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Target average encoding bitrate in kilobits per second (default: `4000`).
+    pub bitrate_kbps: u32,
+    /// Total number of frames to stream over QUIC loopback (default: `30`).
+    pub frames: u64,
+    /// Video encoder backend selection (default: [`EncoderChoice::Auto`]).
+    pub encoder: EncoderChoice,
+    /// Video decoder backend selection (default: [`DecoderChoice::Auto`]).
+    pub decoder: DecoderChoice,
+    /// Pace synthetic frame capture at real-time `fps` intervals (default: `false`).
+    pub pace_realtime: bool,
+    /// Output format for the benchmark report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for LoopbackBenchConfig {
+    fn default() -> Self {
+        Self {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate_kbps: 4000,
+            frames: 30,
+            encoder: EncoderChoice::Auto,
+            decoder: DecoderChoice::Auto,
+            pace_realtime: false,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
+/// Parsed top-level CLI action for `quickmote-m2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    /// Print usage help and exit with status `0`.
+    Help,
+    /// Print version string and exit with status `0`.
+    Version,
+    /// Run a Quickmote QUIC video streaming host.
+    Host(HostCliConfig),
+    /// Connect as a Quickmote QUIC video client and present frames.
+    Client(ClientCliConfig),
+    /// Run an end-to-end local QUIC loopback capture -> encode -> transport -> decode -> render benchmark.
+    LoopbackBench(LoopbackBenchConfig),
+}
+
+/// Returns formatted CLI help text.
+#[must_use]
+pub fn help_text() -> &'static str {
+    "quickmote-m2 - Milestone M2 QUIC video host streamer, macOS viewer bridge, and loopback benchmark\n\
+\n\
+USAGE:\n\
+    quickmote-m2 <SUBCOMMAND> [OPTIONS]\n\
+\n\
+SUBCOMMANDS:\n\
+    host              Start a QUIC H.264 video streaming host\n\
+    client            Connect to a Quickmote QUIC host and decode/render video\n\
+    loopback-bench    Run an in-process QUIC loopback video benchmark\n\
+\n\
+HOST OPTIONS:\n\
+    --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
+    --allow-loopback                                 Permit loopback bind addresses for local testing\n\
+    --source <auto|synthetic|wayland>                Capture source (default: auto)\n\
+    --wayland-backend <auto|mutter|portal>           Wayland D-Bus backend (default: auto)\n\
+    --unattended                                     Require zero-picker capture on Wayland\n\
+    --portal-source <monitor|virtual>                Wayland ScreenCast source type (default: monitor)\n\
+    --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
+    --width <u32>                                    Frame width (default: 1280)\n\
+    --height <u32>                                   Frame height (default: 720)\n\
+    --fps <u32>                                      Target FPS (default: 60)\n\
+    --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
+    --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
+    --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
+CLIENT OPTIONS:\n\
+    --connect <ip:port>                              Host QUIC socket address to connect to\n\
+    --allow-loopback                                 Permit loopback target addresses for local testing\n\
+    --fingerprint <hex>                              Pinned server TLS SHA-256 fingerprint (colon or plain hex)\n\
+    --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
+    --render <headless|macos-window>                 Presentation sink (default: headless)\n\
+    --viewer-bin <path>                              Explicit path to QuickmoteViewer executable\n\
+    --lang <en|pl>                                   Viewer UI language (default: en)\n\
+    --max-frames <u64>                               Stop after N rendered frames (default: 0 = until stream ends)\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
+LOOPBACK-BENCH OPTIONS:\n\
+    --width <u32>                                    Frame width (default: 640)\n\
+    --height <u32>                                   Frame height (default: 360)\n\
+    --fps <u32>                                      Target FPS (default: 60)\n\
+    --bitrate-kbps <u32>                             Target bitrate in kbps (default: 4000)\n\
+    --frames <u64>                                   Frames to stream (default: 30)\n\
+    --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
+    --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
+    --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
+GLOBAL OPTIONS:\n\
+    -h, --help                                       Print help information and exit\n\
+    -V, --version                                    Print version information and exit\n"
+}
+
+/// Returns formatted CLI version line.
+#[must_use]
+pub fn version_text() -> String {
+    format!("quickmote-m2 {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Parses command-line arguments (excluding `argv[0]`).
+///
+/// # Errors
+///
+/// Returns [`M2Error::Cli`] if the subcommand is missing/unknown or any option is invalid,
+/// missing a required value, or mutually exclusive with another option.
+pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Err(M2Error::Cli(
+            "missing subcommand (`host`, `client`, or `loopback-bench`; run with `--help`)"
+                .to_string(),
+        ));
+    };
+
+    match first {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "host" => parse_host_args(&args[1..]),
+        "client" => parse_client_args(&args[1..]),
+        "loopback-bench" => parse_loopback_bench_args(&args[1..]),
+        unknown => Err(M2Error::Cli(format!(
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, or `loopback-bench`; run with `--help`)"
+        ))),
+    }
+}
+
+fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut bind: Option<SocketAddr> = None;
+    let mut allow_loopback = false;
+    let mut source = HostSourceChoice::Auto;
+    let mut wayland_backend = WaylandBackendChoice::Auto;
+    let mut unattended = false;
+    let mut portal_source = PortalSourceChoice::Monitor;
+    let mut profile = DEFAULT_PORTAL_PROFILE.to_string();
+    let mut encoder = EncoderChoice::Auto;
+    let mut width = 1280u32;
+    let mut height = 720u32;
+    let mut fps = 60u32;
+    let mut bitrate_kbps = 12_000u32;
+    let mut frames = 0u64;
+    let mut pace_realtime = false;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--bind" => {
+                let val = next_value(args, &mut idx, "--bind")?;
+                bind = Some(parse_socket_addr(val, "--bind")?);
+            }
+            "--allow-loopback" => allow_loopback = true,
+            "--source" => {
+                let val = next_value(args, &mut idx, "--source")?;
+                source = match val {
+                    "auto" => HostSourceChoice::Auto,
+                    "synthetic" => HostSourceChoice::Synthetic,
+                    "wayland" => HostSourceChoice::Wayland,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--source` value `{other}` (expected auto|synthetic|wayland)"
+                        )));
+                    }
+                };
+            }
+            "--wayland-backend" => {
+                let val = next_value(args, &mut idx, "--wayland-backend")?;
+                wayland_backend = match val {
+                    "auto" => WaylandBackendChoice::Auto,
+                    "mutter" => WaylandBackendChoice::Mutter,
+                    "portal" => WaylandBackendChoice::Portal,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--wayland-backend` value `{other}` (expected auto|mutter|portal)"
+                        )));
+                    }
+                };
+            }
+            "--unattended" => unattended = true,
+            "--portal-source" => {
+                let val = next_value(args, &mut idx, "--portal-source")?;
+                portal_source = match val {
+                    "monitor" => PortalSourceChoice::Monitor,
+                    "virtual" => PortalSourceChoice::Virtual,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--portal-source` value `{other}` (expected monitor|virtual)"
+                        )));
+                    }
+                };
+            }
+            "--profile" => {
+                let val = next_value(args, &mut idx, "--profile")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--profile` must not be empty".to_string()));
+                }
+                profile = val.to_string();
+            }
+            "--encoder" => {
+                let val = next_value(args, &mut idx, "--encoder")?;
+                encoder = parse_encoder_choice(val)?;
+            }
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--frames" => {
+                let val = next_value(args, &mut idx, "--frames")?;
+                frames = parse_u64(val, "--frames")?;
+            }
+            "--pace-realtime" => pace_realtime = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `host` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let bind = bind.ok_or_else(|| {
+        M2Error::Cli("`host` requires `--bind <ip:port>` (run with `--help`)".to_string())
+    })?;
+
+    Ok(CliAction::Host(HostCliConfig {
+        bind,
+        allow_loopback,
+        source,
+        wayland_backend,
+        unattended,
+        portal_source,
+        profile,
+        encoder,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        frames,
+        pace_realtime,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut connect: Option<SocketAddr> = None;
+    let mut allow_loopback = false;
+    let mut fingerprint: Option<CertificateFingerprint> = None;
+    let mut decoder = DecoderChoice::Auto;
+    let mut render = RenderSinkChoice::Headless;
+    let mut viewer_bin: Option<PathBuf> = None;
+    let mut lang = ViewerLang::En;
+    let mut max_frames = 0u64;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--connect" => {
+                let val = next_value(args, &mut idx, "--connect")?;
+                connect = Some(parse_socket_addr(val, "--connect")?);
+            }
+            "--allow-loopback" => allow_loopback = true,
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                let parsed = CertificateFingerprint::parse_hex(val)
+                    .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint` value: {err}")))?;
+                fingerprint = Some(parsed);
+            }
+            "--decoder" => {
+                let val = next_value(args, &mut idx, "--decoder")?;
+                decoder = parse_decoder_choice(val)?;
+            }
+            "--render" => {
+                let val = next_value(args, &mut idx, "--render")?;
+                render = match val {
+                    "headless" => RenderSinkChoice::Headless,
+                    "macos-window" => RenderSinkChoice::MacOsWindow,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--render` value `{other}` (expected headless|macos-window)"
+                        )));
+                    }
+                };
+            }
+            "--viewer-bin" => {
+                let val = next_value(args, &mut idx, "--viewer-bin")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--viewer-bin` path must not be empty".to_string(),
+                    ));
+                }
+                viewer_bin = Some(PathBuf::from(val));
+            }
+            "--lang" => {
+                let val = next_value(args, &mut idx, "--lang")?;
+                lang = match val.to_ascii_lowercase().as_str() {
+                    "en" => ViewerLang::En,
+                    "pl" => ViewerLang::Pl,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--lang` value `{other}` (expected en|pl)"
+                        )));
+                    }
+                };
+            }
+            "--max-frames" => {
+                let val = next_value(args, &mut idx, "--max-frames")?;
+                max_frames = parse_u64(val, "--max-frames")?;
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `client` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let connect = connect.ok_or_else(|| {
+        M2Error::Cli("`client` requires `--connect <ip:port>` (run with `--help`)".to_string())
+    })?;
+
+    Ok(CliAction::Client(ClientCliConfig {
+        connect,
+        allow_loopback,
+        fingerprint,
+        decoder,
+        render,
+        viewer_bin,
+        lang,
+        max_frames,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_loopback_bench_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = LoopbackBenchConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                cfg.width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                cfg.height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                cfg.fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                cfg.bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--frames" => {
+                let val = next_value(args, &mut idx, "--frames")?;
+                cfg.frames = parse_positive_u64(val, "--frames")?;
+            }
+            "--encoder" => {
+                let val = next_value(args, &mut idx, "--encoder")?;
+                cfg.encoder = parse_encoder_choice(val)?;
+            }
+            "--decoder" => {
+                let val = next_value(args, &mut idx, "--decoder")?;
+                cfg.decoder = parse_decoder_choice(val)?;
+            }
+            "--pace-realtime" => cfg.pace_realtime = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `loopback-bench` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::LoopbackBench(cfg))
+}
+
+fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, M2Error> {
+    *idx += 1;
+    args.get(*idx)
+        .map(String::as_str)
+        .ok_or_else(|| M2Error::Cli(format!("missing value for `{flag}`")))
+}
+
+fn parse_socket_addr(val: &str, flag: &str) -> Result<SocketAddr, M2Error> {
+    val.parse::<SocketAddr>()
+        .map_err(|_| M2Error::Cli(format!("invalid socket address `{val}` for `{flag}`")))
+}
+
+fn parse_encoder_choice(val: &str) -> Result<EncoderChoice, M2Error> {
+    match val {
+        "auto" => Ok(EncoderChoice::Auto),
+        "vaapi" => Ok(EncoderChoice::VaApi),
+        "nvenc" => Ok(EncoderChoice::Nvenc),
+        "videotoolbox" => Ok(EncoderChoice::VideoToolbox),
+        "x264" => Ok(EncoderChoice::X264),
+        "fake" => Ok(EncoderChoice::Fake),
+        other => Err(M2Error::Cli(format!(
+            "invalid `--encoder` value `{other}` (expected auto|vaapi|nvenc|videotoolbox|x264|fake)"
+        ))),
+    }
+}
+
+fn parse_decoder_choice(val: &str) -> Result<DecoderChoice, M2Error> {
+    match val {
+        "auto" => Ok(DecoderChoice::Auto),
+        "videotoolbox" => Ok(DecoderChoice::VideoToolbox),
+        "software" => Ok(DecoderChoice::Software),
+        "fake" => Ok(DecoderChoice::Fake),
+        other => Err(M2Error::Cli(format!(
+            "invalid `--decoder` value `{other}` (expected auto|videotoolbox|software|fake)"
+        ))),
+    }
+}
+
+fn parse_positive_u32(val: &str, flag: &str) -> Result<u32, M2Error> {
+    let parsed = val
+        .parse::<u32>()
+        .map_err(|_| M2Error::Cli(format!("invalid integer `{val}` for `{flag}`")))?;
+    if parsed == 0 {
+        return Err(M2Error::Cli(format!("`{flag}` must be greater than zero")));
+    }
+    Ok(parsed)
+}
+
+fn parse_u64(val: &str, flag: &str) -> Result<u64, M2Error> {
+    val.parse::<u64>()
+        .map_err(|_| M2Error::Cli(format!("invalid integer `{val}` for `{flag}`")))
+}
+
+fn parse_positive_u64(val: &str, flag: &str) -> Result<u64, M2Error> {
+    let parsed = parse_u64(val, flag)?;
+    if parsed == 0 {
+        return Err(M2Error::Cli(format!("`{flag}` must be greater than zero")));
+    }
+    Ok(parsed)
+}
+
+fn select_format(slot: &mut Option<OutputFormat>, next: OutputFormat) -> Result<(), M2Error> {
+    if let Some(existing) = *slot {
+        if existing != next {
+            return Err(M2Error::Cli(
+                "cannot specify both `--text` and `--json`".to_string(),
+            ));
+        }
+    }
+    *slot = Some(next);
+    Ok(())
+}

@@ -1,0 +1,22 @@
+[package]
+name = "quickmote-m2"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Milestone M2 QUIC video host streamer, macOS client viewer bridge, and end-to-end loopback benchmark CLI for Quickmote"
+
+[lib]
+name = "quickmote_m2"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quickmote-m2"
+path = "src/main.rs"
+
+[dependencies]
+quickmote-capture = { path = "../quickmote-capture" }
+quickmote-media = { path = "../quickmote-media" }
+quickmote-probe = { path = "../quickmote-probe" }
+quickmote-protocol = { path = "../quickmote-protocol" }
+quickmote-transport = { path = "../quickmote-transport" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }

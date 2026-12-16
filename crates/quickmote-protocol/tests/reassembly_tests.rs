@@ -1,0 +1,380 @@
+use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
+use quickmote_protocol::{
+    fragment_encoded_packet, DropReason, FrameReassembler, FrameReassemblerConfig, ProtocolError,
+};
+
+fn make_idr(sequence: u64, size: usize) -> EncodedPacket {
+    let mut payload = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+    ];
+    while payload.len() < size {
+        payload.push(((payload.len() + sequence as usize) % 251) as u8);
+    }
+    payload.truncate(size);
+    EncodedPacket {
+        sequence,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::Fake,
+        is_keyframe: true,
+        capture_start_us: sequence * 16_000,
+        capture_done_us: sequence * 16_000 + 2_000,
+        encode_start_us: sequence * 16_000 + 2_200,
+        encode_done_us: sequence * 16_000 + 5_000,
+        payload,
+    }
+}
+
+fn make_p_frame(sequence: u64, size: usize) -> EncodedPacket {
+    let mut payload = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A];
+    while payload.len() < size {
+        payload.push(((payload.len() + sequence as usize) % 241) as u8);
+    }
+    payload.truncate(size);
+    EncodedPacket {
+        sequence,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::Fake,
+        is_keyframe: false,
+        capture_start_us: sequence * 16_000,
+        capture_done_us: sequence * 16_000 + 1_500,
+        encode_start_us: sequence * 16_000 + 1_700,
+        encode_done_us: sequence * 16_000 + 4_000,
+        payload,
+    }
+}
+
+#[test]
+fn starts_awaiting_keyframe_drops_p_frames_and_throttles_keyframe_requests() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    assert!(reassembler.is_awaiting_keyframe());
+    assert_eq!(reassembler.last_delivered_sequence(), None);
+
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 200), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&p1[0], 1_000).unwrap();
+    assert!(out1.ready_frames.is_empty());
+    assert_eq!(out1.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+    assert!(out1.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+
+    // Second P-frame while still awaiting keyframe is dropped without spamming request_keyframe.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 200), 1_200).unwrap();
+    let out2 = reassembler.push_datagram(&p2[0], 17_000).unwrap();
+    assert!(out2.ready_frames.is_empty());
+    assert_eq!(out2.dropped, vec![(2, DropReason::AwaitingKeyframe)]);
+    assert!(!out2.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+}
+
+#[test]
+fn out_of_order_and_duplicate_fragments_reassemble_and_convert_to_encoded_packet() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    let idr = make_idr(10, 2_500);
+    let frags = fragment_encoded_packet(&idr, 900).unwrap();
+    assert_eq!(frags.len(), 3);
+
+    // Deliver frag 2, then duplicate frag 2, then frag 0, then frag 1.
+    let out = reassembler.push_datagram(&frags[2], 10_000).unwrap();
+    assert!(out.ready_frames.is_empty());
+    assert!(out.dropped.is_empty());
+    assert!(!out.request_keyframe);
+
+    let out_dup = reassembler.push_datagram(&frags[2], 10_100).unwrap();
+    assert!(out_dup.ready_frames.is_empty());
+    assert!(out_dup.dropped.is_empty());
+
+    let out0 = reassembler.push_datagram(&frags[0], 10_200).unwrap();
+    assert!(out0.ready_frames.is_empty());
+
+    let out1 = reassembler.push_datagram(&frags[1], 10_500).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert_eq!(reassembler.last_delivered_sequence(), Some(10));
+    assert!(!out1.request_keyframe);
+    assert!(out1.dropped.is_empty());
+    assert_eq!(out1.ready_frames.len(), 1);
+
+    let frame = out1.ready_frames.into_iter().next().unwrap();
+    assert_eq!(frame.sequence, 10);
+    assert!(frame.is_keyframe);
+    assert!(frame.has_param_sets);
+    assert_eq!(frame.received_at_us, 10_500);
+    assert_eq!(frame.payload, idr.payload);
+
+    let reconstructed = frame.into_encoded_packet(Codec::H264, EncoderBackendKind::Fake);
+    assert_eq!(reconstructed, idr);
+}
+
+#[test]
+fn consecutive_and_slightly_reordered_p_frames_deliver_in_decode_order() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+
+    let idr10 = fragment_encoded_packet(&make_idr(10, 400), 1_200).unwrap();
+    let p11 = fragment_encoded_packet(&make_p_frame(11, 1_500), 900).unwrap();
+    let p12 = fragment_encoded_packet(&make_p_frame(12, 400), 1_200).unwrap();
+    assert_eq!(p11.len(), 2);
+
+    let out10 = reassembler.push_datagram(&idr10[0], 1_000).unwrap();
+    assert_eq!(out10.ready_frames.len(), 1);
+    assert_eq!(out10.ready_frames[0].sequence, 10);
+
+    // Frame 11 arrives partially, then frame 12 arrives complete before frame 11 completes.
+    let out11_a = reassembler.push_datagram(&p11[0], 17_000).unwrap();
+    assert!(out11_a.ready_frames.is_empty());
+
+    let out12 = reassembler.push_datagram(&p12[0], 18_000).unwrap();
+    assert!(out12.ready_frames.is_empty());
+    assert!(out12.dropped.is_empty());
+
+    // Now frame 11 finishes -> both 11 and 12 are released in decode order.
+    let out11_b = reassembler.push_datagram(&p11[1], 19_000).unwrap();
+    assert!(out11_b.dropped.is_empty());
+    assert!(!out11_b.request_keyframe);
+    let seqs: Vec<u64> = out11_b.ready_frames.iter().map(|f| f.sequence).collect();
+    assert_eq!(seqs, vec![11, 12]);
+    assert_eq!(reassembler.last_delivered_sequence(), Some(12));
+}
+
+#[test]
+fn newer_complete_keyframe_jumps_stale_gop_and_drops_older_inflight_frames() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    // Frame 2 is incomplete; frame 3 is complete and queued behind frame 2.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p2[0], 17_000).unwrap();
+    reassembler.push_datagram(&p3[0], 33_000).unwrap();
+
+    // Newer complete IDR 4 arrives -> drops 2 and 3 as StaleGopJump, delivers 4 immediately.
+    let idr4 = fragment_encoded_packet(&make_idr(4, 300), 1_200).unwrap();
+    let out4 = reassembler.push_datagram(&idr4[0], 49_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert!(!out4.request_keyframe);
+    assert_eq!(
+        out4.dropped,
+        vec![(2, DropReason::StaleGopJump), (3, DropReason::StaleGopJump)]
+    );
+    assert_eq!(out4.ready_frames.len(), 1);
+    assert_eq!(out4.ready_frames[0].sequence, 4);
+    assert_eq!(reassembler.last_delivered_sequence(), Some(4));
+}
+
+#[test]
+fn expired_incomplete_frame_drops_dependent_p_frames_and_requests_keyframe() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 150_000,
+    });
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    // Frame 2 arrives incomplete at t=10_000; frame 3 arrives complete at t=26_000.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p2[0], 10_000).unwrap();
+    reassembler.push_datagram(&p3[0], 26_000).unwrap();
+
+    // Before expiry: nothing dropped.
+    let not_yet = reassembler.expire_stale(159_999);
+    assert!(not_yet.dropped.is_empty());
+    assert!(!not_yet.request_keyframe);
+    assert!(!reassembler.is_awaiting_keyframe());
+
+    // At expiry (10_000 + 150_000 = 160_000): frame 2 expires incomplete, frame 3 dropped as dependent.
+    let expired = reassembler.expire_stale(160_000);
+    assert!(expired.ready_frames.is_empty());
+    assert_eq!(
+        expired.dropped,
+        vec![
+            (2, DropReason::IncompleteFrame),
+            (3, DropReason::AwaitingKeyframe),
+        ]
+    );
+    assert!(expired.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+    assert_eq!(reassembler.last_delivered_sequence(), Some(1));
+
+    // Subsequent P-frame is dropped without spamming keyframe requests.
+    let p4 = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    let out4 = reassembler.push_datagram(&p4[0], 176_000).unwrap();
+    assert_eq!(out4.dropped, vec![(4, DropReason::AwaitingKeyframe)]);
+    assert!(!out4.request_keyframe);
+
+    // Fresh IDR 5 recovers cleanly.
+    let idr5 = fragment_encoded_packet(&make_idr(5, 300), 1_200).unwrap();
+    let out5 = reassembler.push_datagram(&idr5[0], 192_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert!(!out5.request_keyframe);
+    assert_eq!(out5.ready_frames.len(), 1);
+    assert_eq!(out5.ready_frames[0].sequence, 5);
+}
+
+#[test]
+fn inflight_capacity_eviction_drops_incomplete_and_dependent_p_frames() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 3,
+        max_frame_age_us: 150_000,
+    });
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    // Frame 2 incomplete, frames 3 and 4 complete (3 inflight frames total).
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    let p4 = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    let p5 = fragment_encoded_packet(&make_p_frame(5, 300), 1_200).unwrap();
+
+    reassembler.push_datagram(&p2[0], 10_000).unwrap();
+    reassembler.push_datagram(&p3[0], 20_000).unwrap();
+    reassembler.push_datagram(&p4[0], 30_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+
+    // Frame 5 overflows max_inflight_frames (3) -> evicts incomplete frame 2 and dependent P-frames.
+    let out5 = reassembler.push_datagram(&p5[0], 40_000).unwrap();
+    assert!(out5.ready_frames.is_empty());
+    assert!(out5.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+    assert_eq!(
+        out5.dropped,
+        vec![
+            (2, DropReason::IncompleteFrame),
+            (3, DropReason::AwaitingKeyframe),
+            (4, DropReason::AwaitingKeyframe),
+            (5, DropReason::AwaitingKeyframe),
+        ]
+    );
+}
+
+#[test]
+fn sequence_gap_before_completed_p_frame_transitions_to_awaiting_keyframe_on_expiry() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 100_000,
+    });
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    // Frame 2 is completely lost on the wire; frame 3 arrives complete.
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    let out3 = reassembler.push_datagram(&p3[0], 20_000).unwrap();
+    assert!(out3.ready_frames.is_empty());
+    assert!(out3.dropped.is_empty());
+
+    // Once frame 3 ages out waiting for missing frame 2, it is dropped and a keyframe is requested.
+    let expired = reassembler.expire_stale(120_000);
+    assert_eq!(expired.dropped, vec![(3, DropReason::AwaitingKeyframe)]);
+    assert!(expired.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+}
+
+#[test]
+fn late_datagrams_at_or_before_last_delivered_are_ignored_as_duplicate_or_late() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+
+    let idr5 = fragment_encoded_packet(&make_idr(5, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr5[0], 1_000).unwrap();
+    assert_eq!(reassembler.last_delivered_sequence(), Some(5));
+
+    let late_same = reassembler.push_datagram(&idr5[0], 2_000).unwrap();
+    assert!(late_same.ready_frames.is_empty());
+    assert!(!late_same.request_keyframe);
+    assert_eq!(late_same.dropped, vec![(5, DropReason::DuplicateOrLate)]);
+
+    let older = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    let late_older = reassembler.push_datagram(&older[0], 3_000).unwrap();
+    assert!(late_older.ready_frames.is_empty());
+    assert!(!late_older.request_keyframe);
+    assert_eq!(late_older.dropped, vec![(4, DropReason::DuplicateOrLate)]);
+}
+
+#[test]
+fn inconsistent_fragment_metadata_is_rejected() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    let idr = make_idr(10, 1_600);
+    let frags = fragment_encoded_packet(&idr, 900).unwrap();
+    assert_eq!(frags.len(), 2);
+
+    reassembler.push_datagram(&frags[0], 1_000).unwrap();
+
+    // Flip FLAG_KEYFRAME off on the second fragment of the same frame_seq.
+    let mut tampered = frags[1].clone();
+    tampered[13] = 0;
+    assert!(matches!(
+        reassembler.push_datagram(&tampered, 1_100),
+        Err(ProtocolError::InconsistentFragmentMetadata { frame_seq: 10, .. })
+    ));
+}
+
+#[test]
+fn expired_incomplete_recovery_keyframe_reemits_keyframe_request() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 100_000,
+    });
+
+    // Trigger initial keyframe request via P-frame while awaiting keyframe.
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 200), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&p1[0], 1_000).unwrap();
+    assert!(out1.request_keyframe);
+
+    // Recovery IDR 2 loses its second fragment and expires.
+    let idr2 = fragment_encoded_packet(&make_idr(2, 1_600), 900).unwrap();
+    assert_eq!(idr2.len(), 2);
+    let out2 = reassembler.push_datagram(&idr2[0], 10_000).unwrap();
+    assert!(!out2.request_keyframe);
+
+    let expired = reassembler.expire_stale(110_000);
+    assert_eq!(expired.dropped, vec![(2, DropReason::IncompleteFrame)]);
+    assert!(expired.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+}
+
+#[test]
+fn multi_fragment_p_frame_while_awaiting_keyframe_is_counted_once() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    assert!(reassembler.is_awaiting_keyframe());
+
+    let p_frags = fragment_encoded_packet(&make_p_frame(1, 3_000), 800).unwrap();
+    assert_eq!(p_frags.len(), 4);
+
+    // Fragment 0 triggers AwaitingKeyframe and requests a keyframe once.
+    let out0 = reassembler.push_datagram(&p_frags[0], 1_000).unwrap();
+    assert!(out0.ready_frames.is_empty());
+    assert_eq!(out0.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+    assert!(out0.request_keyframe);
+
+    // Remaining fragments of the same P-frame must be classified as DuplicateOrLate
+    // so the frame is counted as dropped only once, not once per fragment.
+    for (idx, frag) in p_frags.iter().enumerate().skip(1) {
+        let out = reassembler
+            .push_datagram(frag, 1_000 + (idx as u64) * 100)
+            .unwrap();
+        assert!(out.ready_frames.is_empty());
+        assert_eq!(out.dropped, vec![(1, DropReason::DuplicateOrLate)]);
+        assert!(!out.request_keyframe);
+    }
+
+    // A later keyframe with higher sequence number is still accepted cleanly.
+    let idr = make_idr(2, 600);
+    let idr_frags = fragment_encoded_packet(&idr, 1_200).unwrap();
+    let out_idr = reassembler.push_datagram(&idr_frags[0], 17_000).unwrap();
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert!(out_idr.dropped.is_empty());
+    assert!(!out_idr.request_keyframe);
+    assert_eq!(out_idr.ready_frames.len(), 1);
+    assert_eq!(out_idr.ready_frames[0].sequence, 2);
+    assert_eq!(out_idr.ready_frames[0].payload, idr.payload);
+}
+
+#[test]
+fn default_config_uses_wifi_jitter_tolerant_bounds() {
+    let cfg = FrameReassemblerConfig::default();
+    assert_eq!(cfg.max_inflight_frames, 16);
+    assert_eq!(cfg.max_frame_age_us, 250_000);
+}

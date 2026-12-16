@@ -1,0 +1,25 @@
+//! Quinn QUIC transport, Tailscale-only address validation, ephemeral TLS identity,
+//! and host/client video session streaming for Quickmote.
+
+pub mod error;
+pub mod quic;
+pub mod session;
+pub mod tailscale;
+pub mod tls;
+
+pub use error::TransportError;
+pub use quic::{
+    build_transport_config, read_control_message, write_control_message,
+    TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
+};
+pub use session::{
+    ClientConnectConfig, ClientRecvEvent, ClientVideoSession, HostControlEvent, HostStreamConfig,
+    HostVideoSession, QuicVideoServer, VideoStreamParams,
+};
+pub use tailscale::{
+    classify_network_path, is_tailscale_ip, validate_socket_addr, NetworkPathKind, NetworkPolicy,
+};
+pub use tls::{
+    build_client_crypto_config, build_server_crypto_config, CertificateFingerprint,
+    EphemeralIdentity, TrustPolicy, QUICKMOTE_ALPN,
+};
