@@ -256,21 +256,27 @@ def candidate_encoders(pref):
 
 
 def configure_nvh264enc(enc, bitrate_kbps, gop_size):
-    vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
+    # Give keyframes and complex dark UI gradients enough VBV headroom (~0.5 s) while staying
+    # zero-latency (bframes=0, rc-lookahead=0) so dark backgrounds never collapse into macroblocks.
+    vbv_kbits = max(2000, bitrate_kbps // 2)
+    max_bitrate_kbps = max(bitrate_kbps, (bitrate_kbps * 3) // 2)
     set_enum_candidates(
         enc,
         "preset",
-        ["low-latency-hp", "p1", "low-latency", "p2", "low-latency-hq", "hq"],
+        ["low-latency-hq", "p4", "p3", "hq", "low-latency", "p2", "low-latency-hp"],
     )
     set_prop_if_supported(enc, "zerolatency", True)
-    set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
+    set_enum_candidates(enc, "rc-mode", ["vbr", "cbr-hq", "cbr-ld-hq", "cbr"])
     set_prop_if_supported(enc, "bitrate", bitrate_kbps)
-    set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
+    set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
+    set_prop_if_supported(enc, "qp-min", 10)
+    set_prop_if_supported(enc, "qp-max", 26)
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
-    set_prop_if_supported(enc, "spatial-aq", False)
+    set_prop_if_supported(enc, "spatial-aq", True)
+    set_prop_if_supported(enc, "aq-strength", 8)
     set_prop_if_supported(enc, "temporal-aq", False)
     set_prop_if_supported(enc, "aud", False)
     set_prop_if_supported(enc, "repeat-sequence-header", True)
@@ -318,6 +324,7 @@ def build_pipeline_for_encoder(
         raw_caps.set_property(
             "caps",
             Gst.Caps.from_string(
+                f"video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709;"
                 f"video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height}"
             ),
         )
@@ -334,16 +341,23 @@ def build_pipeline_for_encoder(
             raise RuntimeError("failed to create videoconvert/videoscale elements")
         set_prop_if_supported(vconv, "n-threads", 4)
         set_prop_if_supported(vscale, "n-threads", 4)
-        set_enum_candidates(vscale, "method", ["bilinear", 1])
+        set_enum_candidates(vscale, "method", ["lanczos", 3, "bicubic", 2, "bilinear", 1])
 
         if kind == "nvenc":
             raw_caps_str = (
+                f"video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height},colorimetry=bt709;"
                 f"video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height}"
             )
         elif kind == "x264":
-            raw_caps_str = f"video/x-raw,format=I420,width={width},height={height}"
+            raw_caps_str = (
+                f"video/x-raw,format=I420,width={width},height={height},colorimetry=bt709;"
+                f"video/x-raw,format=I420,width={width},height={height}"
+            )
         else:
-            raw_caps_str = f"video/x-raw,format=NV12,width={width},height={height}"
+            raw_caps_str = (
+                f"video/x-raw,format=NV12,width={width},height={height},colorimetry=bt709;"
+                f"video/x-raw,format=NV12,width={width},height={height}"
+            )
         raw_caps.set_property("caps", Gst.Caps.from_string(raw_caps_str))
 
         if kind == "nvenc":
@@ -1867,16 +1881,16 @@ pub fn build_direct_gst_pipeline_desc(
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=NV12,width={width},height={height} ! vah264enc rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! vah264enc rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
         ),
         DirectEncoderKind::X264 => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
         ),
     };
 

@@ -449,6 +449,8 @@ public final class VideoToolboxH264Decoder {
             seenKeyframe = true
         }
 
+        Self.ensureBt709ColorAttachmentsIfMissing(on: pixelBuffer)
+
         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
         let decodeDurationUs = max(1, elapsedNs / 1_000)
 
@@ -459,6 +461,33 @@ public final class VideoToolboxH264Decoder {
             pixelBuffer: pixelBuffer,
             decodeDurationUs: decodeDurationUs
         )
+    }
+
+    private static func ensureBt709ColorAttachmentsIfMissing(on pixelBuffer: CVPixelBuffer) {
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
     }
 
     /// Decodes a single H.264 Annex-B Access Unit packet into a `DecodedVideoImage`.
