@@ -419,3 +419,25 @@ fn has_inflight_and_next_expiry_delay_track_earliest_pending_frame() {
     assert!(!reassembler.has_inflight());
     assert_eq!(reassembler.next_expiry_delay_us(70_000), None);
 }
+
+#[test]
+fn awaiting_keyframe_retries_keyframe_request_after_cooldown_if_recovery_idr_is_lost() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+
+    // Initial P-frame while awaiting keyframe triggers first KeyframeRequest at t=10_000.
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 300), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&p1[0], 10_000).unwrap();
+    assert!(out1.request_keyframe);
+    assert_eq!(out1.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+
+    // Within 250ms cooldown (t=200_000), subsequent P-frames do not spam KeyframeRequest.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 300), 1_200).unwrap();
+    let out2 = reassembler.push_datagram(&p2[0], 200_000).unwrap();
+    assert!(!out2.request_keyframe);
+
+    // Once 250ms cooldown elapses without an IDR (t=260_000), KeyframeRequest retries automatically.
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    let out3 = reassembler.push_datagram(&p3[0], 260_000).unwrap();
+    assert!(out3.request_keyframe);
+    assert_eq!(out3.dropped, vec![(3, DropReason::AwaitingKeyframe)]);
+}

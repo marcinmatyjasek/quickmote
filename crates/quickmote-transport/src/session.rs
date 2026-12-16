@@ -29,7 +29,8 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 24;
+const PACED_BURST_FRAGMENTS: usize = 16;
+const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(500);
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,9 +387,12 @@ impl HostVideoSession {
     }
 
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
-    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams,
-    /// yielding cooperatively between bursts of 24 fragments so Quinn's BBR congestion controller
-    /// handles wire pacing smoothly without stalling `SessionControl` or `HostInputReceiver`.
+    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
+    ///
+    /// Small frames (`<= 16` fragments — the common P-frame case) transmit immediately with zero
+    /// added delay. Large multi-fragment bursts (such as IDR keyframes or scene cuts) micro-pace
+    /// every 16 fragments by 500 microseconds so WireGuard/Wi-Fi TX queues do not drop tail
+    /// datagrams on instantaneous multi-gigabit bursts.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -408,7 +412,7 @@ impl HostVideoSession {
                 .map_err(|err| TransportError::Datagram(err.to_string()))?;
             let sent = idx + 1;
             if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(LARGE_FRAME_PACING_INTERVAL).await;
             }
         }
         Ok(count)

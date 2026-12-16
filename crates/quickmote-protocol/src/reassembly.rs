@@ -204,18 +204,20 @@ impl InflightFrame {
     }
 }
 
+const KEYFRAME_REQUEST_RETRY_COOLDOWN_US: u64 = 250_000;
+
 /// Dependency-aware video frame reassembler for unreliable QUIC datagrams.
 ///
 /// Enforces H.264/inter-frame decode dependencies: starts in `awaiting_keyframe` mode, reassembles
 /// out-of-order and duplicate fragments cleanly, jumps directly to newer complete IDR keyframes
 /// (`StaleGopJump`), drops dependent P-frames when loss occurs (`AwaitingKeyframe`), and throttles
-/// keyframe requests until recovery or expiry.
+/// keyframe requests until recovery or retry cooldown expiry.
 #[derive(Debug)]
 pub struct FrameReassembler {
     config: FrameReassemblerConfig,
     inflight: BTreeMap<u64, InflightFrame>,
     awaiting_keyframe: bool,
-    keyframe_requested: bool,
+    last_keyframe_request_us: Option<u64>,
     last_delivered_seq: Option<u64>,
     discarded_up_to: Option<u64>,
 }
@@ -231,7 +233,7 @@ impl FrameReassembler {
             config,
             inflight: BTreeMap::new(),
             awaiting_keyframe: true,
-            keyframe_requested: false,
+            last_keyframe_request_us: None,
             last_delivered_seq: None,
             discarded_up_to: None,
         }
@@ -321,8 +323,8 @@ impl FrameReassembler {
                 output
                     .dropped
                     .push((header.frame_seq, DropReason::AwaitingKeyframe));
-                if !self.keyframe_requested {
-                    self.keyframe_requested = true;
+                if self.should_request_keyframe(now_us) {
+                    self.last_keyframe_request_us = Some(now_us);
                     output.request_keyframe = true;
                 }
                 return Ok(output);
@@ -347,7 +349,7 @@ impl FrameReassembler {
             self.drain_consecutive_ready(now_us, &mut output);
         }
 
-        self.enforce_inflight_limit(&mut output);
+        self.enforce_inflight_limit(now_us, &mut output);
         Ok(output)
     }
 
@@ -374,6 +376,13 @@ impl FrameReassembler {
             .any(|(_, frame)| frame.header.is_keyframe())
     }
 
+    const fn should_request_keyframe(&self, now_us: u64) -> bool {
+        match self.last_keyframe_request_us {
+            None => true,
+            Some(prev) => now_us.saturating_sub(prev) >= KEYFRAME_REQUEST_RETRY_COOLDOWN_US,
+        }
+    }
+
     fn record_discarded(&mut self, seq: u64) {
         self.discarded_up_to = Some(self.discarded_up_to.map_or(seq, |prev| prev.max(seq)));
     }
@@ -396,7 +405,7 @@ impl FrameReassembler {
 
         if let Some(frame) = self.inflight.remove(&keyframe_seq) {
             self.awaiting_keyframe = false;
-            self.keyframe_requested = false;
+            self.last_keyframe_request_us = None;
             self.last_delivered_seq = Some(keyframe_seq);
             output
                 .ready_frames
@@ -439,7 +448,7 @@ impl FrameReassembler {
         }
     }
 
-    fn enforce_inflight_limit(&mut self, output: &mut ReassemblyOutput) {
+    fn enforce_inflight_limit(&mut self, now_us: u64, output: &mut ReassemblyOutput) {
         while self.inflight.len() > self.config.max_inflight_frames {
             let Some((oldest_seq, oldest_frame)) = self.inflight.pop_first() else {
                 break;
@@ -452,8 +461,8 @@ impl FrameReassembler {
             output.dropped.push((oldest_seq, reason));
             self.record_discarded(oldest_seq);
             self.awaiting_keyframe = true;
-            if !self.keyframe_requested {
-                self.keyframe_requested = true;
+            if self.should_request_keyframe(now_us) {
+                self.last_keyframe_request_us = Some(now_us);
                 output.request_keyframe = true;
             }
             self.purge_leading_dependent_p_frames(output);
@@ -501,7 +510,7 @@ impl FrameReassembler {
         }
 
         self.awaiting_keyframe = true;
-        self.keyframe_requested = true;
+        self.last_keyframe_request_us = Some(now_us);
         output.request_keyframe = true;
     }
 }

@@ -37,6 +37,7 @@ pub const MAX_ENCODED_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 /// Embedded Python `gi` (`Gio` + `GLib` + `Gst`) bridge script for direct PipeWire-to-H.264
 /// capture and encoding on Linux Wayland hosts.
 pub const WAYLAND_ENCODED_BRIDGE_SCRIPT: &str = r#"
+import collections
 import os
 import signal
 import struct
@@ -87,6 +88,12 @@ try:
     from gi.repository import GstApp  # noqa: F401
 except Exception:
     GstApp = None
+
+try:
+    gi.require_version("GstVideo", "1.0")
+    from gi.repository import GstVideo
+except Exception:
+    GstVideo = None
 
 
 def has_element(name):
@@ -177,11 +184,13 @@ def build_pipeline_for_encoder(
     elements = [src]
 
     if kind == "nvenc-cuda":
+        src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
         upload = Gst.ElementFactory.make("cudaupload", "upload")
         conv = Gst.ElementFactory.make("cudaconvertscale", "conv")
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
-        if upload is None or conv is None or raw_caps is None:
+        if src_caps is None or upload is None or conv is None or raw_caps is None:
             raise RuntimeError("failed to create CUDA upload/convert elements")
+        src_caps.set_property("caps", Gst.Caps.from_string("video/x-raw"))
         raw_caps.set_property(
             "caps",
             Gst.Caps.from_string(
@@ -191,16 +200,20 @@ def build_pipeline_for_encoder(
         enc = Gst.ElementFactory.make("nvh264enc", "enc")
         if enc is None:
             raise RuntimeError("failed to create nvh264enc element")
+        vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
         set_enum_candidates(
             enc, "preset", ["low-latency-hq", "low-latency", "p1", "p2", "p3", "hq"]
         )
         set_prop_if_supported(enc, "zerolatency", True)
         set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
         set_prop_if_supported(enc, "bitrate", bitrate_kbps)
+        set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
+        set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
         set_prop_if_supported(enc, "gop-size", gop_size)
         set_prop_if_supported(enc, "bframes", 0)
+        set_prop_if_supported(enc, "aud", False)
         set_prop_if_supported(enc, "repeat-sequence-header", True)
-        elements.extend([upload, conv, raw_caps, enc])
+        elements.extend([src_caps, upload, conv, raw_caps, enc])
     else:
         vconv = Gst.ElementFactory.make("videoconvert", "vconv")
         vscale = Gst.ElementFactory.make("videoscale", "vscale")
@@ -223,14 +236,18 @@ def build_pipeline_for_encoder(
             enc = Gst.ElementFactory.make("nvh264enc", "enc")
             if enc is None:
                 raise RuntimeError("failed to create nvh264enc element")
+            vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
             set_enum_candidates(
                 enc, "preset", ["low-latency-hq", "low-latency", "p1", "p2", "p3", "hq"]
             )
             set_prop_if_supported(enc, "zerolatency", True)
             set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
             set_prop_if_supported(enc, "bitrate", bitrate_kbps)
+            set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
+            set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
             set_prop_if_supported(enc, "gop-size", gop_size)
             set_prop_if_supported(enc, "bframes", 0)
+            set_prop_if_supported(enc, "aud", False)
             set_prop_if_supported(enc, "repeat-sequence-header", True)
         elif kind == "vaapi":
             if has_element("vah264enc"):
@@ -291,7 +308,7 @@ def build_pipeline_for_encoder(
                 f"failed linking {prev_elem.get_name()} -> {next_elem.get_name()}"
             )
 
-    return pipeline, sink
+    return pipeline, src, enc, sink
 
 
 def start_best_pipeline(
@@ -301,7 +318,7 @@ def start_best_pipeline(
     for kind in candidates:
         pipeline = None
         try:
-            pipeline, sink = build_pipeline_for_encoder(
+            pipeline, src, enc, sink = build_pipeline_for_encoder(
                 kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
             )
             ret = pipeline.set_state(Gst.State.PLAYING)
@@ -319,7 +336,7 @@ def start_best_pipeline(
                     err, _dbg = msg.parse_error()
                     raise RuntimeError(f"{kind} bus error: {err}")
                 raise RuntimeError(f"{kind} failed to reach PLAYING state ({state})")
-            return kind, pipeline, sink
+            return kind, pipeline, src, enc, sink
         except Exception as exc:
             errors.append(f"{kind}: {exc}")
             if pipeline is not None:
@@ -442,7 +459,7 @@ def main():
 
     def stream_encoded_frames(node_id, pw_fd, ready_builder):
         try:
-            active_encoder, pipeline, appsink = start_best_pipeline(
+            active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
                 candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size
             )
         except Exception as exc:
@@ -461,27 +478,55 @@ def main():
             except Exception:
                 pass
 
+        frame_arrivals_ns = collections.deque(maxlen=16)
+        arrivals_lock = threading.Lock()
+        src_pad = src_elem.get_static_pad("src")
+        if src_pad is not None:
+            def on_src_buffer(_pad, _info):
+                with arrivals_lock:
+                    frame_arrivals_ns.append(time.monotonic_ns())
+                return Gst.PadProbeReturn.OK
+
+            src_pad.add_probe(Gst.PadProbeType.BUFFER, on_src_buffer)
+
         ready_line = ready_builder(active_encoder)
         sys.stderr.write(f"{ready_line}\n")
         sys.stderr.flush()
+
+        def make_force_key_unit_event():
+            if GstVideo is not None and hasattr(
+                GstVideo, "video_event_new_upstream_force_key_unit"
+            ):
+                try:
+                    return GstVideo.video_event_new_upstream_force_key_unit(
+                        Gst.CLOCK_TIME_NONE, True, 0
+                    )
+                except Exception:
+                    pass
+            struct_fku = Gst.Structure.new_from_string(
+                "GstForceKeyUnit, all-headers=(boolean)true, count=(uint)0"
+            )
+            if struct_fku is None:
+                struct_fku = Gst.Structure.new_empty("GstForceKeyUnit")
+            return Gst.Event.new_custom(
+                Gst.EventType.CUSTOM_UPSTREAM,
+                struct_fku,
+            )
 
         def stdin_control_loop():
             try:
                 for raw_line in sys.stdin:
                     cmd = raw_line.strip().upper()
                     if cmd == "KEYFRAME":
-                        sink_pad = appsink.get_static_pad("sink")
-                        if sink_pad is not None:
-                            struct_fku = Gst.Structure.new_empty("GstForceKeyUnit")
-                            try:
-                                struct_fku.set_value("all-headers", True)
-                            except Exception:
-                                pass
-                            ev = Gst.Event.new_custom(
-                                Gst.EventType.CUSTOM_UPSTREAM,
-                                struct_fku,
-                            )
-                            sink_pad.push_event(ev)
+                        ev = make_force_key_unit_event()
+                        pushed = False
+                        enc_src_pad = enc_elem.get_static_pad("src")
+                        if enc_src_pad is not None:
+                            pushed = bool(enc_src_pad.send_event(ev))
+                        if not pushed:
+                            sink_pad = appsink.get_static_pad("sink")
+                            if sink_pad is not None:
+                                sink_pad.push_event(make_force_key_unit_event())
                     elif cmd == "STOP":
                         stop_event.set()
                         break
@@ -521,26 +566,18 @@ def main():
                 if buf is None:
                     continue
 
+                now_ns = time.monotonic_ns()
                 is_keyframe = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
                 flags = ENCODED_FRAME_FLAG_KEYFRAME if is_keyframe else 0
 
                 capture_us = 0
                 encode_us = 0
-                clock = pipeline.get_clock()
-                base_time = pipeline.get_base_time()
-                pts = buf.pts
-                if (
-                    clock is not None
-                    and base_time != Gst.CLOCK_TIME_NONE
-                    and pts != Gst.CLOCK_TIME_NONE
-                ):
-                    now_clock = clock.get_time()
-                    if now_clock >= base_time:
-                        running_ns = now_clock - base_time
-                        if running_ns >= pts:
-                            delta_us = (running_ns - pts) // 1000
-                            if delta_us < 5_000_000:
-                                encode_us = int(delta_us)
+                with arrivals_lock:
+                    arrival_ns = frame_arrivals_ns.popleft() if frame_arrivals_ns else None
+                if arrival_ns is not None and now_ns >= arrival_ns:
+                    delta_us = (now_ns - arrival_ns) // 1000
+                    if delta_us < 5_000_000:
+                        encode_us = int(delta_us)
 
                 ok, map_info = buf.map(Gst.MapFlags.READ)
                 if not ok:

@@ -2802,6 +2802,9 @@ pub async fn run_host_cli(
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
     eprintln!("Quickmote M2 host ready ({pipeline_label})");
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
     eprintln!("Listening on port {bound_port} (policy={network_policy})");
     eprintln!("TLS SHA-256 fingerprint: {fingerprint}");
 
