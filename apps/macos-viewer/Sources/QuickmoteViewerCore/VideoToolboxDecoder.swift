@@ -84,6 +84,51 @@ public struct AnnexBNalParser {
     }
 }
 
+/// Zero-copy decoded video frame backed by an `IOSurface`-enabled `CVPixelBuffer`,
+/// ready for direct GPU presentation via `CALayer.contents` without CPU copies.
+public struct DecodedVideoSurface: @unchecked Sendable {
+    public let sequence: UInt64
+    public let width: UInt32
+    public let height: UInt32
+    public let pixelBuffer: CVPixelBuffer
+    public let decodeDurationUs: UInt64
+
+    public init(
+        sequence: UInt64,
+        width: UInt32,
+        height: UInt32,
+        pixelBuffer: CVPixelBuffer,
+        decodeDurationUs: UInt64
+    ) {
+        self.sequence = sequence
+        self.width = width
+        self.height = height
+        self.pixelBuffer = pixelBuffer
+        self.decodeDurationUs = decodeDurationUs
+    }
+
+    /// Returns the underlying `IOSurface` object accepted directly by `CALayer.contents`
+    /// for zero-copy GPU presentation, or `nil` if the buffer is not `IOSurface`-backed.
+    public var ioSurfaceObject: AnyObject? {
+        CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue()
+    }
+
+    /// Lazily creates a `CGImage` fallback via `VTCreateCGImageFromCVPixelBuffer`
+    /// only when a caller explicitly requests a `CGImage`.
+    public func makeCGImage() -> CGImage? {
+        var cgImageOut: CGImage?
+        let status = VTCreateCGImageFromCVPixelBuffer(
+            pixelBuffer,
+            options: nil,
+            imageOut: &cgImageOut
+        )
+        guard status == noErr else {
+            return nil
+        }
+        return cgImageOut
+    }
+}
+
 /// Decoded video frame produced in-process by `VideoToolboxH264Decoder`.
 public struct DecodedVideoImage: @unchecked Sendable {
     public let sequence: UInt64
@@ -138,7 +183,8 @@ public enum VideoToolboxDecoderError: Error, Equatable, CustomStringConvertible,
 ///
 /// Designed for single-threaded use on the background stdin reader queue. Decodes
 /// baseline/zero-reorder Access Units synchronously (`decode order == display order`)
-/// directly into `CVPixelBuffer` -> `CGImage` without intermediate pipe copies.
+/// directly into an `IOSurface`-backed `CVPixelBuffer` for zero-copy GPU presentation
+/// (with optional `CGImage` conversion via `decode(_:)`).
 public final class VideoToolboxH264Decoder {
     private var sps: Data?
     private var pps: Data?
@@ -169,11 +215,12 @@ public final class VideoToolboxH264Decoder {
         seenKeyframe = false
     }
 
-    /// Decodes a single H.264 Annex-B Access Unit packet into a `DecodedVideoImage`.
+    /// Decodes a single H.264 Annex-B Access Unit packet directly into an `IOSurface`-backed
+    /// `CVPixelBuffer` (`DecodedVideoSurface`) without CPU `CGImage` conversion.
     ///
     /// Returns `nil` when parameter sets are not yet available, when the packet contains
     /// no VCL NAL units, or when a non-IDR frame arrives before the first IDR keyframe.
-    public func decode(_ packet: H264FramePacket) throws -> DecodedVideoImage? {
+    public func decodeSurface(_ packet: H264FramePacket) throws -> DecodedVideoSurface? {
         let startNs = DispatchTime.now().uptimeNanoseconds
 
         let nals = AnnexBNalParser.parseNalUnits(packet.annexBData)
@@ -252,14 +299,7 @@ public final class VideoToolboxH264Decoder {
             guard status == noErr, let pixelBuffer = imageBuffer else {
                 return
             }
-            var cgImageOut: CGImage?
-            let imageStatus = VTCreateCGImageFromCVPixelBuffer(
-                pixelBuffer,
-                options: nil,
-                imageOut: &cgImageOut
-            )
-            capture.imageStatus = imageStatus
-            capture.image = cgImageOut
+            capture.pixelBuffer = pixelBuffer
         }
 
         guard decodeStatus == noErr else {
@@ -273,8 +313,8 @@ public final class VideoToolboxH264Decoder {
             seenKeyframe = false
             throw VideoToolboxDecoderError.decodeFailed(capture.callbackStatus)
         }
-        guard capture.imageStatus == noErr, let image = capture.image else {
-            throw VideoToolboxDecoderError.imageConversionFailed(capture.imageStatus)
+        guard let pixelBuffer = capture.pixelBuffer else {
+            return nil
         }
 
         if hasIdr {
@@ -284,8 +324,40 @@ public final class VideoToolboxH264Decoder {
         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
         let decodeDurationUs = max(1, elapsedNs / 1_000)
 
-        return DecodedVideoImage(
+        return DecodedVideoSurface(
             sequence: packet.sequence,
+            width: UInt32(CVPixelBufferGetWidth(pixelBuffer)),
+            height: UInt32(CVPixelBufferGetHeight(pixelBuffer)),
+            pixelBuffer: pixelBuffer,
+            decodeDurationUs: decodeDurationUs
+        )
+    }
+
+    /// Decodes a single H.264 Annex-B Access Unit packet into a `DecodedVideoImage`.
+    ///
+    /// Returns `nil` when parameter sets are not yet available, when the packet contains
+    /// no VCL NAL units, or when a non-IDR frame arrives before the first IDR keyframe.
+    public func decode(_ packet: H264FramePacket) throws -> DecodedVideoImage? {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        guard let surface = try decodeSurface(packet) else {
+            return nil
+        }
+
+        var cgImageOut: CGImage?
+        let imageStatus = VTCreateCGImageFromCVPixelBuffer(
+            surface.pixelBuffer,
+            options: nil,
+            imageOut: &cgImageOut
+        )
+        guard imageStatus == noErr, let image = cgImageOut else {
+            throw VideoToolboxDecoderError.imageConversionFailed(imageStatus)
+        }
+
+        let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
+        let decodeDurationUs = max(1, elapsedNs / 1_000)
+
+        return DecodedVideoImage(
+            sequence: surface.sequence,
             width: UInt32(image.width),
             height: UInt32(image.height),
             image: image,
@@ -437,9 +509,10 @@ public final class VideoToolboxH264Decoder {
     }
 }
 
-private final class DecodeOutputCapture {
+/// Synchronous decode callback capture box used only within a single
+/// `VTDecompressionSessionDecodeFrame` call (`flags: []`, completes before returning).
+private final class DecodeOutputCapture: @unchecked Sendable {
     var callbackInvoked = false
     var callbackStatus: OSStatus = noErr
-    var imageStatus: OSStatus = noErr
-    var image: CGImage?
+    var pixelBuffer: CVPixelBuffer?
 }

@@ -18,13 +18,13 @@ struct ViewerWindowView: View {
 
             // Live video canvas
             VideoSurfaceView(
-                image: state.currentImage,
+                frameContents: state.currentFrameContents,
                 sequence: state.currentFrameSequence,
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
                 hideLocalCursor: state.inputEnabled
                     && state.inputCaptureActive
                     && !hoveringToolbar
-                    && state.currentImage != nil,
+                    && state.hasActiveFrame,
                 videoResolution: state.currentResolution,
                 onRenderCommit: { durationUs in
                     state.recordRenderCommit(durationUs: durationUs)
@@ -47,7 +47,7 @@ struct ViewerWindowView: View {
             .ignoresSafeArea()
 
             // Empty / waiting / error placeholder when no video frame is displayed yet
-            if state.currentImage == nil {
+            if !state.hasActiveFrame {
                 placeholderView(strings: strings)
             }
 
@@ -120,7 +120,7 @@ struct ViewerWindowView: View {
     }
 
     private var shouldShowToolbar: Bool {
-        if hoveringToolbar || state.currentImage == nil {
+        if hoveringToolbar || !state.hasActiveFrame {
             return true
         }
         if case .ended = state.streamPhase {

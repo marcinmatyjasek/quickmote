@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import XCTest
 @testable import QuickmoteViewerCore
@@ -77,6 +78,70 @@ final class LatestFrameMailboxTests: XCTestCase {
         XCTAssertEqual(entry.height, 1)
         let resolvedImage = try XCTUnwrap(entry.resolveCGImage())
         XCTAssertTrue(resolvedImage === cgImage)
+        XCTAssertNil(mailbox.takeLatest())
+    }
+
+    func testStoresDecodedVideoSurfaceCoalescesAndResolvesLayerContents() throws {
+        let mailbox = LatestFrameMailbox()
+
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+        ]
+        var pixelBuffer1: CVPixelBuffer?
+        let status1 = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            16,
+            16,
+            kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary,
+            &pixelBuffer1
+        )
+        XCTAssertEqual(status1, kCVReturnSuccess)
+        let pb1 = try XCTUnwrap(pixelBuffer1)
+
+        var pixelBuffer2: CVPixelBuffer?
+        let status2 = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            32,
+            24,
+            kCVPixelFormatType_32BGRA,
+            attributes as CFDictionary,
+            &pixelBuffer2
+        )
+        XCTAssertEqual(status2, kCVReturnSuccess)
+        let pb2 = try XCTUnwrap(pixelBuffer2)
+
+        let surface1 = DecodedVideoSurface(
+            sequence: 30,
+            width: 16,
+            height: 16,
+            pixelBuffer: pb1,
+            decodeDurationUs: 400
+        )
+        let surface2 = DecodedVideoSurface(
+            sequence: 31,
+            width: 32,
+            height: 24,
+            pixelBuffer: pb2,
+            decodeDurationUs: 350
+        )
+
+        let r1 = mailbox.store(surface1)
+        XCTAssertTrue(r1.needsSchedule)
+        XCTAssertEqual(r1.coalescedCount, 0)
+
+        let r2 = mailbox.store(surface2)
+        XCTAssertFalse(r2.needsSchedule)
+        XCTAssertEqual(r2.coalescedCount, 1)
+
+        let entry = try XCTUnwrap(mailbox.takeLatest())
+        XCTAssertEqual(entry.sequence, 31)
+        XCTAssertEqual(entry.width, 32)
+        XCTAssertEqual(entry.height, 24)
+        XCTAssertNotNil(entry.resolveLayerContents())
+        let resolvedImage = try XCTUnwrap(entry.resolveCGImage())
+        XCTAssertEqual(resolvedImage.width, 32)
+        XCTAssertEqual(resolvedImage.height, 24)
         XCTAssertNil(mailbox.takeLatest())
     }
 }

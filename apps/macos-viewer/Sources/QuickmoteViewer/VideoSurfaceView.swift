@@ -5,12 +5,13 @@ import QuartzCore
 import QuickmoteViewerCore
 import SwiftUI
 
-/// Layer-backed `NSView` that renders `CGImage` frames directly via `CALayer.contents`
-/// with aspect-fit scaling, zero SwiftUI image-copy overhead, and optional M3 pointer,
-/// mouse-button, and scroll capture mapped through `VideoCoordinateMapper`.
+/// Layer-backed `NSView` that renders zero-copy `IOSurface` or `CGImage` frames directly via
+/// `CALayer.contents` with aspect-fit scaling, zero SwiftUI image-copy overhead, and optional M3
+/// pointer, mouse-button, and scroll capture mapped through `VideoCoordinateMapper`.
 final class VideoLayerNSView: NSView {
     private var lastCommittedSequence: UInt64 = 0
-    private var lastImageResolution: (width: UInt32, height: UInt32)?
+    private var lastFrameResolution: (width: UInt32, height: UInt32)?
+    private var presentedFrame: PresentedFrameContents?
     private var trackingArea: NSTrackingArea?
     private var pointerInsideVideoRect: Bool = false
     private var isLocalCursorHidden: Bool = false
@@ -156,15 +157,16 @@ final class VideoLayerNSView: NSView {
         super.mouseExited(with: event)
     }
 
-    func present(image: CGImage?, sequence: UInt64, onRenderCommit: (UInt64) -> Void) {
-        if let image {
-            lastImageResolution = (UInt32(image.width), UInt32(image.height))
+    func present(frame: PresentedFrameContents?, sequence: UInt64, onRenderCommit: (UInt64) -> Void) {
+        if let frame {
+            lastFrameResolution = (frame.width, frame.height)
         } else {
-            lastImageResolution = nil
+            lastFrameResolution = nil
         }
 
-        guard let image, sequence != lastCommittedSequence else {
-            if image == nil {
+        guard let frame, sequence != lastCommittedSequence else {
+            if frame == nil {
+                presentedFrame = nil
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 layer?.contents = nil
@@ -178,9 +180,11 @@ final class VideoLayerNSView: NSView {
         let startNs = DispatchTime.now().uptimeNanoseconds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer?.contents = image
+        layer?.contents = frame.contents
         CATransaction.commit()
         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
+
+        presentedFrame = frame
 
         let durationUs = max(1, elapsedNs / 1_000)
         onRenderCommit(durationUs)
@@ -313,7 +317,7 @@ final class VideoLayerNSView: NSView {
     }
 
     private var effectiveVideoResolution: (width: UInt32, height: UInt32)? {
-        videoResolution ?? lastImageResolution
+        videoResolution ?? lastFrameResolution
     }
 
     private func mappedNormalizedPoint(for event: NSEvent) -> (xNorm: UInt16, yNorm: UInt16)? {
@@ -343,7 +347,7 @@ final class VideoLayerNSView: NSView {
 
 /// SwiftUI bridge for `VideoLayerNSView`.
 struct VideoSurfaceView: NSViewRepresentable {
-    let image: CGImage?
+    let frameContents: PresentedFrameContents?
     let sequence: UInt64
     let inputEnabled: Bool
     let hideLocalCursor: Bool
@@ -354,7 +358,7 @@ struct VideoSurfaceView: NSViewRepresentable {
     let onMouseScroll: ((Int32, Int32) -> Void)?
 
     init(
-        image: CGImage?,
+        frameContents: PresentedFrameContents?,
         sequence: UInt64,
         inputEnabled: Bool = false,
         hideLocalCursor: Bool = false,
@@ -364,7 +368,7 @@ struct VideoSurfaceView: NSViewRepresentable {
         onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)? = nil,
         onMouseScroll: ((Int32, Int32) -> Void)? = nil
     ) {
-        self.image = image
+        self.frameContents = frameContents
         self.sequence = sequence
         self.inputEnabled = inputEnabled
         self.hideLocalCursor = hideLocalCursor
@@ -383,7 +387,7 @@ struct VideoSurfaceView: NSViewRepresentable {
 
     func updateNSView(_ nsView: VideoLayerNSView, context: Context) {
         applyInputConfiguration(to: nsView)
-        nsView.present(image: image, sequence: sequence, onRenderCommit: onRenderCommit)
+        nsView.present(frame: frameContents, sequence: sequence, onRenderCommit: onRenderCommit)
     }
 
     private func applyInputConfiguration(to view: VideoLayerNSView) {

@@ -12,6 +12,28 @@ enum StreamPhase: Equatable {
     case error(String)
 }
 
+/// Sendable wrapper for `CALayer.contents` (either a zero-copy `IOSurface` or a `CGImage`)
+/// that keeps any backing `CVPixelBuffer` retained while displayed on screen to prevent
+/// premature `CVPixelBufferPool` recycling.
+struct PresentedFrameContents: @unchecked Sendable {
+    let contents: Any
+    let width: UInt32
+    let height: UInt32
+    private let retainedPixelBuffer: AnyObject?
+
+    init(
+        contents: Any,
+        width: UInt32,
+        height: UInt32,
+        retainedPixelBuffer: AnyObject? = nil
+    ) {
+        self.contents = contents
+        self.width = width
+        self.height = height
+        self.retainedPixelBuffer = retainedPixelBuffer
+    }
+}
+
 /// Main-actor observable view model connecting the background stdin pipe reader
 /// and stdout input pipe writer to the SwiftUI window, video surface, and diagnostics HUD.
 @MainActor
@@ -22,13 +44,17 @@ final class ViewerState: ObservableObject {
     @Published var inputCaptureActive: Bool
     @Published private(set) var inputEventsEmitted: UInt64 = 0
     @Published private(set) var streamPhase: StreamPhase = .waiting
-    @Published private(set) var currentImage: CGImage?
+    @Published private(set) var currentFrameContents: PresentedFrameContents?
     @Published private(set) var currentFrameSequence: UInt64 = 0
     @Published private(set) var currentResolution: (width: UInt32, height: UInt32)?
     @Published private(set) var telemetry: TelemetrySnapshot?
     @Published private(set) var renderStats: RenderLatencyStats?
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
+
+    var hasActiveFrame: Bool {
+        currentFrameContents != nil
+    }
 
     let customTitle: String?
     let inputModeLabel: String
@@ -230,9 +256,9 @@ final class ViewerState: ObservableObject {
                                     }
                                 }
                             case .h264Frame(let packet):
-                                let decoded: DecodedVideoImage?
+                                let decoded: DecodedVideoSurface?
                                 do {
-                                    decoded = try vtDecoder.decode(packet)
+                                    decoded = try vtDecoder.decodeSurface(packet)
                                 } catch VideoToolboxDecoderError.decodeFailed {
                                     // Recover cleanly on the next IDR if an upstream frame was lost.
                                     vtDecoder.resetKeyframeState()
@@ -324,11 +350,23 @@ final class ViewerState: ObservableObject {
         guard let entry = mailbox.takeLatest() else { return }
         coalescedFrames = mailbox.totalCoalescedFrames
 
-        guard let cgImage = entry.resolveCGImage() else {
+        guard let layerContents = entry.resolveLayerContents() else {
             return
         }
 
-        currentImage = cgImage
+        let retainedPixelBuffer: AnyObject?
+        if case .decodedSurface(let surface) = entry {
+            retainedPixelBuffer = surface.pixelBuffer
+        } else {
+            retainedPixelBuffer = nil
+        }
+
+        currentFrameContents = PresentedFrameContents(
+            contents: layerContents,
+            width: entry.width,
+            height: entry.height,
+            retainedPixelBuffer: retainedPixelBuffer
+        )
         currentFrameSequence = entry.sequence
         currentResolution = (entry.width, entry.height)
         if case .waiting = streamPhase {

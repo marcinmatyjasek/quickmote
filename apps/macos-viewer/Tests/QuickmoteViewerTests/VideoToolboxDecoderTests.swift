@@ -167,6 +167,63 @@ final class VideoToolboxDecoderTests: XCTestCase {
         XCTAssertEqual(decodedRecovery.image.height, 64)
     }
 
+    func testVideoToolboxDecoderDecodeSurfaceReturnsIOSurfaceBackedPixelBufferForIdrAndPFrame() throws {
+        let decoder = VideoToolboxH264Decoder()
+        defer { decoder.invalidate() }
+
+        let earlyPFrame = H264FramePacket(
+            sequence: 10,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 1_000,
+            encodeUs: 1_200,
+            annexBData: makePSliceAnnexB()
+        )
+        XCTAssertNil(try decoder.decodeSurface(earlyPFrame))
+
+        let keyframe = H264FramePacket(
+            sequence: 11,
+            width: 64,
+            height: 64,
+            isKeyframe: true,
+            captureUs: 17_667,
+            encodeUs: 17_900,
+            annexBData: makeKeyframeAnnexB()
+        )
+        let idrSurface = try XCTUnwrap(try decoder.decodeSurface(keyframe))
+        XCTAssertEqual(idrSurface.sequence, 11)
+        XCTAssertEqual(idrSurface.width, 64)
+        XCTAssertEqual(idrSurface.height, 64)
+        XCTAssertEqual(CVPixelBufferGetWidth(idrSurface.pixelBuffer), 64)
+        XCTAssertEqual(CVPixelBufferGetHeight(idrSurface.pixelBuffer), 64)
+        XCTAssertNotNil(idrSurface.ioSurfaceObject)
+        XCTAssertGreaterThanOrEqual(idrSurface.decodeDurationUs, 1)
+
+        // Lazy CGImage fallback should also produce the expected solid-blue 64x64 frame.
+        let fallbackImage = try XCTUnwrap(idrSurface.makeCGImage())
+        let centerRgba = try sampleCenterPixelRGBA(from: fallbackImage)
+        XCTAssertLessThan(centerRgba.r, 40)
+        XCTAssertLessThan(centerRgba.g, 40)
+        XCTAssertGreaterThan(centerRgba.b, 200)
+
+        let deltaFrame = H264FramePacket(
+            sequence: 12,
+            width: 64,
+            height: 64,
+            isKeyframe: false,
+            captureUs: 34_333,
+            encodeUs: 34_500,
+            annexBData: makePSliceAnnexB()
+        )
+        let deltaSurface = try XCTUnwrap(try decoder.decodeSurface(deltaFrame))
+        XCTAssertEqual(deltaSurface.sequence, 12)
+        XCTAssertEqual(deltaSurface.width, 64)
+        XCTAssertEqual(deltaSurface.height, 64)
+        XCTAssertNotNil(deltaSurface.ioSurfaceObject)
+        XCTAssertGreaterThanOrEqual(deltaSurface.decodeDurationUs, 1)
+    }
+
     private func sampleCenterPixelRGBA(from image: CGImage) throws -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
         let width = image.width
         let height = image.height
