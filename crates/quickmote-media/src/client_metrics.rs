@@ -1,10 +1,14 @@
 //! Client-side video streaming telemetry: datagrams, frame drop breakdown, FPS, bitrate, and
 //! per-stage latency percentiles (capture, encode, decode, render, and RTT).
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use crate::decoder::DecodedFrame;
 use crate::metrics::PercentileSummary;
+
+/// Default maximum number of recent latency samples retained per telemetry stage.
+pub const DEFAULT_MAX_LATENCY_SAMPLES: usize = 600;
 
 /// Reason a video frame was dropped on the client side before presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +86,11 @@ pub struct ClientVideoMetricsSummary {
 }
 
 /// Incremental collector recording client video receive, decode, render, drop, and RTT telemetry.
-#[derive(Debug, Default, Clone)]
+///
+/// Latency sample buffers are bounded to a rolling window (default [`DEFAULT_MAX_LATENCY_SAMPLES`])
+/// so memory stays O(1) and [`summarize`](Self::summarize) remains fast over multi-hour sessions,
+/// while cumulative frame/datagram/byte counters remain exact.
+#[derive(Debug, Clone)]
 pub struct ClientVideoMetricsCollector {
     frames_received: u64,
     frames_decoded: u64,
@@ -94,18 +102,70 @@ pub struct ClientVideoMetricsCollector {
     keyframe_requests_sent: u64,
     datagrams_received: u64,
     total_bytes_received: u64,
-    capture_us: Vec<u64>,
-    encode_us: Vec<u64>,
-    decode_us: Vec<u64>,
-    render_us: Vec<u64>,
-    rtt_us: Vec<u64>,
+    max_samples: usize,
+    capture_us: VecDeque<u64>,
+    encode_us: VecDeque<u64>,
+    decode_us: VecDeque<u64>,
+    render_us: VecDeque<u64>,
+    rtt_us: VecDeque<u64>,
+}
+
+impl Default for ClientVideoMetricsCollector {
+    fn default() -> Self {
+        Self::with_max_samples(DEFAULT_MAX_LATENCY_SAMPLES)
+    }
 }
 
 impl ClientVideoMetricsCollector {
-    /// Creates an empty [`ClientVideoMetricsCollector`].
+    /// Creates an empty [`ClientVideoMetricsCollector`] using [`DEFAULT_MAX_LATENCY_SAMPLES`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty [`ClientVideoMetricsCollector`] retaining at most `max_samples`
+    /// most-recent latency samples per stage (`max_samples` is clamped to at least `1`).
+    #[must_use]
+    pub fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        let initial_cap = cap.min(DEFAULT_MAX_LATENCY_SAMPLES);
+        Self {
+            frames_received: 0,
+            frames_decoded: 0,
+            frames_rendered: 0,
+            frames_dropped_network: 0,
+            frames_dropped_dependency: 0,
+            frames_dropped_render: 0,
+            keyframes_decoded: 0,
+            keyframe_requests_sent: 0,
+            datagrams_received: 0,
+            total_bytes_received: 0,
+            max_samples: cap,
+            capture_us: VecDeque::with_capacity(initial_cap),
+            encode_us: VecDeque::with_capacity(initial_cap),
+            decode_us: VecDeque::with_capacity(initial_cap),
+            render_us: VecDeque::with_capacity(initial_cap),
+            rtt_us: VecDeque::with_capacity(initial_cap),
+        }
+    }
+
+    fn push_bounded(buf: &mut VecDeque<u64>, value: u64, max_samples: usize) {
+        if buf.len() >= max_samples {
+            buf.pop_front();
+        }
+        buf.push_back(value);
+    }
+
+    fn percentile_from_deque(samples: &VecDeque<u64>) -> PercentileSummary {
+        let (front, back) = samples.as_slices();
+        if back.is_empty() {
+            PercentileSummary::from_micros(front)
+        } else {
+            let mut contiguous = Vec::with_capacity(samples.len());
+            contiguous.extend_from_slice(front);
+            contiguous.extend_from_slice(back);
+            PercentileSummary::from_micros(&contiguous)
+        }
     }
 
     /// Records receipt of a network datagram of `bytes` length.
@@ -125,15 +185,27 @@ impl ClientVideoMetricsCollector {
         if frame.is_keyframe {
             self.keyframes_decoded = self.keyframes_decoded.saturating_add(1);
         }
-        self.capture_us.push(frame.capture_duration_us());
-        self.encode_us.push(frame.encode_duration_us());
-        self.decode_us.push(frame.decode_duration_us());
+        Self::push_bounded(
+            &mut self.capture_us,
+            frame.capture_duration_us(),
+            self.max_samples,
+        );
+        Self::push_bounded(
+            &mut self.encode_us,
+            frame.encode_duration_us(),
+            self.max_samples,
+        );
+        Self::push_bounded(
+            &mut self.decode_us,
+            frame.decode_duration_us(),
+            self.max_samples,
+        );
     }
 
     /// Records a rendered frame and its render/present duration in microseconds.
     pub fn record_frame_rendered(&mut self, render_duration_us: u64) {
         self.frames_rendered = self.frames_rendered.saturating_add(1);
-        self.render_us.push(render_duration_us);
+        Self::push_bounded(&mut self.render_us, render_duration_us, self.max_samples);
     }
 
     /// Records a dropped frame classified by [`FrameDropKind`].
@@ -158,7 +230,7 @@ impl ClientVideoMetricsCollector {
 
     /// Records a measured transport round-trip time sample in microseconds.
     pub fn record_rtt_us(&mut self, rtt_us: u64) {
-        self.rtt_us.push(rtt_us);
+        Self::push_bounded(&mut self.rtt_us, rtt_us, self.max_samples);
     }
 
     /// Produces a [`ClientVideoMetricsSummary`] over a measurement window of `elapsed_us`
@@ -205,11 +277,11 @@ impl ClientVideoMetricsCollector {
             elapsed_ms,
             achieved_fps,
             avg_bitrate_kbps,
-            capture_ms: PercentileSummary::from_micros(&self.capture_us),
-            encode_ms: PercentileSummary::from_micros(&self.encode_us),
-            decode_ms: PercentileSummary::from_micros(&self.decode_us),
-            render_ms: PercentileSummary::from_micros(&self.render_us),
-            rtt_ms: PercentileSummary::from_micros(&self.rtt_us),
+            capture_ms: Self::percentile_from_deque(&self.capture_us),
+            encode_ms: Self::percentile_from_deque(&self.encode_us),
+            decode_ms: Self::percentile_from_deque(&self.decode_us),
+            render_ms: Self::percentile_from_deque(&self.render_us),
+            rtt_ms: Self::percentile_from_deque(&self.rtt_us),
         }
     }
 }

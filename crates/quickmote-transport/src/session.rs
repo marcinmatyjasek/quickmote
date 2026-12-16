@@ -29,8 +29,7 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 6;
-const PACED_BURST_DELAY: Duration = Duration::from_micros(200);
+const PACED_BURST_FRAGMENTS: usize = 24;
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,12 +386,9 @@ impl HostVideoSession {
     }
 
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
-    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments in paced bursts over unreliable
-    /// QUIC datagrams.
-    ///
-    /// Small frames (`<= 6` fragments) are transmitted immediately with zero sleep overhead. Larger
-    /// frames (such as keyframes) are sent in bursts of 6 fragments separated by 200 µs micro-paces
-    /// to avoid overflowing Wi-Fi and WireGuard transmit queues.
+    /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams,
+    /// yielding cooperatively between bursts of 24 fragments so Quinn's BBR congestion controller
+    /// handles wire pacing smoothly without stalling `SessionControl` or `HostInputReceiver`.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -412,7 +408,7 @@ impl HostVideoSession {
                 .map_err(|err| TransportError::Datagram(err.to_string()))?;
             let sent = idx + 1;
             if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
-                tokio::time::sleep(PACED_BURST_DELAY).await;
+                tokio::task::yield_now().await;
             }
         }
         Ok(count)
@@ -791,6 +787,11 @@ impl ClientVideoSession {
         let mut keyframe_requested = false;
 
         loop {
+            let expiry_sleep = self
+                .reassembler
+                .next_expiry_delay_us(self.elapsed_us())
+                .map(|delay_us| tokio::time::sleep(Duration::from_micros(delay_us.max(1_000))));
+
             tokio::select! {
                 biased;
 
@@ -899,6 +900,26 @@ impl ClientVideoSession {
                             return Ok(ClientRecvEvent::Ended { reason });
                         }
                         Err(err) => return Err(err),
+                    }
+                }
+
+                () = async {
+                    if let Some(sleep) = expiry_sleep {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let output = self.reassembler.expire_stale(self.elapsed_us());
+                    dropped.extend(output.dropped);
+                    if output.request_keyframe {
+                        keyframe_requested = true;
+                        let last_good = self.reassembler.last_delivered_sequence();
+                        self.send_keyframe_request(
+                            KeyframeRequestReason::PacketLoss,
+                            last_good,
+                        )
+                        .await?;
                     }
                 }
             }

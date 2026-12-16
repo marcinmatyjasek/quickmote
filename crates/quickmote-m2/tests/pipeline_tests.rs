@@ -652,9 +652,11 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
         client_report.metrics.frames_dropped_render,
         client_report.metrics.frames_rendered
     );
+    assert_eq!(client_report.metrics.frames_dropped_network, 0);
+    assert!(client_report.metrics.keyframe_requests_sent >= 1);
     assert!(client_report.metrics.frames_rendered > 0);
     assert_eq!(
-        client_report.metrics.frames_rendered + client_report.metrics.frames_dropped_render,
+        client_report.metrics.frames_rendered + client_report.metrics.frames_dropped_total,
         total_frames
     );
 }
@@ -838,4 +840,141 @@ async fn live_quic_loopback_click_latency_bench_verifies_m3_input_and_measures_a
     assert!(report.click_latency.latency_ms.p50 > 0.0);
     assert!(report.click_latency.mvp_targets.meets_all());
     assert!(report.frames_decoded >= 7);
+}
+
+#[tokio::test]
+async fn host_stream_forces_immediate_keyframe_on_client_keyframe_request() {
+    let dimensions = VideoDimensions::new(160, 90).expect("valid dimensions");
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features: FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+        codecs: vec![Codec::H264],
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let video = VideoStreamParams {
+        width: 160,
+        height: 90,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().expect("server local addr");
+    let fingerprint = server.fingerprint();
+
+    // Very large GOP interval (1000) so only frame 0 would naturally be an IDR; any second IDR
+    // must come from the host honoring the client's KeyframeRequest.
+    let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+        width: 160,
+        height: 90,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: None,
+        pace_realtime: true,
+    })
+    .expect("synthetic source");
+    let encoder = FakeVideoEncoder::new(EncoderConfig {
+        dimensions,
+        fps: 60,
+        bitrate_kbps: 1000,
+        keyframe_interval: 1_000,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    })
+    .expect("fake encoder");
+
+    let (host_session, mut client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 160,
+                preferred_height: 90,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fingerprint),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("handshake succeeds");
+
+    let host_task = tokio::spawn(run_host_stream(
+        host_session,
+        Box::new(source),
+        Box::new(encoder),
+        video,
+        0,
+        Vec::new(),
+        None,
+    ));
+
+    // Receive initial IDR frame 0 and at least one P-frame.
+    let first = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+        .await
+        .expect("initial frame timeout")
+        .expect("initial frame ok");
+    assert!(matches!(
+        first,
+        quickmote_transport::ClientRecvEvent::Frame { frame, .. } if frame.is_keyframe
+    ));
+
+    let second = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+        .await
+        .expect("second frame timeout")
+        .expect("second frame ok");
+    assert!(matches!(
+        second,
+        quickmote_transport::ClientRecvEvent::Frame { frame, .. } if !frame.is_keyframe
+    ));
+
+    // Send an out-of-band KeyframeRequest and verify the host emits a forced IDR well before GOP 1000.
+    client_session
+        .send_keyframe_request(
+            quickmote_protocol::KeyframeRequestReason::PacketLoss,
+            Some(1),
+        )
+        .await
+        .expect("send keyframe request");
+
+    let mut saw_forced_idr = false;
+    for _ in 0..30 {
+        let evt = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+            .await
+            .expect("forced IDR wait timeout")
+            .expect("recv frame ok");
+        if let quickmote_transport::ClientRecvEvent::Frame { frame, .. } = evt {
+            if frame.is_keyframe {
+                saw_forced_idr = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_forced_idr,
+        "host must emit a forced IDR keyframe promptly after KeyframeRequest"
+    );
+
+    client_session
+        .send_session_end("keyframe test done")
+        .await
+        .expect("send session end");
+    client_session.close();
+
+    let host_report = host_task
+        .await
+        .expect("host task join")
+        .expect("host stream ok");
+    server.close();
+    assert!(host_report.keyframe_requests_handled >= 1);
 }

@@ -1,9 +1,10 @@
 //! Milestone M2 host streamer, client receiver, and end-to-end QUIC loopback benchmark runners.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quickmote_capture::{
@@ -30,8 +31,8 @@ use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
     ButtonState, DropReason, FeatureFlags, FrameReassemblerConfig, InputEvent, InputEventPayload,
-    KeyState, ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram,
-    ProtocolVersion,
+    KeyState, KeyframeRequestReason, ModifierFlags, MouseButton, NegotiationOffer,
+    PointerPositionDatagram, ProtocolVersion,
 };
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
@@ -54,6 +55,8 @@ use crate::sink::{FrameSink, HeadlessBenchSink, MacOsWindowSink, ViewerTelemetry
 pub const SCHEMA_VERSION: u32 = 1;
 
 const HOST_PACKET_CHANNEL_CAPACITY: usize = 4;
+const HOST_LIVE_PACKET_CHANNEL_CAPACITY: usize = 2;
+const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
@@ -62,6 +65,7 @@ const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const TELEMETRY_FRAME_INTERVAL: u64 = 10;
 const TELEMETRY_TIME_INTERVAL: Duration = Duration::from_millis(250);
+const ROLLING_RATE_WINDOW: Duration = Duration::from_secs(2);
 
 /// Complete session report produced by `quickmote-m2 client` or `quickmote-m2 loopback-bench`.
 #[derive(Debug, Clone, PartialEq)]
@@ -722,6 +726,29 @@ pub struct HostStreamRunParams {
     pub warnings: Vec<String>,
 }
 
+#[derive(Default)]
+struct LiveCaptureSlot {
+    latest: Option<CapturedFrame>,
+    closed: bool,
+    error: Option<M2Error>,
+}
+
+fn maybe_apply_keyframe_request(
+    encoder: &mut dyn VideoEncoder,
+    keyframe_requested: &AtomicBool,
+    last_forced_keyframe: &mut Option<Instant>,
+) -> Result<(), M2Error> {
+    if keyframe_requested.swap(false, Ordering::AcqRel) {
+        let allow_force =
+            last_forced_keyframe.is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_MIN_INTERVAL);
+        if allow_force {
+            encoder.request_keyframe()?;
+            *last_forced_keyframe = Some(Instant::now());
+        }
+    }
+    Ok(())
+}
+
 /// Runs a live host capture -> encode -> QUIC datagram streaming session while concurrently
 /// servicing client control messages and injecting remote M3 input events into `injector`.
 ///
@@ -767,66 +794,227 @@ pub async fn run_host_stream_with_input(
         None
     };
 
-    let (tx, mut rx) =
-        mpsc::channel::<Result<EncodedPacket, M2Error>>(HOST_PACKET_CHANNEL_CAPACITY);
+    let channel_capacity = if max_frames == 0 {
+        HOST_LIVE_PACKET_CHANNEL_CAPACITY
+    } else {
+        HOST_PACKET_CHANNEL_CAPACITY
+    };
+    let (tx, mut rx) = mpsc::channel::<Result<EncodedPacket, M2Error>>(channel_capacity);
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let worker_stop = Arc::clone(&stop_flag);
+    let keyframe_requested = Arc::new(AtomicBool::new(false));
 
-    let worker = tokio::task::spawn_blocking(move || {
-        let mut captured_count = 0u64;
-        while !worker_stop.load(Ordering::Relaxed)
-            && (max_frames == 0 || captured_count < max_frames)
-        {
-            match source.next_frame() {
-                Ok(captured) => {
-                    captured_count = captured_count.saturating_add(1);
-                    let raw = match captured_to_raw_frame(captured) {
-                        Ok(raw) => raw,
-                        Err(err) => {
-                            let _ = tx.blocking_send(Err(err));
-                            source.stop();
-                            return;
+    let (live_capture_slot, capture_worker, encode_worker) = if max_frames == 0 {
+        let slot_pair = Arc::new((Mutex::new(LiveCaptureSlot::default()), Condvar::new()));
+        let cap_stop = Arc::clone(&stop_flag);
+        let cap_slot = Arc::clone(&slot_pair);
+        let capture_worker = tokio::task::spawn_blocking(move || {
+            let (lock, cvar) = &*cap_slot;
+            while !cap_stop.load(Ordering::Relaxed) {
+                match source.next_frame() {
+                    Ok(captured) => {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.closed || cap_stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                    };
-                    match encoder.encode(&raw) {
-                        Ok(packets) => {
-                            for packet in packets {
-                                if tx.blocking_send(Ok(packet)).is_err() {
-                                    source.stop();
-                                    return;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.blocking_send(Err(M2Error::Media(err)));
-                            source.stop();
-                            return;
-                        }
+                        guard.latest = Some(captured);
+                        drop(guard);
+                        cvar.notify_one();
                     }
-                }
-                Err(CaptureError::EndOfStream) => break,
-                Err(err) => {
-                    let _ = tx.blocking_send(Err(M2Error::Capture(err)));
-                    source.stop();
-                    return;
-                }
-            }
-        }
-
-        source.stop();
-        match encoder.finish() {
-            Ok(trailing) => {
-                for packet in trailing {
-                    if tx.blocking_send(Ok(packet)).is_err() {
+                    Err(CaptureError::EndOfStream) => {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.closed = true;
+                        drop(guard);
+                        cvar.notify_all();
+                        break;
+                    }
+                    Err(err) => {
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.error = Some(M2Error::Capture(err));
+                        guard.closed = true;
+                        drop(guard);
+                        cvar.notify_all();
                         break;
                     }
                 }
             }
-            Err(err) => {
-                let _ = tx.blocking_send(Err(M2Error::Media(err)));
+            source.stop();
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            drop(guard);
+            cvar.notify_all();
+        });
+
+        let enc_stop = Arc::clone(&stop_flag);
+        let enc_kf = Arc::clone(&keyframe_requested);
+        let enc_slot = Arc::clone(&slot_pair);
+        let encode_worker = tokio::task::spawn_blocking(move || {
+            let (lock, cvar) = &*enc_slot;
+            let mut encode_seq = 0u64;
+            let mut last_forced_keyframe: Option<Instant> = None;
+
+            loop {
+                let next_item = {
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    loop {
+                        if enc_stop.load(Ordering::Relaxed) {
+                            break None;
+                        }
+                        if let Some(frame) = guard.latest.take() {
+                            break Some(Ok(frame));
+                        }
+                        if let Some(err) = guard.error.take() {
+                            break Some(Err(err));
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                };
+
+                let captured = match next_item {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(err)) => {
+                        let _ = tx.blocking_send(Err(err));
+                        return;
+                    }
+                    None => break,
+                };
+
+                let mut raw = match captured_to_raw_frame(captured) {
+                    Ok(raw) => raw,
+                    Err(err) => {
+                        enc_stop.store(true, Ordering::Relaxed);
+                        let _ = tx.blocking_send(Err(err));
+                        return;
+                    }
+                };
+                // Keep encoded wire sequence numbers contiguous even when capture overwrites an
+                // unconsumed older frame in the 1-slot live mailbox.
+                raw.sequence = encode_seq;
+                encode_seq = encode_seq.saturating_add(1);
+
+                if let Err(err) =
+                    maybe_apply_keyframe_request(&mut *encoder, &enc_kf, &mut last_forced_keyframe)
+                {
+                    enc_stop.store(true, Ordering::Relaxed);
+                    let _ = tx.blocking_send(Err(err));
+                    return;
+                }
+
+                match encoder.encode(&raw) {
+                    Ok(packets) => {
+                        for packet in packets {
+                            if tx.blocking_send(Ok(packet)).is_err() {
+                                enc_stop.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        enc_stop.store(true, Ordering::Relaxed);
+                        let _ = tx.blocking_send(Err(M2Error::Media(err)));
+                        return;
+                    }
+                }
             }
-        }
-    });
+
+            match encoder.finish() {
+                Ok(trailing) => {
+                    for packet in trailing {
+                        if tx.blocking_send(Ok(packet)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(M2Error::Media(err)));
+                }
+            }
+        });
+
+        (Some(slot_pair), Some(capture_worker), encode_worker)
+    } else {
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_kf = Arc::clone(&keyframe_requested);
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut captured_count = 0u64;
+            let mut last_forced_keyframe: Option<Instant> = None;
+            while !worker_stop.load(Ordering::Relaxed) && captured_count < max_frames {
+                match source.next_frame() {
+                    Ok(captured) => {
+                        captured_count = captured_count.saturating_add(1);
+                        let raw = match captured_to_raw_frame(captured) {
+                            Ok(raw) => raw,
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(err));
+                                source.stop();
+                                return;
+                            }
+                        };
+                        if let Err(err) = maybe_apply_keyframe_request(
+                            &mut *encoder,
+                            &worker_kf,
+                            &mut last_forced_keyframe,
+                        ) {
+                            let _ = tx.blocking_send(Err(err));
+                            source.stop();
+                            return;
+                        }
+                        match encoder.encode(&raw) {
+                            Ok(packets) => {
+                                for packet in packets {
+                                    if tx.blocking_send(Ok(packet)).is_err() {
+                                        source.stop();
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = tx.blocking_send(Err(M2Error::Media(err)));
+                                source.stop();
+                                return;
+                            }
+                        }
+                    }
+                    Err(CaptureError::EndOfStream) => break,
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(M2Error::Capture(err)));
+                        source.stop();
+                        return;
+                    }
+                }
+            }
+
+            source.stop();
+            match encoder.finish() {
+                Ok(trailing) => {
+                    for packet in trailing {
+                        if tx.blocking_send(Ok(packet)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(M2Error::Media(err)));
+                }
+            }
+        });
+
+        (None, None, worker)
+    };
 
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
@@ -864,6 +1052,7 @@ pub async fn run_host_stream_with_input(
                     Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
                     Ok(HostControlEvent::KeyframeRequested { .. }) => {
                         keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
+                        keyframe_requested.store(true, Ordering::Release);
                     }
                     Ok(HostControlEvent::SessionEnded { .. })
                     | Err(TransportError::SessionEnded(_) | TransportError::ControlStream(_)) => {
@@ -886,8 +1075,20 @@ pub async fn run_host_stream_with_input(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    if let Some(slot_pair) = &live_capture_slot {
+        let (lock, cvar) = &**slot_pair;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        drop(guard);
+        cvar.notify_all();
+    }
     drop(rx);
-    let _ = worker.await;
+    let _ = encode_worker.await;
+    if let Some(capture_worker) = capture_worker {
+        let _ = capture_worker.await;
+    }
 
     if let Some(err) = worker_error {
         let _ = input_stop_tx.send(true);
@@ -1422,6 +1623,58 @@ struct ConsumerWorkerContext {
     input_events_sent: Option<Arc<AtomicU64>>,
 }
 
+struct RollingRateWindow {
+    window: Duration,
+    started_at: Instant,
+    entries: VecDeque<(Instant, u64)>,
+    total_bytes: u64,
+}
+
+impl RollingRateWindow {
+    fn new(started_at: Instant, window: Duration) -> Self {
+        Self {
+            window,
+            started_at,
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn record(&mut self, now: Instant, bytes: u64) {
+        self.entries.push_back((now, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.prune(now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, bytes)) = self.entries.front() {
+            if now.saturating_duration_since(ts) > self.window {
+                self.entries.pop_front();
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn rates(&mut self, now: Instant) -> (f64, f64) {
+        self.prune(now);
+        if self.entries.is_empty() {
+            return (0.0, 0.0);
+        }
+        let elapsed = now
+            .saturating_duration_since(self.started_at)
+            .min(self.window);
+        let secs = elapsed.as_secs_f64();
+        if secs <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let fps = self.entries.len() as f64 / secs;
+        let kbps = (self.total_bytes as f64 * 8.0) / (secs * 1_000.0);
+        (fps, kbps)
+    }
+}
+
 fn run_client_consumer_worker(
     mut rx: mpsc::Receiver<EncodedPacket>,
     mut ctx: ConsumerWorkerContext,
@@ -1429,18 +1682,22 @@ fn run_client_consumer_worker(
     let mut rendered_count = 0u64;
     let mut last_telemetry_at = Instant::now();
     let mut published_any_telemetry = false;
+    let mut rolling_rates = RollingRateWindow::new(ctx.started, ROLLING_RATE_WINDOW);
     let mut run_error: Option<M2Error> = None;
 
     let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
-                                       rendered: u64|
+                                       rendered: u64,
+                                       rates: &mut RollingRateWindow|
      -> Result<(), M2Error> {
         if !published_any_telemetry
             || rendered.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
             || last_telemetry_at.elapsed() >= TELEMETRY_TIME_INTERVAL
         {
+            let now = Instant::now();
             let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
-            let telemetry = build_viewer_telemetry(
+            let (live_fps, live_bitrate_kbps) = rates.rates(now);
+            let mut telemetry = build_viewer_telemetry(
                 &ctx.video_params,
                 ctx.codec,
                 ctx.decoder_backend,
@@ -1454,9 +1711,11 @@ fn run_client_consumer_worker(
                         .map(|counter| counter.load(Ordering::Relaxed)),
                 ),
             );
+            telemetry.fps = live_fps;
+            telemetry.bitrate_kbps = live_bitrate_kbps;
             sink.publish_telemetry(&telemetry)?;
             published_any_telemetry = true;
-            last_telemetry_at = Instant::now();
+            last_telemetry_at = now;
         }
         Ok(())
     };
@@ -1473,6 +1732,7 @@ fn run_client_consumer_worker(
         match &mut ctx.decode_stage {
             ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
                 Ok(decoded_frames) => {
+                    let mut packet_bytes = packet.payload.len() as u64;
                     for decoded in decoded_frames {
                         if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
                             break;
@@ -1490,8 +1750,14 @@ fn run_client_consumer_worker(
                             guard.record_frame_decoded(&decoded);
                             guard.record_frame_rendered(render_us);
                         }
+                        rolling_rates.record(Instant::now(), packet_bytes);
+                        packet_bytes = 0;
                         rendered_count = rendered_count.saturating_add(1);
-                        if let Err(err) = maybe_publish_telemetry(&mut *ctx.sink, rendered_count) {
+                        if let Err(err) = maybe_publish_telemetry(
+                            &mut *ctx.sink,
+                            rendered_count,
+                            &mut rolling_rates,
+                        ) {
                             run_error = Some(err);
                             break;
                         }
@@ -1526,8 +1792,11 @@ fn run_client_consumer_worker(
                         guard.record_frame_decoded(&meta);
                         guard.record_frame_rendered(render_us);
                     }
+                    rolling_rates.record(Instant::now(), packet.payload.len() as u64);
                     rendered_count = rendered_count.saturating_add(1);
-                    if let Err(err) = maybe_publish_telemetry(&mut *ctx.sink, rendered_count) {
+                    if let Err(err) =
+                        maybe_publish_telemetry(&mut *ctx.sink, rendered_count, &mut rolling_rates)
+                    {
                         run_error = Some(err);
                     }
                 }
@@ -1686,6 +1955,8 @@ async fn run_client_stream_inner(
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
 
     let drop_when_full = mode != "loopback-bench";
+    let mut awaiting_consumer_keyframe = false;
+    let mut last_forwarded_seq: Option<u64> = None;
     let mut recv_error: Option<M2Error> = None;
 
     loop {
@@ -1732,44 +2003,83 @@ async fn run_client_stream_inner(
 
                         let packet = frame.into_encoded_packet(codec, video_params.encoder_backend);
                         if drop_when_full {
-                            match tx.try_send(packet) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(pkt)) => {
-                                    if consumer_hit_limit.load(Ordering::Acquire) {
-                                        let _ = session.send_session_end("max frames reached").await;
-                                        break;
+                            let pkt_seq = packet.sequence;
+                            let pkt_is_keyframe = packet.is_keyframe;
+                            if awaiting_consumer_keyframe && !pkt_is_keyframe {
+                                lock_metrics(&metrics)
+                                    .record_frame_dropped(FrameDropKind::DependencySkip);
+                            } else {
+                                match tx.try_send(packet) {
+                                    Ok(()) => {
+                                        awaiting_consumer_keyframe = false;
+                                        last_forwarded_seq = Some(pkt_seq);
                                     }
-                                    if pkt.is_keyframe {
-                                        match tokio::time::timeout(
-                                            CLIENT_KEYFRAME_SEND_TIMEOUT,
-                                            tx.send(pkt),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(())) => {}
-                                            Ok(Err(_)) => {
-                                                if consumer_hit_limit.load(Ordering::Acquire) {
+                                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                        if consumer_hit_limit.load(Ordering::Acquire) {
+                                            let _ =
+                                                session.send_session_end("max frames reached").await;
+                                            break;
+                                        }
+                                        if pkt.is_keyframe {
+                                            match tokio::time::timeout(
+                                                CLIENT_KEYFRAME_SEND_TIMEOUT,
+                                                tx.send(pkt),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(())) => {
+                                                    awaiting_consumer_keyframe = false;
+                                                    last_forwarded_seq = Some(pkt_seq);
+                                                }
+                                                Ok(Err(_)) => {
+                                                    if consumer_hit_limit.load(Ordering::Acquire) {
+                                                        let _ = session
+                                                            .send_session_end("max frames reached")
+                                                            .await;
+                                                    }
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    awaiting_consumer_keyframe = true;
+                                                    {
+                                                        let mut guard = lock_metrics(&metrics);
+                                                        guard.record_frame_dropped(
+                                                            FrameDropKind::RenderSkip,
+                                                        );
+                                                        guard.record_keyframe_request();
+                                                    }
                                                     let _ = session
-                                                        .send_session_end("max frames reached")
+                                                        .send_keyframe_request(
+                                                            KeyframeRequestReason::PacketLoss,
+                                                            last_forwarded_seq,
+                                                        )
                                                         .await;
                                                 }
-                                                break;
                                             }
-                                            Err(_) => {
-                                                lock_metrics(&metrics)
-                                                    .record_frame_dropped(FrameDropKind::RenderSkip);
+                                        } else {
+                                            awaiting_consumer_keyframe = true;
+                                            {
+                                                let mut guard = lock_metrics(&metrics);
+                                                guard.record_frame_dropped(
+                                                    FrameDropKind::RenderSkip,
+                                                );
+                                                guard.record_keyframe_request();
                                             }
+                                            let _ = session
+                                                .send_keyframe_request(
+                                                    KeyframeRequestReason::PacketLoss,
+                                                    last_forwarded_seq,
+                                                )
+                                                .await;
                                         }
-                                    } else {
-                                        lock_metrics(&metrics)
-                                            .record_frame_dropped(FrameDropKind::RenderSkip);
                                     }
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    if consumer_hit_limit.load(Ordering::Acquire) {
-                                        let _ = session.send_session_end("max frames reached").await;
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        if consumer_hit_limit.load(Ordering::Acquire) {
+                                            let _ =
+                                                session.send_session_end("max frames reached").await;
+                                        }
+                                        break;
                                     }
-                                    break;
                                 }
                             }
                         } else if tx.send(packet).await.is_err() {
@@ -2149,7 +2459,7 @@ pub async fn run_client_cli(
             preferred_fps: 60,
             network_policy,
             trust_policy,
-            reassembler: FrameReassemblerConfig::default(),
+            reassembler: FrameReassemblerConfig::low_latency(),
         },
     )
     .await?;
@@ -3440,4 +3750,35 @@ async fn run_click_trials(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolling_rate_window_tracks_live_fps_and_bitrate_over_sliding_window() {
+        let t0 = Instant::now();
+        let mut window = RollingRateWindow::new(t0, Duration::from_secs(2));
+        assert_eq!(window.rates(t0), (0.0, 0.0));
+
+        // 20 frames of 5_000 bytes each during the first 1 second (100_000 bytes / 1s = 800 kbps).
+        for i in 1..=20u64 {
+            let ts = t0 + Duration::from_millis(i * 50);
+            window.record(ts, 5_000);
+        }
+        let (fps_1s, kbps_1s) = window.rates(t0 + Duration::from_secs(1));
+        assert!((fps_1s - 20.0).abs() < 1e-6);
+        assert!((kbps_1s - 800.0).abs() < 1e-6);
+
+        // Advance to t = 5s and record only 10 frames of 2_500 bytes across t=3.2s..=5.0s
+        // (old frames from t <= 1s are evicted; window covers 2s -> 5 fps, 100 kbps).
+        for i in 1..=10u64 {
+            let ts = t0 + Duration::from_millis(3_000 + i * 200);
+            window.record(ts, 2_500);
+        }
+        let (fps_5s, kbps_5s) = window.rates(t0 + Duration::from_secs(5));
+        assert!((fps_5s - 5.0).abs() < 1e-6);
+        assert!((kbps_5s - 100.0).abs() < 1e-6);
+    }
 }

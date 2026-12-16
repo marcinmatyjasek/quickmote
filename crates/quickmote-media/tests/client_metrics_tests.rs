@@ -1,6 +1,6 @@
 use quickmote_media::{
     ClientVideoMetricsCollector, DecodedFrame, DecoderBackendKind, FrameDropKind, PixelFormat,
-    VideoDimensions,
+    VideoDimensions, DEFAULT_MAX_LATENCY_SAMPLES,
 };
 
 fn assert_approx(actual: f64, expected: f64) {
@@ -186,4 +186,44 @@ fn client_metrics_all_dropped_yields_100_percent_drop_rate() {
     assert_eq!(summary.frames_dropped_total, 3);
     assert_approx(summary.drop_rate_percent, 100.0);
     assert_approx(summary.achieved_fps, 0.0);
+}
+
+#[test]
+fn client_metrics_bounds_latency_samples_while_preserving_exact_total_counters() {
+    assert_eq!(DEFAULT_MAX_LATENCY_SAMPLES, 600);
+
+    let mut default_collector = ClientVideoMetricsCollector::new();
+    for seq in 0u64..2_000 {
+        let decode_us = (seq + 1) * 10;
+        let frame = make_decoded_frame(seq, seq % 60 == 0, 1_000, 2_000, decode_us);
+        default_collector.record_frame_received();
+        default_collector.record_frame_decoded(&frame);
+        default_collector.record_frame_rendered(500);
+        default_collector.record_rtt_us(3_000);
+    }
+
+    let summary = default_collector.summarize(1_000_000);
+    assert_eq!(summary.frames_received, 2_000);
+    assert_eq!(summary.frames_decoded, 2_000);
+    assert_eq!(summary.frames_rendered, 2_000);
+    assert_eq!(summary.capture_ms.count, DEFAULT_MAX_LATENCY_SAMPLES);
+    assert_eq!(summary.encode_ms.count, DEFAULT_MAX_LATENCY_SAMPLES);
+    assert_eq!(summary.decode_ms.count, DEFAULT_MAX_LATENCY_SAMPLES);
+    assert_eq!(summary.render_ms.count, DEFAULT_MAX_LATENCY_SAMPLES);
+    assert_eq!(summary.rtt_ms.count, DEFAULT_MAX_LATENCY_SAMPLES);
+    // The rolling window retains samples 1400..2000 (decode_us 14_010..=20_000 -> 14.01ms..=20.0ms).
+    assert_approx(summary.decode_ms.min_ms, 14.01);
+    assert_approx(summary.decode_ms.max_ms, 20.0);
+
+    let mut custom_collector = ClientVideoMetricsCollector::with_max_samples(50);
+    for seq in 0u64..2_000 {
+        let frame = make_decoded_frame(seq, false, 1_000, 2_000, (seq + 1) * 100);
+        custom_collector.record_frame_decoded(&frame);
+        custom_collector.record_frame_rendered(250);
+    }
+    let custom_summary = custom_collector.summarize(1_000_000);
+    assert_eq!(custom_summary.frames_decoded, 2_000);
+    assert_eq!(custom_summary.frames_rendered, 2_000);
+    assert_eq!(custom_summary.decode_ms.count, 50);
+    assert_eq!(custom_summary.render_ms.count, 50);
 }

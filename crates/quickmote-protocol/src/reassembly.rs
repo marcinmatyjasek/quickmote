@@ -82,6 +82,18 @@ pub struct FrameReassemblerConfig {
     pub max_frame_age_us: u64,
 }
 
+impl FrameReassemblerConfig {
+    /// Returns a low-latency configuration tuned for interactive desktop streaming, expiring
+    /// incomplete frames after `60 ms` and bounding in-flight buffering to `8` frames.
+    #[must_use]
+    pub const fn low_latency() -> Self {
+        Self {
+            max_inflight_frames: 8,
+            max_frame_age_us: 60_000,
+        }
+    }
+}
+
 impl Default for FrameReassemblerConfig {
     fn default() -> Self {
         Self {
@@ -236,6 +248,26 @@ impl FrameReassembler {
     #[must_use]
     pub const fn last_delivered_sequence(&self) -> Option<u64> {
         self.last_delivered_seq
+    }
+
+    /// Returns `true` when at least one incomplete or queued frame is currently held in flight.
+    #[must_use]
+    pub fn has_inflight(&self) -> bool {
+        !self.inflight.is_empty()
+    }
+
+    /// Returns the remaining delay in microseconds until the earliest in-flight frame expires at
+    /// `now_us`, `Some(0)` if at least one frame is already overdue, or `None` when no frames are
+    /// in flight.
+    #[must_use]
+    pub fn next_expiry_delay_us(&self, now_us: u64) -> Option<u64> {
+        let earliest_first_seen = self
+            .inflight
+            .values()
+            .map(|frame| frame.first_seen_us)
+            .min()?;
+        let expiry_at = earliest_first_seen.saturating_add(self.config.max_frame_age_us);
+        Some(expiry_at.saturating_sub(now_us))
     }
 
     /// Feeds one raw video datagram received at monotonic timestamp `now_us`.

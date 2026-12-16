@@ -539,3 +539,97 @@ fn ffmpeg_h264_encoder_live_software_x264_and_videotoolbox_produce_valid_annex_b
         );
     }
 }
+
+#[test]
+fn fake_video_encoder_request_keyframe_forces_immediate_idr_off_gop_boundary() {
+    let dims = VideoDimensions::new(64, 36).expect("valid dims");
+    let cfg = EncoderConfig {
+        dimensions: dims,
+        fps: 60,
+        bitrate_kbps: 1000,
+        keyframe_interval: 120,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    };
+
+    let mut encoder = FakeVideoEncoder::new(cfg).expect("fake encoder init");
+
+    // Frame 0 is an IDR keyframe on the initial GOP boundary.
+    let f0 = synthetic_frame(0, dims, PixelFormat::Bgra8, 0, 1_000);
+    let p0 = encoder.encode(&f0).expect("encode f0");
+    assert_eq!(p0.len(), 1);
+    assert!(p0[0].is_keyframe);
+
+    // Frame 1 is a normal P-frame.
+    let f1 = synthetic_frame(1, dims, PixelFormat::Bgra8, 16_666, 17_666);
+    let p1 = encoder.encode(&f1).expect("encode f1");
+    assert_eq!(p1.len(), 1);
+    assert!(!p1[0].is_keyframe);
+
+    // Requesting a keyframe forces an immediate IDR with SPS+PPS on non-GOP frame 2.
+    encoder
+        .request_keyframe()
+        .expect("request_keyframe succeeds");
+    let f2 = synthetic_frame(2, dims, PixelFormat::Bgra8, 33_332, 34_332);
+    let p2 = encoder.encode(&f2).expect("encode f2");
+    assert_eq!(p2.len(), 1);
+    assert!(p2[0].is_keyframe);
+    assert!(contains_keyframe(&p2[0].payload));
+    assert!(contains_parameter_sets(&p2[0].payload));
+
+    // Subsequent frame 3 returns to P-frame encoding.
+    let f3 = synthetic_frame(3, dims, PixelFormat::Bgra8, 49_998, 50_998);
+    let p3 = encoder.encode(&f3).expect("encode f3");
+    assert_eq!(p3.len(), 1);
+    assert!(!p3[0].is_keyframe);
+}
+
+#[test]
+fn ffmpeg_h264_encoder_request_keyframe_restarts_and_emits_immediate_idr() {
+    let caps = probe_ffmpeg_encoders();
+    if !caps
+        .available_backends
+        .contains(&EncoderBackendKind::SoftwareX264)
+    {
+        return;
+    }
+
+    let dims = VideoDimensions::new(320, 180).expect("valid 320x180");
+    let cfg = EncoderConfig {
+        dimensions: dims,
+        fps: 30,
+        bitrate_kbps: 800,
+        keyframe_interval: 120,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    };
+
+    let mut encoder =
+        FfmpegH264Encoder::new(EncoderBackendKind::SoftwareX264, cfg).expect("ffmpeg x264 init");
+
+    let f0 = synthetic_frame(0, dims, PixelFormat::Bgra8, 0, 1_000);
+    let p0 = encoder.encode(&f0).expect("encode f0");
+    assert!(p0.iter().any(|p| p.is_keyframe));
+
+    let f1 = synthetic_frame(1, dims, PixelFormat::Bgra8, 33_333, 34_333);
+    let p1 = encoder.encode(&f1).expect("encode f1");
+    assert!(p1.iter().all(|p| !p.is_keyframe));
+
+    encoder
+        .request_keyframe()
+        .expect("ffmpeg request_keyframe succeeds");
+
+    let f2 = synthetic_frame(2, dims, PixelFormat::Bgra8, 66_666, 67_666);
+    let mut p2 = encoder.encode(&f2).expect("encode f2");
+    p2.extend(encoder.finish().expect("finish after forced keyframe"));
+    assert!(
+        p2.iter()
+            .any(|p| p.is_keyframe && contains_parameter_sets(&p.payload)),
+        "restarted ffmpeg encoder must emit immediate SPS+PPS+IDR on next frame"
+    );
+
+    // Calling request_keyframe after finish() must be a safe no-op.
+    encoder
+        .request_keyframe()
+        .expect("request_keyframe after finish is a no-op");
+}

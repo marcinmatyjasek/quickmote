@@ -8,7 +8,10 @@ pub mod metrics;
 pub mod negotiate;
 pub mod types;
 
-pub use client_metrics::{ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind};
+pub use client_metrics::{
+    ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind,
+    DEFAULT_MAX_LATENCY_SAMPLES,
+};
 pub use decoder::{
     build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_hwaccels,
     select_decoder_backend, DecodedFrame, DecoderBackendKind, DecoderConfig,

@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    ControlMessage, DropReason, FeatureFlags, FrameReassemblerConfig, KeyframeRequestReason,
-    NegotiationError, NegotiationOffer, ProtocolError, ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES,
+    fragment_encoded_packet, negotiate_session, ControlMessage, DropReason, FeatureFlags,
+    FrameReassemblerConfig, KeyframeRequestReason, NegotiationError, NegotiationOffer,
+    ProtocolError, ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES,
 };
 use quickmote_transport::{
     build_client_crypto_config, build_server_crypto_config, build_transport_config,
@@ -955,4 +956,165 @@ async fn tailscale_safe_mtu_and_paced_large_keyframe_delivery() {
 
     client.close();
     host_task.await.expect("host task completed cleanly");
+}
+
+#[tokio::test]
+async fn idle_expiry_timer_requests_keyframe_for_incomplete_frame_without_subsequent_datagram() {
+    let identity = EphemeralIdentity::generate("quickmote.local").unwrap();
+    let fp = identity.fingerprint();
+    let transport = Arc::new(build_transport_config());
+
+    let mut server_cfg =
+        quinn::ServerConfig::with_crypto(Arc::new(build_server_crypto_config(&identity).unwrap()));
+    server_cfg.transport_config(transport);
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_ep = quinn::Endpoint::server(server_cfg, bind_addr).unwrap();
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let host_offer = default_offer(
+        ProtocolVersion::CURRENT,
+        ProtocolVersion::CURRENT,
+        FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+    );
+    let idr1 = sample_keyframe_packet(1, 500);
+    let p2_incomplete = sample_pframe_packet(2, 2_400);
+    let idr3_recovery = sample_keyframe_packet(3, 600);
+
+    let server_task = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+
+        let client_offer = match read_control_message(&mut recv).await.unwrap() {
+            ControlMessage::Hello { offer, .. } => offer,
+            other => panic!("expected Hello, got {other:?}"),
+        };
+        let negotiated = negotiate_session(&client_offer, &host_offer).unwrap();
+        let video = default_video_params();
+        write_control_message(
+            &mut send,
+            &ControlMessage::Welcome {
+                negotiated,
+                width: video.width,
+                height: video.height,
+                fps: video.fps,
+                encoder_backend: video.encoder_backend,
+                hardware_accelerated: video.hardware_accelerated,
+            },
+        )
+        .await
+        .unwrap();
+
+        let max_dgram = conn
+            .max_datagram_size()
+            .unwrap()
+            .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
+
+        // 1) Deliver complete IDR 1 so client exits initial awaiting_keyframe state.
+        for frag in fragment_encoded_packet(&idr1, max_dgram).unwrap() {
+            conn.send_datagram(frag.into()).unwrap();
+        }
+
+        // 2) Send only the FIRST fragment of multi-fragment P-frame 2, simulating packet loss
+        //    on an otherwise static screen (no further datagrams sent).
+        let p2_frags = fragment_encoded_packet(&p2_incomplete, max_dgram).unwrap();
+        assert!(
+            p2_frags.len() >= 2,
+            "expected multi-fragment P-frame for partial loss test"
+        );
+        conn.send_datagram(p2_frags[0].clone().into()).unwrap();
+
+        // 3) Client must expire frame 2 on its idle timer and send KeyframeRequest(PacketLoss)
+        //    without needing any subsequent video datagram.
+        let kf_req = tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
+            .await
+            .expect("client idle expiry timer must trigger KeyframeRequest without new datagrams")
+            .unwrap();
+        assert_eq!(
+            kf_req,
+            ControlMessage::KeyframeRequest {
+                reason: KeyframeRequestReason::PacketLoss,
+                last_good_sequence: Some(1),
+            }
+        );
+
+        // 4) Host responds with recovery IDR 3 and ends the session cleanly.
+        for frag in fragment_encoded_packet(&idr3_recovery, max_dgram).unwrap() {
+            conn.send_datagram(frag.into()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        write_control_message(
+            &mut send,
+            &ControlMessage::SessionEnd {
+                reason: "recovered".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = send.finish();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        conn.close(0u32.into(), b"done");
+        server_ep.close(0u32.into(), b"done");
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST),
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        first,
+        ClientRecvEvent::Frame { frame, .. } if frame.sequence == 1 && frame.is_keyframe
+    ));
+
+    let recovered = tokio::time::timeout(Duration::from_secs(2), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    match recovered {
+        ClientRecvEvent::Frame {
+            frame,
+            dropped,
+            keyframe_requested,
+            ..
+        } => {
+            assert_eq!(frame.sequence, 3);
+            assert!(frame.is_keyframe);
+            assert!(keyframe_requested);
+            assert_eq!(dropped, vec![(2, DropReason::IncompleteFrame)]);
+        }
+        other => panic!("expected recovery Frame 3, got {other:?}"),
+    }
+
+    let ended = tokio::time::timeout(Duration::from_secs(2), client.recv_next_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ended,
+        ClientRecvEvent::Ended {
+            reason: "recovered".to_string()
+        }
+    );
+
+    client.close();
+    server_task.await.unwrap();
 }

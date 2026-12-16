@@ -378,3 +378,44 @@ fn default_config_uses_wifi_jitter_tolerant_bounds() {
     assert_eq!(cfg.max_inflight_frames, 16);
     assert_eq!(cfg.max_frame_age_us, 250_000);
 }
+
+#[test]
+fn low_latency_config_sets_tight_interactive_bounds() {
+    let cfg = FrameReassemblerConfig::low_latency();
+    assert_eq!(cfg.max_inflight_frames, 8);
+    assert_eq!(cfg.max_frame_age_us, 60_000);
+}
+
+#[test]
+fn has_inflight_and_next_expiry_delay_track_earliest_pending_frame() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(0), None);
+
+    // Complete single-fragment IDR delivers immediately, leaving nothing in flight.
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 5_000).unwrap();
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(5_000), None);
+
+    // Incomplete frame 2 arrives at t=10_000 (expires at 70_000), followed by frame 3 at t=25_000.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p2[0], 10_000).unwrap();
+    assert!(reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(10_000), Some(60_000));
+    assert_eq!(reassembler.next_expiry_delay_us(25_000), Some(45_000));
+
+    reassembler.push_datagram(&p3[0], 25_000).unwrap();
+    assert!(reassembler.has_inflight());
+    // Earliest frame is still frame 2 (expires at 70_000).
+    assert_eq!(reassembler.next_expiry_delay_us(50_000), Some(20_000));
+    assert_eq!(reassembler.next_expiry_delay_us(70_000), Some(0));
+    assert_eq!(reassembler.next_expiry_delay_us(95_000), Some(0));
+
+    // Expiring stale frames empties the in-flight map.
+    let expired = reassembler.expire_stale(70_000);
+    assert!(expired.request_keyframe);
+    assert!(!reassembler.has_inflight());
+    assert_eq!(reassembler.next_expiry_delay_us(70_000), None);
+}

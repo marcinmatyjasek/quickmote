@@ -41,6 +41,16 @@ pub trait VideoEncoder {
     ///
     /// Returns an error if the encoder fails while flushing or shutting down.
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError>;
+
+    /// Requests that the encoder emit an IDR keyframe with inline parameter sets on the next
+    /// [`encode`](Self::encode) call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError`] if the underlying encoder fails to reset or schedule a keyframe.
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        Ok(())
+    }
 }
 
 /// Validates that an incoming [`RawFrame`] matches the configured dimensions and pixel format.
@@ -93,6 +103,7 @@ pub struct FakeVideoEncoder {
     config: EncoderConfig,
     frames_encoded: u64,
     simulated_encode_us: u64,
+    force_next_keyframe: bool,
 }
 
 impl FakeVideoEncoder {
@@ -107,6 +118,7 @@ impl FakeVideoEncoder {
             config,
             frames_encoded: 0,
             simulated_encode_us: 1_000,
+            force_next_keyframe: false,
         })
     }
 
@@ -132,7 +144,8 @@ impl VideoEncoder for FakeVideoEncoder {
         validate_frame_against_config(frame, &self.config)?;
 
         let interval = u64::from(self.config.keyframe_interval);
-        let is_keyframe = self.frames_encoded.is_multiple_of(interval);
+        let is_keyframe = self.force_next_keyframe || self.frames_encoded.is_multiple_of(interval);
+        self.force_next_keyframe = false;
         self.frames_encoded = self.frames_encoded.saturating_add(1);
 
         let seq_bytes = frame.sequence.to_be_bytes();
@@ -166,6 +179,11 @@ impl VideoEncoder for FakeVideoEncoder {
 
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
         Ok(Vec::new())
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        self.force_next_keyframe = true;
+        Ok(())
     }
 }
 
@@ -768,6 +786,20 @@ impl FfmpegH264Encoder {
             message: format!("failed writing frame {sequence} to ffmpeg stdin: {write_err}"),
         }
     }
+
+    fn shutdown_process(&mut self) {
+        drop(self.stdin.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn compact_ffmpeg_stderr(stderr_text: &str) -> String {
@@ -865,20 +897,25 @@ impl VideoEncoder for FfmpegH264Encoder {
 
         Ok(packets)
     }
+
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.shutdown_process();
+        self.pending_frames.clear();
+        self.last_submitted = None;
+        self.last_chunk_instant = None;
+        self.splitter = AnnexBAccessUnitSplitter::new();
+
+        let fresh = Self::new(self.backend, self.config.clone())?;
+        *self = fresh;
+        Ok(())
+    }
 }
 
 impl Drop for FfmpegH264Encoder {
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown_process();
     }
 }
