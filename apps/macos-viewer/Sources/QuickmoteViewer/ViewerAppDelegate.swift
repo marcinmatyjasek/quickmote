@@ -111,11 +111,32 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func installKeyboardMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.keyDown, .keyUp, .flagsChanged]
+            matching: [.keyDown, .keyUp, .flagsChanged, .scrollWheel]
         ) { [weak self] event in
             guard let self else { return event }
+            if event.type == .scrollWheel {
+                return self.handleScrollEvent(event)
+            }
             return self.handleKeyboardEvent(event)
         }
+    }
+
+    private func handleScrollEvent(_ event: NSEvent) -> NSEvent? {
+        guard state.inputEnabled, state.inputCaptureActive else {
+            return event
+        }
+        if let eventWindow = event.window, let targetWindow = window, eventWindow !== targetWindow {
+            return event
+        }
+        let (dx120, dy120) = VideoCoordinateMapper.scaleScrollDeltaTo120(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas
+        )
+        if dx120 != 0 || dy120 != 0 {
+            state.emitMouseScroll(dx120: dx120, dy120: dy120)
+        }
+        return nil
     }
 
     private func handleKeyboardEvent(_ event: NSEvent) -> NSEvent? {

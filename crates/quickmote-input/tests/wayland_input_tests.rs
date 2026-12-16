@@ -295,6 +295,8 @@ for cls_name in ("MutterBackend", "PortalBackend"):
     assert "send_message" in async_src, cls_name
     sync_src = ast.get_source_segment(src, methods["_call"])
     assert "call_sync" in sync_src, cls_name
+    scroll_src = ast.get_source_segment(src, methods["scroll"])
+    assert "NotifyPointerAxisDiscrete" in scroll_src, cls_name
 "#;
 
     let mut child = Command::new("python3")

@@ -463,6 +463,8 @@ class MutterBackend:
         self.pressed_buttons = set()
         self.pressed_keys = set()
         self.pressed_keysyms = set()
+        self.scroll_acc_x = 0
+        self.scroll_acc_y = 0
 
     def _attach_screencast_stream(self):
         try:
@@ -660,10 +662,28 @@ class MutterBackend:
         self._call_async("NotifyPointerButton", GLib.Variant("(ib)", (int(code), is_pressed)))
 
     def scroll(self, dx_120, dy_120):
-        # AppKit scrollingDeltaY is positive-up; Wayland NotifyPointerAxis is positive-down.
-        dx = float(dx_120) / 12.0
-        dy = -float(dy_120) / 12.0
-        self._call_async("NotifyPointerAxis", GLib.Variant("(ddu)", (dx, dy, 0)))
+        # AppKit scrollingDeltaY is positive-up; Wayland vertical axis (0) is positive-down.
+        # Use NotifyPointerAxisDiscrete with a 1/120th accumulator so both discrete mouse wheels
+        # and smooth macOS trackpad gestures scroll reliably across all Wayland/XWayland browsers.
+        step_unit = 60
+        if dy_120 != 0:
+            delta_y = -int(dy_120)
+            if (self.scroll_acc_y > 0 and delta_y < 0) or (self.scroll_acc_y < 0 and delta_y > 0):
+                self.scroll_acc_y = 0
+            self.scroll_acc_y += delta_y
+            steps_y = int(self.scroll_acc_y / step_unit)
+            if steps_y != 0:
+                self.scroll_acc_y -= steps_y * step_unit
+                self._call_async("NotifyPointerAxisDiscrete", GLib.Variant("(ui)", (0, int(steps_y))))
+        if dx_120 != 0:
+            delta_x = -int(dx_120)
+            if (self.scroll_acc_x > 0 and delta_x < 0) or (self.scroll_acc_x < 0 and delta_x > 0):
+                self.scroll_acc_x = 0
+            self.scroll_acc_x += delta_x
+            steps_x = int(self.scroll_acc_x / step_unit)
+            if steps_x != 0:
+                self.scroll_acc_x -= steps_x * step_unit
+                self._call_async("NotifyPointerAxisDiscrete", GLib.Variant("(ui)", (1, int(steps_x))))
 
     def key(self, evdev_code, pressed):
         is_pressed = bool(pressed)
@@ -746,6 +766,8 @@ class PortalBackend:
         self.pressed_buttons = set()
         self.pressed_keys = set()
         self.pressed_keysyms = set()
+        self.scroll_acc_x = 0
+        self.scroll_acc_y = 0
         self.req_seq = 0
 
     def _sender_part(self):
@@ -952,13 +974,32 @@ class PortalBackend:
         )
 
     def scroll(self, dx_120, dy_120):
-        # AppKit scrollingDeltaY is positive-up; Wayland NotifyPointerAxis is positive-down.
-        dx = float(dx_120) / 12.0
-        dy = -float(dy_120) / 12.0
-        self._call_async(
-            "NotifyPointerAxis",
-            GLib.Variant("(oa{sv}dd)", (self.session_handle, {}, dx, dy)),
-        )
+        # AppKit scrollingDeltaY is positive-up; Wayland vertical axis (0) is positive-down.
+        step_unit = 60
+        if dy_120 != 0:
+            delta_y = -int(dy_120)
+            if (self.scroll_acc_y > 0 and delta_y < 0) or (self.scroll_acc_y < 0 and delta_y > 0):
+                self.scroll_acc_y = 0
+            self.scroll_acc_y += delta_y
+            steps_y = int(self.scroll_acc_y / step_unit)
+            if steps_y != 0:
+                self.scroll_acc_y -= steps_y * step_unit
+                self._call_async(
+                    "NotifyPointerAxisDiscrete",
+                    GLib.Variant("(oa{sv}ui)", (self.session_handle, {}, 0, int(steps_y))),
+                )
+        if dx_120 != 0:
+            delta_x = -int(dx_120)
+            if (self.scroll_acc_x > 0 and delta_x < 0) or (self.scroll_acc_x < 0 and delta_x > 0):
+                self.scroll_acc_x = 0
+            self.scroll_acc_x += delta_x
+            steps_x = int(self.scroll_acc_x / step_unit)
+            if steps_x != 0:
+                self.scroll_acc_x -= steps_x * step_unit
+                self._call_async(
+                    "NotifyPointerAxisDiscrete",
+                    GLib.Variant("(oa{sv}ui)", (self.session_handle, {}, 1, int(steps_x))),
+                )
 
     def key(self, evdev_code, pressed):
         state = 1 if pressed else 0
