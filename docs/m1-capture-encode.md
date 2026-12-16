@@ -14,8 +14,8 @@ All host-identifying details, personal paths, device IDs, and tailnet addresses 
 | **Capture crate (`quickmote-capture`)** | **Implemented & Verified Locally** | `FrameSource` abstraction, deterministic `SyntheticFrameSource`, live `WaylandPortalFrameSource` (`org.freedesktop.portal.ScreenCast` + PipeWire GStreamer bridge with atomic `0600` `restore_token` persistence and unattended timeout cancellation), Wayland portal lifecycle & `gdbus` command builder/parser, Linux PipeWire/X11 capture plans, and 5-state M1 experiment matrix model (24 tests). |
 | **Benchmark & verifier CLI (`quickmote-m1-bench`)** | **Implemented & Verified Locally** | End-to-end capture-to-H.264-encode runner (`run` with `--source synthetic|wayland|auto`, `--unattended`, `--portal-source monitor|virtual`) and deterministic Ubuntu verification evaluator (`verify-ubuntu`) emitting sanitized text and RFC 8259 JSON reports (17 tests). |
 | **Local `<mac-host>` synthetic pipeline** | **Verified Locally** | Live end-to-end `SyntheticFrameSource` -> `FfmpegH264Encoder` runs verified with both `videotoolbox` and `software-x264`, producing valid Annex-B H.264 streams with `0` dropped frames. |
-| **`<ubuntu-host>` baseline & hardware NVENC synthetic pipeline** | **Observed & Verified** | Verified on Ubuntu 26.04.1 LTS (`x86_64`, Wayland `ubuntu:GNOME`, Intel UHD + NVIDIA GeForce RTX 4070 Laptop GPU, `ScreenCast` portal v5 `AvailableSourceTypes=7`, PipeWire 1.6.2, direct Tailscale path). `--encoder auto` probes and skips unconfigured VA-API, automatically selecting hardware `nvenc` (`30/30` frames, `0` drops, valid Annex-B). |
-| **Live `<ubuntu-host>` 5-state desktop capture** | **`UNVERIFIED`** | Interactive `ScreenCast.Start` portal dialog was confirmed live on `<ubuntu-host>`, but one-time local display-picker approval timed out without local click confirmation. All 5 live desktop capture session scenarios (active monitor capture, zero-picker `restore_token` reconnect, headless/virtual monitor, locked screen, and post-reboot with LUKS + system GDM remote desktop) remain `UNVERIFIED`. |
+| **`<ubuntu-host>` live Wayland desktop capture & NVENC encode (Scenarios 1 & 2)** | **Verified Live (`PASS`)** | Verified live on Ubuntu 26.04.1 LTS (`x86_64`, Wayland `ubuntu:GNOME`, Intel UHD + NVIDIA GeForce RTX 4070 Laptop GPU, `ScreenCast` v5, PipeWire 1.6.2, direct Tailscale path): interactive physical-monitor capture (`60/60` frames, `0` drops, `ffprobe`-validated `h264` Main `1280x720 yuv420p`) and unattended zero-picker reconnect (`used_restore_token: true`, `display_picker_shown: false`, `0600` token store, `verify-ubuntu` & `m1-ubuntu-live` both `PASS`). |
+| **`<ubuntu-host>` remaining session states (Scenarios 3–5)** | **`UNVERIFIED`** | Headless 0-physical-display capture (`headless_no_monitor`), locked-screen capture (`locked_screen`), and post-reboot/greeter login (`no_active_session_and_post_reboot`, with observed `crypto_LUKS` root disk + active `gnome-remote-desktop.service --system`) remain `UNVERIFIED` until explicitly exercised without disrupting the active desktop session. |
 
 ---
 
@@ -81,21 +81,27 @@ cargo run -q -p quickmote-m1-bench -- verify-ubuntu --json
 
 ---
 
-## Observed `<ubuntu-host>` Baseline & Hardware NVENC Synthetic Validation
+## Observed `<ubuntu-host>` Live Wayland Capture & Hardware NVENC Validation
 
 The measurements below were collected directly on `<ubuntu-host>` (`Ubuntu 26.04.1 LTS`, `x86_64`, active Wayland `ubuntu:GNOME` session, 1 connected display output `card2-eDP-1`, dual GPU with Intel Raptor Lake-S UHD on `renderD128` and NVIDIA GeForce RTX 4070 Laptop GPU on `renderD129`, PipeWire 1.6.2, `org.freedesktop.portal.ScreenCast` v5 with `AvailableSourceTypes = 7` supporting Monitor + Window + Virtual outputs, `Tailscale` direct peer path).
 
-### Measured `<ubuntu-host>` Synthetic Runs (1280x720, target 60 FPS, 30 frames, 6000 kbps target)
+### Measured `<ubuntu-host>` Runs (1280x720, target 60 FPS, 6000 kbps target)
 
-| Run Mode | Encoder Backend | HW Accel | Frames (Enc/Drop) | Valid Annex-B | Keyframes / Size | Elapsed (ms) | Achieved FPS | Avg Bitrate (kbps) | Capture P50 / P95 (ms) | Encode P50 / P95 / Max (ms) | Total P50 / P95 / Max (ms) |
+| Run Mode | Source / Picker | Encoder Backend | HW Accel | Frames (Enc/Drop) | Valid Annex-B | Keyframes / Size | Achieved FPS | Avg Bitrate (kbps) | Capture P50 / P95 (ms) | Encode P50 / P95 (ms) | Total P50 / P95 (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Realtime (`--encoder auto --pace-realtime`) | `nvenc` (skipped unconfigured `vaapi`) | `true` | `30 / 0` | `true` | `1` / `17,990 B` | `557.466` | `53.815` | `258.168` | `0.635 / 0.936` | `53.216 / 148.555 / 172.866` | `53.769 / 149.491 / 174.047` |
-| Realtime (`--encoder x264 --pace-realtime`) | `software-x264` | `false` | `30 / 0` | `true` | `1` / `106,892 B` | `492.054` | `60.969` | `1737.891` | `0.463 / 0.946` | `19.574 / 22.114 / 44.010` | `20.194 / 23.060 / 45.672` |
+| Live Wayland initial consent (`--source wayland --encoder auto`, 60 frames) | `wayland-portal-pipewire` (`picker=true`, `token=false`) | `nvenc` | `true` | `60 / 0` | `true` (`ffprobe` Main `1280x720 yuv420p`) | `1` / `312,323 B` | `72.017` | `2999.000` | `9.776 / 23.560` | `51.692 / 112.066` | `67.135 / 117.363` |
+| Live Wayland unattended reconnect (`--source wayland --unattended`, 60 frames) | `wayland-portal-pipewire` (`picker=false`, `token=true`) | `nvenc` | `true` | `60 / 0` | `true` | `1` / `152,388 B` | `70.153` | `1425.388` | `10.339 / 23.510` | `55.255 / 119.026` | `68.656 / 121.634` |
+| Live `verify-ubuntu --json` unattended (30 frames) | `wayland-portal-pipewire` (`picker=false`, `token=true`) | `nvenc` | `true` | `30 / 0` | `true` | `1` / `136,135 B` | `87.523` | `3177.328` | `2.280 / 17.110` | `76.669 / 136.952` | `82.853 / 138.786` |
+| Synthetic realtime (`--encoder auto --pace-realtime`, 30 frames) | `synthetic` | `nvenc` | `true` | `30 / 0` | `true` | `1` / `17,990 B` | `53.815` | `258.168` | `0.635 / 0.936` | `53.216 / 148.555` | `53.769 / 149.491` |
+| Synthetic realtime (`--encoder x264 --pace-realtime`, 30 frames) | `synthetic` | `software-x264` | `false` | `30 / 0` | `true` | `1` / `106,892 B` | `60.969` | `1737.891` | `0.463 / 0.946` | `19.574 / 22.114` | `20.194 / 23.060` |
 
 ### Confirmed `<ubuntu-host>` Findings
 
+- **Scenarios 1 & 2 verified live (`PASS`):**
+  - Initial `--source wayland` connection completed via GNOME ScreenCast portal, streamed real PipeWire desktop frames into hardware `nvenc`, produced an `ffprobe`-validated `h264` (`Main`, `1280x720`, `yuv420p`) bitstream with `0` dropped frames, and persisted the `restore_token` atomically with `0600` permissions.
+  - Subsequent `--source wayland --unattended` and `verify-ubuntu --json` runs reconnected with `used_restore_token: true` and `display_picker_shown: false` (zero display picker), passing both `active-desktop-with-monitor` and `reconnect-without-display-picker` (`m1-ubuntu-live` status: `PASS`).
 - **Hybrid-GPU FFmpeg auto-probing:** Stock Ubuntu `ffmpeg` lists `h264_vaapi`, `h264_nvenc`, and `libx264` in `ffmpeg -encoders` even when no VA-API driver (`iHD_drv_video.so`) is installed. Runtime backend probing (`probe_ffmpeg_backend_usable` + `CodecNegotiator::negotiate_with_probe`) skips failing `vaapi` with a sanitized warning and selects hardware `nvenc` automatically.
-- **FFmpeg CLI NVENC buffering observation:** Consistent with the macOS VideoToolbox finding, FFmpeg CLI `h264_nvenc` (`-preset p1 -tune ull`) shows `53.2 ms` P50 encode latency over piped stdin/stdout compared to `19.6 ms` P50 for `libx264 -tune zerolatency`. Direct in-process NVENC/VA-API encoding should be evaluated in M2/M4 when targeting `< 30 ms` click-to-display latency.
+- **FFmpeg CLI NVENC buffering observation:** Consistent with the macOS VideoToolbox finding, FFmpeg CLI `h264_nvenc` (`-preset p1 -tune ull`) shows `51.7–55.3 ms` P50 encode latency (`67.1–68.7 ms` total capture+encode P50) over piped stdin/stdout compared to `19.6 ms` P50 for `libx264 -tune zerolatency`. Direct in-process NVENC/VA-API encoding should be evaluated in M2/M4 when targeting `< 30 ms` click-to-display latency.
 - **Confirmed host prerequisites for Scenarios 3–5:**
   - `org.freedesktop.portal.ScreenCast` v5 reports `AvailableSourceTypes = 7` (`Monitor | Window | Virtual`) and `AvailableCursorModes = 7` (`Hidden | Embedded | Metadata`), confirming compositor-level virtual monitor capability.
   - Full-disk `crypto_LUKS` encryption is active on `/` (post-reboot boot requires local or initramfs unlock before the OS starts).
@@ -175,12 +181,11 @@ Run the following reproducible procedures directly on `<ubuntu-host>` after inst
 
 ### Remaining `UNVERIFIED` Items on `<ubuntu-host>`
 
-1. Live interactive Wayland ScreenCast consent + physical monitor capture (`active_desktop_with_monitor`) and immediate unattended reconnect reusing the persisted `restore_token` (`reconnect_without_display_picker` via `--source wayland --unattended` and `verify-ubuntu`).
-2. Intel VA-API (`h264_vaapi` on `renderD128`) runtime encoding once `intel-media-va-driver` is optionally installed, plus live capture latency at 720p/1080p 60 FPS.
-3. Headless virtual output (`--source wayland --portal-source virtual`) and true 0-connected-monitor operation (`headless_no_monitor`).
-4. Locked-screen capture pause/recovery (`locked_screen`) tested over SSH while preserving `restore_token`.
-5. Post-reboot / GDM greeter remote login (`no_active_session_and_post_reboot`) including confirmed LUKS disk-unlock behavior before OS boot.
-6. Local `proofly` CLI Gate execution (`proofly run` + `proofly goal verify`) on `<ubuntu-host>` once the `proofly` binary is installed there (all 9 underlying checks in `proofly.config.json` currently run and pass/report `UNVERIFIED` directly).
+1. Headless virtual output (`--source wayland --portal-source virtual --profile virtual`) and true 0-connected-monitor operation (`headless_no_monitor`).
+2. Locked-screen capture pause/recovery (`locked_screen`) tested over SSH while preserving `restore_token`.
+3. Post-reboot / GDM greeter remote login (`no_active_session_and_post_reboot`) including confirmed LUKS disk-unlock behavior before OS boot.
+4. Optional Intel VA-API (`h264_vaapi` on `renderD128`) runtime encoding comparison once `intel-media-va-driver` is installed.
+5. Local `proofly` CLI Gate execution (`proofly run` + `proofly goal verify`) on `<ubuntu-host>` once the `proofly` binary is installed there (all 9 underlying checks in `proofly.config.json`, including `m1-ubuntu-live`, currently pass when invoked directly).
 
 ### Next Concrete Commands to Run Locally at the `<ubuntu-host>` Screen
 
