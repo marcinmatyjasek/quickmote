@@ -1,13 +1,19 @@
 //! Core media types, codec negotiation, H.264 encoding/decoding, and latency telemetry for Quickmote.
 
+pub mod adaptive;
 pub mod client_metrics;
 pub mod decoder;
 pub mod encoder;
 pub mod h264;
 pub mod metrics;
 pub mod negotiate;
+pub mod quality;
 pub mod types;
 
+pub use adaptive::{
+    AdaptationMode, AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget,
+    FrameRateAccounting, FrameRateAccountingSummary, NetworkFeedback,
+};
 pub use client_metrics::{
     ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind,
     DEFAULT_MAX_LATENCY_SAMPLES,
@@ -28,6 +34,11 @@ pub use h264::{
 pub use metrics::{MetricsCollector, PercentileSummary, PipelineMetricsSummary};
 pub use negotiate::{
     CodecNegotiator, EncoderSelectionPolicy, HostEncoderCapabilities, NegotiatedEncoder,
+};
+pub use quality::{
+    compare_frame_quality, compute_psnr, compute_ssim, compute_text_sharpness,
+    estimate_frame_motion, generate_text_sharpness_test_frame, FrameQualityReport,
+    QualityComparabilityThresholds, TextSharpnessMetrics,
 };
 pub use types::{
     Codec, EncodedPacket, EncoderBackendKind, EncoderConfig, FrameTimestamps, MediaError,
