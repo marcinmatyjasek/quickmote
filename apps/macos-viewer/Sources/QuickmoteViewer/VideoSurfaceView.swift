@@ -9,7 +9,7 @@ import SwiftUI
 /// `CALayer.contents` with aspect-fit scaling, zero SwiftUI image-copy overhead, and optional M3
 /// pointer, mouse-button, and scroll capture mapped through `VideoCoordinateMapper`.
 final class VideoLayerNSView: NSView {
-    private var lastCommittedSequence: UInt64 = 0
+    private var lastCommittedSequence: UInt64?
     private var lastFrameResolution: (width: UInt32, height: UInt32)?
     private var presentedFrame: PresentedFrameContents?
     private var trackingArea: NSTrackingArea?
@@ -164,8 +164,9 @@ final class VideoLayerNSView: NSView {
             lastFrameResolution = nil
         }
 
-        guard let frame, sequence != lastCommittedSequence else {
+        guard let frame, lastCommittedSequence != sequence else {
             if frame == nil {
+                lastCommittedSequence = nil
                 presentedFrame = nil
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
@@ -346,34 +347,31 @@ final class VideoLayerNSView: NSView {
 }
 
 /// SwiftUI bridge for `VideoLayerNSView`.
+///
+/// Video frames are presented directly onto the attached `VideoLayerNSView` via Core Animation
+/// (`CALayer.contents`), avoiding SwiftUI view-tree diffing during steady-state 60/120 FPS streaming.
 struct VideoSurfaceView: NSViewRepresentable {
-    let frameContents: PresentedFrameContents?
-    let sequence: UInt64
     let inputEnabled: Bool
     let hideLocalCursor: Bool
     let videoResolution: (width: UInt32, height: UInt32)?
-    let onRenderCommit: (UInt64) -> Void
+    let onAttachView: (VideoLayerNSView) -> Void
     let onPointerMove: ((UInt16, UInt16) -> Void)?
     let onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     let onMouseScroll: ((Int32, Int32) -> Void)?
 
     init(
-        frameContents: PresentedFrameContents?,
-        sequence: UInt64,
         inputEnabled: Bool = false,
         hideLocalCursor: Bool = false,
         videoResolution: (width: UInt32, height: UInt32)? = nil,
-        onRenderCommit: @escaping (UInt64) -> Void,
+        onAttachView: @escaping (VideoLayerNSView) -> Void,
         onPointerMove: ((UInt16, UInt16) -> Void)? = nil,
         onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)? = nil,
         onMouseScroll: ((Int32, Int32) -> Void)? = nil
     ) {
-        self.frameContents = frameContents
-        self.sequence = sequence
         self.inputEnabled = inputEnabled
         self.hideLocalCursor = hideLocalCursor
         self.videoResolution = videoResolution
-        self.onRenderCommit = onRenderCommit
+        self.onAttachView = onAttachView
         self.onPointerMove = onPointerMove
         self.onMouseButton = onMouseButton
         self.onMouseScroll = onMouseScroll
@@ -382,12 +380,12 @@ struct VideoSurfaceView: NSViewRepresentable {
     func makeNSView(context: Context) -> VideoLayerNSView {
         let view = VideoLayerNSView(frame: .zero)
         applyInputConfiguration(to: view)
+        onAttachView(view)
         return view
     }
 
     func updateNSView(_ nsView: VideoLayerNSView, context: Context) {
         applyInputConfiguration(to: nsView)
-        nsView.present(frame: frameContents, sequence: sequence, onRenderCommit: onRenderCommit)
     }
 
     private func applyInputConfiguration(to view: VideoLayerNSView) {

@@ -432,4 +432,82 @@ final class PipeProtocolTests: XCTestCase {
             XCTAssertEqual(error as? PipeProtocolError, .emptyH264Payload)
         }
     }
+
+    func testAppendUnsafeRawBufferPointerMatchesAppendDataForH264AndTelemetry() throws {
+        let keyframe = H264FramePacket(
+            sequence: 42,
+            width: 1920,
+            height: 1080,
+            isKeyframe: true,
+            captureUs: 10_000,
+            encodeUs: 12_500,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x65, 0x88, 0x99])
+        )
+        let telemetry = TelemetrySnapshot(
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            codec: "H.264",
+            decoderBackend: "VideoToolbox",
+            hardwareAccelerated: true,
+            bitrateKbps: 12_500.0,
+            networkPath: "LAN",
+            rttMs: 1.4,
+            statusText: "Streaming"
+        )
+        let delta = H264FramePacket(
+            sequence: 43,
+            width: 1920,
+            height: 1080,
+            isKeyframe: false,
+            captureUs: 26_666,
+            encodeUs: 28_000,
+            annexBData: Data([0x00, 0x00, 0x01, 0x41, 0xAA, 0xBB, 0xCC])
+        )
+
+        var stream = Data()
+        stream.append(try PipeMessageEncoder.encode(.h264Frame(keyframe)))
+        stream.append(try PipeMessageEncoder.encode(.telemetry(telemetry)))
+        stream.append(try PipeMessageEncoder.encode(.h264Frame(delta)))
+        stream.append(try PipeMessageEncoder.encode(.endOfStream))
+
+        // Decode with Data API as reference.
+        var dataDecoder = PipeFrameDecoder()
+        let expectedMessages = try dataDecoder.append(stream)
+        XCTAssertEqual(dataDecoder.bufferedByteCount, 0)
+        XCTAssertEqual(
+            expectedMessages,
+            [.h264Frame(keyframe), .telemetry(telemetry), .h264Frame(delta), .endOfStream]
+        )
+
+        // Decode full stream in one UnsafeRawBufferPointer call (plus empty buffer check).
+        var rawWholeDecoder = PipeFrameDecoder()
+        let emptyMessages = try rawWholeDecoder.append(UnsafeRawBufferPointer(start: nil, count: 0))
+        XCTAssertTrue(emptyMessages.isEmpty)
+
+        let rawWholeMessages: [PipeMessage] = try stream.withUnsafeBytes { rawBuf in
+            try rawWholeDecoder.append(rawBuf)
+        }
+        XCTAssertEqual(rawWholeMessages, expectedMessages)
+        XCTAssertEqual(rawWholeDecoder.bufferedByteCount, 0)
+
+        // Decode in irregular chunks via UnsafeRawBufferPointer slices (matching Darwin.read behavior).
+        let bytes = [UInt8](stream)
+        var rawChunkDecoder = PipeFrameDecoder()
+        var chunkMessages: [PipeMessage] = []
+        var offset = 0
+        try bytes.withUnsafeBytes { fullBuf in
+            while offset < bytes.count {
+                let chunkLen = min(13, bytes.count - offset)
+                let slice = UnsafeRawBufferPointer(
+                    start: fullBuf.baseAddress?.advanced(by: offset),
+                    count: chunkLen
+                )
+                chunkMessages.append(contentsOf: try rawChunkDecoder.append(slice))
+                offset += chunkLen
+            }
+        }
+        XCTAssertEqual(chunkMessages, expectedMessages)
+        XCTAssertEqual(rawChunkDecoder.bufferedByteCount, 0)
+    }
 }

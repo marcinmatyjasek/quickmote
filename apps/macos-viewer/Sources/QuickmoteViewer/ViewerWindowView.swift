@@ -18,16 +18,14 @@ struct ViewerWindowView: View {
 
             // Live video canvas
             VideoSurfaceView(
-                frameContents: state.currentFrameContents,
-                sequence: state.currentFrameSequence,
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
                 hideLocalCursor: state.inputEnabled
                     && state.inputCaptureActive
                     && !hoveringToolbar
                     && state.hasActiveFrame,
                 videoResolution: state.currentResolution,
-                onRenderCommit: { durationUs in
-                    state.recordRenderCommit(durationUs: durationUs)
+                onAttachView: { view in
+                    state.attachVideoView(view)
                 },
                 onPointerMove: { xNorm, yNorm in
                     state.emitPointerMove(xNorm: xNorm, yNorm: yNorm)

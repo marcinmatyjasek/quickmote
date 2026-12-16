@@ -44,17 +44,17 @@ final class ViewerState: ObservableObject {
     @Published var inputCaptureActive: Bool
     @Published private(set) var inputEventsEmitted: UInt64 = 0
     @Published private(set) var streamPhase: StreamPhase = .waiting
-    @Published private(set) var currentFrameContents: PresentedFrameContents?
-    @Published private(set) var currentFrameSequence: UInt64 = 0
+    @Published private(set) var hasActiveFrame: Bool = false
     @Published private(set) var currentResolution: (width: UInt32, height: UInt32)?
     @Published private(set) var telemetry: TelemetrySnapshot?
     @Published private(set) var renderStats: RenderLatencyStats?
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
 
-    var hasActiveFrame: Bool {
-        currentFrameContents != nil
-    }
+    /// Latest presented frame kept outside `@Published` so steady-state 60/120 FPS frames
+    /// render directly onto `CALayer.contents` without re-evaluating SwiftUI.
+    private(set) var lastPresentedFrame: PresentedFrameContents?
+    private(set) var lastPresentedSequence: UInt64 = 0
 
     let customTitle: String?
     let inputModeLabel: String
@@ -62,10 +62,12 @@ final class ViewerState: ObservableObject {
     var onRequestClose: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
 
+    private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()
     private let inputWriter: InputPipeWriter?
     private var latencyTracker = RenderLatencyTracker()
     private var lastStatsPublishNs: UInt64 = 0
+    private var pendingCoalescedFrames: UInt64 = 0
     private var rawInputEventsEmitted: UInt64 = 0
     private var lastPointerCountPublishNs: UInt64 = 0
     private var readerStarted = false
@@ -209,7 +211,20 @@ final class ViewerState: ObservableObject {
         DispatchTime.now().uptimeNanoseconds / 1_000
     }
 
-    // MARK: - Video Render Stats & Stdin Pipe Reader
+    // MARK: - Video Surface Attachment, Render Stats & Stdin Pipe Reader
+
+    func attachVideoView(_ view: VideoLayerNSView) {
+        videoView = view
+        guard let frame = lastPresentedFrame else { return }
+        view.present(frame: frame, sequence: lastPresentedSequence) { [weak self] durationUs in
+            // Defer @Published stats refresh out of SwiftUI's makeNSView pass.
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.recordRenderCommit(durationUs: durationUs)
+                }
+            }
+        }
+    }
 
     func recordRenderCommit(durationUs: UInt64) {
         latencyTracker.record(durationUs: durationUs)
@@ -218,6 +233,13 @@ final class ViewerState: ObservableObject {
         if latencyTracker.renderedFrameCount == 1 || (nowNs &- lastStatsPublishNs) >= 100_000_000 {
             lastStatsPublishNs = nowNs
             renderStats = latencyTracker.stats()
+            syncCoalescedFrames()
+        }
+    }
+
+    private func syncCoalescedFrames() {
+        if coalescedFrames != pendingCoalescedFrames {
+            coalescedFrames = pendingCoalescedFrames
         }
     }
 
@@ -243,16 +265,20 @@ final class ViewerState: ObservableObject {
                 }
 
                 if bytesRead > 0 {
-                    let chunk = Data(readBuffer[0..<bytesRead])
                     do {
-                        let messages = try decoder.append(chunk)
+                        let messages = try readBuffer.withUnsafeBytes { rawBuf -> [PipeMessage] in
+                            let slice = UnsafeRawBufferPointer(start: rawBuf.baseAddress, count: bytesRead)
+                            return try decoder.append(slice)
+                        }
                         for message in messages {
                             switch message {
                             case .frame(let packet):
                                 let result = mailbox.store(packet)
                                 if result.needsSchedule {
-                                    Task { @MainActor [weak self] in
-                                        self?.drainLatestFrame()
+                                    DispatchQueue.main.async { [weak self] in
+                                        MainActor.assumeIsolated {
+                                            self?.drainLatestFrame()
+                                        }
                                     }
                                 }
                             case .h264Frame(let packet):
@@ -279,29 +305,41 @@ final class ViewerState: ObservableObject {
 
                                     let result = mailbox.store(decoded)
                                     if result.needsSchedule || statsSnapshot != nil {
-                                        Task { @MainActor [weak self] in
-                                            if let statsSnapshot {
-                                                self?.localDecodeStats = statsSnapshot
-                                            }
-                                            if result.needsSchedule {
-                                                self?.drainLatestFrame()
+                                        DispatchQueue.main.async { [weak self] in
+                                            MainActor.assumeIsolated {
+                                                guard let self else { return }
+                                                if let statsSnapshot {
+                                                    self.localDecodeStats = statsSnapshot
+                                                }
+                                                if result.needsSchedule {
+                                                    self.drainLatestFrame()
+                                                }
                                             }
                                         }
                                     }
                                 }
                             case .telemetry(let snapshot):
-                                Task { @MainActor [weak self] in
-                                    self?.telemetry = snapshot
+                                DispatchQueue.main.async { [weak self] in
+                                    MainActor.assumeIsolated {
+                                        guard let self else { return }
+                                        if self.telemetry != snapshot {
+                                            self.telemetry = snapshot
+                                        }
+                                    }
                                 }
                             case .endOfStream:
                                 let finalDecodeStats = decodeLatencyTracker.stats()
                                 stopFlag.set()
-                                Task { @MainActor [weak self] in
-                                    if let finalDecodeStats {
-                                        self?.localDecodeStats = finalDecodeStats
+                                DispatchQueue.main.async { [weak self] in
+                                    MainActor.assumeIsolated {
+                                        guard let self else { return }
+                                        if let finalDecodeStats {
+                                            self.localDecodeStats = finalDecodeStats
+                                        }
+                                        self.drainLatestFrame()
+                                        self.syncCoalescedFrames()
+                                        self.streamPhase = .ended
                                     }
-                                    self?.drainLatestFrame()
-                                    self?.streamPhase = .ended
                                 }
                                 return
                             }
@@ -309,23 +347,29 @@ final class ViewerState: ObservableObject {
                     } catch {
                         let message = String(describing: error)
                         stopFlag.set()
-                        Task { @MainActor [weak self] in
-                            self?.streamPhase = .error(message)
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                self?.streamPhase = .error(message)
+                            }
                         }
                         return
                     }
                 } else if bytesRead == 0 {
                     // Graceful EOF on stdin.
                     let finalDecodeStats = decodeLatencyTracker.stats()
-                    Task { @MainActor [weak self] in
-                        if let finalDecodeStats {
-                            self?.localDecodeStats = finalDecodeStats
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            if let finalDecodeStats {
+                                self.localDecodeStats = finalDecodeStats
+                            }
+                            self.drainLatestFrame()
+                            self.syncCoalescedFrames()
+                            if case .error = self.streamPhase {
+                                return
+                            }
+                            self.streamPhase = .ended
                         }
-                        self?.drainLatestFrame()
-                        if let self, case .error = self.streamPhase {
-                            return
-                        }
-                        self?.streamPhase = .ended
                     }
                     return
                 } else {
@@ -333,8 +377,10 @@ final class ViewerState: ObservableObject {
                         continue
                     }
                     let errMsg = String(cString: strerror(errno))
-                    Task { @MainActor [weak self] in
-                        self?.streamPhase = .error(errMsg)
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.streamPhase = .error(errMsg)
+                        }
                     }
                     return
                 }
@@ -348,7 +394,7 @@ final class ViewerState: ObservableObject {
 
     private func drainLatestFrame() {
         guard let entry = mailbox.takeLatest() else { return }
-        coalescedFrames = mailbox.totalCoalescedFrames
+        pendingCoalescedFrames = mailbox.totalCoalescedFrames
 
         guard let layerContents = entry.resolveLayerContents() else {
             return
@@ -361,19 +407,31 @@ final class ViewerState: ObservableObject {
             retainedPixelBuffer = nil
         }
 
-        currentFrameContents = PresentedFrameContents(
+        let presented = PresentedFrameContents(
             contents: layerContents,
             width: entry.width,
             height: entry.height,
             retainedPixelBuffer: retainedPixelBuffer
         )
-        currentFrameSequence = entry.sequence
-        currentResolution = (entry.width, entry.height)
-        if case .waiting = streamPhase {
-            streamPhase = .streaming
-        } else if case .ended = streamPhase {
+        let sequence = entry.sequence
+        lastPresentedFrame = presented
+        lastPresentedSequence = sequence
+
+        // Direct Core Animation hot path: bypass SwiftUI diffing on steady-state frames.
+        videoView?.present(frame: presented, sequence: sequence) { durationUs in
+            recordRenderCommit(durationUs: durationUs)
+        }
+
+        // Only update @Published SwiftUI state when UI-visible transitions occur.
+        if !hasActiveFrame {
+            hasActiveFrame = true
+        }
+        if currentResolution?.width != entry.width || currentResolution?.height != entry.height {
+            currentResolution = (entry.width, entry.height)
+        }
+        if case .ended = streamPhase {
             // Keep ended status if final frame drained alongside EOF/QM2E.
-        } else {
+        } else if streamPhase != .streaming {
             streamPhase = .streaming
         }
     }
