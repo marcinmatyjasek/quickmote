@@ -275,6 +275,8 @@ fn wayland_bridge_script_parses_cleanly_and_dispatches_no_reply_expected() {
     assert!(script.contains("Gio.DBusMessage.new_method_call"));
     assert!(script.contains("Gio.DBusMessageFlags.NO_REPLY_EXPECTED"));
     assert!(script.contains("self.bus.send_message(msg, Gio.DBusSendMessageFlags.NONE)"));
+    assert!(script.contains("dispatch_safely"));
+    assert!(script.contains("mutter-remote-desktop recovered"));
     assert!(
         !script.contains("self.bus.call("),
         "async hot path must not call self.bus.call(...) which expects a D-Bus reply"

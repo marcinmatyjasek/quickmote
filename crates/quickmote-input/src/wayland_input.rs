@@ -1133,6 +1133,27 @@ def main():
     try:
         fd = sys.stdin.fileno()
         buf = b""
+        last_recover_at = 0.0
+
+        def dispatch_safely(fn, *args):
+            nonlocal last_recover_at
+            try:
+                fn(*args)
+            except Exception as exc:
+                sys.stderr.write(f"WARN input_cmd_failed: {exc}\n")
+                sys.stderr.flush()
+                now = time.monotonic()
+                if isinstance(backend, MutterBackend) and (now - last_recover_at) >= 2.0:
+                    last_recover_at = now
+                    try:
+                        backend.stop()
+                        backend.start()
+                        sys.stderr.write("INFO mutter-remote-desktop recovered\n")
+                        sys.stderr.flush()
+                    except Exception as rec_exc:
+                        sys.stderr.write(f"WARN mutter-remote-desktop recovery failed: {rec_exc}\n")
+                        sys.stderr.flush()
+
         while True:
             chunk = os.read(fd, 8192)
             if not chunk:
@@ -1158,23 +1179,29 @@ def main():
                     pending_move = (float(parts[1]), float(parts[2]))
                     continue
                 if pending_move is not None:
-                    backend.move(pending_move[0], pending_move[1])
+                    dispatch_safely(backend.move, pending_move[0], pending_move[1])
                     pending_move = None
                 if op == "BUTTON" and len(parts) == 5:
-                    backend.button(int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4]))
+                    dispatch_safely(
+                        backend.button,
+                        int(parts[1]),
+                        int(parts[2]),
+                        float(parts[3]),
+                        float(parts[4]),
+                    )
                 elif op == "SCROLL" and len(parts) == 3:
-                    backend.scroll(int(parts[1]), int(parts[2]))
+                    dispatch_safely(backend.scroll, int(parts[1]), int(parts[2]))
                 elif op == "KEY" and len(parts) == 3:
-                    backend.key(int(parts[1]), int(parts[2]))
+                    dispatch_safely(backend.key, int(parts[1]), int(parts[2]))
                 elif op == "KEYSYM" and len(parts) == 3:
-                    backend.keysym(int(parts[1]), int(parts[2]))
+                    dispatch_safely(backend.keysym, int(parts[1]), int(parts[2]))
                 elif op == "RELEASE_ALL":
-                    backend.release_all()
+                    dispatch_safely(backend.release_all)
                 elif op == "QUIT":
                     should_quit = True
                     break
             if pending_move is not None and not should_quit:
-                backend.move(pending_move[0], pending_move[1])
+                dispatch_safely(backend.move, pending_move[0], pending_move[1])
             if should_quit:
                 break
     except Exception as exc:

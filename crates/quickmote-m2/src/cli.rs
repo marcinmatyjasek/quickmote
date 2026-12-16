@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use quickmote_capture::DEFAULT_PORTAL_PROFILE;
-use quickmote_transport::CertificateFingerprint;
+use quickmote_transport::{CertificateFingerprint, DEFAULT_MAX_IDLE_TIMEOUT};
 
 use crate::error::M2Error;
 
@@ -186,6 +186,8 @@ pub struct HostCliConfig {
     pub input: InputInjectorChoice,
     /// Wayland RemoteDesktop D-Bus backend preference (default: [`InputBackendChoice::Auto`]).
     pub input_backend: InputBackendChoice,
+    /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
+    pub idle_timeout_secs: u64,
     /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
     pub output_format: OutputFormat,
 }
@@ -213,6 +215,8 @@ pub struct ClientCliConfig {
     pub enable_input: bool,
     /// Keyboard translation strategy used when forwarding macOS key events (default: [`InputModeChoice::AutoTranslate`]).
     pub input_mode: InputModeChoice,
+    /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
+    pub idle_timeout_secs: u64,
     /// Output format for the final client session report (default: [`OutputFormat::Text`]).
     pub output_format: OutputFormat,
 }
@@ -357,6 +361,7 @@ HOST OPTIONS:\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
     --input <auto|wayland|fake|none>                 Remote input injector (default: auto)\n\
     --input-backend <auto|mutter|portal>             Wayland RemoteDesktop D-Bus backend (default: auto)\n\
+    --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 CLIENT OPTIONS:\n\
@@ -370,6 +375,7 @@ CLIENT OPTIONS:\n\
     --max-frames <u64>                               Stop after N rendered frames (default: 0 = until stream ends)\n\
     --input | --no-input                             Enable or disable M3 remote input forwarding (default: --input)\n\
     --input-mode <auto-translate|physical>           Keyboard mapping mode (default: auto-translate)\n\
+    --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 LOOPBACK-BENCH OPTIONS:\n\
@@ -454,6 +460,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut pace_realtime = false;
     let mut input = InputInjectorChoice::Auto;
     let mut input_backend = InputBackendChoice::Auto;
+    let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -564,6 +571,10 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                     }
                 };
             }
+            "--idle-timeout-secs" => {
+                let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
+                idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
+            }
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -596,6 +607,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         pace_realtime,
         input,
         input_backend,
+        idle_timeout_secs,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }
@@ -611,6 +623,7 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut max_frames = 0u64;
     let mut selected_input: Option<bool> = None;
     let mut input_mode = InputModeChoice::AutoTranslate;
+    let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -684,6 +697,10 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                     }
                 };
             }
+            "--idle-timeout-secs" => {
+                let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
+                idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
+            }
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -710,6 +727,7 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
         max_frames,
         enable_input: selected_input.unwrap_or(true),
         input_mode,
+        idle_timeout_secs,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }

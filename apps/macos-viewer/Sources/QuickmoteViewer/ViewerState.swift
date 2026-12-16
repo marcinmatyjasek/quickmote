@@ -309,6 +309,10 @@ final class ViewerState: ObservableObject {
                                     // Recover cleanly on the next IDR if an upstream frame was lost.
                                     vtDecoder.resetKeyframeState()
                                     continue
+                                } catch is VideoToolboxDecoderError {
+                                    // Recover cleanly if encoder restarted or SPS/PPS changed mid-stream.
+                                    vtDecoder.invalidate()
+                                    continue
                                 }
                                 if let decoded {
                                     decodeLatencyTracker.record(durationUs: decoded.decodeDurationUs)

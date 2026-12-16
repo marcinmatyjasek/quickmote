@@ -27,11 +27,12 @@ pub use portal::{
 pub use synthetic::{SyntheticFrameSource, SyntheticSourceConfig};
 pub use token_store::{FileTokenStore, InMemoryTokenStore, RestoreTokenRecord, RestoreTokenStore};
 pub use wayland_encoded::{
-    build_direct_gst_pipeline_desc, encode_qmeh_frame, parse_encoded_bridge_control_line,
-    read_next_qmeh_frame, DirectEncoderKind, DirectEncoderPreference, EncodedCaptureFrame,
-    EncodedFrameSource, WaylandEncodedConfig, WaylandEncodedH264Source, WaylandEncodedReady,
-    ENCODED_FRAME_FLAG_KEYFRAME, ENCODED_FRAME_HEADER_BYTES, ENCODED_FRAME_MAGIC,
-    MAX_ENCODED_FRAME_BYTES, WAYLAND_ENCODED_BRIDGE_SCRIPT,
+    build_direct_gst_pipeline_desc, classify_unexpected_bridge_eof, encode_qmeh_frame,
+    parse_encoded_bridge_control_line, read_next_qmeh_frame, DirectEncoderKind,
+    DirectEncoderPreference, EncodedCaptureFrame, EncodedFrameSource, WaylandEncodedConfig,
+    WaylandEncodedH264Source, WaylandEncodedReady, ENCODED_FRAME_FLAG_KEYFRAME,
+    ENCODED_FRAME_HEADER_BYTES, ENCODED_FRAME_MAGIC, MAX_ENCODED_FRAME_BYTES,
+    WAYLAND_ENCODED_BRIDGE_SCRIPT,
 };
 pub use wayland_live::{
     build_wayland_gstreamer_caps, default_restore_token_dir, has_persisted_restore_token,
