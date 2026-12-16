@@ -16,6 +16,7 @@ use quickmote_protocol::{
 };
 
 use crate::error::TransportError;
+use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
@@ -304,6 +305,7 @@ impl QuicVideoServer {
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
             negotiated,
+            started_at: Instant::now(),
             input_receiver_taken: false,
         })
     }
@@ -320,6 +322,7 @@ pub struct HostVideoSession {
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
     negotiated: NegotiatedSession,
+    started_at: Instant,
     input_receiver_taken: bool,
 }
 
@@ -381,6 +384,20 @@ impl HostVideoSession {
         self.connection.rtt()
     }
 
+    /// Accepts the next host-initiated unidirectional QUIC bulk file-transfer stream on this
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] when the host closes the connection cleanly, or
+    /// [`TransportError::QuicConnection`] on unexpected transport errors.
+    pub async fn accept_bulk_transfer_stream(&self) -> Result<quinn::RecvStream, TransportError> {
+        self.connection
+            .accept_uni()
+            .await
+            .map_err(map_connection_error)
+    }
+
     /// Returns the maximum QUIC datagram payload size currently permitted by the peer, or `0` if
     /// datagrams are unavailable.
     #[must_use]
@@ -440,6 +457,68 @@ impl HostVideoSession {
             }
         }
         Ok(count)
+    }
+
+    /// Fragments `packet` identically to [`Self::send_video_packet_paced`] (including XOR FEC
+    /// parity datagrams when [`FeatureFlags::VIDEO_FEC`] was negotiated) and applies `shaper` to
+    /// each fragment before sending.
+    ///
+    /// Fragments decided as [`DatagramDecision::Drop`] are discarded without transmission;
+    /// fragments decided as [`DatagramDecision::Send`] wait for the returned pacing/delay duration
+    /// (when non-zero) before calling [`quinn::Connection::send_datagram`].
+    ///
+    /// Returns the number of datagram fragments actually transmitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::QuicConnection`] / [`TransportError::SessionEnded`] if the QUIC
+    /// connection was lost, [`TransportError::Datagram`] if datagrams are unavailable or sending
+    /// fails, or [`TransportError::Protocol`] if the packet cannot be fragmented.
+    pub async fn send_video_packet_impaired(
+        &self,
+        packet: &EncodedPacket,
+        shaper: &mut ImpairedDatagramShaper,
+    ) -> Result<usize, TransportError> {
+        let fragments = self.fragment_video_packet(packet)?;
+        let mut sent_count = 0usize;
+        for (frag_idx, fragment) in fragments.into_iter().enumerate() {
+            match shaper.decide(frag_idx, fragment.len(), self.elapsed_us()) {
+                DatagramDecision::Drop => {}
+                DatagramDecision::Send { wait } => {
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    self.connection
+                        .send_datagram(fragment.into())
+                        .map_err(map_send_datagram_error)?;
+                    sent_count += 1;
+                }
+            }
+        }
+        Ok(sent_count)
+    }
+
+    /// Opens a host-initiated unidirectional QUIC stream for low-priority bulk file transfers and
+    /// sets its Quinn stream priority to [`TrafficClass::FileTransfer`]'s priority (strictly lower
+    /// than `SessionControl` and `InputEvents`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] or [`TransportError::QuicConnection`] if opening
+    /// the unidirectional stream fails, or [`TransportError::Io`] if setting stream priority
+    /// fails.
+    pub async fn open_bulk_transfer_stream(&self) -> Result<quinn::SendStream, TransportError> {
+        let send = self
+            .connection
+            .open_uni()
+            .await
+            .map_err(map_connection_error)?;
+        apply_bulk_stream_priority(&send)?;
+        Ok(send)
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     fn fragment_video_packet(
@@ -757,6 +836,20 @@ impl ClientVideoSession {
         self.connection.rtt()
     }
 
+    /// Accepts the next host-initiated unidirectional QUIC bulk file-transfer stream on this
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] when the host closes the connection cleanly, or
+    /// [`TransportError::QuicConnection`] on unexpected transport errors.
+    pub async fn accept_bulk_transfer_stream(&self) -> Result<quinn::RecvStream, TransportError> {
+        self.connection
+            .accept_uni()
+            .await
+            .map_err(map_connection_error)
+    }
+
     /// Sends an out-of-band [`ControlMessage::KeyframeRequest`] to the host over `SessionControl`.
     ///
     /// # Errors
@@ -1050,6 +1143,32 @@ fn apply_control_stream_priority(send: &quinn::SendStream) -> Result<(), Transpo
         })?;
     }
     Ok(())
+}
+
+fn apply_bulk_stream_priority(send: &quinn::SendStream) -> Result<(), TransportError> {
+    if let Some(priority) = TrafficClass::FileTransfer.quic_stream_priority() {
+        send.set_priority(priority).map_err(|err| {
+            TransportError::Io(format!("failed to set FileTransfer stream priority: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn map_connection_error(err: quinn::ConnectionError) -> TransportError {
+    match err {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            let text = String::from_utf8_lossy(&close.reason);
+            if text.is_empty() {
+                TransportError::SessionEnded("connection closed by peer".to_string())
+            } else {
+                TransportError::SessionEnded(text.into_owned())
+            }
+        }
+        quinn::ConnectionError::LocallyClosed => {
+            TransportError::SessionEnded("connection closed locally".to_string())
+        }
+        other => TransportError::QuicConnection(other.to_string()),
+    }
 }
 
 const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
