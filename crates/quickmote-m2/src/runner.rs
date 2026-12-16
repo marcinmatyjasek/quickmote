@@ -28,6 +28,8 @@ use quickmote_media::{
     FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder, PixelFormat,
     RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
 };
+#[cfg(target_os = "macos")]
+use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
 use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
@@ -327,6 +329,29 @@ pub fn build_encoder(
             })
         }
         EncoderChoice::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                match NativeVideoToolboxEncoder::new(enc_config.clone()) {
+                    Ok(native) => {
+                        let negotiated = NegotiatedEncoder {
+                            codec: Codec::H264,
+                            backend: EncoderBackendKind::VideoToolbox,
+                            fallback_used: false,
+                            reason: "in-process Apple VideoToolbox H.264 encoder".to_string(),
+                        };
+                        return Ok(BuiltEncoder {
+                            encoder: Box::new(native),
+                            negotiated,
+                            warnings,
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "In-process Apple VideoToolbox encoder unavailable ({err}); falling back to FFmpeg probe."
+                        )));
+                    }
+                }
+            }
             let caps = probe_ffmpeg_encoders();
             let (negotiated, probe_warnings) = CodecNegotiator::negotiate_with_probe(
                 &caps,
@@ -355,6 +380,30 @@ pub fn build_encoder(
         | EncoderChoice::Nvenc
         | EncoderChoice::VideoToolbox
         | EncoderChoice::X264 => {
+            #[cfg(target_os = "macos")]
+            if matches!(choice, EncoderChoice::VideoToolbox) {
+                match NativeVideoToolboxEncoder::new(enc_config.clone()) {
+                    Ok(native) => {
+                        let negotiated = NegotiatedEncoder {
+                            codec: Codec::H264,
+                            backend: EncoderBackendKind::VideoToolbox,
+                            fallback_used: false,
+                            reason: "manually selected in-process Apple VideoToolbox H.264 encoder"
+                                .to_string(),
+                        };
+                        return Ok(BuiltEncoder {
+                            encoder: Box::new(native),
+                            negotiated,
+                            warnings,
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "In-process Apple VideoToolbox encoder unavailable ({err}); falling back to FFmpeg videotoolbox."
+                        )));
+                    }
+                }
+            }
             let requested = match choice {
                 EncoderChoice::VaApi => EncoderBackendKind::VaApi,
                 EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
@@ -400,19 +449,29 @@ pub fn build_decoder(
             Ok(Box::new(decoder))
         }
         DecoderChoice::Auto => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
+            let decoder_cfg = DecoderConfig {
                 dimensions,
                 output_format: PixelFormat::Bgra8,
                 policy: DecoderSelectionPolicy::AutoHardwareFirst,
-            })?;
+            };
+            #[cfg(target_os = "macos")]
+            if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
+                return Ok(Box::new(native));
+            }
+            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::VideoToolbox => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
+            let decoder_cfg = DecoderConfig {
                 dimensions,
                 output_format: PixelFormat::Bgra8,
                 policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::VideoToolbox),
-            })?;
+            };
+            #[cfg(target_os = "macos")]
+            if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
+                return Ok(Box::new(native));
+            }
+            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::Software => {

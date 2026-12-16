@@ -109,6 +109,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "M3 Verification Log"
+    },
+    "m4-verify": {
+      "description": "Verify M4 in-process VideoToolbox latency (<30 ms P50 on macOS), quality/adaptive/impairment TDD suites, live m4-matrix-bench, compare-rustdesk & Python helper, M4 docs, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m4-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M4 Verification Log"
     }
   },
   "gates": {
@@ -124,7 +132,8 @@
         "m1-verify": { "mode": "blocking" },
         "m1-ubuntu-live": { "mode": "warning" },
         "m2-verify": { "mode": "blocking" },
-        "m3-verify": { "mode": "blocking" }
+        "m3-verify": { "mode": "blocking" },
+        "m4-verify": { "mode": "blocking" }
       }
     }
   }

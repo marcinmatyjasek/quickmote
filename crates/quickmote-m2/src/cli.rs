@@ -314,6 +314,75 @@ impl Default for ClickLatencyBenchConfig {
     }
 }
 
+/// Parsed options for the `m4-matrix-bench` subcommand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct M4MatrixBenchConfig {
+    /// Frame width in pixels (default: `1280`).
+    pub width: u32,
+    /// Frame height in pixels (default: `720`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Number of click-to-display latency probes in the clean baseline scenario (default: `10`).
+    pub clicks: u32,
+    /// Video encoder backend selection (default: [`EncoderChoice::Auto`]).
+    pub encoder: EncoderChoice,
+    /// Video decoder backend selection (default: [`DecoderChoice::Auto`]).
+    pub decoder: DecoderChoice,
+    /// Target average encoding bitrate in kilobits per second (default: `6000`).
+    pub bitrate_kbps: u32,
+    /// Stochastic packet-loss percentage for the isolated packet-loss scenario (default: `3.0`).
+    pub loss_pct: f64,
+    /// Egress bandwidth cap in kbps for the isolated reduced-bandwidth scenario (default: `2500`).
+    pub bandwidth_kbps: u32,
+    /// Pace synthetic frame capture at real-time `fps` intervals (default: `false`).
+    pub pace_realtime: bool,
+    /// Output format for the M4 matrix report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for M4MatrixBenchConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            clicks: 10,
+            encoder: EncoderChoice::Auto,
+            decoder: DecoderChoice::Auto,
+            bitrate_kbps: 6000,
+            loss_pct: 3.0,
+            bandwidth_kbps: 2500,
+            pace_realtime: false,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
+/// Parsed options for the `compare-rustdesk` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareRustDeskConfig {
+    /// When `true`, print a ready-to-fill `RustDeskMeasurement` JSON template and exit `0`.
+    pub template: bool,
+    /// Path to a Quickmote `click-latency-bench --json` or `m4-matrix-bench --json` report.
+    pub quickmote_path: Option<PathBuf>,
+    /// Path to a `RustDeskMeasurement` JSON file recorded under identical conditions.
+    pub rustdesk_path: Option<PathBuf>,
+    /// Output format for the comparison report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for CompareRustDeskConfig {
+    fn default() -> Self {
+        Self {
+            template: false,
+            quickmote_path: None,
+            rustdesk_path: None,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
 /// Parsed top-level CLI action for `quickmote-m2`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
@@ -329,6 +398,10 @@ pub enum CliAction {
     LoopbackBench(LoopbackBenchConfig),
     /// Run a real-clock click-to-display latency benchmark over QUIC loopback or against a live remote host.
     ClickLatencyBench(ClickLatencyBenchConfig),
+    /// Run the Milestone M4 isolated 4-scenario benchmark matrix over Quinn QUIC loopback.
+    M4MatrixBench(M4MatrixBenchConfig),
+    /// Print a RustDesk measurement template or compare Quickmote vs RustDesk measurements.
+    CompareRustDesk(CompareRustDeskConfig),
 }
 
 /// Returns formatted CLI help text.
@@ -344,6 +417,8 @@ SUBCOMMANDS:\n\
     client               Connect to a Quickmote QUIC host and decode/render video with optional M3 input\n\
     loopback-bench       Run an in-process QUIC loopback video benchmark\n\
     click-latency-bench  Measure real-clock click-to-display latency over QUIC loopback or a live remote host\n\
+    m4-matrix-bench      Run the M4 isolated 4-scenario benchmark matrix (clean, loss, bandwidth, bulk)\n\
+    compare-rustdesk     Emit a RustDesk measurement template or compare Quickmote vs RustDesk JSON reports\n\
 \n\
 HOST OPTIONS:\n\
     --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
@@ -405,6 +480,25 @@ CLICK-LATENCY-BENCH OPTIONS:\n\
     --allow-loopback                                 Permit loopback target address with --connect\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
+M4-MATRIX-BENCH OPTIONS:\n\
+    --width <u32>                                    Frame width (default: 1280)\n\
+    --height <u32>                                   Frame height (default: 720)\n\
+    --fps <u32>                                      Target FPS (default: 60)\n\
+    --clicks <u32>                                   Click latency probes in clean baseline (default: 10)\n\
+    --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
+    --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
+    --bitrate-kbps <u32>                             Initial target bitrate in kbps (default: 6000)\n\
+    --loss-pct <f64>                                 Isolated stochastic packet-loss percent (default: 3.0)\n\
+    --bandwidth-kbps <u32>                           Isolated egress bandwidth cap in kbps (default: 2500)\n\
+    --pace-realtime                                  Pace synthetic capture at target FPS\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
+COMPARE-RUSTDESK OPTIONS:\n\
+    --template                                       Print a ready-to-fill RustDeskMeasurement JSON template\n\
+    --quickmote <path>                               Path to Quickmote click-latency or m4-matrix JSON report\n\
+    --rustdesk <path>                                Path to RustDeskMeasurement JSON report\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
 GLOBAL OPTIONS:\n\
     -h, --help                                       Print help information and exit\n\
     -V, --version                                    Print version information and exit\n"
@@ -425,7 +519,7 @@ pub fn version_text() -> String {
 pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
     let Some(first) = args.first().map(String::as_str) else {
         return Err(M2Error::Cli(
-            "missing subcommand (`host`, `client`, `loopback-bench`, or `click-latency-bench`; run with `--help`)"
+            "missing subcommand (`host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, or `compare-rustdesk`; run with `--help`)"
                 .to_string(),
         ));
     };
@@ -437,8 +531,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
         "client" => parse_client_args(&args[1..]),
         "loopback-bench" => parse_loopback_bench_args(&args[1..]),
         "click-latency-bench" => parse_click_latency_bench_args(&args[1..]),
+        "m4-matrix-bench" => parse_m4_matrix_bench_args(&args[1..]),
+        "compare-rustdesk" => parse_compare_rustdesk_args(&args[1..]),
         unknown => Err(M2Error::Cli(format!(
-            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, or `click-latency-bench`; run with `--help`)"
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, or `compare-rustdesk`; run with `--help`)"
         ))),
     }
 }
@@ -862,6 +958,137 @@ fn parse_click_latency_bench_args(args: &[String]) -> Result<CliAction, M2Error>
 
     cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
     Ok(CliAction::ClickLatencyBench(cfg))
+}
+
+fn parse_m4_matrix_bench_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = M4MatrixBenchConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                cfg.width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                cfg.height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                cfg.fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--clicks" => {
+                let val = next_value(args, &mut idx, "--clicks")?;
+                cfg.clicks = parse_positive_u32(val, "--clicks")?;
+            }
+            "--encoder" => {
+                let val = next_value(args, &mut idx, "--encoder")?;
+                cfg.encoder = parse_encoder_choice(val)?;
+            }
+            "--decoder" => {
+                let val = next_value(args, &mut idx, "--decoder")?;
+                cfg.decoder = parse_decoder_choice(val)?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                cfg.bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--loss-pct" => {
+                let val = next_value(args, &mut idx, "--loss-pct")?;
+                cfg.loss_pct = parse_percent_f64(val, "--loss-pct")?;
+            }
+            "--bandwidth-kbps" => {
+                let val = next_value(args, &mut idx, "--bandwidth-kbps")?;
+                cfg.bandwidth_kbps = parse_positive_u32(val, "--bandwidth-kbps")?;
+            }
+            "--pace-realtime" => cfg.pace_realtime = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `m4-matrix-bench` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::M4MatrixBench(cfg))
+}
+
+fn parse_compare_rustdesk_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = CompareRustDeskConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--template" => cfg.template = true,
+            "--quickmote" => {
+                let val = next_value(args, &mut idx, "--quickmote")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--quickmote` path must not be empty".to_string(),
+                    ));
+                }
+                cfg.quickmote_path = Some(PathBuf::from(val));
+            }
+            "--rustdesk" => {
+                let val = next_value(args, &mut idx, "--rustdesk")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--rustdesk` path must not be empty".to_string(),
+                    ));
+                }
+                cfg.rustdesk_path = Some(PathBuf::from(val));
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `compare-rustdesk` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    if cfg.template {
+        if cfg.quickmote_path.is_some() || cfg.rustdesk_path.is_some() {
+            return Err(M2Error::Cli(
+                "`--template` cannot be combined with `--quickmote` or `--rustdesk`".to_string(),
+            ));
+        }
+    } else if cfg.quickmote_path.is_none() || cfg.rustdesk_path.is_none() {
+        return Err(M2Error::Cli(
+            "`compare-rustdesk` requires `--template`, or both `--quickmote <path>` and `--rustdesk <path>`"
+                .to_string(),
+        ));
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::CompareRustDesk(cfg))
+}
+
+fn parse_percent_f64(val: &str, flag: &str) -> Result<f64, M2Error> {
+    let parsed = val.parse::<f64>().map_err(|_| {
+        M2Error::Cli(format!(
+            "invalid floating-point percentage `{val}` for `{flag}`"
+        ))
+    })?;
+    if !parsed.is_finite() || !(0.0..=100.0).contains(&parsed) {
+        return Err(M2Error::Cli(format!(
+            "`{flag}` must be a finite percentage within 0.0..=100.0"
+        )));
+    }
+    Ok(parsed)
 }
 
 fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, M2Error> {

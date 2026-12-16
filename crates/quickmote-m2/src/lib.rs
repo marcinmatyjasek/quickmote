@@ -5,14 +5,16 @@ pub mod cli;
 pub mod error;
 pub mod format;
 pub mod input_pipe;
+pub mod m4_bench;
 pub mod runner;
 pub mod sink;
 
 pub use cli::{
     help_text, parse_args, version_text, CliAction, ClickLatencyBenchConfig, ClientCliConfig,
-    DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
-    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, OutputFormat, PortalSourceChoice,
-    RenderSinkChoice, ViewerLang, WaylandBackendChoice,
+    CompareRustDeskConfig, DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice,
+    InputBackendChoice, InputInjectorChoice, InputModeChoice, LoopbackBenchConfig,
+    M4MatrixBenchConfig, OutputFormat, PortalSourceChoice, RenderSinkChoice, ViewerLang,
+    WaylandBackendChoice,
 };
 pub use error::M2Error;
 pub use format::{
@@ -26,6 +28,16 @@ pub use input_pipe::{
     PIPE_INPUT_POINTER_PAYLOAD_BYTES, PIPE_INPUT_TOUCHPAD_MAX_PAYLOAD_BYTES,
     PIPE_INPUT_TOUCHPAD_MIN_PAYLOAD_BYTES, PIPE_MAGIC_INPUT_EVENT, PIPE_MAGIC_INPUT_POINTER,
     PIPE_MAGIC_INPUT_TOUCHPAD, PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES,
+};
+pub use m4_bench::{
+    compare_quickmote_vs_rustdesk, format_m4_matrix_json, format_m4_matrix_report,
+    format_m4_matrix_text, format_rustdesk_comparison_json, format_rustdesk_comparison_report,
+    format_rustdesk_comparison_text, parse_quickmote_comparison_input_json,
+    parse_rustdesk_measurement_json, render_rustdesk_measurement_json, run_compare_rustdesk,
+    run_m4_matrix_bench, rustdesk_measurement_template, CleanBaselineScenarioReport,
+    ConcurrentBulkTransferScenarioReport, M4MatrixBenchReport, PacketLossScenarioReport,
+    QuickmoteComparisonInput, ReducedBandwidthScenarioReport, RustDeskComparisonReport,
+    RustDeskConfigRecord, RustDeskMeasurement,
 };
 pub use runner::{
     build_decoder, build_encoder, current_platform_id, default_negotiation_offer,
