@@ -13,11 +13,14 @@ enum StreamPhase: Equatable {
 }
 
 /// Main-actor observable view model connecting the background stdin pipe reader
-/// to the SwiftUI window, high-performance video surface, and diagnostics HUD.
+/// and stdout input pipe writer to the SwiftUI window, video surface, and diagnostics HUD.
 @MainActor
 final class ViewerState: ObservableObject {
     @Published var language: ViewerLanguage
     @Published var hudVisible: Bool
+    @Published var inputEnabled: Bool
+    @Published var inputCaptureActive: Bool
+    @Published private(set) var inputEventsEmitted: UInt64 = 0
     @Published private(set) var streamPhase: StreamPhase = .waiting
     @Published private(set) var currentImage: CGImage?
     @Published private(set) var currentFrameSequence: UInt64 = 0
@@ -28,11 +31,17 @@ final class ViewerState: ObservableObject {
     @Published private(set) var coalescedFrames: UInt64 = 0
 
     let customTitle: String?
+    let inputModeLabel: String
+    var localShortcuts: LocalShortcutProfile = .default
     var onRequestClose: (() -> Void)?
+    var onToggleFullscreen: (() -> Void)?
 
     private let mailbox = LatestFrameMailbox()
+    private let inputWriter: InputPipeWriter?
     private var latencyTracker = RenderLatencyTracker()
     private var lastStatsPublishNs: UInt64 = 0
+    private var rawInputEventsEmitted: UInt64 = 0
+    private var lastPointerCountPublishNs: UInt64 = 0
     private var readerStarted = false
     private let stopFlag = AtomicFlag()
     private let readerQueue = DispatchQueue(
@@ -55,6 +64,10 @@ final class ViewerState: ObservableObject {
         self.language = options.language
         self.hudVisible = options.hudVisible
         self.customTitle = options.windowTitle
+        self.inputEnabled = options.enableInput
+        self.inputCaptureActive = options.enableInput
+        self.inputModeLabel = options.inputModeLabel
+        self.inputWriter = options.enableInput ? InputPipeWriter(fileDescriptor: STDOUT_FILENO) : nil
     }
 
     func toggleHud() {
@@ -65,10 +78,112 @@ final class ViewerState: ObservableObject {
         language = (language == .en) ? .pl : .en
     }
 
+    func toggleInputCapture() {
+        guard inputEnabled else { return }
+        if inputCaptureActive {
+            inputCaptureActive = false
+            emitReleaseAll()
+        } else {
+            inputCaptureActive = true
+        }
+    }
+
+    func requestToggleFullscreen() {
+        onToggleFullscreen?()
+    }
+
     func requestClose() {
+        emitReleaseAll()
         stopPipeReader()
         onRequestClose?()
     }
+
+    // MARK: - M3 Input Emission (stdout QM3P / QM3I)
+
+    func emitPointerMove(xNorm: UInt16, yNorm: UInt16) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueuePointer(.pointer(xNorm: xNorm, yNorm: yNorm, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if rawInputEventsEmitted == 1 || (nowNs &- lastPointerCountPublishNs) >= 100_000_000 {
+            lastPointerCountPublishNs = nowNs
+            inputEventsEmitted = rawInputEventsEmitted
+        }
+    }
+
+    func emitMouseButton(
+        button: InputMouseButton,
+        state: InputButtonState,
+        xNorm: UInt16,
+        yNorm: UInt16
+    ) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(
+            .mouseButton(
+                button: button,
+                state: state,
+                xNorm: xNorm,
+                yNorm: yNorm,
+                clientTsUs: ts
+            )
+        )
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitMouseScroll(dx120: Int32, dy120: Int32) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard dx120 != 0 || dy120 != 0 else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.mouseScroll(dx120: dx120, dy120: dy120, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitKeyEvent(
+        macKeycode: UInt16,
+        state: InputKeyState,
+        modifiers: InputModifiers,
+        characters: String?
+    ) {
+        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(
+            .key(
+                macKeycode: macKeycode,
+                state: state,
+                modifiers: modifiers,
+                characters: characters,
+                clientTsUs: ts
+            )
+        )
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitUnicodeText(_ text: String) {
+        guard inputEnabled, inputCaptureActive, !text.isEmpty, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.unicodeText(text: text, clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    func emitReleaseAll() {
+        guard inputEnabled, let writer = inputWriter else { return }
+        let ts = Self.monotonicTimestampUs()
+        writer.enqueueDiscrete(.releaseAll(clientTsUs: ts))
+        rawInputEventsEmitted &+= 1
+        inputEventsEmitted = rawInputEventsEmitted
+    }
+
+    private static func monotonicTimestampUs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000
+    }
+
+    // MARK: - Video Render Stats & Stdin Pipe Reader
 
     func recordRenderCommit(durationUs: UInt64) {
         latencyTracker.record(durationUs: durationUs)
@@ -222,6 +337,144 @@ final class ViewerState: ObservableObject {
             // Keep ended status if final frame drained alongside EOF/QM2E.
         } else {
             streamPhase = .streaming
+        }
+    }
+}
+
+/// Thread-safe serial stdout writer for `QM3P` / `QM3I` input frames.
+///
+/// Coalesces consecutive pointer-move frames under backpressure (latest-wins) while
+/// preserving strict ordering ahead of discrete input events (clicks, keys, scrolls, release_all).
+final class InputPipeWriter: @unchecked Sendable {
+    private let fileDescriptor: Int32
+    private let lock = NSLock()
+    private let writerQueue = DispatchQueue(
+        label: "quickmote.viewer.stdout-input-writer",
+        qos: .userInteractive
+    )
+    private var discreteQueue: [InputPipeMessage] = []
+    private var pendingPointer: InputPipeMessage?
+    private var drainScheduled = false
+    private var isClosed = false
+
+    init(fileDescriptor: Int32 = STDOUT_FILENO) {
+        self.fileDescriptor = fileDescriptor
+        // Prevent SIGPIPE from terminating the viewer if the parent closes stdout.
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }
+
+    func enqueuePointer(_ message: InputPipeMessage) {
+        let shouldSchedule: Bool
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        pendingPointer = message
+        shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            scheduleDrain()
+        }
+    }
+
+    func enqueueDiscrete(_ message: InputPipeMessage) {
+        let shouldSchedule: Bool
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        // Flush any queued latest pointer move before this discrete event to preserve ordering.
+        if let pointer = pendingPointer {
+            discreteQueue.append(pointer)
+            pendingPointer = nil
+        }
+        discreteQueue.append(message)
+        shouldSchedule = !drainScheduled
+        if shouldSchedule {
+            drainScheduled = true
+        }
+        lock.unlock()
+
+        if shouldSchedule {
+            scheduleDrain()
+        }
+    }
+
+    private func scheduleDrain() {
+        writerQueue.async { [weak self] in
+            self?.drainLoop()
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let nextMessage: InputPipeMessage?
+            lock.lock()
+            if isClosed {
+                discreteQueue.removeAll(keepingCapacity: false)
+                pendingPointer = nil
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+            if !discreteQueue.isEmpty {
+                nextMessage = discreteQueue.removeFirst()
+            } else if let pointer = pendingPointer {
+                pendingPointer = nil
+                nextMessage = pointer
+            } else {
+                drainScheduled = false
+                nextMessage = nil
+            }
+            lock.unlock()
+
+            guard let message = nextMessage else {
+                return
+            }
+
+            guard let wireBytes = try? InputPipeEncoder.encode(message) else {
+                continue
+            }
+
+            if !writeAll(wireBytes) {
+                lock.lock()
+                isClosed = true
+                discreteQueue.removeAll(keepingCapacity: false)
+                pendingPointer = nil
+                drainScheduled = false
+                lock.unlock()
+                return
+            }
+        }
+    }
+
+    private func writeAll(_ data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.baseAddress else { return true }
+            var totalWritten = 0
+            let totalCount = rawBuffer.count
+
+            while totalWritten < totalCount {
+                let ptr = baseAddress.advanced(by: totalWritten)
+                let written = Darwin.write(fileDescriptor, ptr, totalCount - totalWritten)
+                if written > 0 {
+                    totalWritten += written
+                } else if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                } else {
+                    return false
+                }
+            }
+            return true
         }
     }
 }

@@ -26,6 +26,14 @@ final class LocalizationTests: XCTestCase {
         XCTAssertFalse(strings.renderedFrames.isEmpty)
         XCTAssertTrue(strings.toggleDiagnosticsHint.contains("D"))
         XCTAssertEqual(strings.close, "Close")
+        XCTAssertFalse(strings.inputControl.isEmpty)
+        XCTAssertFalse(strings.inputActive.isEmpty)
+        XCTAssertFalse(strings.inputReleased.isEmpty)
+        XCTAssertFalse(strings.inputDisabled.isEmpty)
+        XCTAssertFalse(strings.clickToDisplayLatency.isEmpty)
+        XCTAssertFalse(strings.releaseCaptureHint.isEmpty)
+        XCTAssertFalse(strings.captureKeyboard.isEmpty)
+        XCTAssertFalse(strings.releaseKeyboard.isEmpty)
     }
 
     func testPolishStringsProvideLocalizedLabelsAndYesNo() {
@@ -39,6 +47,14 @@ final class LocalizationTests: XCTestCase {
         XCTAssertNotEqual(pl.hardwareAcceleration, en.hardwareAcceleration)
         XCTAssertNotEqual(pl.droppedFrames, en.droppedFrames)
         XCTAssertNotEqual(pl.close, en.close)
+        XCTAssertNotEqual(pl.inputControl, en.inputControl)
+        XCTAssertNotEqual(pl.inputActive, en.inputActive)
+        XCTAssertNotEqual(pl.inputReleased, en.inputReleased)
+        XCTAssertNotEqual(pl.inputDisabled, en.inputDisabled)
+        XCTAssertNotEqual(pl.clickToDisplayLatency, en.clickToDisplayLatency)
+        XCTAssertNotEqual(pl.releaseCaptureHint, en.releaseCaptureHint)
+        XCTAssertNotEqual(pl.captureKeyboard, en.captureKeyboard)
+        XCTAssertNotEqual(pl.releaseKeyboard, en.releaseKeyboard)
         XCTAssertTrue(pl.toggleDiagnosticsHint.contains("D"))
     }
 

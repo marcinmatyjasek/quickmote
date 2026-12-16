@@ -2,12 +2,24 @@ import AppKit
 import CoreGraphics
 import Dispatch
 import QuartzCore
+import QuickmoteViewerCore
 import SwiftUI
 
 /// Layer-backed `NSView` that renders `CGImage` frames directly via `CALayer.contents`
-/// with aspect-fit scaling and zero SwiftUI image-copy overhead.
+/// with aspect-fit scaling, zero SwiftUI image-copy overhead, and optional M3 pointer,
+/// mouse-button, and scroll capture mapped through `VideoCoordinateMapper`.
 final class VideoLayerNSView: NSView {
     private var lastCommittedSequence: UInt64 = 0
+    private var lastImageResolution: (width: UInt32, height: UInt32)?
+    private var trackingArea: NSTrackingArea?
+
+    var inputEnabled: Bool = false
+    var videoResolution: (width: UInt32, height: UInt32)?
+    var onPointerMove: ((UInt16, UInt16) -> Void)?
+    var onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
+    var onMouseScroll: ((Int32, Int32) -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -30,7 +42,33 @@ final class VideoLayerNSView: NSView {
         self.layer = targetLayer
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
     func present(image: CGImage?, sequence: UInt64, onRenderCommit: (UInt64) -> Void) {
+        if let image {
+            lastImageResolution = (UInt32(image.width), UInt32(image.height))
+        } else {
+            lastImageResolution = nil
+        }
+
         guard let image, sequence != lastCommittedSequence else {
             if image == nil {
                 CATransaction.begin()
@@ -53,19 +91,207 @@ final class VideoLayerNSView: NSView {
         let durationUs = max(1, elapsedNs / 1_000)
         onRenderCommit(durationUs)
     }
+
+    // MARK: - Pointer, Mouse Button, and Scroll Capture
+
+    override func mouseMoved(with event: NSEvent) {
+        guard inputEnabled else {
+            super.mouseMoved(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onPointerMove?(coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard inputEnabled else {
+            super.mouseDragged(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onPointerMove?(coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard inputEnabled else {
+            super.rightMouseDragged(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onPointerMove?(coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard inputEnabled else {
+            super.otherMouseDragged(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onPointerMove?(coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard inputEnabled else {
+            super.mouseDown(with: event)
+            return
+        }
+        window?.makeFirstResponder(self)
+        if let coords = mappedNormalizedPoint(for: event) {
+            onMouseButton?(.left, .pressed, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard inputEnabled else {
+            super.mouseUp(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onMouseButton?(.left, .released, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard inputEnabled else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        window?.makeFirstResponder(self)
+        if let coords = mappedNormalizedPoint(for: event) {
+            onMouseButton?(.right, .pressed, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard inputEnabled else {
+            super.rightMouseUp(with: event)
+            return
+        }
+        if let coords = mappedNormalizedPoint(for: event) {
+            onMouseButton?(.right, .released, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard inputEnabled else {
+            super.otherMouseDown(with: event)
+            return
+        }
+        window?.makeFirstResponder(self)
+        if let button = mappedOtherMouseButton(event.buttonNumber),
+           let coords = mappedNormalizedPoint(for: event)
+        {
+            onMouseButton?(button, .pressed, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        guard inputEnabled else {
+            super.otherMouseUp(with: event)
+            return
+        }
+        if let button = mappedOtherMouseButton(event.buttonNumber),
+           let coords = mappedNormalizedPoint(for: event)
+        {
+            onMouseButton?(button, .released, coords.xNorm, coords.yNorm)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard inputEnabled else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let (dx120, dy120) = VideoCoordinateMapper.scaleScrollDeltaTo120(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas
+        )
+        if dx120 != 0 || dy120 != 0 {
+            onMouseScroll?(dx120, dy120)
+        }
+    }
+
+    private var effectiveVideoResolution: (width: UInt32, height: UInt32)? {
+        videoResolution ?? lastImageResolution
+    }
+
+    private func mappedNormalizedPoint(for event: NSEvent) -> (xNorm: UInt16, yNorm: UInt16)? {
+        guard let resolution = effectiveVideoResolution else { return nil }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        return VideoCoordinateMapper.mapToNormalized(
+            point: localPoint,
+            in: bounds.size,
+            videoWidth: resolution.width,
+            videoHeight: resolution.height
+        )
+    }
+
+    private func mappedOtherMouseButton(_ buttonNumber: Int) -> InputMouseButton? {
+        switch buttonNumber {
+        case 2:
+            return .middle
+        case 3:
+            return .back
+        case 4:
+            return .forward
+        default:
+            return nil
+        }
+    }
 }
 
 /// SwiftUI bridge for `VideoLayerNSView`.
 struct VideoSurfaceView: NSViewRepresentable {
     let image: CGImage?
     let sequence: UInt64
+    let inputEnabled: Bool
+    let videoResolution: (width: UInt32, height: UInt32)?
     let onRenderCommit: (UInt64) -> Void
+    let onPointerMove: ((UInt16, UInt16) -> Void)?
+    let onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
+    let onMouseScroll: ((Int32, Int32) -> Void)?
+
+    init(
+        image: CGImage?,
+        sequence: UInt64,
+        inputEnabled: Bool = false,
+        videoResolution: (width: UInt32, height: UInt32)? = nil,
+        onRenderCommit: @escaping (UInt64) -> Void,
+        onPointerMove: ((UInt16, UInt16) -> Void)? = nil,
+        onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)? = nil,
+        onMouseScroll: ((Int32, Int32) -> Void)? = nil
+    ) {
+        self.image = image
+        self.sequence = sequence
+        self.inputEnabled = inputEnabled
+        self.videoResolution = videoResolution
+        self.onRenderCommit = onRenderCommit
+        self.onPointerMove = onPointerMove
+        self.onMouseButton = onMouseButton
+        self.onMouseScroll = onMouseScroll
+    }
 
     func makeNSView(context: Context) -> VideoLayerNSView {
-        VideoLayerNSView(frame: .zero)
+        let view = VideoLayerNSView(frame: .zero)
+        applyInputConfiguration(to: view)
+        return view
     }
 
     func updateNSView(_ nsView: VideoLayerNSView, context: Context) {
+        applyInputConfiguration(to: nsView)
         nsView.present(image: image, sequence: sequence, onRenderCommit: onRenderCommit)
+    }
+
+    private func applyInputConfiguration(to view: VideoLayerNSView) {
+        view.inputEnabled = inputEnabled
+        view.videoResolution = videoResolution
+        view.onPointerMove = onPointerMove
+        view.onMouseButton = onMouseButton
+        view.onMouseScroll = onMouseScroll
     }
 }

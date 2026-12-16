@@ -4,13 +4,25 @@ import QuickmoteViewerCore
 import SwiftUI
 
 /// AppKit lifecycle delegate creating the native macOS window, menu bar,
-/// keyboard shortcut monitor (`D` to toggle diagnostics), and stdin reader.
+/// local shortcut & M3 keyboard capture monitor, and stdin/stdout pipe lifecycle.
 @MainActor
 final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    // IOKit device-dependent modifier masks (IOLLEvent.h).
+    private static let leftControlMask: UInt = 0x0000_0001
+    private static let leftShiftMask: UInt = 0x0000_0002
+    private static let rightShiftMask: UInt = 0x0000_0004
+    private static let leftCommandMask: UInt = 0x0000_0008
+    private static let rightCommandMask: UInt = 0x0000_0010
+    private static let leftOptionMask: UInt = 0x0000_0020
+    private static let rightOptionMask: UInt = 0x0000_0040 // NX_DEVICERALTKEYMASK (AltGr)
+    private static let rightControlMask: UInt = 0x0000_2000
+
     private let state: ViewerState
     private var window: NSWindow?
     private var keyMonitor: Any?
     private var titleCancellable: AnyCancellable?
+    private var pressedModifierKeyCodes: Set<UInt16> = []
+    private var swallowedShortcutKeyCodes: Set<UInt16> = []
 
     init(options: ViewerCliOptions) {
         self.state = ViewerState(options: options)
@@ -33,6 +45,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         window.title = state.effectiveWindowTitle
         window.minSize = NSSize(width: 640, height: 360)
         window.backgroundColor = .black
+        window.acceptsMouseMovedEvents = true
         window.contentView = hostingView
         window.delegate = self
         window.center()
@@ -41,6 +54,9 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         state.onRequestClose = { [weak window] in
             window?.close()
+        }
+        state.onToggleFullscreen = { [weak window] in
+            window?.toggleFullScreen(nil)
         }
 
         titleCancellable = state.$language.sink { [weak self] _ in
@@ -54,6 +70,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        releaseTrackedKeys()
         state.stopPipeReader()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -65,7 +82,12 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         true
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        releaseTrackedKeys()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        releaseTrackedKeys()
         state.stopPipeReader()
     }
 
@@ -77,18 +99,250 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         state.toggleLanguage()
     }
 
+    @objc private func toggleInputCaptureAction() {
+        state.toggleInputCapture()
+    }
+
+    private func releaseTrackedKeys() {
+        pressedModifierKeyCodes.removeAll()
+        swallowedShortcutKeyCodes.removeAll()
+        state.emitReleaseAll()
+    }
+
     private func installKeyboardMonitor() {
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .keyUp, .flagsChanged]
+        ) { [weak self] event in
             guard let self else { return event }
-            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if modifiers.isEmpty || modifiers == .shift {
-                if let chars = event.charactersIgnoringModifiers?.lowercased(), chars == "d" {
-                    self.state.toggleHud()
+            return self.handleKeyboardEvent(event)
+        }
+    }
+
+    private func handleKeyboardEvent(_ event: NSEvent) -> NSEvent? {
+        let modifiers = Self.extractModifiers(from: event.modifierFlags)
+        let captureActive = state.inputEnabled && state.inputCaptureActive
+
+        switch event.type {
+        case .keyDown:
+            let keyString = Self.shortcutKeyString(for: event)
+            if let action = state.localShortcuts.match(
+                key: keyString,
+                modifiers: modifiers,
+                inputCaptureActive: captureActive
+            ) {
+                swallowedShortcutKeyCodes.insert(event.keyCode)
+                if !event.isARepeat {
+                    performLocalShortcut(action)
+                }
+                return nil
+            }
+
+            guard captureActive else {
+                return event
+            }
+
+            let keyState: InputKeyState = event.isARepeat ? .repeat : .pressed
+            let characters = (event.characters?.isEmpty == false) ? event.characters : nil
+            state.emitKeyEvent(
+                macKeycode: event.keyCode,
+                state: keyState,
+                modifiers: modifiers,
+                characters: characters
+            )
+            return nil
+
+        case .keyUp:
+            if swallowedShortcutKeyCodes.remove(event.keyCode) != nil {
+                return nil
+            }
+
+            guard captureActive else {
+                return event
+            }
+
+            let characters = (event.characters?.isEmpty == false) ? event.characters : nil
+            state.emitKeyEvent(
+                macKeycode: event.keyCode,
+                state: .released,
+                modifiers: modifiers,
+                characters: characters
+            )
+            return nil
+
+        case .flagsChanged:
+            guard captureActive else {
+                return event
+            }
+
+            // macOS reports Caps Lock as a latched state bit, whereas Linux evdev toggles on each
+            // key press; emit a quick press+release pulse whenever the latched state changes.
+            if event.keyCode == 57 {
+                let capsActive = event.modifierFlags.contains(.capsLock)
+                let wasActive = pressedModifierKeyCodes.contains(57)
+                guard capsActive != wasActive else {
                     return nil
                 }
+                if capsActive {
+                    pressedModifierKeyCodes.insert(57)
+                } else {
+                    pressedModifierKeyCodes.remove(57)
+                }
+                state.emitKeyEvent(
+                    macKeycode: 57,
+                    state: .pressed,
+                    modifiers: modifiers,
+                    characters: nil
+                )
+                state.emitKeyEvent(
+                    macKeycode: 57,
+                    state: .released,
+                    modifiers: modifiers,
+                    characters: nil
+                )
+                return nil
             }
+
+            guard let isPressed = Self.modifierKeyIsPressed(
+                keyCode: event.keyCode,
+                flags: event.modifierFlags,
+                currentlyPressed: pressedModifierKeyCodes.contains(event.keyCode)
+            ) else {
+                return nil
+            }
+
+            if isPressed {
+                pressedModifierKeyCodes.insert(event.keyCode)
+            } else {
+                pressedModifierKeyCodes.remove(event.keyCode)
+            }
+
+            state.emitKeyEvent(
+                macKeycode: event.keyCode,
+                state: isPressed ? .pressed : .released,
+                modifiers: modifiers,
+                characters: nil
+            )
+            return nil
+
+        default:
             return event
         }
+    }
+
+    private func performLocalShortcut(_ action: LocalShortcutAction) {
+        switch action {
+        case .toggleDiagnostics:
+            state.toggleHud()
+        case .releaseKeyboardCapture:
+            if state.inputEnabled {
+                pressedModifierKeyCodes.removeAll()
+                state.toggleInputCapture()
+            }
+        case .toggleFullscreen:
+            state.requestToggleFullscreen()
+        case .toggleLanguage:
+            state.toggleLanguage()
+        case .endSession:
+            state.requestClose()
+        }
+    }
+
+    private static func extractModifiers(from flags: NSEvent.ModifierFlags) -> InputModifiers {
+        var result: InputModifiers = []
+        if flags.contains(.shift) {
+            result.insert(.shift)
+        }
+        if flags.contains(.control) {
+            result.insert(.control)
+        }
+        if flags.contains(.option) {
+            result.insert(.option)
+        }
+        if flags.contains(.command) {
+            result.insert(.command)
+        }
+        // Track Right Option (NX_DEVICERALTKEYMASK = 0x40) explicitly for Polish AltGr diacritics.
+        if (flags.rawValue & rightOptionMask) != 0 {
+            result.insert(.rightOption)
+            result.insert(.option)
+        }
+        return result
+    }
+
+    private static func shortcutKeyString(for event: NSEvent) -> String {
+        if event.keyCode == 53 {
+            return "escape"
+        }
+        return event.charactersIgnoringModifiers ?? ""
+    }
+
+    private static func modifierKeyIsPressed(
+        keyCode: UInt16,
+        flags: NSEvent.ModifierFlags,
+        currentlyPressed: Bool
+    ) -> Bool? {
+        let raw = flags.rawValue
+        let nextPressed: Bool
+
+        switch keyCode {
+        case 56: // Left Shift
+            if (raw & (leftShiftMask | rightShiftMask)) != 0 {
+                nextPressed = (raw & leftShiftMask) != 0
+            } else {
+                nextPressed = flags.contains(.shift)
+            }
+        case 60: // Right Shift
+            if (raw & (leftShiftMask | rightShiftMask)) != 0 {
+                nextPressed = (raw & rightShiftMask) != 0
+            } else {
+                nextPressed = flags.contains(.shift)
+            }
+        case 59: // Left Control
+            if (raw & (leftControlMask | rightControlMask)) != 0 {
+                nextPressed = (raw & leftControlMask) != 0
+            } else {
+                nextPressed = flags.contains(.control)
+            }
+        case 62: // Right Control
+            if (raw & (leftControlMask | rightControlMask)) != 0 {
+                nextPressed = (raw & rightControlMask) != 0
+            } else {
+                nextPressed = flags.contains(.control)
+            }
+        case 58: // Left Option
+            if (raw & (leftOptionMask | rightOptionMask)) != 0 {
+                nextPressed = (raw & leftOptionMask) != 0
+            } else {
+                nextPressed = flags.contains(.option)
+            }
+        case 61: // Right Option (AltGr)
+            if (raw & (leftOptionMask | rightOptionMask)) != 0 {
+                nextPressed = (raw & rightOptionMask) != 0
+            } else {
+                nextPressed = flags.contains(.option)
+            }
+        case 55: // Left Command
+            if (raw & (leftCommandMask | rightCommandMask)) != 0 {
+                nextPressed = (raw & leftCommandMask) != 0
+            } else {
+                nextPressed = flags.contains(.command)
+            }
+        case 54: // Right Command
+            if (raw & (leftCommandMask | rightCommandMask)) != 0 {
+                nextPressed = (raw & rightCommandMask) != 0
+            } else {
+                nextPressed = flags.contains(.command)
+            }
+        case 57: // Caps Lock
+            nextPressed = flags.contains(.capsLock)
+        default:
+            return nil
+        }
+
+        if nextPressed == currentlyPressed {
+            return nil
+        }
+        return nextPressed
     }
 
     private func setupMenuBar() {
@@ -115,7 +369,7 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             action: #selector(toggleDiagnosticsAction),
             keyEquivalent: "d"
         )
-        toggleHudItem.keyEquivalentModifierMask = []
+        toggleHudItem.keyEquivalentModifierMask = [.control, .option]
         toggleHudItem.target = self
         viewMenu.addItem(toggleHudItem)
 
@@ -124,8 +378,20 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             action: #selector(toggleLanguageAction),
             keyEquivalent: "l"
         )
+        toggleLangItem.keyEquivalentModifierMask = [.control, .option]
         toggleLangItem.target = self
         viewMenu.addItem(toggleLangItem)
+
+        if state.inputEnabled {
+            let toggleInputItem = NSMenuItem(
+                title: "Toggle Keyboard Capture",
+                action: #selector(toggleInputCaptureAction),
+                keyEquivalent: "\u{1B}"
+            )
+            toggleInputItem.keyEquivalentModifierMask = [.control, .option]
+            toggleInputItem.target = self
+            viewMenu.addItem(toggleInputItem)
+        }
 
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)

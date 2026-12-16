@@ -8,6 +8,8 @@ final class CliOptionsTests: XCTestCase {
         XCTAssertEqual(options.language, .en)
         XCTAssertNil(options.windowTitle)
         XCTAssertTrue(options.hudVisible)
+        XCTAssertFalse(options.enableInput)
+        XCTAssertEqual(options.inputModeLabel, "auto-translate")
         XCTAssertFalse(options.selfTest)
         XCTAssertFalse(options.showHelp)
         XCTAssertFalse(options.showVersion)
@@ -18,20 +20,32 @@ final class CliOptionsTests: XCTestCase {
             "--lang", "pl",
             "--title", "Office Linux Desktop",
             "--hud", "off",
+            "--enable-input",
+            "--input-mode", "physical",
             "--self-test",
         ])
 
         XCTAssertEqual(options.language, .pl)
         XCTAssertEqual(options.windowTitle, "Office Linux Desktop")
         XCTAssertFalse(options.hudVisible)
+        XCTAssertTrue(options.enableInput)
+        XCTAssertEqual(options.inputModeLabel, "physical")
         XCTAssertTrue(options.selfTest)
     }
 
     func testParsesEqualsSyntaxAndShortHelpVersionFlags() throws {
-        let opts1 = try ViewerCliOptions.parse(["--lang=pl", "--hud=on", "--title=Session 1"])
+        let opts1 = try ViewerCliOptions.parse([
+            "--lang=pl",
+            "--hud=on",
+            "--title=Session 1",
+            "--enable-input",
+            "--input-mode=auto-translate",
+        ])
         XCTAssertEqual(opts1.language, .pl)
         XCTAssertTrue(opts1.hudVisible)
         XCTAssertEqual(opts1.windowTitle, "Session 1")
+        XCTAssertTrue(opts1.enableInput)
+        XCTAssertEqual(opts1.inputModeLabel, "auto-translate")
 
         let helpOpts = try ViewerCliOptions.parse(["--help"])
         XCTAssertTrue(helpOpts.showHelp)
@@ -63,6 +77,18 @@ final class CliOptionsTests: XCTestCase {
             XCTAssertEqual(error as? CliParseError, .invalidHudMode("maybe"))
         }
 
+        XCTAssertThrowsError(try ViewerCliOptions.parse(["--input-mode"])) { error in
+            XCTAssertEqual(error as? CliParseError, .missingValue("--input-mode"))
+        }
+
+        XCTAssertThrowsError(try ViewerCliOptions.parse(["--input-mode", "raw"])) { error in
+            XCTAssertEqual(error as? CliParseError, .invalidInputMode("raw"))
+        }
+
+        XCTAssertThrowsError(try ViewerCliOptions.parse(["--enable-input=true"])) { error in
+            XCTAssertEqual(error as? CliParseError, .unknownOption("--enable-input=true"))
+        }
+
         XCTAssertThrowsError(try ViewerCliOptions.parse(["--title"])) { error in
             XCTAssertEqual(error as? CliParseError, .missingValue("--title"))
         }
@@ -77,6 +103,8 @@ final class CliOptionsTests: XCTestCase {
         XCTAssertTrue(usage.contains("--lang"))
         XCTAssertTrue(usage.contains("--title"))
         XCTAssertTrue(usage.contains("--hud"))
+        XCTAssertTrue(usage.contains("--enable-input"))
+        XCTAssertTrue(usage.contains("--input-mode"))
         XCTAssertTrue(usage.contains("--self-test"))
         XCTAssertTrue(usage.contains("--help"))
         XCTAssertTrue(usage.contains("--version"))
