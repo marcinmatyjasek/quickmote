@@ -28,7 +28,7 @@ pub use synthetic::{SyntheticFrameSource, SyntheticSourceConfig};
 pub use token_store::{FileTokenStore, InMemoryTokenStore, RestoreTokenRecord, RestoreTokenStore};
 pub use wayland_encoded::{
     build_direct_gst_pipeline_desc, classify_unexpected_bridge_eof, encode_qmeh_frame,
-    parse_encoded_bridge_control_line, read_next_qmeh_frame, DirectEncoderKind,
+    parse_encoded_bridge_control_line, read_next_qmeh_frame, BitrateTrigger, DirectEncoderKind,
     DirectEncoderPreference, EncodedCaptureFrame, EncodedFrameSource, WaylandEncodedConfig,
     WaylandEncodedH264Source, WaylandEncodedReady, ENCODED_FRAME_FLAG_KEYFRAME,
     ENCODED_FRAME_HEADER_BYTES, ENCODED_FRAME_MAGIC, MAX_ENCODED_FRAME_BYTES,

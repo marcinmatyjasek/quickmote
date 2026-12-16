@@ -30,8 +30,39 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 16;
-const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(500);
+const PACED_BURST_FRAGMENTS: usize = 24;
+const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(250);
+const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
+const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
+
+/// Snapshot of live QUIC path and congestion metrics for host adaptive bitrate control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTransportStats {
+    /// Current smoothed QUIC round-trip time estimate.
+    pub rtt: Duration,
+    /// Current QUIC congestion window in bytes (`cwnd`).
+    pub cwnd_bytes: u64,
+    /// Cumulative QUIC packets transmitted on this connection.
+    pub sent_packets: u64,
+    /// Cumulative QUIC packets declared lost on this connection.
+    pub lost_packets: u64,
+    /// Cumulative QUIC congestion events recorded on this connection.
+    pub congestion_events: u64,
+    /// Current free space remaining in Quinn's outbound datagram queue in bytes.
+    pub datagram_send_buffer_space: usize,
+}
+
+/// Computes the effective in-flight frame reassembly timeout in microseconds by scaling
+/// `base_age_us` upward when observed QUIC `rtt` is high (e.g., over WAN Tailscale links).
+#[must_use]
+pub fn effective_reassembly_age_us(base_age_us: u64, rtt: Duration) -> u64 {
+    let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
+    let rtt_budget = rtt_us
+        .saturating_mul(3)
+        .saturating_add(RTT_REASSEMBLY_JITTER_MARGIN_US)
+        .min(RTT_REASSEMBLY_AGE_CAP_US);
+    base_age_us.max(rtt_budget)
+}
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +415,21 @@ impl HostVideoSession {
         self.connection.rtt()
     }
 
+    /// Returns a snapshot of live QUIC path, packet-loss, congestion-window, and send-buffer
+    /// metrics for adaptive bitrate control.
+    #[must_use]
+    pub fn transport_stats(&self) -> HostTransportStats {
+        let stats = self.connection.stats();
+        HostTransportStats {
+            rtt: stats.path.rtt,
+            cwnd_bytes: stats.path.cwnd,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            congestion_events: stats.path.congestion_events,
+            datagram_send_buffer_space: self.connection.datagram_send_buffer_space(),
+        }
+    }
+
     /// Accepts the next client-initiated unidirectional QUIC bulk file-transfer stream on this
     /// connection.
     ///
@@ -429,10 +475,11 @@ impl HostVideoSession {
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
     /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Small frames (`<= 16` fragments — the common P-frame case) transmit immediately with zero
-    /// added delay. Large multi-fragment bursts (such as IDR keyframes or scene cuts) micro-pace
-    /// every 16 fragments by 500 microseconds so WireGuard/Wi-Fi TX queues do not drop tail
-    /// datagrams on instantaneous multi-gigabit bursts.
+    /// Uses Quinn's backpressure-aware `send_datagram_wait` so saturated WAN links never silently
+    /// evict mid-frame fragments from Quinn's outbound queue. Small frames (`<= 24` fragments —
+    /// the common P-frame case) transmit immediately with zero added delay; large multi-fragment
+    /// bursts micro-pace every 24 fragments by 250 microseconds to avoid WireGuard/Wi-Fi TX tail
+    /// drops without stalling WAN keyframe delivery.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -449,7 +496,8 @@ impl HostVideoSession {
         let count = fragments.len();
         for (idx, fragment) in fragments.into_iter().enumerate() {
             self.connection
-                .send_datagram(fragment.into())
+                .send_datagram_wait(fragment.into())
+                .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
             if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
@@ -635,6 +683,7 @@ pub struct ClientVideoSession {
     negotiated: NegotiatedSession,
     video_params: VideoStreamParams,
     reassembler: FrameReassembler,
+    base_max_frame_age_us: u64,
     ready_frames: VecDeque<ReassembledFrame>,
     started_at: Instant,
     pending_end_reason: Option<String>,
@@ -747,6 +796,7 @@ impl ClientVideoSession {
                     hardware_accelerated,
                 },
                 reassembler: FrameReassembler::new(config.reassembler),
+                base_max_frame_age_us: config.reassembler.max_frame_age_us,
                 ready_frames: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
@@ -834,6 +884,21 @@ impl ClientVideoSession {
     #[must_use]
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    /// Returns a snapshot of live QUIC path, packet-loss, congestion-window, and send-buffer
+    /// metrics for adaptive bitrate control.
+    #[must_use]
+    pub fn transport_stats(&self) -> HostTransportStats {
+        let stats = self.connection.stats();
+        HostTransportStats {
+            rtt: stats.path.rtt,
+            cwnd_bytes: stats.path.cwnd,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            congestion_events: stats.path.congestion_events,
+            datagram_send_buffer_space: self.connection.datagram_send_buffer_space(),
+        }
     }
 
     /// Accepts the next host-initiated unidirectional QUIC bulk file-transfer stream on this
@@ -943,6 +1008,10 @@ impl ClientVideoSession {
         let mut keyframe_requested = false;
 
         loop {
+            let effective_age =
+                effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
+            self.reassembler.set_max_frame_age_us(effective_age);
+
             let expiry_sleep = self
                 .reassembler
                 .next_expiry_delay_us(self.elapsed_us())

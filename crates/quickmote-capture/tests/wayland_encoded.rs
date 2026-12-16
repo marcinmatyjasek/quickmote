@@ -226,7 +226,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc_cuda,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc_cuda.contains("videorate"));
@@ -237,7 +237,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc.contains("videorate"));

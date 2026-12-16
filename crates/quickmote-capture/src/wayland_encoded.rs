@@ -255,11 +255,19 @@ def candidate_encoders(pref):
     return available
 
 
+def nvenc_vbv_kbits(bitrate_kbps):
+    # Bound VBV to ~200 ms of bitrate capped at 2400 kbits (~300 KB) so 4K/ultrawide IDR keyframes
+    # stay crisp without overflowing WAN QUIC datagram budgets and triggering loss cascades.
+    return min(2400, max(600, bitrate_kbps // 5))
+
+
+def nvenc_max_bitrate_kbps(bitrate_kbps):
+    return max(bitrate_kbps, (bitrate_kbps * 5) // 4)
+
+
 def configure_nvh264enc(enc, bitrate_kbps, gop_size):
-    # Give keyframes and complex dark UI gradients enough VBV headroom (~0.5 s) while staying
-    # zero-latency (bframes=0, rc-lookahead=0) so dark backgrounds never collapse into macroblocks.
-    vbv_kbits = max(2000, bitrate_kbps // 2)
-    max_bitrate_kbps = max(bitrate_kbps, (bitrate_kbps * 3) // 2)
+    vbv_kbits = nvenc_vbv_kbits(bitrate_kbps)
+    max_bitrate_kbps = nvenc_max_bitrate_kbps(bitrate_kbps)
     set_enum_candidates(
         enc,
         "preset",
@@ -271,7 +279,7 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
     set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
     set_prop_if_supported(enc, "qp-min", 10)
-    set_prop_if_supported(enc, "qp-max", 26)
+    set_prop_if_supported(enc, "qp-max", 32)
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
@@ -280,6 +288,16 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
     set_prop_if_supported(enc, "temporal-aq", False)
     set_prop_if_supported(enc, "aud", False)
     set_prop_if_supported(enc, "repeat-sequence-header", True)
+
+
+def apply_live_bitrate(enc, kind, new_bitrate_kbps):
+    if enc is None or new_bitrate_kbps <= 0:
+        return False
+    changed = set_prop_if_supported(enc, "bitrate", int(new_bitrate_kbps))
+    if kind in ("nvenc", "nvenc-cuda"):
+        set_prop_if_supported(enc, "max-bitrate", nvenc_max_bitrate_kbps(int(new_bitrate_kbps)))
+        set_prop_if_supported(enc, "vbv-buffer-size", nvenc_vbv_kbits(int(new_bitrate_kbps)))
+    return changed
 
 
 def build_pipeline_for_encoder(
@@ -587,7 +605,7 @@ def main():
     stop_event = threading.Event()
     inhibit_handle = acquire_idle_inhibit(bus)
     pipeline_lock = threading.Lock()
-    active_pipeline_refs = {"enc": None, "appsink": None}
+    active_pipeline_refs = {"enc": None, "appsink": None, "kind": None, "bitrate": bitrate_kbps}
     ctrl_started = [False]
 
     def next_token(prefix):
@@ -650,6 +668,18 @@ def main():
                         except Exception as exc:
                             sys.stderr.write(f"WARN keyframe_request_failed: {exc}\n")
                             sys.stderr.flush()
+                    elif cmd.startswith("BITRATE "):
+                        try:
+                            new_kbps = int(cmd.split(None, 1)[1].strip())
+                            if new_kbps > 0:
+                                with pipeline_lock:
+                                    active_pipeline_refs["bitrate"] = new_kbps
+                                    cur_enc = active_pipeline_refs["enc"]
+                                    cur_kind = active_pipeline_refs["kind"]
+                                apply_live_bitrate(cur_enc, cur_kind, new_kbps)
+                        except Exception as exc:
+                            sys.stderr.write(f"WARN bitrate_update_failed: {exc}\n")
+                            sys.stderr.flush()
                     elif cmd == "STOP":
                         stop_event.set()
                         break
@@ -672,6 +702,8 @@ def main():
 
         try:
             while not stop_event.is_set():
+                with pipeline_lock:
+                    cur_bitrate_kbps = active_pipeline_refs["bitrate"]
                 try:
                     active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
                         candidates,
@@ -679,7 +711,7 @@ def main():
                         current_pw_fd,
                         width,
                         height,
-                        bitrate_kbps,
+                        cur_bitrate_kbps,
                         gop_size,
                         prefer_src_size=(types_mask == 4),
                     )
@@ -708,13 +740,21 @@ def main():
                             sys.stderr.flush()
                     continue
 
-                frame_arrivals_ns = collections.deque(maxlen=16)
+                frame_arrivals_by_pts = collections.OrderedDict()
+                last_arrival_ns = [None]
                 arrivals_lock = threading.Lock()
                 src_pad = src_elem.get_static_pad("src")
                 if src_pad is not None:
-                    def on_src_buffer(_pad, _info):
+                    def on_src_buffer(_pad, info):
+                        now = time.monotonic_ns()
+                        buf_in = info.get_buffer()
+                        pts = buf_in.pts if buf_in is not None else Gst.CLOCK_TIME_NONE
                         with arrivals_lock:
-                            frame_arrivals_ns.append(time.monotonic_ns())
+                            last_arrival_ns[0] = now
+                            if pts != Gst.CLOCK_TIME_NONE:
+                                frame_arrivals_by_pts[pts] = now
+                                while len(frame_arrivals_by_pts) > 32:
+                                    frame_arrivals_by_pts.popitem(last=False)
                         return Gst.PadProbeReturn.OK
 
                     src_pad.add_probe(Gst.PadProbeType.BUFFER, on_src_buffer)
@@ -722,6 +762,7 @@ def main():
                 with pipeline_lock:
                     active_pipeline_refs["enc"] = enc_elem
                     active_pipeline_refs["appsink"] = appsink
+                    active_pipeline_refs["kind"] = active_encoder
 
                 if not ready_sent:
                     ready_line = ready_builder(active_encoder)
@@ -770,8 +811,15 @@ def main():
 
                         capture_us = 0
                         encode_us = 0
+                        out_pts = buf.pts
                         with arrivals_lock:
-                            arrival_ns = frame_arrivals_ns.popleft() if frame_arrivals_ns else None
+                            if out_pts != Gst.CLOCK_TIME_NONE and out_pts in frame_arrivals_by_pts:
+                                arrival_ns = frame_arrivals_by_pts.pop(out_pts)
+                                stale_pts = [k for k in frame_arrivals_by_pts if k < out_pts]
+                                for k in stale_pts:
+                                    frame_arrivals_by_pts.pop(k, None)
+                            else:
+                                arrival_ns = last_arrival_ns[0]
                         if arrival_ns is not None and now_ns >= arrival_ns:
                             delta_us = (now_ns - arrival_ns) // 1000
                             if delta_us < 5_000_000:
@@ -1901,10 +1949,10 @@ pub fn build_direct_gst_pipeline_desc(
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=26 temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! vah264enc rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
@@ -1917,6 +1965,9 @@ pub fn build_direct_gst_pipeline_desc(
     Ok(format!("{src} ! {middle} ! {sink}"))
 }
 
+/// Thread-safe callback that updates the active direct encoder's target bitrate (in kbps).
+pub type BitrateTrigger = Arc<dyn Fn(u32) -> Result<(), CaptureError> + Send + Sync>;
+
 /// Synchronous pull-based seam for capture sources that directly output encoded H.264 Access Units.
 pub trait EncodedFrameSource: Send {
     /// Returns static metadata describing this capture source.
@@ -1924,6 +1975,11 @@ pub trait EncodedFrameSource: Send {
 
     /// Returns the active direct H.264 encoder kind used by this source.
     fn encoder_kind(&self) -> DirectEncoderKind;
+
+    /// Returns the initially configured target bitrate in kilobits per second, when known.
+    fn initial_bitrate_kbps(&self) -> Option<u32> {
+        None
+    }
 
     /// Captures, encodes, and returns the next H.264 Access Unit, or [`CaptureError::EndOfStream`]
     /// once the stream finishes or is stopped.
@@ -1935,6 +1991,12 @@ pub trait EncodedFrameSource: Send {
     /// Returns an optional thread-safe trigger that requests a keyframe even while another thread
     /// is blocked inside [`Self::next_encoded_frame`].
     fn keyframe_trigger(&self) -> Option<Arc<dyn Fn() -> Result<(), CaptureError> + Send + Sync>> {
+        None
+    }
+
+    /// Returns an optional thread-safe trigger that updates the live encoder target bitrate (in
+    /// kilobits per second) without restarting the capture pipeline.
+    fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
         None
     }
 
@@ -1954,6 +2016,7 @@ pub struct WaylandEncodedH264Source {
     info: CaptureSourceInfo,
     active_backend: String,
     encoder_kind: DirectEncoderKind,
+    initial_bitrate_kbps: u32,
     max_frames: Option<u64>,
     frames_emitted: u64,
     stopped: bool,
@@ -2232,6 +2295,7 @@ impl WaylandEncodedH264Source {
             info,
             active_backend: ready.backend,
             encoder_kind: ready.encoder,
+            initial_bitrate_kbps: config.bitrate_kbps,
             max_frames: config.max_frames,
             frames_emitted: 0,
             stopped: false,
@@ -2304,6 +2368,10 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 
     fn encoder_kind(&self) -> DirectEncoderKind {
         self.encoder_kind
+    }
+
+    fn initial_bitrate_kbps(&self) -> Option<u32> {
+        Some(self.initial_bitrate_kbps)
     }
 
     fn next_encoded_frame(&mut self) -> Result<EncodedCaptureFrame, CaptureError> {
@@ -2428,6 +2496,34 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
             stdin.flush().map_err(|err| {
                 CaptureError::Io(format!(
                     "failed flushing KEYFRAME command to Wayland encoded bridge: {err}"
+                ))
+            })
+        }))
+    }
+
+    fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
+        let stdin_shared = Arc::clone(&self.stdin);
+        Some(Arc::new(move |bitrate_kbps: u32| {
+            if bitrate_kbps == 0 {
+                return Err(CaptureError::InvalidConfig(
+                    "live bitrate_kbps must be greater than zero".into(),
+                ));
+            }
+            let mut guard = stdin_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(stdin) = guard.as_mut() else {
+                return Err(CaptureError::EndOfStream);
+            };
+            let cmd = format!("BITRATE {bitrate_kbps}\n");
+            stdin.write_all(cmd.as_bytes()).map_err(|err| {
+                CaptureError::Io(format!(
+                    "failed sending BITRATE command to Wayland encoded bridge: {err}"
+                ))
+            })?;
+            stdin.flush().map_err(|err| {
+                CaptureError::Io(format!(
+                    "failed flushing BITRATE command to Wayland encoded bridge: {err}"
                 ))
             })
         }))

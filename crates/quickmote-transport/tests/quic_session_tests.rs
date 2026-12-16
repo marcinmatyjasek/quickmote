@@ -1378,3 +1378,29 @@ async fn quic_session_supports_unlimited_idle_timeout_config() {
     client.close();
     host_task.await.expect("host task done");
 }
+
+#[test]
+fn effective_reassembly_age_scales_for_wan_rtt_without_inflating_lan() {
+    use quickmote_transport::effective_reassembly_age_us;
+
+    // LAN (1 ms RTT): keeps 60 ms low-latency budget unchanged.
+    assert_eq!(
+        effective_reassembly_age_us(60_000, Duration::from_millis(1)),
+        60_000
+    );
+    // WAN (31 ms RTT): 3 * 31 ms + 40 ms = 133 ms.
+    assert_eq!(
+        effective_reassembly_age_us(60_000, Duration::from_millis(31)),
+        133_000
+    );
+    // High-latency WAN (120 ms RTT): capped at 300 ms.
+    assert_eq!(
+        effective_reassembly_age_us(60_000, Duration::from_millis(120)),
+        300_000
+    );
+    // Caller-supplied larger base budget is never shrunk.
+    assert_eq!(
+        effective_reassembly_age_us(500_000, Duration::from_millis(31)),
+        500_000
+    );
+}

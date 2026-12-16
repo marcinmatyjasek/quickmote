@@ -40,8 +40,8 @@ use quickmote_protocol::{
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
     ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
-    HostStreamConfig, HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer,
-    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    HostStreamConfig, HostTransportStats, HostVideoSession, NetworkPathKind, NetworkPolicy,
+    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -2569,6 +2569,107 @@ fn try_connect_direct_wayland_encoded(
     Some(WaylandEncodedH264Source::connect(encoded_cfg))
 }
 
+const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
+const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
+const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 512 * 1024;
+const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 6;
+
+/// Live host-side AIMD bitrate controller for direct hardware H.264 streaming.
+///
+/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and client `KeyframeRequest`
+/// bursts over WAN/Wi-Fi links, then gradually recovers toward the configured maximum bitrate
+/// once consecutive intervals complete with zero loss.
+struct LiveHostAbrState {
+    min_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+    current_bitrate_kbps: u32,
+    prev_sent_packets: u64,
+    prev_lost_packets: u64,
+    prev_congestion_events: u64,
+    prev_keyframe_requests: u64,
+    clean_intervals: u32,
+}
+
+impl LiveHostAbrState {
+    fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
+        let max_bitrate_kbps = initial_bitrate_kbps.max(500);
+        let min_bitrate_kbps = max_bitrate_kbps.min(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        Self {
+            min_bitrate_kbps,
+            max_bitrate_kbps,
+            current_bitrate_kbps: max_bitrate_kbps,
+            prev_sent_packets: initial_stats.sent_packets,
+            prev_lost_packets: initial_stats.lost_packets,
+            prev_congestion_events: initial_stats.congestion_events,
+            prev_keyframe_requests: 0,
+            clean_intervals: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        stats: HostTransportStats,
+        total_keyframe_requests: u64,
+    ) -> Option<(u32, u32, f64, u64)> {
+        let delta_sent = stats.sent_packets.saturating_sub(self.prev_sent_packets);
+        let delta_lost = stats.lost_packets.saturating_sub(self.prev_lost_packets);
+        let delta_cong = stats
+            .congestion_events
+            .saturating_sub(self.prev_congestion_events);
+        let delta_kf = total_keyframe_requests.saturating_sub(self.prev_keyframe_requests);
+
+        self.prev_sent_packets = stats.sent_packets;
+        self.prev_lost_packets = stats.lost_packets;
+        self.prev_congestion_events = stats.congestion_events;
+        self.prev_keyframe_requests = total_keyframe_requests;
+
+        let loss_pct = if delta_sent >= 10 {
+            (delta_lost as f64 / delta_sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        let send_backlog_high = stats.datagram_send_buffer_space < HOST_ABR_BACKLOG_LOW_WATER_BYTES;
+        let severe_congestion = delta_kf >= 2 || loss_pct >= 5.0 || send_backlog_high;
+        let mild_congestion =
+            delta_kf >= 1 || loss_pct >= 1.5 || (delta_cong >= 2 && delta_sent >= 20);
+
+        let prev = self.current_bitrate_kbps;
+        let mut next = prev;
+
+        if severe_congestion || mild_congestion {
+            self.clean_intervals = 0;
+            let scale_num = if severe_congestion { 65u64 } else { 80u64 };
+            next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
+
+            let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+            if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
+                let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
+                if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
+                    let cap = bbr_kbps.round() as u32;
+                    next = next.min(cap);
+                }
+            }
+            next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+        } else if delta_sent >= 10 && delta_lost == 0 && delta_kf == 0 && !send_backlog_high {
+            self.clean_intervals = self.clean_intervals.saturating_add(1);
+            if self.clean_intervals >= HOST_ABR_CLEAN_INTERVALS_FOR_RAMP
+                && prev < self.max_bitrate_kbps
+            {
+                self.clean_intervals = 0;
+                let step = ((self.max_bitrate_kbps - prev) / 6).clamp(500, 2_000);
+                next = prev.saturating_add(step).min(self.max_bitrate_kbps);
+            }
+        }
+
+        if next != prev {
+            self.current_bitrate_kbps = next;
+            Some((prev, next, loss_pct, delta_kf))
+        } else {
+            None
+        }
+    }
+}
+
 /// Runs a live host streaming session backed directly by an [`EncodedFrameSource`] (such as
 /// [`WaylandEncodedH264Source`]), bypassing raw-frame pipes and external FFmpeg subprocesses
 /// while honoring `KeyframeRequest` in-band via [`EncodedFrameSource::request_keyframe`].
@@ -2626,6 +2727,8 @@ pub async fn run_host_encoded_stream_with_input(
     let worker_keyframe = Arc::clone(&keyframe_requested);
     let encoder_backend = video.encoder_backend;
     let direct_keyframe_trigger = source.keyframe_trigger();
+    let direct_bitrate_trigger = source.bitrate_trigger();
+    let initial_bitrate_kbps = source.initial_bitrate_kbps();
     let direct_stop_trigger = source.stop_trigger();
     let mut source = source;
 
@@ -2682,6 +2785,18 @@ pub async fn run_host_encoded_stream_with_input(
     let mut last_direct_keyframe: Option<Instant> = None;
     let mut client_ended = false;
     let mut worker_error: Option<M2Error> = None;
+    let mut live_abr = if max_frames == 0 {
+        initial_bitrate_kbps.and_then(|kbps| {
+            direct_bitrate_trigger
+                .as_ref()
+                .map(|_| LiveHostAbrState::new(kbps, session.transport_stats()))
+        })
+    } else {
+        None
+    };
+    let mut abr_tick = tokio::time::interval(HOST_ABR_INTERVAL);
+    abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    abr_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -2786,6 +2901,23 @@ pub async fn run_host_encoded_stream_with_input(
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
+                    }
+                }
+            }
+            _ = abr_tick.tick(), if live_abr.is_some() => {
+                if let (Some(abr), Some(trigger)) = (live_abr.as_mut(), direct_bitrate_trigger.as_ref()) {
+                    let stats = session.transport_stats();
+                    if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
+                        abr.update(stats, keyframe_requests_handled)
+                    {
+                        let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
+                        );
+                        let trigger_fn = Arc::clone(trigger);
+                        drop(tokio::task::spawn_blocking(move || {
+                            let _ = trigger_fn(next_kbps);
+                        }));
                     }
                 }
             }
@@ -4443,5 +4575,63 @@ mod tests {
         let (fps_5s, kbps_5s) = window.rates(t0 + Duration::from_secs(5));
         assert!((fps_5s - 5.0).abs() < 1e-6);
         assert!((kbps_5s - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn live_host_abr_backs_off_on_loss_and_recovers_after_clean_intervals() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(31),
+            cwnd_bytes: 120_000,
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(30_000, base_stats);
+
+        // Severe keyframe request burst + 10% packet loss triggers immediate steep backoff.
+        let congested = HostTransportStats {
+            sent_packets: 200,
+            lost_packets: 20,
+            congestion_events: 3,
+            ..base_stats
+        };
+        let (prev, next, loss_pct, delta_kf) = abr
+            .update(congested, 2)
+            .expect("congestion must trigger bitrate backoff");
+        assert_eq!(prev, 30_000);
+        assert!(next <= 19_500);
+        assert!(loss_pct >= 9.9);
+        assert_eq!(delta_kf, 2);
+
+        // Clean intervals below ramp threshold keep bitrate steady.
+        let mut sent = 200u64;
+        for _ in 0..(HOST_ABR_CLEAN_INTERVALS_FOR_RAMP - 1) {
+            sent += 100;
+            let clean = HostTransportStats {
+                sent_packets: sent,
+                lost_packets: 20,
+                congestion_events: 3,
+                ..base_stats
+            };
+            assert!(abr.update(clean, 2).is_none());
+        }
+
+        // Next clean interval triggers a gentle upward ramp.
+        sent += 100;
+        let clean_ramp = HostTransportStats {
+            sent_packets: sent,
+            lost_packets: 20,
+            congestion_events: 3,
+            ..base_stats
+        };
+        let (prev_up, next_up, loss_up, kf_up) = abr
+            .update(clean_ramp, 2)
+            .expect("sustained clean link must ramp bitrate up");
+        assert_eq!(prev_up, next);
+        assert!(next_up > prev_up);
+        assert!(next_up <= 30_000);
+        assert!((loss_up - 0.0).abs() < 1e-6);
+        assert_eq!(kf_up, 0);
     }
 }

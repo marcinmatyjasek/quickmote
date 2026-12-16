@@ -30,7 +30,8 @@ pub use version::{
     ProtocolVersion,
 };
 pub use video_datagram::{
-    fragment_encoded_packet, fragment_encoded_packet_with_fec, parse_video_datagram,
-    VideoDatagramHeader, FLAG_FEC_PARITY, FLAG_HAS_PARAM_SETS, FLAG_KEYFRAME,
+    fec_parity_count, fec_parity_group, fec_parity_index_for_data, fragment_encoded_packet,
+    fragment_encoded_packet_with_fec, parse_video_datagram, FecParityGroup, VideoDatagramHeader,
+    FEC_BLOCK_DATA_FRAGMENTS, FLAG_FEC_PARITY, FLAG_HAS_PARAM_SETS, FLAG_KEYFRAME,
     VIDEO_DATAGRAM_CHANNEL, VIDEO_DATAGRAM_HEADER_LEN,
 };
