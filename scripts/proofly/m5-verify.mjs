@@ -187,10 +187,11 @@ async function main() {
       cwd,
     );
 
-    let swiftOk = true;
-    let selfTestOk = true;
-    let probeOk = true;
-    let swiftNote = "non-macOS (Swift helper skipped)";
+    let swiftOk = false;
+    let selfTestOk = false;
+    let probeOk = false;
+    let goal1UnverifiedReason = "";
+    let swiftNote = "non-macOS (Swift helper UNVERIFIED on this host)";
 
     if (isMac) {
       const swiftTest = runCommand(
@@ -219,17 +220,26 @@ async function main() {
         }
       }
       const probeSanitized = probe.ok && findSensitiveData(probe.stdout).length === 0;
-      probeOk =
-        probeParsed !== null &&
-        probeSanitized &&
-        typeof probeParsed.screen_recording_granted === "boolean" &&
-        typeof probeParsed.accessibility_trusted === "boolean" &&
-        (!probeParsed.screen_recording_granted ||
-          (probeParsed.live_capture_ok === true && probeParsed.reconnect_without_picker_ok === true));
+      if (probeParsed !== null && probeSanitized && probeParsed.screen_recording_granted === false) {
+        probeOk = true;
+        goal1UnverifiedReason =
+          "Screen Recording TCC permission is not granted in this macOS session; live ScreenCaptureKit capture is UNVERIFIED.";
+      } else {
+        probeOk =
+          probeParsed !== null &&
+          probeSanitized &&
+          typeof probeParsed.screen_recording_granted === "boolean" &&
+          typeof probeParsed.accessibility_trusted === "boolean" &&
+          probeParsed.live_capture_ok === true &&
+          probeParsed.reconnect_without_picker_ok === true;
+      }
 
       swiftNote = `swiftOk=${swiftOk}, selfTest=${selfTestOk}, probeOk=${probeOk}, live=${probeParsed?.live_capture_ok}, reconnect=${probeParsed?.reconnect_without_picker_ok}`;
+    } else {
+      goal1UnverifiedReason = `Swift QuickmoteMacCapture and live ScreenCaptureKit require macOS (running on ${process.platform}).`;
     }
 
+    const rustPassed = captureTests >= 6 && matrixTests >= 3 && captureRun.ok;
     const assertions = [
       makeAssertion({
         criterionId: "goal-1",
@@ -237,24 +247,29 @@ async function main() {
         target: "macosCapture.rustSuitesPassed",
         matcher: "toEqual",
         expected: "true",
-        passed: captureTests >= 6 && matrixTests >= 3 && captureRun.ok,
+        passed: rustPassed,
         file: "crates/quickmote-capture/src/macos.rs",
         line: 1,
       }),
-      makeAssertion({
-        criterionId: "goal-1",
-        step: "[#goal-1] Verify Swift QuickmoteMacCapture XCTests, --self-test, and live sanitized --probe-json on macOS",
-        target: "macosCapture.swiftHelperAndProbePassed",
-        matcher: "toEqual",
-        expected: "true",
-        passed: swiftOk && selfTestOk && probeOk,
-        file: "apps/macos-viewer/Sources/QuickmoteMacCapture/ScreenCaptureBridge.swift",
-        line: 1,
-      }),
     ];
+    if (isMac && goal1UnverifiedReason === "") {
+      assertions.push(
+        makeAssertion({
+          criterionId: "goal-1",
+          step: "[#goal-1] Verify Swift QuickmoteMacCapture XCTests, --self-test, and live sanitized --probe-json on macOS",
+          target: "macosCapture.swiftHelperAndProbePassed",
+          matcher: "toEqual",
+          expected: "true",
+          passed: swiftOk && selfTestOk && probeOk,
+          file: "apps/macos-viewer/Sources/QuickmoteMacCapture/ScreenCaptureBridge.swift",
+          line: 1,
+        }),
+      );
+    }
 
-    const passed = assertions.every((a) => a.passed);
-    if (!passed) {
+    const failed = !assertions.every((a) => a.passed);
+    const status = failed ? "FAIL" : goal1UnverifiedReason ? "UNVERIFIED" : "PASS";
+    if (failed) {
       findings.push({
         severity: "error",
         rule: "m5/goal-1-macos-capture",
@@ -267,13 +282,14 @@ async function main() {
       title: "[#goal-1] macOS ScreenCaptureKit helper, QMMC framing, MacOsScreenCaptureSource, and 5-state M5 matrix",
       file: "scripts/proofly/m5-verify.mjs",
       line: 162,
-      status: passed ? "PASS" : "FAIL",
-      attempts: [passed ? "PASS" : "FAIL"],
+      status,
+      ...(goal1UnverifiedReason && !failed ? { reason: goal1UnverifiedReason } : {}),
+      attempts: [status],
       executedAssertions: assertions,
     });
     criteriaRows.push([
       "goal-1",
-      passed ? "PASS" : "FAIL",
+      status,
       `rustTests=${captureTests + matrixTests}, ${swiftNote}`,
     ]);
   }
@@ -475,8 +491,16 @@ async function main() {
     const matrixCount = Array.isArray(report?.matrix?.scenarios) ? report.matrix.scenarios.length : 0;
     const inputChecksOk = report?.linux_to_mac_input_checks?.all_passed === true;
 
-    let liveMetricsOk = true;
-    if (isMac && report?.screen_recording_granted === true) {
+    let liveMetricsOk = false;
+    let goal4UnverifiedReason = "";
+    if (!isMac) {
+      goal4UnverifiedReason = `Live verify-macos ScreenCaptureKit + VideoToolbox telemetry requires macOS (running on ${process.platform}).`;
+      liveMetricsOk = true;
+    } else if (report?.screen_recording_granted === false) {
+      goal4UnverifiedReason =
+        "Screen Recording TCC permission is not granted in this macOS session; live capture+encode telemetry is UNVERIFIED.";
+      liveMetricsOk = true;
+    } else {
       const live = report?.live_capture_encode;
       const lb = report?.quic_loopback;
       liveMetricsOk =
@@ -491,7 +515,7 @@ async function main() {
       if (live && lb) {
         benchRows.push(["Live Capture P50 (ScreenCaptureKit)", `${live.capture_p50_ms} ms`]);
         benchRows.push(["Live Encode P50 (VideoToolbox HW)", `${live.encode_p50_ms} ms`]);
-        benchRows.push(["QUIC Loopback Click P50 / P95", `${lb.p50_ms} ms / ${lb.p95_ms} ms`]);
+        benchRows.push(["QUIC Loopback Click P50 / P95 (Synthetic)", `${lb.p50_ms} ms / ${lb.p95_ms} ms`]);
         benchRows.push(["Reconnect Without Picker", String(report.reconnect_without_picker_ok)]);
       }
     }
@@ -525,8 +549,9 @@ async function main() {
       }),
     ];
 
-    const passed = assertions.every((a) => a.passed);
-    if (!passed) {
+    const failed = !assertions.every((a) => a.passed);
+    const status = failed ? "FAIL" : goal4UnverifiedReason ? "UNVERIFIED" : "PASS";
+    if (failed) {
       findings.push({
         severity: "error",
         rule: "m5/goal-4-verify-macos",
@@ -539,13 +564,14 @@ async function main() {
       title: "[#goal-4] quickmote-m2 M5 integration and live verify-macos telemetry",
       file: "scripts/proofly/m5-verify.mjs",
       line: 375,
-      status: passed ? "PASS" : "FAIL",
-      attempts: [passed ? "PASS" : "FAIL"],
+      status,
+      ...(goal4UnverifiedReason && !failed ? { reason: goal4UnverifiedReason } : {}),
+      attempts: [status],
       executedAssertions: assertions,
     });
     criteriaRows.push([
       "goal-4",
-      passed ? "PASS" : "FAIL",
+      status,
       `m2Tests=${m2Tests.ok}, matrix=${matrixCount}/5, inputChecks=${inputChecksOk}, liveMetrics=${liveMetricsOk}`,
     ]);
   }
@@ -701,10 +727,23 @@ async function main() {
   }
 
   const passedCount = scenarios.filter((s) => s.status === "PASS").length;
-  if (findings.length === 0) {
+  const unverifiedCount = scenarios.filter((s) => s.status === "UNVERIFIED").length;
+  if (findings.length === 0 && unverifiedCount === 0) {
     emit({
       status: "PASS",
       summary: `Verified ${passedCount}/${scenarios.length} Milestone M5 criteria.`,
+      findings: [],
+      evidence,
+      scenarios,
+    });
+    return;
+  }
+
+  if (findings.length === 0 && unverifiedCount > 0) {
+    emit({
+      status: "UNVERIFIED",
+      reason: `${unverifiedCount} Milestone M5 criterion requires macOS with Screen Recording granted (${passedCount}/${scenarios.length} passed on ${process.platform}).`,
+      summary: `Verified ${passedCount}/${scenarios.length} Milestone M5 criteria (${unverifiedCount} UNVERIFIED on ${process.platform}).`,
       findings: [],
       evidence,
       scenarios,

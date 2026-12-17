@@ -27,12 +27,16 @@ All personal home-directory paths, device identifiers, and private Tailscale add
 
 Measured in `--release` on `<mac-host>` (Apple M4 Pro, `macos-aarch64`, 1 active `5120x1440` display, Screen Recording + Accessibility granted for the active terminal session):
 
-| Profile | Capture P50 / P95 (`ScreenCaptureKit`) | Encode P50 / P95 (`VideoToolbox` HW) | QUIC Loopback Click P50 / P95 / P99 | Reconnect Without Picker | MVP Target (`< 30/50/80 ms`) |
+| Profile | Capture P50 / P95 (`ScreenCaptureKit`) | Encode P50 / P95 (`VideoToolbox` HW) | Synthetic QUIC Loopback Click P50 / P95 / P99* | Reconnect Without Picker | MVP Target (`< 30/50/80 ms`) |
 | --- | ---: | ---: | ---: | --- | --- |
 | `1280x720 @ 60 FPS` (H.264) | `1.900 ms` / `2.223 ms` (`30/30` non-zero) | `4.857 ms` / `14.319 ms` (`62.0 FPS`, `1201 kbps`) | `6.256 ms` / `10.377 ms` / `10.377 ms` (`0` timeouts) | `true` | **PASS** |
-| `2560x1440 @ 60 FPS` (H.264) | `1.479 ms` / `1.975 ms` (`30/30` non-zero) | `9.898 ms` / `10.449 ms` (`973 kbps`) | `18.563 ms` / `18.937 ms` / `18.937 ms` (`0` timeouts) | `true` | **PASS** |
+| `2560x1440 @ 60 FPS` (H.264) | `1.479 ms` / `1.975 ms` (`30/30` non-zero) | `9.898 ms` / `10.449 ms` (`19.4 FPS` idle, `973 kbps`) | `18.563 ms` / `18.937 ms` / `18.937 ms` (`0` timeouts) | `true` | **PASS** |
+| `5120x1440 @ 60 FPS` (HEVC) | `0.598 ms` / `1.057 ms` (`20/20` non-zero) | `9.273 ms` / `10.231 ms` (`63.6 FPS`, `9388 kbps`) | `18.320 ms` / `18.528 ms` / `18.528 ms` (`0` timeouts) | `true` | **PASS** |
 
-*Note on idle desktop FPS:* On a mostly static macOS desktop, `SCStream` delivers frames on display damage / compositor cadence rather than duplicating idle frames; under motion it ramps up to the configured `60 FPS` (`62.0 FPS` observed in the 720p60 run).
+*\*Notes:*
+- *Idle desktop FPS:* On a static macOS desktop, `SCStream` delivers frames on compositor damage cadence rather than duplicating identical frames (`19.4 FPS` observed on idle `2560x1440`); under motion or native capture it sustains `> 60 FPS` (`62.0 FPS` at 720p60, `63.6 FPS` at native `5120x1440` HEVC).
+- *Synthetic loopback vs. live cross-host click latency:* The QUIC loopback click-to-display column exercises `ReactiveClickFrameSource` + `VideoToolbox` + Quinn QUIC + `FakeInputInjector` locally; live cross-host click latency over Tailscale with live `ScreenCaptureKit` + `CGEvent` remains **`UNVERIFIED`** until measured against an online Ubuntu peer.
+- *Aspect ratio matching:* `QuickmoteMacCapture` sets `SCStreamConfiguration.scalesToFit = true` so `0..=65535` normalized coordinates align 1:1 with `CGDisplayBounds`; for ultrawide `5120x1440` (32:9) displays, choose a matching aspect ratio (e.g. `5120x1440` or `2560x720`) to avoid horizontal stretching.
 
 ---
 
@@ -56,7 +60,8 @@ Measured in `--release` on `<mac-host>` (Apple M4 Pro, `macos-aarch64`, 1 active
 3. **Lock-screen security boundary:** macOS WindowServer blocks synthetic `CGEvent` password entry and pauses/restricts `ScreenCaptureKit` capture on the lock screen.
 
 ### Remaining `UNVERIFIED` Items
-- **Live cross-host Ubuntu GTK4 client → macOS host session over Tailscale** (requires both hosts online on the tailnet simultaneously).
+- **Live cross-host Ubuntu GTK4 client → macOS host session over Tailscale** (including live `ScreenCaptureKit` + `CGEvent` click-to-display latency; requires both hosts online on the tailnet simultaneously).
+- **Signed `.app` bundle TCC onboarding** (M5 verified the unsigned CLI binary `QuickmoteMacCapture` under terminal-session TCC grants; standalone signed `.app` bundle TCC onboarding & periodic re-consent remain to be verified during M6 packaging).
 - **Live headless macOS capture** with physical display disconnected (`headless-no-monitor`).
 - **Live locked-screen transition** (`locked-screen`) and **cold reboot** (`post-reboot-and-filevault`), intentionally avoided as destructive host actions during automated checks.
 

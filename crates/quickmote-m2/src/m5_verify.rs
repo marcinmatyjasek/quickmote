@@ -406,16 +406,25 @@ pub async fn run_verify_macos(config: &VerifyMacOsConfig) -> Result<M5VerifyRepo
         });
     }
 
-    // 1. Run QuickmoteMacCapture --probe-json for live read-only host audit + reconnect check.
+    // 1. Run QuickmoteMacCapture --probe-json off the async executor for live read-only host audit.
     let capture_bin = resolve_macos_capture_binary(config.capture_bin.as_deref())?;
-    let probe_output = Command::new(&capture_bin)
-        .args(["--probe-json", "--probe-frames", "3"])
-        .output()
-        .map_err(|err| {
-            M2Error::Capture(CaptureError::Io(format!(
-                "failed to run QuickmoteMacCapture --probe-json: {err}"
-            )))
-        })?;
+    let probe_bin = capture_bin.clone();
+    let probe_output = tokio::task::spawn_blocking(move || {
+        Command::new(&probe_bin)
+            .args(["--probe-json", "--probe-frames", "3"])
+            .output()
+    })
+    .await
+    .map_err(|err| {
+        M2Error::Capture(CaptureError::Io(format!(
+            "QuickmoteMacCapture --probe-json task panicked: {err}"
+        )))
+    })?
+    .map_err(|err| {
+        M2Error::Capture(CaptureError::Io(format!(
+            "failed to run QuickmoteMacCapture --probe-json: {err}"
+        )))
+    })?;
 
     let probe_stdout = String::from_utf8_lossy(&probe_output.stdout);
     let mut snapshot = if probe_output.status.success() && !probe_stdout.trim().is_empty() {

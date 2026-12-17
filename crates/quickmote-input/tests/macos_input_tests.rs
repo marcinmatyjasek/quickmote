@@ -76,14 +76,19 @@ fn modifier_flags_to_cg_flags_maps_all_modifiers_accurately() {
         modifier_flags_to_cg_flags(ModifierFlags::SUPER),
         MacOsModifierMask::COMMAND.0
     );
+    assert_eq!(
+        modifier_flags_to_cg_flags(ModifierFlags::CAPS_LOCK),
+        MacOsModifierMask::ALPHA_SHIFT.0
+    );
 
-    let all = ModifierFlags::SHIFT
+    let all = ModifierFlags::CAPS_LOCK
+        .union(ModifierFlags::SHIFT)
         .union(ModifierFlags::CTRL)
         .union(ModifierFlags::ALT)
         .union(ModifierFlags::SUPER);
     assert_eq!(
         modifier_flags_to_cg_flags(all),
-        0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
+        0x0001_0000 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
     );
 }
 

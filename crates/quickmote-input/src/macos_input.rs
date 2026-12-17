@@ -112,6 +112,8 @@ pub struct MacOsModifierMask(pub u64);
 impl MacOsModifierMask {
     /// Empty modifier mask (`0`).
     pub const EMPTY: Self = Self(0);
+    /// Caps Lock / Alpha Shift modifier mask (`kCGEventFlagMaskAlphaShift = 0x0001_0000`).
+    pub const ALPHA_SHIFT: Self = Self(0x0001_0000);
     /// Shift modifier mask (`kCGEventFlagMaskShift = 0x0002_0000`).
     pub const SHIFT: Self = Self(0x0002_0000);
     /// Control modifier mask (`kCGEventFlagMaskControl = 0x0004_0000`).
@@ -125,10 +127,14 @@ impl MacOsModifierMask {
 /// Converts Quickmote wire [`ModifierFlags`] into Apple CoreGraphics `CGEventFlags` bits.
 ///
 /// Both [`ModifierFlags::ALT`] and [`ModifierFlags::ALT_GR`] map to `kCGEventFlagMaskAlternate`,
-/// and [`ModifierFlags::SUPER`] maps to `kCGEventFlagMaskCommand`.
+/// [`ModifierFlags::SUPER`] maps to `kCGEventFlagMaskCommand`, and [`ModifierFlags::CAPS_LOCK`]
+/// maps to `kCGEventFlagMaskAlphaShift`.
 #[must_use]
 pub const fn modifier_flags_to_cg_flags(flags: ModifierFlags) -> u64 {
     let mut out = 0u64;
+    if flags.contains(ModifierFlags::CAPS_LOCK) {
+        out |= MacOsModifierMask::ALPHA_SHIFT.0;
+    }
     if flags.contains(ModifierFlags::SHIFT) {
         out |= MacOsModifierMask::SHIFT.0;
     }
@@ -828,6 +834,11 @@ impl MacOsCgEventInjector {
                             button_number,
                         );
                     }
+                    let active_cg_flags =
+                        modifier_flags_to_cg_flags(self.planner.active_modifiers());
+                    if active_cg_flags != 0 {
+                        ffi::CGEventSetFlags(cg_event, active_cg_flags);
+                    }
                     ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
                     ffi::CFRelease(cg_event.cast());
                 }
@@ -852,6 +863,11 @@ impl MacOsCgEventInjector {
                         return Err(InputError::InjectionFailed(
                             "CGEventCreateScrollWheelEvent2 returned null".to_owned(),
                         ));
+                    }
+                    let active_cg_flags =
+                        modifier_flags_to_cg_flags(self.planner.active_modifiers());
+                    if active_cg_flags != 0 {
+                        ffi::CGEventSetFlags(cg_event, active_cg_flags);
                     }
                     ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
                     ffi::CFRelease(cg_event.cast());
@@ -1039,8 +1055,16 @@ impl InputInjector for MacOsCgEventInjector {
         {
             let _ = self.ensure_active()?;
             let events = self.planner.plan_release_all();
+            let mut first_err: Option<InputError> = None;
             for event in &events {
-                self.post_planned_event(event)?;
+                if let Err(err) = self.post_planned_event(event) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
             Ok(())
         }

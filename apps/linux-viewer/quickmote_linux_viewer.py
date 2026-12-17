@@ -537,10 +537,19 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         ) -> None:
             self._emit_mouse_button(gesture, "released", x, y)
 
-        def _on_scroll(self, _ctrl: Any, dx: float, dy: float) -> bool:
+        def _on_scroll(self, ctrl: Any, dx: float, dy: float) -> bool:
             if input_writer is None:
                 return False
-            dx_120, dy_120 = scroll_deltas_to_120(float(dx), float(dy))
+            unit = "wheel"
+            get_unit = getattr(ctrl, "get_unit", None)
+            surface_unit = getattr(getattr(Gdk, "ScrollUnit", None), "SURFACE", None)
+            if callable(get_unit) and surface_unit is not None:
+                try:
+                    if get_unit() == surface_unit:
+                        unit = "surface"
+                except Exception:
+                    unit = "wheel"
+            dx_120, dy_120 = scroll_deltas_to_120(float(dx), float(dy), unit=unit)
             if dx_120 == 0 and dy_120 == 0:
                 return False
             input_writer.write_packet(

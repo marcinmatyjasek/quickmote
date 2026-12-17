@@ -475,9 +475,12 @@ class TestCoordinateAndInputMapping(unittest.TestCase):
 
     def test_scroll_deltas_to_120_standard_and_fine_trackpad(self) -> None:
         self.assertEqual(scroll_deltas_to_120(0.0, 0.0), (0, 0))
-        self.assertEqual(scroll_deltas_to_120(1.0, -2.5), (120, -300))
-        # Tiny non-zero smooth trackpad deltas preserve sign as +/-1 instead of 0
-        self.assertEqual(scroll_deltas_to_120(0.001, -0.002), (1, -1))
+        # GTK4 positive dy = scroll down -> negated to negative wire dy_120
+        self.assertEqual(scroll_deltas_to_120(1.0, -2.5), (-120, 300))
+        # Touchpad surface pixel units scale by 12 instead of 120
+        self.assertEqual(scroll_deltas_to_120(0.0, 10.0, unit="surface"), (0, -120))
+        # Tiny non-zero smooth trackpad deltas preserve inverted sign as +/-1 instead of 0
+        self.assertEqual(scroll_deltas_to_120(0.001, -0.002), (-1, 1))
         # Non-finite floats become 0 safely
         self.assertEqual(scroll_deltas_to_120(float("nan"), float("inf")), (0, 0))
 

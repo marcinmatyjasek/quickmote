@@ -585,12 +585,15 @@ def gdk_state_to_modifier_flags(
     return flags
 
 
-def _scale_scroll_axis(delta: float) -> int:
+def _scale_scroll_axis(delta: float, scale: float) -> int:
     if not math.isfinite(delta) or delta == 0.0:
         return 0
-    scaled = int(round(delta * 120.0))
+    # GTK4 reports positive dy when scrolling DOWN and positive dx scrolling RIGHT;
+    # Quickmote wire & Apple CoreGraphics use positive dy_120 for UP (content down).
+    inverted = -delta
+    scaled = int(round(inverted * scale))
     if scaled == 0:
-        scaled = 1 if delta > 0.0 else -1
+        scaled = 1 if inverted > 0.0 else -1
     if scaled < _I32_MIN:
         return _I32_MIN
     if scaled > _I32_MAX:
@@ -598,13 +601,17 @@ def _scale_scroll_axis(delta: float) -> int:
     return scaled
 
 
-def scroll_deltas_to_120(dx: float, dy: float) -> tuple[int, int]:
-    """Converts GTK4 scroll deltas to integer 1/120th detent units.
+def scroll_deltas_to_120(
+    dx: float, dy: float, unit: str = "wheel"
+) -> tuple[int, int]:
+    """Converts GTK4 scroll deltas to Quickmote 1/120th detent units (positive = up).
 
-    Non-zero fine trackpad scrolls smaller than half a 1/120th unit preserve
-    their direction as ``+1`` or ``-1`` rather than rounding down to zero.
+    Supports both ``unit="wheel"`` (discrete wheel detents, scaled by 120) and
+    ``unit="surface"`` (smooth touchpad pixel deltas, scaled by 12 so 10 px = 1 detent).
+    Non-zero fine trackpad scrolls preserve their direction as ``+1`` or ``-1``.
     """
-    return (_scale_scroll_axis(dx), _scale_scroll_axis(dy))
+    scale = 12.0 if unit == "surface" else 120.0
+    return (_scale_scroll_axis(dx, scale), _scale_scroll_axis(dy, scale))
 
 
 def gdk_button_to_mouse_button(button: int) -> Optional[str]:
@@ -1010,7 +1017,8 @@ def run_self_test() -> dict[str, Any]:
     assert xkb_hardware_keycode_to_evdev(38) == 30
     assert xkb_hardware_keycode_to_evdev(7) is None
     assert gdk_state_to_modifier_flags(True, True, False, False, True, True) == 0x33
-    assert scroll_deltas_to_120(0.001, -1.0) == (1, -120)
+    assert scroll_deltas_to_120(0.001, -1.0) == (-1, 120)
+    assert scroll_deltas_to_120(0.0, 10.0, unit="surface") == (0, -120)
     assert gdk_button_to_mouse_button(3) == "right"
     checks.append("keycode_modifier_scroll_mapping")
 

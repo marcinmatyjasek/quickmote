@@ -106,7 +106,10 @@ func packPixelBuffer(
     _ pixelBuffer: CVPixelBuffer,
     pixelFormat: MacCapturePixelFormat
 ) throws -> (width: UInt32, height: UInt32, payload: Data) {
-    CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    let lockStatus = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+    guard lockStatus == kCVReturnSuccess else {
+        throw PixelPackError.bufferTooSmall(expectedMin: 1, actual: 0)
+    }
     defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
     let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -118,7 +121,7 @@ func packPixelBuffer(
             throw PixelPackError.bufferTooSmall(expectedMin: width * height * 4, actual: 0)
         }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let bufferSize = max(CVPixelBufferGetDataSize(pixelBuffer), bytesPerRow * height)
+        let bufferSize = CVPixelBufferGetDataSize(pixelBuffer)
         let raw = UnsafeRawBufferPointer(start: base, count: bufferSize)
         let packed = try PixelBufferPacker.packBgra8(
             source: raw,
@@ -186,6 +189,7 @@ func makeStreamConfiguration(
     config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
     config.queueDepth = 3
     config.showsCursor = true
+    config.scalesToFit = true
     switch pixelFormat {
     case .nv12:
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
