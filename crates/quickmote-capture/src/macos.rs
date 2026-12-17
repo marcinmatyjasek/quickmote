@@ -6,16 +6,22 @@
 //! `stdout`.
 
 use std::env;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, Read};
+#[cfg(target_os = "macos")]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+use crate::frame::CaptureSourceKind;
 use crate::frame::{
-    CaptureError, CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame,
-    FrameSource,
+    CaptureError, CapturePixelFormat, CaptureSourceInfo, CapturedFrame, FrameSource,
 };
 
 /// Four-byte wire magic identifying a Quickmote macOS capture frame (`"QMMC"`).
@@ -421,9 +427,9 @@ impl MacOsScreenCaptureSource {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = config;
-            return Err(CaptureError::UnsupportedPlatform(
+            Err(CaptureError::UnsupportedPlatform(
                 "macOS ScreenCaptureKit host capture is only supported on macOS".into(),
-            ));
+            ))
         }
 
         #[cfg(target_os = "macos")]

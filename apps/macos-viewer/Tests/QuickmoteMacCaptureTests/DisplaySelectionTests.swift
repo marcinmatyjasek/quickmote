@@ -43,6 +43,50 @@ final class DisplaySelectionTests: XCTestCase {
         XCTAssertEqual(plan.pixelFormat, .bgra8)
     }
 
+    func testPreservesUltrawideAspectRatioInsideRequestedBoundsWithoutBlackBars() throws {
+        let displays = [
+            DisplayDescriptor(displayId: 30, width: 5120, height: 1440, scaleFactor: 1.0, isPrimary: true),
+        ]
+
+        // Default 3840x2160 cap downscales 5120x1440 cleanly to 3840x1080 (exact 32:9, even NV12)
+        let capPlan = try DisplaySelection.select(
+            displays: displays,
+            requestedDisplayId: nil,
+            requestedWidth: 3840,
+            requestedHeight: 2160,
+            pixelFormat: .nv12
+        )
+        XCTAssertEqual(capPlan.outputWidth, 3840)
+        XCTAssertEqual(capPlan.outputHeight, 1080)
+
+        // Explicit 1280x720 fits 32:9 inside bounds as 1280x360 with zero letterboxing
+        let smallPlan = try DisplaySelection.select(
+            displays: displays,
+            requestedDisplayId: nil,
+            requestedWidth: 1280,
+            requestedHeight: 720,
+            pixelFormat: .nv12
+        )
+        XCTAssertEqual(smallPlan.outputWidth, 1280)
+        XCTAssertEqual(smallPlan.outputHeight, 360)
+    }
+
+    func testDoesNotUpscaleSmallerDisplayToLargerBounds() throws {
+        let displays = [
+            DisplayDescriptor(displayId: 40, width: 3440, height: 1440, scaleFactor: 1.0, isPrimary: true),
+        ]
+
+        let plan = try DisplaySelection.select(
+            displays: displays,
+            requestedDisplayId: nil,
+            requestedWidth: 3840,
+            requestedHeight: 2160,
+            pixelFormat: .nv12
+        )
+        XCTAssertEqual(plan.outputWidth, 3440)
+        XCTAssertEqual(plan.outputHeight, 1440)
+    }
+
     func testClampsOddDimensionsToEvenForNv12() throws {
         let displays = [
             DisplayDescriptor(displayId: 1, width: 1511, height: 983, scaleFactor: 2.0, isPrimary: true),

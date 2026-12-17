@@ -32,14 +32,20 @@ from viewer_core import (  # noqa: E402
     PipeProtocolDecoder,
     PipeProtocolError,
     TelemetrySnapshot,
+    TouchpadGestureSynthesizer,
+    VIEW_MODE_FIT,
+    VIEW_MODE_FIT_HEIGHT,
     VideoFrame,
     ViewerConfig,
+    ViewportState,
+    bgra_viewport_slice_bounds,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
-    map_view_to_normalized,
+    map_view_to_normalized_viewport,
     parse_cli_args,
     run_self_test,
     scroll_deltas_to_120,
+    should_auto_fit_height,
     xkb_hardware_keycode_to_evdev,
 )
 
@@ -186,6 +192,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
     loc = Localization.for_language(config.lang)
     shortcuts = LocalShortcutMatcher()
     mailbox = LatestFrameMailbox()
+    touchpad_synth = TouchpadGestureSynthesizer()
     input_writer = InputPipeWriter(sys.stdout.buffer) if config.enable_input else None
 
     class QuickmoteLinuxViewerApp:
@@ -205,11 +212,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._hud_revealer: Any = None
             self._hud_label: Any = None
             self._fullscreen_btn: Any = None
+            self._view_mode_btn: Any = None
+            self._zone_box: Any = None
             self._hud_btn: Any = None
             self._capture_btn: Any = None
 
             self._video_width = 0
             self._video_height = 0
+            self._last_frame_gbytes: Any = None
+            self._viewport = ViewportState(mode=VIEW_MODE_FIT, pan_x=0.5)
+            self._user_chose_view_mode = False
+            self._auto_view_mode_evaluated = False
+            self._pointer_widget_pos: Optional[tuple[float, float]] = None
+            self._edge_pan_source_id: Optional[int] = None
+            self._edge_pan_last_ts = 0.0
             self._rendered_frames = 0
             self._latest_telemetry: Optional[TelemetrySnapshot] = None
             self._is_fullscreen = False
@@ -302,6 +318,26 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             toolbar_box.append(fullscreen_btn)
             self._fullscreen_btn = fullscreen_btn
 
+            view_mode_btn = Gtk.Button(label=loc.fit_height)
+            view_mode_btn.set_focusable(False)
+            view_mode_btn.connect("clicked", lambda _btn: self._toggle_view_mode())
+            toolbar_box.append(view_mode_btn)
+            self._view_mode_btn = view_mode_btn
+
+            zone_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            for zone_key, zone_label in (
+                ("left", loc.zone_left),
+                ("center", loc.zone_center),
+                ("right", loc.zone_right),
+            ):
+                zbtn = Gtk.Button(label=zone_label)
+                zbtn.set_focusable(False)
+                zbtn.connect("clicked", lambda _btn, z=zone_key: self._set_pan_zone(z))
+                zone_box.append(zbtn)
+            zone_box.set_visible(False)
+            toolbar_box.append(zone_box)
+            self._zone_box = zone_box
+
             hud_btn = Gtk.Button(label=loc.show_diagnostics)
             hud_btn.set_focusable(False)
             hud_btn.connect("clicked", lambda _btn: self._toggle_diagnostics())
@@ -388,6 +424,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 scroll.connect("scroll", self._on_scroll)
                 picture.add_controller(scroll)
 
+                # Native Wayland/X11 touchpad gestures (2-finger pinch + 3/4-finger swipe -> QM3T)
+                legacy = Gtk.EventControllerLegacy()
+                legacy.connect("event", self._on_legacy_event)
+                picture.add_controller(legacy)
+
         def _schedule_drain(self) -> None:
             with self._drain_lock:
                 if self._drain_scheduled:
@@ -414,6 +455,55 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 mailbox.mark_error(str(exc))
                 self._schedule_drain()
 
+        def _render_current_frame(self) -> None:
+            if (
+                self._picture is None
+                or self._last_frame_gbytes is None
+                or self._video_width <= 0
+                or self._video_height <= 0
+            ):
+                return
+            view_w = float(self._picture.get_width())
+            view_h = float(self._picture.get_height())
+            src_x, src_y, src_w, src_h = self._viewport.compute_crop(
+                view_w, view_h, self._video_width, self._video_height
+            )
+            if (
+                src_x == 0
+                and src_y == 0
+                and src_w == self._video_width
+                and src_h == self._video_height
+            ):
+                texture = Gdk.MemoryTexture.new(
+                    self._video_width,
+                    self._video_height,
+                    Gdk.MemoryFormat.B8G8R8A8,
+                    self._last_frame_gbytes,
+                    self._video_width * 4,
+                )
+            else:
+                start, length, stride = bgra_viewport_slice_bounds(
+                    self._video_width, self._video_height, src_x, src_y, src_w, src_h
+                )
+                sub = GLib.Bytes.new_from_bytes(self._last_frame_gbytes, start, length)
+                texture = Gdk.MemoryTexture.new(
+                    src_w,
+                    src_h,
+                    Gdk.MemoryFormat.B8G8R8A8,
+                    sub,
+                    stride,
+                )
+            self._picture.set_paintable(texture)
+
+        def _sync_view_mode_toolbar(self) -> None:
+            is_fit_height = self._viewport.mode == VIEW_MODE_FIT_HEIGHT
+            if self._view_mode_btn is not None:
+                self._view_mode_btn.set_label(
+                    loc.fit_screen if is_fit_height else loc.fit_height
+                )
+            if self._zone_box is not None:
+                self._zone_box.set_visible(is_fit_height)
+
         def _drain_mailbox(self) -> bool:
             with self._drain_lock:
                 self._drain_scheduled = False
@@ -423,15 +513,22 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             if frame is not None and self._picture is not None:
                 self._video_width = frame.width
                 self._video_height = frame.height
+                self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
                 self._rendered_frames += 1
-                texture = Gdk.MemoryTexture.new(
-                    frame.width,
-                    frame.height,
-                    Gdk.MemoryFormat.B8G8R8A8,
-                    GLib.Bytes.new(frame.bgra),
-                    frame.width * 4,
-                )
-                self._picture.set_paintable(texture)
+
+                if not self._auto_view_mode_evaluated and not self._user_chose_view_mode:
+                    view_w = float(self._picture.get_width())
+                    view_h = float(self._picture.get_height())
+                    if view_w > 0.0 and view_h > 0.0:
+                        self._auto_view_mode_evaluated = True
+                        if should_auto_fit_height(
+                            frame.width, frame.height, view_w, view_h
+                        ):
+                            self._viewport.mode = VIEW_MODE_FIT_HEIGHT
+                            self._viewport.pan_x = 0.5
+                            self._sync_view_mode_toolbar()
+
+                self._render_current_frame()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
 
@@ -480,16 +577,72 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             view_h = float(self._picture.get_height())
             if view_w <= 0.0 or view_h <= 0.0:
                 return None
-            return map_view_to_normalized(
-                x, y, view_w, view_h, self._video_width, self._video_height
+            return map_view_to_normalized_viewport(
+                x, y, view_w, view_h, self._video_width, self._video_height, self._viewport
             )
 
+        def _stop_edge_pan_timer(self) -> None:
+            if self._edge_pan_source_id is not None:
+                GLib.source_remove(self._edge_pan_source_id)
+                self._edge_pan_source_id = None
+
+        def _ensure_edge_pan_timer(self) -> None:
+            if self._edge_pan_source_id is None:
+                self._edge_pan_last_ts = time.monotonic()
+                self._edge_pan_source_id = GLib.timeout_add(16, self._on_edge_pan_tick)
+
+        def _on_edge_pan_tick(self) -> bool:
+            if self._picture is None or self._pointer_widget_pos is None:
+                self._edge_pan_source_id = None
+                return False
+            view_w = float(self._picture.get_width())
+            view_h = float(self._picture.get_height())
+            if not self._viewport.can_pan_horizontal(
+                view_w, view_h, self._video_width, self._video_height
+            ):
+                self._edge_pan_source_id = None
+                return False
+
+            now = time.monotonic()
+            dt_s = min(0.05, max(0.001, now - self._edge_pan_last_ts))
+            self._edge_pan_last_ts = now
+
+            px, py = self._pointer_widget_pos
+            if not self._viewport.edge_pan_step(px, view_w, dt_s):
+                self._edge_pan_source_id = None
+                return False
+
+            self._render_current_frame()
+            if input_writer is not None:
+                mapped = self._map_picture_coords(px, py)
+                if mapped is not None and mapped != self._last_pointer_norm:
+                    now_us = monotonic_us()
+                    self._last_pointer_norm = mapped
+                    self._last_pointer_ts_us = now_us
+                    input_writer.write_packet(
+                        InputPipeEncoder.encode_pointer(mapped[0], mapped[1], now_us)
+                    )
+            return True
+
         def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
+            self._pointer_widget_pos = (float(x), float(y))
             if self._toolbar_revealer is not None:
                 if y <= TOOLBAR_SHOW_Y_PX:
                     self._toolbar_revealer.set_reveal_child(True)
                 elif y > TOOLBAR_HIDE_Y_PX:
                     self._toolbar_revealer.set_reveal_child(False)
+
+            if self._picture is not None:
+                view_w = float(self._picture.get_width())
+                view_h = float(self._picture.get_height())
+                if self._viewport.can_pan_horizontal(
+                    view_w, view_h, self._video_width, self._video_height
+                ):
+                    margin = view_w * 0.08
+                    if x < margin or x > view_w - margin:
+                        self._ensure_edge_pan_timer()
+                    else:
+                        self._stop_edge_pan_timer()
 
             if input_writer is None:
                 return
@@ -509,6 +662,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             )
 
         def _on_pointer_leave(self, _ctrl: Any) -> None:
+            self._pointer_widget_pos = None
+            self._stop_edge_pan_timer()
             if self._toolbar_revealer is not None:
                 self._toolbar_revealer.set_reveal_child(False)
 
@@ -562,6 +717,43 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             )
             return True
 
+        def _touchpad_phase_name(self, phase: Any) -> str:
+            if phase == Gdk.TouchpadGesturePhase.BEGIN:
+                return "begin"
+            if phase == Gdk.TouchpadGesturePhase.UPDATE:
+                return "update"
+            if phase == Gdk.TouchpadGesturePhase.END:
+                return "end"
+            if phase == Gdk.TouchpadGesturePhase.CANCEL:
+                return "cancel"
+            return ""
+
+        def _on_legacy_event(self, _ctrl: Any, event: Any) -> bool:
+            if input_writer is None:
+                return False
+            ev_type = event.get_event_type()
+            contacts: Optional[list[tuple[int, int, int]]] = None
+            if ev_type == Gdk.EventType.TOUCHPAD_PINCH:
+                phase = self._touchpad_phase_name(event.get_gesture_phase())
+                scale = float(event.get_pinch_scale())
+                contacts = touchpad_synth.on_pinch(phase, scale)
+            elif ev_type == Gdk.EventType.TOUCHPAD_SWIPE:
+                phase = self._touchpad_phase_name(event.get_gesture_phase())
+                n_fingers = int(event.get_n_fingers())
+                dx, dy = event.get_deltas()
+                contacts = touchpad_synth.on_swipe(phase, n_fingers, float(dx), float(dy))
+            else:
+                return False
+
+            if contacts is None:
+                return False
+            try:
+                pkt = InputPipeEncoder.encode_touchpad_frame(contacts, monotonic_us())
+            except InputPipeError:
+                return False
+            input_writer.write_packet(pkt)
+            return True
+
         def _gdk_modifiers(self, state: Any) -> int:
             mod5 = getattr(Gdk.ModifierType, "MOD5_MASK", 0)
             alt_gr = bool(state & mod5) or (
@@ -585,6 +777,14 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 self._toggle_diagnostics()
             elif action == "toggle_keyboard_capture":
                 self._toggle_keyboard_capture()
+            elif action == "toggle_view_mode":
+                self._toggle_view_mode()
+            elif action == "pan_zone_left":
+                self._set_pan_zone("left")
+            elif action == "pan_zone_center":
+                self._set_pan_zone("center")
+            elif action == "pan_zone_right":
+                self._set_pan_zone("right")
 
         def _on_key_pressed(
             self, _ctrl: Any, keyval: int, keycode: int, state: Any
@@ -645,10 +845,16 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             input_writer.write_packet(packet)
 
         def _emit_release_all(self) -> None:
+            self._stop_edge_pan_timer()
+            touchpad_synth.reset()
             self._pressed_evdev_keys.clear()
             if input_writer is not None:
+                now_us = monotonic_us()
                 input_writer.write_packet(
-                    InputPipeEncoder.encode_release_all(monotonic_us())
+                    InputPipeEncoder.encode_touchpad_frame([], now_us)
+                )
+                input_writer.write_packet(
+                    InputPipeEncoder.encode_release_all(now_us)
                 )
 
         def _on_window_active_changed(self, window: Any, _pspec: Any) -> None:
@@ -658,6 +864,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_close_request(self, _window: Any) -> bool:
             self._emit_release_all()
             return False
+
+        def _toggle_view_mode(self) -> None:
+            self._user_chose_view_mode = True
+            self._viewport.toggle_mode()
+            self._stop_edge_pan_timer()
+            self._sync_view_mode_toolbar()
+            self._render_current_frame()
+
+        def _set_pan_zone(self, zone: str) -> None:
+            self._user_chose_view_mode = True
+            self._viewport.set_zone(zone)
+            self._stop_edge_pan_timer()
+            self._sync_view_mode_toolbar()
+            self._render_current_frame()
 
         def _toggle_fullscreen(self) -> None:
             if self._window is None:

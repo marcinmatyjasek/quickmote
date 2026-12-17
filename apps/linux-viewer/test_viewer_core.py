@@ -30,6 +30,7 @@ from viewer_core import (
     PIPE_MAGIC_FRAME,
     PIPE_MAGIC_INPUT_EVENT,
     PIPE_MAGIC_INPUT_POINTER,
+    PIPE_MAGIC_INPUT_TOUCHPAD,
     PIPE_MAGIC_TELEMETRY,
     PIPE_MAX_FRAME_PAYLOAD_BYTES,
     PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES,
@@ -37,14 +38,21 @@ from viewer_core import (
     PipeProtocolDecoder,
     PipeProtocolError,
     TelemetrySnapshot,
+    TouchpadGestureSynthesizer,
+    VIEW_MODE_FIT,
+    VIEW_MODE_FIT_HEIGHT,
     VideoFrame,
     ViewerConfig,
+    ViewportState,
+    bgra_viewport_slice_bounds,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized,
+    map_view_to_normalized_viewport,
     parse_cli_args,
     run_self_test,
     scroll_deltas_to_120,
+    should_auto_fit_height,
     xkb_hardware_keycode_to_evdev,
 )
 
@@ -750,6 +758,123 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertIn("Rozdzielczość", pl_text)
         self.assertIn("Akceleracja sprzętowa", pl_text)
         self.assertIn("Zwolnione", pl_text)
+
+
+class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
+    def test_encode_touchpad_frame_matches_rust_qm3t_wire_layout(self) -> None:
+        pkt = InputPipeEncoder.encode_touchpad_frame(
+            [(0, 1000, 2000), (1, 50000, 60000)], 987654321
+        )
+        self.assertEqual(pkt[:4], PIPE_MAGIC_INPUT_TOUCHPAD)
+        (payload_len,) = struct.unpack("!I", pkt[4:8])
+        self.assertEqual(payload_len, 9 + 2 * 5)
+        ts, count = struct.unpack("!QB", pkt[8:17])
+        self.assertEqual(ts, 987654321)
+        self.assertEqual(count, 2)
+        self.assertEqual(struct.unpack("!BHH", pkt[17:22]), (0, 1000, 2000))
+        self.assertEqual(struct.unpack("!BHH", pkt[22:27]), (1, 50000, 60000))
+
+        lift = InputPipeEncoder.encode_touchpad_frame([], 42)
+        self.assertEqual(len(lift), 8 + 9)
+        self.assertEqual(struct.unpack("!QB", lift[8:17]), (42, 0))
+
+        with self.assertRaises(InputPipeError):
+            InputPipeEncoder.encode_touchpad_frame([(0, 1, 2), (0, 3, 4)], 1)
+        with self.assertRaises(InputPipeError):
+            InputPipeEncoder.encode_touchpad_frame([(5, 1, 2)], 1)
+
+    def test_touchpad_gesture_synthesizer_pinch_and_swipe(self) -> None:
+        synth = TouchpadGestureSynthesizer()
+        begin = synth.on_pinch("begin", 1.0)
+        self.assertIsNotNone(begin)
+        assert begin is not None
+        self.assertEqual(len(begin), 2)
+        spread_begin = begin[1][1] - begin[0][1]
+
+        zoomed = synth.on_pinch("update", 1.5)
+        assert zoomed is not None
+        spread_zoomed = zoomed[1][1] - zoomed[0][1]
+        self.assertGreater(spread_zoomed, spread_begin)
+        self.assertEqual(synth.on_pinch("end", 1.5), [])
+
+        swipe_start = synth.on_swipe("begin", 4, 0.0, 0.0)
+        assert swipe_start is not None
+        self.assertEqual(len(swipe_start), 4)
+        swipe_up = synth.on_swipe("update", 4, 0.0, -80.0)
+        assert swipe_up is not None
+        self.assertLess(swipe_up[0][2], swipe_start[0][2])
+        self.assertEqual(synth.on_swipe("end", 4, 0.0, 0.0), [])
+
+    def test_ultrawide_viewport_crop_zones_edge_pan_and_mouse_mapping(self) -> None:
+        self.assertTrue(should_auto_fit_height(3840, 1080, 1280, 800))
+        self.assertTrue(should_auto_fit_height(3440, 1440, 1280, 800))
+        self.assertFalse(should_auto_fit_height(1920, 1080, 1280, 800))
+
+        vp = ViewportState(mode=VIEW_MODE_FIT_HEIGHT, pan_x=0.5)
+        # 3840x1080 inside 1280x800 => scale=800/1080 => src_w=1728, centered src_x=1056
+        self.assertEqual(vp.compute_crop(1280, 800, 3840, 1080), (1056, 0, 1728, 1080))
+        self.assertTrue(vp.can_pan_horizontal(1280, 800, 3840, 1080))
+
+        # Center of window maps to exact center of full ultrawide display
+        self.assertEqual(
+            map_view_to_normalized_viewport(640, 400, 1280, 800, 3840, 1080, vp),
+            (32768, 32768),
+        )
+
+        # Left zone maps left edge of window to x=0 and right edge to 1728/3840
+        vp.set_zone("left")
+        self.assertEqual(vp.compute_crop(1280, 800, 3840, 1080), (0, 0, 1728, 1080))
+        self.assertEqual(
+            map_view_to_normalized_viewport(0, 0, 1280, 800, 3840, 1080, vp),
+            (0, 0),
+        )
+
+        # Right zone maps right edge of window to x=65535
+        vp.set_zone("right")
+        self.assertEqual(vp.compute_crop(1280, 800, 3840, 1080), (2112, 0, 1728, 1080))
+        self.assertEqual(
+            map_view_to_normalized_viewport(1280, 800, 1280, 800, 3840, 1080, vp),
+            (65535, 65535),
+        )
+
+        # Edge panning near left edge moves pan_x left; middle does nothing
+        self.assertTrue(vp.edge_pan_step(10.0, 1280.0, 0.1))
+        self.assertLess(vp.pan_x, 1.0)
+        self.assertFalse(vp.edge_pan_step(640.0, 1280.0, 0.1))
+
+        # Zero-copy BGRA slice bounds
+        start, length, stride = bgra_viewport_slice_bounds(3840, 1080, 1056, 0, 1728, 1080)
+        self.assertEqual(start, 1056 * 4)
+        self.assertEqual(stride, 3840 * 4)
+        self.assertEqual(length, (1079 * 3840 + 1056 + 1728) * 4 - 1056 * 4)
+
+        # Toggle back to Fit returns full frame
+        self.assertEqual(vp.toggle_mode(), VIEW_MODE_FIT)
+        self.assertEqual(vp.compute_crop(1280, 800, 3840, 1080), (0, 0, 3840, 1080))
+
+    def test_view_mode_shortcuts_and_en_pl_labels(self) -> None:
+        matcher = LocalShortcutMatcher()
+        self.assertEqual(
+            matcher.match(viewer_core.DEFAULT_SHORTCUT_MODIFIERS, viewer_core.EVDEV_KEY_Z),
+            "toggle_view_mode",
+        )
+        self.assertEqual(
+            matcher.match(viewer_core.DEFAULT_SHORTCUT_MODIFIERS, viewer_core.EVDEV_KEY_1),
+            "pan_zone_left",
+        )
+        self.assertEqual(
+            matcher.match(viewer_core.DEFAULT_SHORTCUT_MODIFIERS, viewer_core.EVDEV_KEY_2),
+            "pan_zone_center",
+        )
+        self.assertEqual(
+            matcher.match(viewer_core.DEFAULT_SHORTCUT_MODIFIERS, viewer_core.EVDEV_KEY_3),
+            "pan_zone_right",
+        )
+        en = Localization.for_language("en")
+        pl = Localization.for_language("pl")
+        self.assertEqual(en.fit_height, "Fit Height")
+        self.assertEqual(pl.fit_height, "Pełna wysokość")
+        self.assertEqual(pl.zone_center, "Środek")
 
 
 if __name__ == "__main__":

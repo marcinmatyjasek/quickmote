@@ -88,8 +88,40 @@ public enum DisplaySelection {
             target = displays.first(where: { $0.isPrimary }) ?? displays[0]
         }
 
-        var rawWidth = requestedWidth == 0 ? target.width : Int(requestedWidth)
-        var rawHeight = requestedHeight == 0 ? target.height : Int(requestedHeight)
+        let rawWidthDouble: Double
+        let rawHeightDouble: Double
+        if requestedWidth == 0 && requestedHeight == 0 {
+            rawWidthDouble = Double(target.width)
+            rawHeightDouble = Double(target.height)
+        } else if requestedWidth > 0 && requestedHeight > 0 && target.width > 0 && target.height > 0 {
+            // Preserve the display's native aspect ratio inside the requested bounds (without
+            // upscaling above native) so ScreenCaptureKit (`scalesToFit = true`) never bakes
+            // black letterbox/pillarbox bars into the frame and normalized mouse coordinates
+            // remain 1:1 aligned across ultrawide and Retina displays.
+            let scale = min(
+                1.0,
+                min(
+                    Double(requestedWidth) / Double(target.width),
+                    Double(requestedHeight) / Double(target.height)
+                )
+            )
+            rawWidthDouble = Double(target.width) * scale
+            rawHeightDouble = Double(target.height) * scale
+        } else if requestedWidth > 0 && target.width > 0 && target.height > 0 {
+            let scale = min(1.0, Double(requestedWidth) / Double(target.width))
+            rawWidthDouble = Double(target.width) * scale
+            rawHeightDouble = Double(target.height) * scale
+        } else if requestedHeight > 0 && target.width > 0 && target.height > 0 {
+            let scale = min(1.0, Double(requestedHeight) / Double(target.height))
+            rawWidthDouble = Double(target.width) * scale
+            rawHeightDouble = Double(target.height) * scale
+        } else {
+            rawWidthDouble = Double(requestedWidth == 0 ? target.width : Int(requestedWidth))
+            rawHeightDouble = Double(requestedHeight == 0 ? target.height : Int(requestedHeight))
+        }
+
+        var rawWidth = Int(rawWidthDouble.rounded())
+        var rawHeight = Int(rawHeightDouble.rounded())
 
         if pixelFormat == .nv12 {
             rawWidth &= ~1

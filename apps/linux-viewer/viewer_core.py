@@ -340,7 +340,9 @@ class PipeProtocolDecoder:
 PIPE_INPUT_HEADER_BYTES = 8
 PIPE_MAGIC_INPUT_POINTER = b"QM3P"
 PIPE_MAGIC_INPUT_EVENT = b"QM3I"
+PIPE_MAGIC_INPUT_TOUCHPAD = b"QM3T"
 PIPE_INPUT_POINTER_PAYLOAD_BYTES = 12
+MAX_TOUCHPAD_CONTACTS = 5
 PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES = 65_536
 
 MODIFIER_SHIFT = 0x01
@@ -497,6 +499,133 @@ class InputPipeEncoder:
             }
         )
 
+    @staticmethod
+    def encode_touchpad_frame(
+        contacts: Sequence[tuple[int, int, int]],
+        client_ts_us: int,
+    ) -> bytes:
+        """Encodes a binary ``QM3T`` multitouch touchpad snapshot matching ``quickmote-m2``."""
+        ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
+        if len(contacts) > MAX_TOUCHPAD_CONTACTS:
+            raise InputPipeError(
+                f"QM3T contact count ({len(contacts)}) exceeds limit ({MAX_TOUCHPAD_CONTACTS})"
+            )
+        seen_slots: set[int] = set()
+        body = bytearray(struct.pack("!QB", ts, len(contacts)))
+        for slot, x_norm, y_norm in contacts:
+            s = _validate_int_range(slot, "slot", 0, MAX_TOUCHPAD_CONTACTS - 1)
+            if s in seen_slots:
+                raise InputPipeError(f"QM3T touchpad frame contains duplicate slot {s}")
+            seen_slots.add(s)
+            x = _validate_int_range(x_norm, "x_norm", 0, _U16_MAX)
+            y = _validate_int_range(y_norm, "y_norm", 0, _U16_MAX)
+            body.extend(struct.pack("!BHH", s, x, y))
+        return PIPE_MAGIC_INPUT_TOUCHPAD + struct.pack("!I", len(body)) + bytes(body)
+
+
+# ---------------------------------------------------------------------------
+# GTK4 touchpad gesture -> QM3T synthetic contact synthesizer
+# ---------------------------------------------------------------------------
+
+_PINCH_BASE_SPREAD = 0.30
+_SWIPE_NORM_DIVISOR = 400.0
+
+
+def _norm_u16(value: float) -> int:
+    clamped = max(0.0, min(1.0, value))
+    return max(0, min(_U16_MAX, int(round(clamped * _U16_MAX))))
+
+
+class TouchpadGestureSynthesizer:
+    """Converts GTK4 ``Gdk.TouchpadEvent`` pinch/swipe updates into ``QM3T`` contacts."""
+
+    def __init__(self) -> None:
+        self._swipe_fingers = 0
+        self._swipe_cum_dx = 0.0
+        self._swipe_cum_dy = 0.0
+        self._pinch_active = False
+
+    def reset(self) -> None:
+        """Resets any active gesture tracking state."""
+        self._swipe_fingers = 0
+        self._swipe_cum_dx = 0.0
+        self._swipe_cum_dy = 0.0
+        self._pinch_active = False
+
+    def on_pinch(self, phase: str, scale: float) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a touchpad pinch gesture event and returns ``QM3T`` contacts or ``None``."""
+        if phase == "begin":
+            self._pinch_active = True
+            return self._pinch_contacts(_PINCH_BASE_SPREAD)
+        if phase == "update":
+            if not self._pinch_active:
+                self._pinch_active = True
+            safe_scale = scale if math.isfinite(scale) and scale > 0.0 else 1.0
+            spread = max(0.04, min(0.90, _PINCH_BASE_SPREAD * safe_scale))
+            return self._pinch_contacts(spread)
+        if phase in ("end", "cancel"):
+            was_active = self._pinch_active
+            self._pinch_active = False
+            return [] if was_active else None
+        return None
+
+    def on_swipe(
+        self, phase: str, n_fingers: int, dx: float, dy: float
+    ) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a 3/4-finger touchpad swipe event and returns ``QM3T`` contacts or ``None``."""
+        if phase in ("end", "cancel"):
+            was_active = self._swipe_fingers > 0
+            self._swipe_fingers = 0
+            self._swipe_cum_dx = 0.0
+            self._swipe_cum_dy = 0.0
+            return [] if was_active else None
+
+        clamped_fingers = max(0, min(MAX_TOUCHPAD_CONTACTS, int(n_fingers)))
+        if clamped_fingers < 3:
+            return None
+
+        if phase == "begin":
+            self._swipe_fingers = clamped_fingers
+            self._swipe_cum_dx = 0.0
+            self._swipe_cum_dy = 0.0
+            return self._cluster_contacts(clamped_fingers, 0.5, 0.5)
+
+        if phase == "update":
+            if self._swipe_fingers != clamped_fingers:
+                self._swipe_fingers = clamped_fingers
+                self._swipe_cum_dx = 0.0
+                self._swipe_cum_dy = 0.0
+            if math.isfinite(dx):
+                self._swipe_cum_dx += dx
+            if math.isfinite(dy):
+                self._swipe_cum_dy += dy
+            cx = max(0.10, min(0.90, 0.5 + self._swipe_cum_dx / _SWIPE_NORM_DIVISOR))
+            cy = max(0.10, min(0.90, 0.5 + self._swipe_cum_dy / _SWIPE_NORM_DIVISOR))
+            return self._cluster_contacts(clamped_fingers, cx, cy)
+
+        return None
+
+    @staticmethod
+    def _pinch_contacts(spread: float) -> list[tuple[int, int, int]]:
+        half = spread * 0.5
+        mid_y = _norm_u16(0.5)
+        return [
+            (0, _norm_u16(0.5 - half), mid_y),
+            (1, _norm_u16(0.5 + half), mid_y),
+        ]
+
+    @staticmethod
+    def _cluster_contacts(
+        n_fingers: int, cx: float, cy: float
+    ) -> list[tuple[int, int, int]]:
+        spacing = 0.04
+        start_x = cx - spacing * (n_fingers - 1) * 0.5
+        y_norm = _norm_u16(cy)
+        return [
+            (slot, _norm_u16(start_x + spacing * slot), y_norm)
+            for slot in range(n_fingers)
+        ]
+
 
 # ---------------------------------------------------------------------------
 # Coordinate, XKB/evdev, modifier, mouse button, and scroll delta mapping
@@ -549,6 +678,151 @@ def map_view_to_normalized(
     x_norm = max(0, min(_U16_MAX, int(round(rel_x * _U16_MAX))))
     y_norm = max(0, min(_U16_MAX, int(round(rel_y * _U16_MAX))))
     return (x_norm, y_norm)
+
+
+# ---------------------------------------------------------------------------
+# Ultrawide viewport (Fit / Fit-Height + Edge-Panning + Left/Center/Right zones)
+# ---------------------------------------------------------------------------
+
+VIEW_MODE_FIT = "fit"
+VIEW_MODE_FIT_HEIGHT = "fit-height"
+_EDGE_PAN_MARGIN_FRACTION = 0.08
+_EDGE_PAN_MAX_SPEED_PER_SEC = 0.85
+
+
+def should_auto_fit_height(
+    video_w: int, video_h: int, view_w: float, view_h: float
+) -> bool:
+    """Returns ``True`` when an ultrawide stream (>= 2.1:1) benefits from Fit-Height mode."""
+    if video_w <= 0 or video_h <= 0 or view_w <= 0.0 or view_h <= 0.0:
+        return False
+    video_aspect = video_w / video_h
+    view_aspect = view_w / view_h
+    return video_aspect >= 2.1 and video_aspect >= view_aspect * 1.25
+
+
+@dataclass
+class ViewportState:
+    """Tracks Fit / Fit-Height view mode and normalized horizontal pan position."""
+
+    mode: str = VIEW_MODE_FIT
+    pan_x: float = 0.5
+
+    def toggle_mode(self) -> str:
+        """Switches between ``fit`` and ``fit-height`` and returns the new mode."""
+        self.mode = (
+            VIEW_MODE_FIT_HEIGHT if self.mode == VIEW_MODE_FIT else VIEW_MODE_FIT
+        )
+        return self.mode
+
+    def set_zone(self, zone: str) -> None:
+        """Jumps horizontal pan to ``left`` (0.0), ``center`` (0.5), or ``right`` (1.0)."""
+        self.mode = VIEW_MODE_FIT_HEIGHT
+        if zone == "left":
+            self.pan_x = 0.0
+        elif zone == "center":
+            self.pan_x = 0.5
+        elif zone == "right":
+            self.pan_x = 1.0
+        else:
+            raise ValueError(f"Unsupported viewport zone: {zone!r}")
+
+    def compute_crop(
+        self, view_w: float, view_h: float, video_w: int, video_h: int
+    ) -> tuple[int, int, int, int]:
+        """Computes ``(src_x, src_y, src_w, src_h)`` in source video pixels."""
+        if video_w <= 0 or video_h <= 0:
+            return (0, 0, 0, 0)
+        if self.mode != VIEW_MODE_FIT_HEIGHT or view_w <= 0.0 or view_h <= 0.0:
+            return (0, 0, video_w, video_h)
+
+        scale = view_h / float(video_h)
+        if video_w * scale <= view_w + 1.0:
+            return (0, 0, video_w, video_h)
+
+        src_w = max(1, min(video_w, int(round(view_w / scale))))
+        max_x = max(0, video_w - src_w)
+        clamped_pan = max(0.0, min(1.0, self.pan_x))
+        src_x = max(0, min(max_x, int(round(clamped_pan * max_x))))
+        return (src_x, 0, src_w, video_h)
+
+    def can_pan_horizontal(
+        self, view_w: float, view_h: float, video_w: int, video_h: int
+    ) -> bool:
+        """Returns ``True`` when the active viewport shows a horizontal slice of the video."""
+        _, _, src_w, _ = self.compute_crop(view_w, view_h, video_w, video_h)
+        return self.mode == VIEW_MODE_FIT_HEIGHT and 0 < src_w < video_w
+
+    def edge_pan_step(self, pointer_x: float, view_w: float, dt_s: float) -> bool:
+        """Advances ``pan_x`` smoothly when ``pointer_x`` is inside the left/right hot edge."""
+        if (
+            self.mode != VIEW_MODE_FIT_HEIGHT
+            or view_w <= 0.0
+            or dt_s <= 0.0
+            or not math.isfinite(pointer_x)
+        ):
+            return False
+
+        margin = view_w * _EDGE_PAN_MARGIN_FRACTION
+        if margin <= 0.0:
+            return False
+
+        prev = self.pan_x
+        if pointer_x < margin:
+            intensity = max(0.0, min(1.0, (margin - pointer_x) / margin))
+            self.pan_x = max(0.0, self.pan_x - intensity * _EDGE_PAN_MAX_SPEED_PER_SEC * dt_s)
+        elif pointer_x > view_w - margin:
+            intensity = max(0.0, min(1.0, (pointer_x - (view_w - margin)) / margin))
+            self.pan_x = min(1.0, self.pan_x + intensity * _EDGE_PAN_MAX_SPEED_PER_SEC * dt_s)
+        else:
+            return False
+
+        return abs(self.pan_x - prev) > 1e-6
+
+
+def bgra_viewport_slice_bounds(
+    video_w: int, video_h: int, src_x: int, src_y: int, src_w: int, src_h: int
+) -> tuple[int, int, int]:
+    """Returns ``(byte_offset, byte_length, row_stride)`` for zero-copy ``Gdk.MemoryTexture``."""
+    stride = video_w * 4
+    start = (src_y * video_w + src_x) * 4
+    end = ((src_y + src_h - 1) * video_w + src_x + src_w) * 4
+    return (start, max(0, end - start), stride)
+
+
+def map_view_to_normalized_viewport(
+    view_x: float,
+    view_y: float,
+    view_w: float,
+    view_h: float,
+    video_w: int,
+    video_h: int,
+    viewport: ViewportState,
+) -> tuple[int, int]:
+    """Maps widget pointer coordinates through ``viewport`` to full-video ``0..=65535`` coords."""
+    if view_w <= 0 or view_h <= 0 or video_w <= 0 or video_h <= 0:
+        return (0, 0)
+
+    src_x, src_y, src_w, src_h = viewport.compute_crop(view_w, view_h, video_w, video_h)
+    if src_w <= 0 or src_h <= 0:
+        return (0, 0)
+
+    scale = min(view_w / src_w, view_h / src_h)
+    rendered_w = src_w * scale
+    rendered_h = src_h * scale
+    if rendered_w <= 0 or rendered_h <= 0:
+        return (0, 0)
+
+    offset_x = (view_w - rendered_w) / 2.0
+    offset_y = (view_h - rendered_h) / 2.0
+
+    local_x = max(0.0, min(1.0, (view_x - offset_x) / rendered_w))
+    local_y = max(0.0, min(1.0, (view_y - offset_y) / rendered_h))
+
+    full_x = max(0.0, min(1.0, (src_x + local_x * src_w) / float(video_w)))
+    full_y = max(0.0, min(1.0, (src_y + local_y * src_h) / float(video_h)))
+
+    return (_norm_u16(full_x), _norm_u16(full_y))
 
 
 def xkb_hardware_keycode_to_evdev(hw_keycode: int) -> Optional[int]:
@@ -666,6 +940,11 @@ class Localization:
     click_to_display_latency: str
     capture_keyboard: str
     release_keyboard: str
+    fit_screen: str
+    fit_height: str
+    zone_left: str
+    zone_center: str
+    zone_right: str
     shortcut_hint: str
 
     def yes_no(self, value: bool) -> str:
@@ -720,8 +999,13 @@ _LOCALIZATION_EN = Localization(
     click_to_display_latency="Click-to-display (p50)",
     capture_keyboard="Capture Keyboard",
     release_keyboard="Release Keyboard",
+    fit_screen="Fit Screen",
+    fit_height="Fit Height",
+    zone_left="Left",
+    zone_center="Center",
+    zone_right="Right",
     shortcut_hint=(
-        "Ctrl+Alt+Shift: F fullscreen · S diagnostics · K release keyboard · Q disconnect"
+        "Ctrl+Alt+Shift: F fullscreen · Z fit/zoom · 1/2/3 left/center/right · S diagnostics · K release keyboard · Q disconnect"
     ),
 )
 
@@ -762,8 +1046,13 @@ _LOCALIZATION_PL = Localization(
     click_to_display_latency="Opóźnienie klik→obraz (p50)",
     capture_keyboard="Przechwyć klawiaturę",
     release_keyboard="Zwolnij klawiaturę",
+    fit_screen="Dopasuj ekran",
+    fit_height="Pełna wysokość",
+    zone_left="Lewa",
+    zone_center="Środek",
+    zone_right="Prawa",
     shortcut_hint=(
-        "Ctrl+Alt+Shift: F pełny ekran · S diagnostyka · K zwolnij klawiaturę · Q rozłącz"
+        "Ctrl+Alt+Shift: F pełny ekran · Z dopasuj/powiększ · 1/2/3 lewa/środek/prawa · S diagnostyka · K zwolnij klawiaturę · Q rozłącz"
     ),
 )
 
@@ -772,10 +1061,14 @@ _LOCALIZATION_PL = Localization(
 # Local Quickmote shortcuts (non-conflicting Ctrl+Alt+Shift chord by default)
 # ---------------------------------------------------------------------------
 
+EVDEV_KEY_1 = 2
+EVDEV_KEY_2 = 3
+EVDEV_KEY_3 = 4
 EVDEV_KEY_Q = 16
 EVDEV_KEY_S = 31
 EVDEV_KEY_F = 33
 EVDEV_KEY_K = 37
+EVDEV_KEY_Z = 44
 
 _SHORTCUT_MODIFIER_MASK = (
     MODIFIER_SHIFT | MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SUPER | MODIFIER_ALT_GR
@@ -787,6 +1080,10 @@ DEFAULT_LOCAL_SHORTCUTS: dict[tuple[int, int], str] = {
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_F): "toggle_fullscreen",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_S): "toggle_diagnostics",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_K): "toggle_keyboard_capture",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_Z): "toggle_view_mode",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_1): "pan_zone_left",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_2): "pan_zone_center",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_3): "pan_zone_right",
 }
 
 
@@ -1005,12 +1302,20 @@ def run_self_test() -> dict[str, Any]:
     assert polish in uni[8:].decode("utf-8")
     rel = InputPipeEncoder.encode_release_all(1005)
     assert json.loads(rel[8:].decode("utf-8"))["kind"] == "release_all"
-    checks.append("input_pipe_qm3p_qm3i")
+    tp = InputPipeEncoder.encode_touchpad_frame([(0, 16384, 32768), (1, 49152, 32768)], 1006)
+    assert tp[:4] == PIPE_MAGIC_INPUT_TOUCHPAD and len(tp) == 8 + 9 + 10
+    synth = TouchpadGestureSynthesizer()
+    assert len(synth.on_swipe("begin", 4, 0.0, 0.0) or []) == 4
+    assert synth.on_swipe("end", 4, 0.0, 0.0) == []
+    checks.append("input_pipe_qm3p_qm3i_qm3t")
 
-    # 3. Coordinate mapping (fit, letterbox, pillarbox)
+    # 3. Coordinate mapping (fit, letterbox, pillarbox, ultrawide fit-height viewport)
     assert map_view_to_normalized(960, 540, 1920, 1080, 1920, 1080) == (32768, 32768)
     assert map_view_to_normalized(800, 100, 1600, 1100, 1600, 900) == (32768, 0)
     assert map_view_to_normalized(100, 300, 1000, 600, 800, 600) == (0, 32768)
+    vp = ViewportState(mode=VIEW_MODE_FIT_HEIGHT, pan_x=0.5)
+    assert vp.compute_crop(1280, 800, 3840, 1080) == (1056, 0, 1728, 1080)
+    assert map_view_to_normalized_viewport(640, 400, 1280, 800, 3840, 1080, vp) == (32768, 32768)
     checks.append("coordinate_mapping")
 
     # 4. XKB -> evdev, GDK modifiers, scroll deltas, mouse buttons

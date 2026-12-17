@@ -12,11 +12,11 @@ use std::ptr;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 
-use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton};
+use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
 use crate::error::InputError;
 use crate::injector::{InputBackendKind, InputInjector};
-use crate::keymap::evdev_to_mac_keycode;
+use crate::keymap::{evdev_to_mac_keycode, mac};
 
 /// Maximum number of UTF-16 code units (`UniChar`) accepted by Apple's
 /// `CGEventKeyboardSetUnicodeString` in a single keyboard event.
@@ -29,6 +29,63 @@ const MULTI_CLICK_MAX_COUNT: i64 = 3;
 /// Pixel scroll distance corresponding to one standard 120-unit wheel detent.
 const SCROLL_PIXELS_PER_DETENT: i64 = 36;
 const SCROLL_DETENT_UNITS: i64 = 120;
+
+/// Normalized centroid travel (`0.0..=1.0`) required to trigger a 3/4-finger swipe shortcut.
+const TOUCHPAD_SWIPE_THRESHOLD: f64 = 0.08;
+/// Minimum initial 2-finger normalized separation required to detect pinch-to-zoom.
+const TOUCHPAD_PINCH_MIN_START_SPREAD: f64 = 0.05;
+/// Relative spread step (`14%` per step) required per `Cmd+` / `Cmd-` pinch zoom tick.
+const TOUCHPAD_PINCH_STEP_RATIO: f64 = 0.14;
+/// Maximum zoom steps emitted from a single `TouchpadFrame` update.
+const TOUCHPAD_PINCH_MAX_STEPS_PER_FRAME: i32 = 4;
+
+#[derive(Debug, Clone, Default)]
+struct MacOsTouchpadGestureState {
+    active_finger_count: usize,
+    start_centroid: (f64, f64),
+    start_spread: f64,
+    swipe_triggered: bool,
+    pinch_steps_emitted: i32,
+}
+
+impl MacOsTouchpadGestureState {
+    fn reset(&mut self) {
+        self.active_finger_count = 0;
+        self.start_centroid = (0.0, 0.0);
+        self.start_spread = 0.0;
+        self.swipe_triggered = false;
+        self.pinch_steps_emitted = 0;
+    }
+}
+
+fn plan_key_chord(
+    modifier_keycode: u16,
+    modifier_mask: u64,
+    key_keycode: u16,
+) -> Vec<MacOsPlannedEvent> {
+    vec![
+        MacOsPlannedEvent::Key {
+            mac_keycode: modifier_keycode,
+            key_down: true,
+            flags: modifier_mask,
+        },
+        MacOsPlannedEvent::Key {
+            mac_keycode: key_keycode,
+            key_down: true,
+            flags: modifier_mask,
+        },
+        MacOsPlannedEvent::Key {
+            mac_keycode: key_keycode,
+            key_down: false,
+            flags: modifier_mask,
+        },
+        MacOsPlannedEvent::Key {
+            mac_keycode: modifier_keycode,
+            key_down: false,
+            flags: 0,
+        },
+    ]
+}
 
 /// CoreGraphics display rectangle in global display point coordinates (`CGRect`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,6 +280,7 @@ pub struct MacOsEventPlanner {
     active_modifiers: ModifierFlags,
     last_click: Option<(MouseButton, (f64, f64), u64)>,
     click_count: i64,
+    touchpad_gesture: MacOsTouchpadGestureState,
 }
 
 impl MacOsEventPlanner {
@@ -241,6 +299,7 @@ impl MacOsEventPlanner {
             active_modifiers: ModifierFlags::empty(),
             last_click: None,
             click_count: 0,
+            touchpad_gesture: MacOsTouchpadGestureState::default(),
         })
     }
 
@@ -450,9 +509,108 @@ impl MacOsEventPlanner {
         Ok(events)
     }
 
+    /// Translates an incoming `QM3T` multitouch [`TouchpadContact`] snapshot into native macOS
+    /// shortcut key chords (`Ctrl+Arrow` for 3/4-finger Mission Control, App Exposé, and Space
+    /// swipes; `Cmd+=` / `Cmd+-` for 2-finger pinch-to-zoom).
+    ///
+    /// An empty `contacts` slice signals finger lift and resets gesture state.
+    pub fn plan_touchpad_frame(&mut self, contacts: &[TouchpadContact]) -> Vec<MacOsPlannedEvent> {
+        let count = contacts.len();
+        if count < 2 {
+            self.touchpad_gesture.reset();
+            return Vec::new();
+        }
+
+        let inv_max = 1.0 / f64::from(u16::MAX);
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        for c in contacts {
+            sum_x += f64::from(c.x_norm) * inv_max;
+            sum_y += f64::from(c.y_norm) * inv_max;
+        }
+        let centroid = (sum_x / count as f64, sum_y / count as f64);
+
+        let spread = if count == 2 {
+            let dx = (f64::from(contacts[1].x_norm) - f64::from(contacts[0].x_norm)) * inv_max;
+            let dy = (f64::from(contacts[1].y_norm) - f64::from(contacts[0].y_norm)) * inv_max;
+            dx.hypot(dy)
+        } else {
+            0.0
+        };
+
+        if self.touchpad_gesture.active_finger_count != count {
+            self.touchpad_gesture.active_finger_count = count;
+            self.touchpad_gesture.start_centroid = centroid;
+            self.touchpad_gesture.start_spread = spread;
+            self.touchpad_gesture.swipe_triggered = false;
+            self.touchpad_gesture.pinch_steps_emitted = 0;
+            return Vec::new();
+        }
+
+        if count >= 3 {
+            if self.touchpad_gesture.swipe_triggered {
+                return Vec::new();
+            }
+            let dx = centroid.0 - self.touchpad_gesture.start_centroid.0;
+            let dy = centroid.1 - self.touchpad_gesture.start_centroid.1;
+            if dx.abs().max(dy.abs()) < TOUCHPAD_SWIPE_THRESHOLD {
+                return Vec::new();
+            }
+            self.touchpad_gesture.swipe_triggered = true;
+
+            let arrow_keycode = if dy.abs() >= dx.abs() {
+                if dy < 0.0 {
+                    mac::VK_UP_ARROW
+                } else {
+                    mac::VK_DOWN_ARROW
+                }
+            } else if dx < 0.0 {
+                // Natural macOS trackpad swipe left moves to the Space on the right.
+                mac::VK_RIGHT_ARROW
+            } else {
+                mac::VK_LEFT_ARROW
+            };
+            return plan_key_chord(mac::VK_CONTROL, MacOsModifierMask::CONTROL.0, arrow_keycode);
+        }
+
+        // 2-finger pinch-to-zoom (`count == 2`).
+        if self.touchpad_gesture.start_spread < TOUCHPAD_PINCH_MIN_START_SPREAD
+            || spread <= f64::EPSILON
+        {
+            return Vec::new();
+        }
+        let ratio = spread / self.touchpad_gesture.start_spread;
+        let step_log = TOUCHPAD_PINCH_STEP_RATIO.ln_1p();
+        let target_steps = (ratio.ln() / step_log).trunc() as i32;
+        let delta = (target_steps - self.touchpad_gesture.pinch_steps_emitted).clamp(
+            -TOUCHPAD_PINCH_MAX_STEPS_PER_FRAME,
+            TOUCHPAD_PINCH_MAX_STEPS_PER_FRAME,
+        );
+        if delta == 0 {
+            return Vec::new();
+        }
+        self.touchpad_gesture.pinch_steps_emitted += delta;
+
+        let keycode = if delta > 0 {
+            mac::VK_ANSI_EQUAL
+        } else {
+            mac::VK_ANSI_MINUS
+        };
+        let mut events = Vec::with_capacity(delta.unsigned_abs() as usize * 4);
+        for _ in 0..delta.unsigned_abs() {
+            events.extend(plan_key_chord(
+                mac::VK_COMMAND,
+                MacOsModifierMask::COMMAND.0,
+                keycode,
+            ));
+        }
+        events
+    }
+
     /// Plans key-up and mouse-up events for every currently held key and button, then resets all
     /// tracked pressed state.
     pub fn plan_release_all(&mut self) -> Vec<MacOsPlannedEvent> {
+        self.touchpad_gesture.reset();
         let mut events = Vec::with_capacity(self.pressed_keys.len() + self.pressed_buttons.len());
 
         let held_keys: Vec<u16> = self.pressed_keys.iter().copied().collect();
@@ -945,6 +1103,29 @@ impl Drop for MacOsCgEventInjector {
 impl InputInjector for MacOsCgEventInjector {
     fn backend_kind(&self) -> InputBackendKind {
         InputBackendKind::MacOsCgEvent
+    }
+
+    fn supports_touchpad_multitouch(&self) -> bool {
+        true
+    }
+
+    fn inject_touchpad_frame(&mut self, contacts: &[TouchpadContact]) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let events = self.planner.plan_touchpad_frame(contacts);
+            for event in &events {
+                self.post_planned_event(event)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = contacts;
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
     }
 
     fn move_pointer_absolute(&mut self, x_norm: u16, y_norm: u16) -> Result<(), InputError> {

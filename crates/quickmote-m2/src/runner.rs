@@ -531,6 +531,47 @@ pub fn build_decoder_with_format(
     }
 }
 
+const DEFAULT_MACOS_MAX_CAPTURE_WIDTH: u32 = 3840;
+const DEFAULT_MACOS_MAX_CAPTURE_HEIGHT: u32 = 2160;
+
+fn build_macos_capture_config(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+) -> MacOsCaptureConfig {
+    let (width, height) = if config.explicit_dimensions {
+        (config.width, config.height)
+    } else {
+        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) so ultrawide and
+        // Retina macOS displays capture crisply within H.264 hardware limits with zero black bars.
+        (
+            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
+            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+        )
+    };
+    MacOsCaptureConfig {
+        width,
+        height,
+        fps: config.fps,
+        pixel_format: preferred_wayland_capture_format(width, height),
+        display_id: config.display_id,
+        max_frames,
+        capture_bin: None,
+        start_timeout_secs: 10,
+    }
+}
+
+/// Extracts the numeric macOS `CGDirectDisplayID` from [`CaptureSourceInfo::display_id`]
+/// (`"macos-display-<id> (...)"`), if present.
+#[must_use]
+pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
+    let rest = source_display_id.strip_prefix("macos-display-")?;
+    let digits = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
 fn build_host_source(
     config: &HostCliConfig,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
@@ -567,31 +608,13 @@ fn build_host_source(
                         .to_string(),
                 ));
             }
-            let capture_cfg = MacOsCaptureConfig {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
-                pixel_format: preferred_wayland_capture_format(config.width, config.height),
-                display_id: None,
-                max_frames,
-                capture_bin: None,
-                start_timeout_secs: 10,
-            };
+            let capture_cfg = build_macos_capture_config(config, max_frames);
             let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
             Ok((Box::new(live), warnings))
         }
         HostSourceChoice::Auto => {
             if platform == Platform::MacOs {
-                let capture_cfg = MacOsCaptureConfig {
-                    width: config.width,
-                    height: config.height,
-                    fps: config.fps,
-                    pixel_format: preferred_wayland_capture_format(config.width, config.height),
-                    display_id: None,
-                    max_frames,
-                    capture_bin: None,
-                    start_timeout_secs: 10,
-                };
+                let capture_cfg = build_macos_capture_config(config, max_frames);
                 match MacOsScreenCaptureSource::connect(capture_cfg) {
                     Ok(live) => Ok((Box::new(live), warnings)),
                     Err(err) => {
@@ -2603,6 +2626,7 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
 
 fn build_host_input_injector(
     config: &HostCliConfig,
+    captured_macos_display_id: Option<u32>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
     let platform = Platform::current();
@@ -2620,6 +2644,12 @@ fn build_host_input_injector(
         cfg
     };
 
+    let build_macos_input_cfg = || -> MacOsInputConfig {
+        let mut cfg = MacOsInputConfig::new();
+        cfg.display_id = captured_macos_display_id.or(config.display_id);
+        cfg
+    };
+
     match config.input {
         InputInjectorChoice::None => Ok((Box::new(NoopInputInjector::new()), warnings)),
         InputInjectorChoice::Fake => Ok((Box::new(FakeInputInjector::new()), warnings)),
@@ -2631,7 +2661,7 @@ fn build_host_input_injector(
             Ok((Box::new(injector), warnings))
         }
         InputInjectorChoice::MacOs => {
-            let injector = MacOsCgEventInjector::connect(MacOsInputConfig::new())?;
+            let injector = MacOsCgEventInjector::connect(build_macos_input_cfg())?;
             Ok((Box::new(injector), warnings))
         }
         InputInjectorChoice::Auto => {
@@ -2643,7 +2673,7 @@ fn build_host_input_injector(
                     );
                     Ok((Box::new(FakeInputInjector::new()), warnings))
                 } else {
-                    match MacOsCgEventInjector::connect(MacOsInputConfig::new()) {
+                    match MacOsCgEventInjector::connect(build_macos_input_cfg()) {
                         Ok(injector) => Ok((Box::new(injector), warnings)),
                         Err(err) => {
                             warnings.push(sanitize_text(&format!(
@@ -3323,7 +3353,14 @@ pub async fn run_host_cli(
         }
     };
 
-    let (injector, input_warnings) = build_host_input_injector(config)?;
+    let captured_macos_display_id = match &pipeline {
+        HostPipelineChoice::RawAndEncoder { source, .. } => {
+            parse_macos_source_display_id(&source.source_info().display_id)
+        }
+        HostPipelineChoice::DirectEncoded(_) => None,
+    };
+
+    let (injector, input_warnings) = build_host_input_injector(config, captured_macos_display_id)?;
     warnings.extend(input_warnings);
 
     let network_policy = if config.allow_loopback {
@@ -3355,7 +3392,11 @@ pub async fn run_host_cli(
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
     let touchpad_label = if offer_touchpad {
-        "uinput-multitouch"
+        if Platform::current() == Platform::MacOs {
+            "macos-gestures"
+        } else {
+            "uinput-multitouch"
+        }
     } else {
         "fallback-gestures"
     };

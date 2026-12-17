@@ -3,7 +3,7 @@ use quickmote_input::{
     InputBackendKind, InputError, InputInjector, MacOsCgEventInjector, MacOsEventPlanner,
     MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
 };
-use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton};
+use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
 #[test]
 fn input_backend_kind_macos_cgevent_has_canonical_str() {
@@ -428,6 +428,166 @@ fn planner_release_all_releases_every_held_key_and_button_and_clears_state() {
     assert!(planner.pressed_buttons().is_empty());
     assert_eq!(planner.active_modifiers(), ModifierFlags::empty());
     assert!(planner.plan_release_all().is_empty());
+}
+
+fn make_cluster_contacts(n: usize, cx: f64, cy: f64) -> Vec<TouchpadContact> {
+    let mut contacts = Vec::with_capacity(n);
+    let spacing = 0.04;
+    let start_x = cx - spacing * (n.saturating_sub(1) as f64) * 0.5;
+    for slot in 0..n {
+        let x = (start_x + spacing * slot as f64).clamp(0.0, 1.0);
+        let y = cy.clamp(0.0, 1.0);
+        contacts.push(TouchpadContact {
+            slot: slot as u8,
+            x_norm: (x * f64::from(u16::MAX)).round() as u16,
+            y_norm: (y * f64::from(u16::MAX)).round() as u16,
+        });
+    }
+    contacts
+}
+
+fn make_pinch_contacts(spread: f64) -> Vec<TouchpadContact> {
+    let half = (spread * 0.5).clamp(0.0, 0.45);
+    vec![
+        TouchpadContact {
+            slot: 0,
+            x_norm: ((0.5 - half) * f64::from(u16::MAX)).round() as u16,
+            y_norm: u16::MAX / 2,
+        },
+        TouchpadContact {
+            slot: 1,
+            x_norm: ((0.5 + half) * f64::from(u16::MAX)).round() as u16,
+            y_norm: u16::MAX / 2,
+        },
+    ]
+}
+
+#[test]
+fn planner_translates_three_and_four_finger_swipes_to_mission_control_and_spaces() {
+    let bounds = CgDisplayBounds::new(0.0, 0.0, 3440.0, 1440.0).expect("valid bounds");
+    let mut planner = MacOsEventPlanner::new(bounds).expect("planner");
+
+    // 4-finger swipe up -> Ctrl + Up (Mission Control), triggered once until lift
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.5))
+        .is_empty());
+    let up = planner.plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.38));
+    assert_eq!(
+        up,
+        vec![
+            MacOsPlannedEvent::Key {
+                mac_keycode: mac::VK_CONTROL,
+                key_down: true,
+                flags: MacOsModifierMask::CONTROL.0,
+            },
+            MacOsPlannedEvent::Key {
+                mac_keycode: mac::VK_UP_ARROW,
+                key_down: true,
+                flags: MacOsModifierMask::CONTROL.0,
+            },
+            MacOsPlannedEvent::Key {
+                mac_keycode: mac::VK_UP_ARROW,
+                key_down: false,
+                flags: MacOsModifierMask::CONTROL.0,
+            },
+            MacOsPlannedEvent::Key {
+                mac_keycode: mac::VK_CONTROL,
+                key_down: false,
+                flags: 0,
+            },
+        ]
+    );
+    // Continued motion before lift must not re-fire
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.25))
+        .is_empty());
+    // Lift resets state
+    assert!(planner.plan_touchpad_frame(&[]).is_empty());
+
+    // 3-finger swipe left -> Ctrl + Right (natural Space switch to right)
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(3, 0.5, 0.5))
+        .is_empty());
+    let left_swipe = planner.plan_touchpad_frame(&make_cluster_contacts(3, 0.38, 0.5));
+    assert_eq!(left_swipe.len(), 4);
+    assert!(matches!(
+        left_swipe[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_RIGHT_ARROW,
+            key_down: true,
+            ..
+        }
+    ));
+    assert!(planner.plan_touchpad_frame(&[]).is_empty());
+
+    // 4-finger swipe right -> Ctrl + Left, and swipe down -> Ctrl + Down
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.5))
+        .is_empty());
+    let right_swipe = planner.plan_touchpad_frame(&make_cluster_contacts(4, 0.62, 0.5));
+    assert!(matches!(
+        right_swipe[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_LEFT_ARROW,
+            key_down: true,
+            ..
+        }
+    ));
+    assert!(planner.plan_touchpad_frame(&[]).is_empty());
+
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.5))
+        .is_empty());
+    let down_swipe = planner.plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.62));
+    assert!(matches!(
+        down_swipe[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_DOWN_ARROW,
+            key_down: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn planner_translates_two_finger_pinch_to_cmd_zoom_steps() {
+    let bounds = CgDisplayBounds::new(0.0, 0.0, 3440.0, 1440.0).expect("valid bounds");
+    let mut planner = MacOsEventPlanner::new(bounds).expect("planner");
+
+    // Anchor at 0.30 spread
+    assert!(planner
+        .plan_touchpad_frame(&make_pinch_contacts(0.30))
+        .is_empty());
+    // Tiny jitter below 14% threshold emits nothing
+    assert!(planner
+        .plan_touchpad_frame(&make_pinch_contacts(0.32))
+        .is_empty());
+    // Spread to 0.36 (+20% -> 1 step) emits Cmd + '='
+    let zoom_in = planner.plan_touchpad_frame(&make_pinch_contacts(0.36));
+    assert_eq!(zoom_in.len(), 4);
+    assert!(matches!(
+        zoom_in[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_ANSI_EQUAL,
+            key_down: true,
+            flags,
+        } if flags == MacOsModifierMask::COMMAND.0
+    ));
+    // Lift and pinch in (0.30 -> 0.24 = -20% -> 1 step) emits Cmd + '-'
+    assert!(planner.plan_touchpad_frame(&[]).is_empty());
+    assert!(planner
+        .plan_touchpad_frame(&make_pinch_contacts(0.30))
+        .is_empty());
+    let zoom_out = planner.plan_touchpad_frame(&make_pinch_contacts(0.24));
+    assert_eq!(zoom_out.len(), 4);
+    assert!(matches!(
+        zoom_out[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_ANSI_MINUS,
+            key_down: true,
+            flags,
+        } if flags == MacOsModifierMask::COMMAND.0
+    ));
 }
 
 #[test]

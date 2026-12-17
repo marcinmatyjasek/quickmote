@@ -176,10 +176,14 @@ pub struct HostCliConfig {
     pub profile: String,
     /// Video encoder backend choice (default: [`EncoderChoice::Auto`]).
     pub encoder: EncoderChoice,
-    /// Frame width in pixels (default: `1280`).
+    /// Frame width in pixels (default: `1280`; macOS live capture uses native aspect-preserving resolution up to `3840x2160` unless explicitly overridden).
     pub width: u32,
-    /// Frame height in pixels (default: `720`).
+    /// Frame height in pixels (default: `720`; macOS live capture uses native aspect-preserving resolution up to `3840x2160` unless explicitly overridden).
     pub height: u32,
+    /// Whether `--width` or `--height` was explicitly specified on the command line.
+    pub explicit_dimensions: bool,
+    /// Optional explicit macOS `CGDirectDisplayID` to capture and target for input injection.
+    pub display_id: Option<u32>,
     /// Target frame rate in frames per second (default: `60`).
     pub fps: u32,
     /// Target average encoding bitrate in kilobits per second (default: `12000`).
@@ -476,8 +480,9 @@ HOST OPTIONS:\n\
     --unattended                                     Require zero-picker capture on Wayland\n\
     --portal-source <monitor|virtual>                Wayland ScreenCast source type (default: monitor)\n\
     --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
-    --width <u32>                                    Frame width (default: 1280)\n\
-    --height <u32>                                   Frame height (default: 720)\n\
+    --width <u32>                                    Frame width (default: 1280; macOS host defaults to native up to 3840x2160)\n\
+    --height <u32>                                   Frame height (default: 720; macOS host defaults to native up to 3840x2160)\n\
+    --display <u32>                                  Explicit macOS CGDirectDisplayID to capture and inject input on\n\
     --fps <u32>                                      Target FPS (default: 60)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
@@ -610,6 +615,8 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut encoder = EncoderChoice::Auto;
     let mut width = 1280u32;
     let mut height = 720u32;
+    let mut explicit_dimensions = false;
+    let mut display_id: Option<u32> = None;
     let mut fps = 60u32;
     let mut bitrate_kbps = 12_000u32;
     let mut frames = 0u64;
@@ -683,10 +690,16 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
             "--width" => {
                 let val = next_value(args, &mut idx, "--width")?;
                 width = parse_positive_u32(val, "--width")?;
+                explicit_dimensions = true;
             }
             "--height" => {
                 let val = next_value(args, &mut idx, "--height")?;
                 height = parse_positive_u32(val, "--height")?;
+                explicit_dimensions = true;
+            }
+            "--display" => {
+                let val = next_value(args, &mut idx, "--display")?;
+                display_id = Some(parse_positive_u32(val, "--display")?);
             }
             "--fps" => {
                 let val = next_value(args, &mut idx, "--fps")?;
@@ -759,6 +772,8 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         encoder,
         width,
         height,
+        explicit_dimensions,
+        display_id,
         fps,
         bitrate_kbps,
         frames,

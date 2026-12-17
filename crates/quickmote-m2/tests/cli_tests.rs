@@ -459,6 +459,40 @@ fn m5_cli_options_parse_macos_host_linux_window_and_verify_macos() {
     assert_eq!(host_cfg.source, HostSourceChoice::MacOs);
     assert_eq!(host_cfg.input, InputInjectorChoice::MacOs);
     assert_eq!(host_cfg.encoder, EncoderChoice::VideoToolbox);
+    assert!(!host_cfg.explicit_dimensions);
+    assert_eq!(host_cfg.display_id, None);
+
+    let host_explicit_action = parse_args(&s(&[
+        "host",
+        "--bind",
+        "127.0.0.1:4433",
+        "--allow-loopback",
+        "--source",
+        "macos",
+        "--width",
+        "3440",
+        "--height",
+        "1440",
+        "--display",
+        "42",
+    ]))
+    .unwrap();
+    let CliAction::Host(host_explicit) = host_explicit_action else {
+        panic!("expected CliAction::Host");
+    };
+    assert!(host_explicit.explicit_dimensions);
+    assert_eq!(host_explicit.width, 3440);
+    assert_eq!(host_explicit.height, 1440);
+    assert_eq!(host_explicit.display_id, Some(42));
+
+    assert_eq!(
+        quickmote_m2::parse_macos_source_display_id("macos-display-69733382 (3440x1440@1.0x)"),
+        Some(69733382)
+    );
+    assert_eq!(
+        quickmote_m2::parse_macos_source_display_id("wayland-monitor-0"),
+        None
+    );
 
     let client_action = parse_args(&s(&[
         "client",
