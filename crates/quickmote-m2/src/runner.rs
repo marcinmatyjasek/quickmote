@@ -3280,109 +3280,174 @@ pub async fn run_host_cli(
         },
     }
 
-    let (pipeline, video_params, pipeline_label) = match try_connect_direct_wayland_encoded(
-        config, max_frames,
-    ) {
-        Some(Ok(direct_source)) => {
-            let kind = direct_source.encoder_kind();
-            let backend = direct_encoder_backend_kind(kind);
-            let video_params = VideoStreamParams {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
-                encoder_backend: backend,
-                hardware_accelerated: kind.is_hardware(),
-            };
-            (
-                HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
-                video_params,
-                format!("direct-gst:{}", kind.as_str()),
-            )
-        }
-        Some(Err(err)) => {
-            warnings.push(sanitize_text(&format!(
-                    "Direct GStreamer H.264 pipeline unavailable ({err}); falling back to raw PipeWire + FFmpeg."
-                )));
-            let (source, src_warnings) = build_host_source(config)?;
-            warnings.extend(src_warnings);
-            let input_format = convert_pixel_format(source.source_info().pixel_format);
-            let enc_config = EncoderConfig {
-                dimensions,
-                fps: config.fps,
-                bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(config.fps),
-                input_format,
-                vaapi_device: None,
-            };
-            let BuiltEncoder {
-                encoder,
-                negotiated: negotiated_encoder,
-                warnings: enc_warnings,
-            } = build_encoder(config.encoder, enc_config)?;
-            warnings.extend(enc_warnings);
-            let video_params = VideoStreamParams {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
-                encoder_backend: negotiated_encoder.backend,
-                hardware_accelerated: negotiated_encoder.backend.is_hardware(),
-            };
-            let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
-            (
-                HostPipelineChoice::RawAndEncoder { source, encoder },
-                video_params,
-                label,
-            )
-        }
-        None => {
-            let (source, src_warnings) = build_host_source(config)?;
-            warnings.extend(src_warnings);
-            let actual_info = source.source_info().clone();
-            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
-            let input_format = convert_pixel_format(actual_info.pixel_format);
-            let enc_config = EncoderConfig {
-                dimensions: actual_dimensions,
-                fps: actual_info.fps.max(1),
-                bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
-                input_format,
-                vaapi_device: None,
-            };
-            let BuiltEncoder {
-                encoder,
-                negotiated: negotiated_encoder,
-                warnings: enc_warnings,
-            } = build_encoder(config.encoder, enc_config)?;
-            warnings.extend(enc_warnings);
-            let video_params = VideoStreamParams {
-                width: actual_info.width,
-                height: actual_info.height,
-                fps: actual_info.fps.max(1),
-                encoder_backend: negotiated_encoder.backend,
-                hardware_accelerated: negotiated_encoder.backend.is_hardware(),
-            };
-            let label = format!(
-                "{}:{}",
-                actual_info.kind.as_str(),
-                negotiated_encoder.backend.as_str()
-            );
-            (
-                HostPipelineChoice::RawAndEncoder { source, encoder },
-                video_params,
-                label,
-            )
-        }
-    };
+    type BuiltHostPipeline = (HostPipelineChoice, Box<dyn InputInjector>, Vec<String>);
+    let mut pending_pipeline: Option<BuiltHostPipeline>;
+    let (video_params, pipeline_label, offer_touchpad, active_codec, startup_warnings) = if config
+        .serve
+    {
+        // Lazy per-session capture in `--serve` mode: bind UDP immediately so 1-step QUIC
+        // pairing and incoming connections work with zero idle capture/GPU overhead even
+        // before Screen Recording / Wayland portal capture is opened.
+        let codec = if config.width > 4096 || config.height > 4096 {
+            Codec::Hevc
+        } else {
+            Codec::H264
+        };
+        let backend = match config.encoder {
+            EncoderChoice::VideoToolbox => EncoderBackendKind::VideoToolbox,
+            EncoderChoice::VaApi => EncoderBackendKind::VaApi,
+            EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
+            EncoderChoice::X264 => EncoderBackendKind::SoftwareX264,
+            EncoderChoice::Fake => EncoderBackendKind::Fake,
+            EncoderChoice::Auto => {
+                if Platform::current() == Platform::MacOs {
+                    EncoderBackendKind::VideoToolbox
+                } else {
+                    EncoderBackendKind::SoftwareX264
+                }
+            }
+        };
+        let vp = VideoStreamParams {
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            encoder_backend: backend,
+            hardware_accelerated: backend.is_hardware(),
+        };
+        pending_pipeline = None;
+        (
+            vp,
+            format!("lazy-serve:{}", backend.as_str()),
+            config.input != InputInjectorChoice::None,
+            codec,
+            Vec::new(),
+        )
+    } else {
+        let (pipeline, video_params, pipeline_label) = match try_connect_direct_wayland_encoded(
+            config, max_frames,
+        ) {
+            Some(Ok(direct_source)) => {
+                let kind = direct_source.encoder_kind();
+                let backend = direct_encoder_backend_kind(kind);
+                let video_params = VideoStreamParams {
+                    width: config.width,
+                    height: config.height,
+                    fps: config.fps,
+                    encoder_backend: backend,
+                    hardware_accelerated: kind.is_hardware(),
+                };
+                (
+                    HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
+                    video_params,
+                    format!("direct-gst:{}", kind.as_str()),
+                )
+            }
+            Some(Err(err)) => {
+                warnings.push(sanitize_text(&format!(
+                        "Direct GStreamer H.264 pipeline unavailable ({err}); falling back to raw PipeWire + FFmpeg."
+                    )));
+                let (source, src_warnings) = build_host_source(config)?;
+                warnings.extend(src_warnings);
+                let input_format = convert_pixel_format(source.source_info().pixel_format);
+                let enc_config = EncoderConfig {
+                    dimensions,
+                    fps: config.fps,
+                    bitrate_kbps: config.bitrate_kbps,
+                    keyframe_interval: host_keyframe_interval(config.fps),
+                    input_format,
+                    vaapi_device: None,
+                };
+                let BuiltEncoder {
+                    encoder,
+                    negotiated: negotiated_encoder,
+                    warnings: enc_warnings,
+                } = build_encoder(config.encoder, enc_config)?;
+                warnings.extend(enc_warnings);
+                let video_params = VideoStreamParams {
+                    width: config.width,
+                    height: config.height,
+                    fps: config.fps,
+                    encoder_backend: negotiated_encoder.backend,
+                    hardware_accelerated: negotiated_encoder.backend.is_hardware(),
+                };
+                let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
+                (
+                    HostPipelineChoice::RawAndEncoder { source, encoder },
+                    video_params,
+                    label,
+                )
+            }
+            None => {
+                let (source, src_warnings) = build_host_source(config)?;
+                warnings.extend(src_warnings);
+                let actual_info = source.source_info().clone();
+                let actual_dimensions =
+                    VideoDimensions::new(actual_info.width, actual_info.height)?;
+                let input_format = convert_pixel_format(actual_info.pixel_format);
+                let enc_config = EncoderConfig {
+                    dimensions: actual_dimensions,
+                    fps: actual_info.fps.max(1),
+                    bitrate_kbps: config.bitrate_kbps,
+                    keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
+                    input_format,
+                    vaapi_device: None,
+                };
+                let BuiltEncoder {
+                    encoder,
+                    negotiated: negotiated_encoder,
+                    warnings: enc_warnings,
+                } = build_encoder(config.encoder, enc_config)?;
+                warnings.extend(enc_warnings);
+                let video_params = VideoStreamParams {
+                    width: actual_info.width,
+                    height: actual_info.height,
+                    fps: actual_info.fps.max(1),
+                    encoder_backend: negotiated_encoder.backend,
+                    hardware_accelerated: negotiated_encoder.backend.is_hardware(),
+                };
+                let label = format!(
+                    "{}:{}",
+                    actual_info.kind.as_str(),
+                    negotiated_encoder.backend.as_str()
+                );
+                (
+                    HostPipelineChoice::RawAndEncoder { source, encoder },
+                    video_params,
+                    label,
+                )
+            }
+        };
 
-    let captured_macos_display_id = match &pipeline {
-        HostPipelineChoice::RawAndEncoder { source, .. } => {
-            parse_macos_source_display_id(&source.source_info().display_id)
-        }
-        HostPipelineChoice::DirectEncoded(_) => None,
-    };
+        let captured_macos_display_id = match &pipeline {
+            HostPipelineChoice::RawAndEncoder { source, .. } => {
+                parse_macos_source_display_id(&source.source_info().display_id)
+            }
+            HostPipelineChoice::DirectEncoded(_) => None,
+        };
 
-    let (injector, input_warnings) = build_host_input_injector(config, captured_macos_display_id)?;
-    warnings.extend(input_warnings);
+        let (injector, input_warnings) =
+            build_host_input_injector(config, captured_macos_display_id)?;
+        warnings.extend(input_warnings);
+
+        let offer_touchpad =
+            config.input != InputInjectorChoice::None && injector.supports_touchpad_multitouch();
+        let active_codec = match &pipeline {
+            HostPipelineChoice::DirectEncoded(src) => match src.codec() {
+                quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
+                quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
+            },
+            HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
+        };
+        let initial_warnings = warnings.clone();
+        pending_pipeline = Some((pipeline, injector, warnings));
+        (
+            video_params,
+            pipeline_label,
+            offer_touchpad,
+            active_codec,
+            initial_warnings,
+        )
+    };
 
     let network_policy = if config.allow_loopback {
         NetworkPolicy::TailscaleOrLoopback
@@ -3390,15 +3455,6 @@ pub async fn run_host_cli(
         NetworkPolicy::TailscaleOnly
     };
     let offer_input = config.input != InputInjectorChoice::None;
-    let offer_touchpad = offer_input && injector.supports_touchpad_multitouch();
-
-    let active_codec = match &pipeline {
-        HostPipelineChoice::DirectEncoded(src) => match src.codec() {
-            quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
-            quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
-        },
-        HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
-    };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
     let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
     host_offer.features = host_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
@@ -3474,7 +3530,7 @@ pub async fn run_host_cli(
     eprintln!(
         "Quickmote M2 host ready ({pipeline_label}, auth={auth_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
     );
-    for warning in &warnings {
+    for warning in &startup_warnings {
         eprintln!("warning: {warning}");
     }
     eprintln!("Listening on port {bound_port} (policy={network_policy})");
@@ -3486,7 +3542,6 @@ pub async fn run_host_cli(
         HostRestoreSettings::default(),
     );
 
-    let mut pending_pipeline = Some((pipeline, injector, warnings));
     let mut last_report: Option<HostRunReport> = None;
 
     loop {
@@ -3545,7 +3600,7 @@ pub async fn run_host_cli(
             )));
         };
 
-        let session = match incoming_res {
+        let mut session = match incoming_res {
             Ok(IncomingPeerConnection::Session(session)) => session,
             Ok(IncomingPeerConnection::Paired { client_name, .. }) => {
                 let clean = sanitize_text(&client_name);
@@ -3565,39 +3620,69 @@ pub async fn run_host_cli(
 
         eprintln!("QUICKMOTE_HOST_EVENT connected");
 
-        let (active_pipeline, active_injector, active_warnings) = if let Some(prebuilt) =
+        let built_pipeline: Result<BuiltHostPipeline, M2Error> = if let Some(prebuilt) =
             pending_pipeline.take()
         {
-            prebuilt
+            Ok(prebuilt)
         } else {
             let mut fresh_warnings = Vec::new();
-            let (source, src_warnings) = build_host_source(config)?;
-            fresh_warnings.extend(src_warnings);
-            let actual_info = source.source_info().clone();
-            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
-            let input_format = convert_pixel_format(actual_info.pixel_format);
-            let enc_config = EncoderConfig {
-                dimensions: actual_dimensions,
-                fps: actual_info.fps.max(1),
-                bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
-                input_format,
-                vaapi_device: None,
-            };
-            let BuiltEncoder {
-                encoder,
-                warnings: enc_warnings,
-                ..
-            } = build_encoder(config.encoder, enc_config)?;
-            fresh_warnings.extend(enc_warnings);
-            let mac_disp = parse_macos_source_display_id(&actual_info.display_id);
-            let (inj, inj_warnings) = build_host_input_injector(config, mac_disp)?;
-            fresh_warnings.extend(inj_warnings);
-            (
-                HostPipelineChoice::RawAndEncoder { source, encoder },
-                inj,
-                fresh_warnings,
-            )
+            if let Some(Ok(direct_source)) = try_connect_direct_wayland_encoded(config, max_frames)
+            {
+                build_host_input_injector(config, None).map(|(inj, inj_warnings)| {
+                    fresh_warnings.extend(inj_warnings);
+                    (
+                        HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
+                        inj,
+                        fresh_warnings,
+                    )
+                })
+            } else {
+                build_host_source(config).and_then(|(source, src_warnings)| {
+                    fresh_warnings.extend(src_warnings);
+                    let actual_info = source.source_info().clone();
+                    let actual_dimensions =
+                        VideoDimensions::new(actual_info.width, actual_info.height)?;
+                    let input_format = convert_pixel_format(actual_info.pixel_format);
+                    let enc_config = EncoderConfig {
+                        dimensions: actual_dimensions,
+                        fps: actual_info.fps.max(1),
+                        bitrate_kbps: config.bitrate_kbps,
+                        keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
+                        input_format,
+                        vaapi_device: None,
+                    };
+                    let BuiltEncoder {
+                        encoder,
+                        warnings: enc_warnings,
+                        ..
+                    } = build_encoder(config.encoder, enc_config)?;
+                    fresh_warnings.extend(enc_warnings);
+                    let mac_disp = parse_macos_source_display_id(&actual_info.display_id);
+                    let (inj, inj_warnings) = build_host_input_injector(config, mac_disp)?;
+                    fresh_warnings.extend(inj_warnings);
+                    Ok((
+                        HostPipelineChoice::RawAndEncoder { source, encoder },
+                        inj,
+                        fresh_warnings,
+                    ))
+                })
+            }
+        };
+
+        let (active_pipeline, active_injector, active_warnings) = match built_pipeline {
+            Ok(ready) => ready,
+            Err(err) => {
+                let clean = sanitize_text(&err.to_string());
+                let _ = session.send_session_end(clean.clone()).await;
+                session.close();
+                eprintln!("QUICKMOTE_HOST_EVENT rejected reason={clean}");
+                eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+                if config.serve {
+                    continue;
+                }
+                server.close();
+                return Err(err);
+            }
         };
 
         let client_id = session

@@ -1389,6 +1389,10 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
 
             dialog.connect("close-request", lambda _w: (stop_timer(), False)[1])
 
+            # Ensure the QUIC host listener is active so remote 1-step pairing succeeds immediately.
+            if self._host_proc is None and self._host_switch is not None and not self._host_switch.get_active():
+                self._host_switch.set_active(True)
+
             # --- Tab 1: Generate Code / QR ---
             gen_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             gen_grid = Gtk.Grid()

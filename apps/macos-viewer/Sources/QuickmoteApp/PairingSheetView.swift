@@ -201,6 +201,11 @@ struct PairingSheetView: View {
         }
         .frame(width: 640, height: 540)
         .onAppear {
+            // Ensure the QUIC host listener is active on port 4433 so the remote device can
+            // complete 1-step code pairing immediately after entering the displayed code.
+            if !store.hostState.isRunning {
+                store.setHostEnabled(true)
+            }
             if challenge == nil {
                 generateCode()
             }

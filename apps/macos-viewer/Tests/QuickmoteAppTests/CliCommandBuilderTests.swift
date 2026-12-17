@@ -216,6 +216,8 @@ final class CliCommandBuilderTests: XCTestCase {
                 "--source", "macos",
                 "--input", "macos",
                 "--encoder", "videotoolbox",
+                "--width", "2560",
+                "--height", "1440",
                 "--cursor", "local",
                 "--fps", "60",
             ]
