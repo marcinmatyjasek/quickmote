@@ -53,20 +53,18 @@ use quickmote_transport::{
 use tokio::sync::watch;
 
 use crate::cli::{
-    ClickLatencyBenchConfig, ConnectCliConfig, DecoderChoice, DevicesAction, DevicesCliConfig,
-    DiagnosticsCliConfig, DisconnectCliConfig, EncoderChoice, OutputFormat, PairAction,
-    PairCliConfig, RenderSinkChoice, StatusCliConfig, VerifyMvpConfig, WakeCliConfig,
+    ClickLatencyBenchConfig, ClientCliConfig, ConnectCliConfig, DecoderChoice, DevicesAction,
+    DevicesCliConfig, DiagnosticsCliConfig, DisconnectCliConfig, EncoderChoice, OutputFormat,
+    PairAction, PairCliConfig, StatusCliConfig, VerifyMvpConfig, WakeCliConfig,
 };
 use crate::error::M2Error;
 use crate::runner::{
-    build_decoder, build_decoder_with_format, build_encoder, current_platform_id,
-    host_keyframe_interval, negotiation_offer, negotiation_offer_for_codec,
-    preferred_wayland_capture_format, run_click_latency_bench, run_client_stream,
-    run_clipboard_sync_loop, BuiltEncoder, M2SessionReport, SCHEMA_VERSION,
+    build_decoder_with_format, build_encoder, current_platform_id, host_keyframe_interval,
+    negotiation_offer, negotiation_offer_for_codec, preferred_wayland_capture_format,
+    run_click_latency_bench, run_clipboard_sync_loop, run_connected_client_session, BuiltEncoder,
+    M2SessionReport, SCHEMA_VERSION,
 };
-use crate::sink::{
-    resolve_linux_viewer_script, FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink,
-};
+use crate::sink::resolve_linux_viewer_script;
 
 const TRUST_STORE_FILE: &str = "trust-store.json";
 const PENDING_PAIRINGS_FILE: &str = "pending-pairings.json";
@@ -1300,34 +1298,25 @@ pub async fn run_connect_cli(
             None
         };
 
-        let dims =
-            VideoDimensions::new(session.video_params().width, session.video_params().height)?;
-        let decoder = build_decoder(config.decoder, dims)?;
-        let sink: Box<dyn FrameSink> = match config.render {
-            RenderSinkChoice::Headless => Box::new(HeadlessBenchSink::new()),
-            RenderSinkChoice::MacOsWindow => Box::new(MacOsWindowSink::spawn_with_input(
-                config.lang.as_str(),
-                Some(&resolved.display_name),
-                config.viewer_bin.as_deref(),
-                config.enable_input && session.input_enabled(),
-                config.input_mode.as_str(),
-            )?),
-            RenderSinkChoice::LinuxWindow => Box::new(LinuxWindowSink::spawn_with_input(
-                config.lang.as_str(),
-                Some(&resolved.display_name),
-                config.viewer_bin.as_deref(),
-                config.enable_input && session.input_enabled(),
-                config.input_mode.as_str(),
-            )?),
+        let client_cli_cfg = ClientCliConfig {
+            connect: resolved.socket_addr,
+            allow_loopback: config.allow_loopback,
+            fingerprint: resolved.pinned_fingerprint,
+            decoder: config.decoder,
+            render: config.render,
+            viewer_bin: config.viewer_bin.clone(),
+            lang: config.lang,
+            max_frames: config.max_frames,
+            enable_input: config.enable_input,
+            input_mode: config.input_mode,
+            idle_timeout_secs: config.idle_timeout_secs,
+            output_format: config.output_format,
         };
-
-        let stream_res = run_client_stream(
+        let stream_res = run_connected_client_session(
             session,
-            decoder,
-            sink,
+            &client_cli_cfg,
+            Some(&resolved.display_name),
             "connect",
-            config.max_frames,
-            Vec::new(),
             shutdown.clone(),
         )
         .await;

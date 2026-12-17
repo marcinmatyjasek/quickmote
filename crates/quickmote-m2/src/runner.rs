@@ -1776,6 +1776,7 @@ impl ClientInputBridge {
 
 fn spawn_macos_window_with_input(
     config: &ClientCliConfig,
+    window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(MacOsWindowSink, Option<ClientInputBridge>), M2Error> {
@@ -1787,7 +1788,7 @@ fn spawn_macos_window_with_input(
     let hide_local_cursor = !session.client_cursor_enabled();
     let mut mac_sink = MacOsWindowSink::spawn_with_full_options(
         config.lang.as_str(),
-        None,
+        window_title,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
@@ -1814,13 +1815,14 @@ fn spawn_macos_window_with_input(
 
 fn spawn_linux_window_with_input(
     config: &ClientCliConfig,
+    window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
     let hide_local_cursor = !session.client_cursor_enabled();
     let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
         config.lang.as_str(),
-        None,
+        window_title,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
@@ -3902,7 +3904,7 @@ pub async fn run_client_cli(
     };
 
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
-    let mut session = ClientVideoSession::connect_with_timeouts(
+    let session = ClientVideoSession::connect_with_timeouts(
         config.connect,
         ClientConnectConfig {
             offer: negotiation_offer(config.enable_input),
@@ -3917,12 +3919,26 @@ pub async fn run_client_cli(
     )
     .await?;
 
+    run_connected_client_session(session, config, None, "client", shutdown).await
+}
+
+/// Runs an already-connected [`ClientVideoSession`] using the full native viewer presentation
+/// pipeline, hardware VideoToolbox passthrough (when enabled on macOS), and bidirectional
+/// [`ClientInputBridge`] forwarding (pointer datagrams, clicks, scroll, keyboard, and touchpad
+/// gestures). Shared by both `client` and `connect`.
+pub(crate) async fn run_connected_client_session(
+    mut session: ClientVideoSession,
+    config: &ClientCliConfig,
+    window_title: Option<&str>,
+    mode: &str,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
 
     if should_use_native_h264_passthrough(config.render, config.decoder, cfg!(target_os = "macos"))
     {
         let (mac_sink, input_bridge) =
-            spawn_macos_window_with_input(config, &mut session, input_active)?;
+            spawn_macos_window_with_input(config, window_title, &mut session, input_active)?;
         let dimensions =
             VideoDimensions::new(session.video_params().width, session.video_params().height)?;
         return run_client_stream_inner(
@@ -3933,7 +3949,7 @@ pub async fn run_client_cli(
             },
             Box::new(mac_sink),
             ClientStreamOptions {
-                mode: "client",
+                mode,
                 max_frames: config.max_frames,
                 warnings: Vec::new(),
                 shutdown,
@@ -3950,12 +3966,12 @@ pub async fn run_client_cli(
         RenderSinkChoice::Headless => (Box::new(HeadlessBenchSink::new()), None),
         RenderSinkChoice::MacOsWindow => {
             let (mac_sink, bridge) =
-                spawn_macos_window_with_input(config, &mut session, input_active)?;
+                spawn_macos_window_with_input(config, window_title, &mut session, input_active)?;
             (Box::new(mac_sink), bridge)
         }
         RenderSinkChoice::LinuxWindow => {
             let (linux_sink, bridge) =
-                spawn_linux_window_with_input(config, &mut session, input_active)?;
+                spawn_linux_window_with_input(config, window_title, &mut session, input_active)?;
             (Box::new(linux_sink), bridge)
         }
     };
@@ -3965,7 +3981,7 @@ pub async fn run_client_cli(
         ClientDecodeStage::Decode(decoder),
         sink,
         ClientStreamOptions {
-            mode: "client",
+            mode,
             max_frames: config.max_frames,
             warnings: Vec::new(),
             shutdown,
