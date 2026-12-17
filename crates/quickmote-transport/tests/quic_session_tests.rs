@@ -10,10 +10,10 @@ use quickmote_protocol::{
 };
 use quickmote_transport::{
     bind_tuned_udp_socket, build_client_crypto_config, build_server_crypto_config,
-    build_transport_config, read_control_message, write_control_message, ClientConnectConfig,
-    ClientRecvEvent, ClientVideoSession, EphemeralIdentity, HostControlEvent, HostStreamConfig,
-    NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
-    TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
+    build_transport_config, read_control_message, write_control_message, ClientAuthPolicy,
+    ClientConnectConfig, ClientRecvEvent, ClientVideoSession, EphemeralIdentity, HostControlEvent,
+    HostStreamConfig, NetworkPolicy, QuicVideoServer, TransportError, TransportTimeouts,
+    TrustPolicy, VideoStreamParams, TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 
 fn default_offer(
@@ -1528,4 +1528,274 @@ async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec
         Some(32)
     );
     client.close();
+}
+
+#[tokio::test]
+async fn mutual_tls_session_extracts_peer_fingerprint_and_authorizer_strips_view_only_features() {
+    let raw_server_id = EphemeralIdentity::generate("host.quickmote.local").unwrap();
+    let persisted_server_id = EphemeralIdentity::from_der(
+        raw_server_id.cert_der().to_vec(),
+        raw_server_id.key_der().to_vec(),
+    )
+    .unwrap();
+    let expected_server_fp = persisted_server_id.fingerprint();
+    let client_id = EphemeralIdentity::generate("viewer.quickmote.local").unwrap();
+    let expected_client_fp = client_id.fingerprint();
+
+    let full_features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::INPUT_CONTROL)
+        .union(FeatureFlags::CLIPBOARD_TEXT);
+
+    let server = QuicVideoServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                full_features,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+        TransportTimeouts::default(),
+        persisted_server_id,
+        ClientAuthPolicy::AcceptAnyClientCert,
+    )
+    .expect("server bind_with_identity succeeds");
+    assert_eq!(server.fingerprint(), expected_server_fp);
+    let server_addr = server.local_addr().unwrap();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server
+            .accept_session_with_authorizer(|peer_fp, client_offer| {
+                assert_eq!(peer_fp, Some(expected_client_fp));
+                assert!(client_offer.features.contains(FeatureFlags::INPUT_CONTROL));
+                assert!(client_offer.features.contains(FeatureFlags::CLIPBOARD_TEXT));
+                // View-only authorization: strip INPUT_CONTROL and CLIPBOARD_TEXT.
+                Ok(FeatureFlags::VIDEO_H264)
+            })
+            .await
+            .expect("authorized view-only session should succeed");
+
+        assert_eq!(host.peer_fingerprint(), Some(expected_client_fp));
+        assert!(!host.input_enabled());
+        assert!(!host.clipboard_enabled());
+        assert!(matches!(
+            host.take_input_receiver(),
+            Err(TransportError::InputDisabled)
+        ));
+
+        let _ = host.handle_control_once().await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect_with_identity(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                full_features,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(expected_server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+        TransportTimeouts::default(),
+        Some(&client_id),
+    )
+    .await
+    .expect("mTLS client connect succeeds");
+
+    assert!(!client.input_enabled());
+    assert!(!client.clipboard_enabled());
+    assert!(matches!(
+        client.open_clipboard_channel().await,
+        Err(TransportError::ClipboardDisabled)
+    ));
+
+    client.send_session_end("done").await.unwrap();
+    host_task.await.unwrap();
+    client.close();
+}
+
+#[tokio::test]
+async fn authorizer_rejects_revoked_or_untrusted_client_with_access_denied() {
+    let server_id = EphemeralIdentity::generate("host.quickmote.local").unwrap();
+    let revoked_client_id = EphemeralIdentity::generate("revoked.quickmote.local").unwrap();
+    let revoked_fp = revoked_client_id.fingerprint();
+
+    let server = QuicVideoServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+        TransportTimeouts::default(),
+        server_id.clone(),
+        ClientAuthPolicy::AcceptAnyClientCert,
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let host_task = tokio::spawn(async move {
+        let err = server
+            .accept_session_with_authorizer(|peer_fp, _offer| {
+                assert_eq!(peer_fp, Some(revoked_fp));
+                Err("device revoked by host owner".to_string())
+            })
+            .await
+            .expect_err("revoked peer must be rejected with AccessDenied");
+        assert_eq!(
+            err,
+            TransportError::AccessDenied("device revoked by host owner".to_string())
+        );
+        server.close();
+    });
+
+    let client_err = ClientVideoSession::connect_with_identity(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+        TransportTimeouts::default(),
+        Some(&revoked_client_id),
+    )
+    .await
+    .expect_err("client must receive AccessDenied error on rejection");
+
+    assert_eq!(
+        client_err,
+        TransportError::AccessDenied("device revoked by host owner".to_string())
+    );
+    host_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn session_cancel_is_distinct_from_session_end_and_mid_session_access_denied_is_surfaced() {
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    // Session 1: Client sends explicit SessionCancel (distinct from SessionEnd).
+    let host_cancel_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.unwrap();
+        let event = host
+            .handle_control_once()
+            .await
+            .expect("host receives SessionCancel");
+        assert!(
+            !matches!(event, HostControlEvent::SessionEnded { .. }),
+            "SessionCancel must be distinct from SessionEnded"
+        );
+        assert_eq!(event.session_cancel_reason(), Some("user clicked cancel"));
+        assert_eq!(
+            event,
+            HostControlEvent::Other(ControlMessage::SessionCancel {
+                reason: "user clicked cancel".to_string(),
+            })
+        );
+        host.close();
+
+        // Session 2: Host pushes PermissionUpdate then revokes mid-session via send_access_denied.
+        let mut host2 = server.accept_session().await.unwrap();
+        host2
+            .send_permission_update(0x0000_0001)
+            .await
+            .expect("host sends PermissionUpdate");
+        host2
+            .send_access_denied("live revocation by owner")
+            .await
+            .expect("host sends mid-session AccessDenied");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        host2.close();
+        server.close();
+    });
+
+    let mut client1 = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .unwrap();
+    client1
+        .send_session_cancel("user clicked cancel")
+        .await
+        .expect("client sends SessionCancel");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    client1.close();
+
+    let mut client2 = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(
+                ProtocolVersion::CURRENT,
+                ProtocolVersion::CURRENT,
+                FeatureFlags::VIDEO_H264,
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let recv_err = client2
+        .recv_next_frame()
+        .await
+        .expect_err("mid-session AccessDenied must surface as TransportError::AccessDenied");
+    assert_eq!(
+        recv_err,
+        TransportError::AccessDenied("live revocation by owner".to_string())
+    );
+    assert_eq!(client2.latest_permissions_bits(), Some(0x0000_0001));
+
+    host_cancel_task.await.unwrap();
+    client2.close();
 }

@@ -32,18 +32,24 @@ use quickmote_media::{
 };
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
+use quickmote_mvp::{
+    default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
+    DisplayLayoutSnapshot, DisplayMode, FileTrustStore, HostLifecycleManager, HostRestoreSettings,
+    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend, TrustStore,
+};
 use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
-    ButtonState, DropReason, FeatureFlags, FrameReassemblerConfig, InputEvent, InputEventPayload,
-    KeyState, KeyframeRequestReason, ModifierFlags, MouseButton, NegotiationOffer,
-    PointerPositionDatagram, ProtocolVersion,
+    ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
+    FrameReassemblerConfig, InputEvent, InputEventPayload, KeyState, KeyframeRequestReason,
+    ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram, ProtocolVersion,
 };
 use quickmote_transport::{
-    classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
-    ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
-    HostStreamConfig, HostTransportStats, HostVideoSession, NetworkPathKind, NetworkPolicy,
-    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
+    ClientInputSender, ClientRecvEvent, ClientVideoSession, ClipboardChannel, EphemeralIdentity,
+    HostControlEvent, HostInputEvent, HostInputReceiver, HostStreamConfig, HostTransportStats,
+    HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer, TransportError,
+    TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -1289,12 +1295,12 @@ pub async fn run_host_stream_with_input(
             }
             ctrl = session.handle_control_once() => {
                 match ctrl {
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
                     Ok(HostControlEvent::KeyframeRequested { .. }) => {
                         keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         keyframe_requested.store(true, Ordering::Release);
                     }
-                    Ok(HostControlEvent::SessionEnded { reason }) => {
+                    Ok(HostControlEvent::SessionEnded { reason })
+                    | Ok(HostControlEvent::Other(ControlMessage::SessionCancel { reason })) => {
                         let clean = sanitize_text(&reason);
                         eprintln!("Host session ended by client: {clean}");
                         if !is_expected_session_end_reason(&clean) {
@@ -1307,6 +1313,7 @@ pub async fn run_host_stream_with_input(
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
+                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
                     Err(err) => {
                         let clean = sanitize_text(&err.to_string());
                         eprintln!("Host session ended (control stream): {clean}");
@@ -2448,7 +2455,7 @@ async fn run_client_stream_inner(
             }
             () = wait_for_shutdown(&mut shutdown) => {
                 cancel_consumer.store(true, Ordering::Release);
-                let _ = session.send_session_end("client interrupted").await;
+                let _ = session.send_session_cancel("client cancelled").await;
                 break;
             }
         }
@@ -3078,7 +3085,6 @@ pub async fn run_host_encoded_stream_with_input(
             }
             ctrl = session.handle_control_once() => {
                 match ctrl {
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
                     Ok(HostControlEvent::KeyframeRequested { .. }) => {
                         keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         if let Some(trigger) = direct_keyframe_trigger.as_ref() {
@@ -3097,7 +3103,8 @@ pub async fn run_host_encoded_stream_with_input(
                             keyframe_requested.store(true, Ordering::Release);
                         }
                     }
-                    Ok(HostControlEvent::SessionEnded { reason }) => {
+                    Ok(HostControlEvent::SessionEnded { reason })
+                    | Ok(HostControlEvent::Other(ControlMessage::SessionCancel { reason })) => {
                         let clean = sanitize_text(&reason);
                         eprintln!("Host session ended by client: {clean}");
                         if !is_expected_session_end_reason(&clean) {
@@ -3110,6 +3117,7 @@ pub async fn run_host_encoded_stream_with_input(
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
+                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
                     Err(err) => {
                         let clean = sanitize_text(&err.to_string());
                         eprintln!("Host session ended (control stream): {clean}");
@@ -3393,20 +3401,54 @@ pub async fn run_host_cli(
     };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
     let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
+    host_offer.features = host_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
     if config.cursor != CursorModeChoice::Local {
         host_offer.features = FeatureFlags::from_bits(
             host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
         );
     }
-    let server = QuicVideoServer::bind_with_timeouts(
-        config.bind,
-        HostStreamConfig {
-            offer: host_offer,
-            video: video_params.clone(),
-            network_policy,
-        },
-        timeouts,
-    )?;
+
+    let trust_enforced = config.require_trust || config.config_dir.is_some();
+    let trust_store_dir = if trust_enforced {
+        let dir = match config.config_dir.as_deref() {
+            Some(explicit) => explicit.to_path_buf(),
+            None => default_config_dir()?,
+        };
+        Some(dir)
+    } else {
+        None
+    };
+
+    let server = if let Some(ref cfg_dir) = trust_store_dir {
+        let identity = load_or_create_identity(
+            &StorageMode::Persistent {
+                dir: cfg_dir.clone(),
+            },
+            "quickmote-host",
+        )?;
+        let tls_id = EphemeralIdentity::from_der(identity.cert_der, identity.key_der)?;
+        QuicVideoServer::bind_with_identity(
+            config.bind,
+            HostStreamConfig {
+                offer: host_offer,
+                video: video_params.clone(),
+                network_policy,
+            },
+            timeouts,
+            tls_id,
+            ClientAuthPolicy::AcceptAnyClientCert,
+        )?
+    } else {
+        QuicVideoServer::bind_with_timeouts(
+            config.bind,
+            HostStreamConfig {
+                offer: host_offer,
+                video: video_params.clone(),
+                network_policy,
+            },
+            timeouts,
+        )?
+    };
 
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
@@ -3424,55 +3466,309 @@ pub async fn run_host_cli(
         CursorModeChoice::Embedded => "embedded",
     };
     let idle_label = format_idle_timeout_label(config.idle_timeout_secs);
+    let auth_label = if trust_enforced {
+        "mutual-tls-trust-store"
+    } else {
+        "ephemeral-prototype"
+    };
     eprintln!(
-        "Quickmote M2 host ready ({pipeline_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
+        "Quickmote M2 host ready ({pipeline_label}, auth={auth_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
     );
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
     eprintln!("Listening on port {bound_port} (policy={network_policy})");
     eprintln!("TLS SHA-256 fingerprint: {fingerprint}");
+    eprintln!("QUICKMOTE_HOST_EVENT ready port={bound_port} fingerprint={fingerprint}");
 
-    let accept_res = tokio::select! {
-        res = server.accept_session() => Some(res),
-        () = wait_for_shutdown(&mut shutdown) => None,
-    };
+    let mut lifecycle = HostLifecycleManager::with_default_grace(
+        SafeLiveHostStateBackend::new(video_params.width, video_params.height, video_params.fps),
+        HostRestoreSettings::default(),
+    );
 
-    let Some(session_res) = accept_res else {
-        server.close();
-        return Err(M2Error::Transport(TransportError::SessionEnded(
-            "host interrupted before a client connected".to_string(),
-        )));
-    };
-    let session = session_res?;
+    let mut pending_pipeline = Some((pipeline, injector, warnings));
+    let mut last_report: Option<HostRunReport> = None;
 
-    let run_params = HostStreamRunParams {
-        video: video_params,
-        max_frames: config.frames,
-        warnings,
-    };
-    let report = match pipeline {
-        HostPipelineChoice::DirectEncoded(mut direct_source) => {
-            if config.frames == 0 {
-                let _ = direct_source.request_keyframe();
+    loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
+        }
+
+        let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
+            let trust_path = cfg_dir.join("trust-store.json");
+            tokio::select! {
+                res = server.accept_session_with_authorizer(move |peer_fp, offer| {
+                    let Some(fp) = peer_fp else {
+                        return Err("client did not present a mutual-TLS device certificate".to_string());
+                    };
+                    let store = FileTrustStore::open(&trust_path)
+                        .map_err(|err| format!("failed to open host trust store: {err}"))?;
+                    let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                        .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
+                    let authorized = store
+                        .authorize_connection(&dev_fp, offer.features)
+                        .map_err(|err| err.to_string())?;
+                    Ok(authorized.effective_features)
+                }) => Some(res),
+                () = wait_for_shutdown(&mut shutdown) => None,
             }
-            run_host_encoded_stream_with_input(
-                session,
-                direct_source,
-                run_params,
-                injector,
-                shutdown,
+        } else {
+            tokio::select! {
+                res = server.accept_session() => Some(res),
+                () = wait_for_shutdown(&mut shutdown) => None,
+            }
+        };
+
+        let Some(session_res) = accept_res else {
+            if config.serve {
+                break;
+            }
+            server.close();
+            return Err(M2Error::Transport(TransportError::SessionEnded(
+                "host interrupted before a client connected".to_string(),
+            )));
+        };
+
+        let session = match session_res {
+            Ok(session) => session,
+            Err(err) => {
+                let clean = sanitize_text(&err.to_string());
+                eprintln!("QUICKMOTE_HOST_EVENT rejected reason={clean}");
+                if config.serve {
+                    continue;
+                }
+                server.close();
+                return Err(M2Error::Transport(err));
+            }
+        };
+
+        eprintln!("QUICKMOTE_HOST_EVENT connected");
+
+        let (active_pipeline, active_injector, active_warnings) = if let Some(prebuilt) =
+            pending_pipeline.take()
+        {
+            prebuilt
+        } else {
+            let mut fresh_warnings = Vec::new();
+            let (source, src_warnings) = build_host_source(config)?;
+            fresh_warnings.extend(src_warnings);
+            let actual_info = source.source_info().clone();
+            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
+            let input_format = convert_pixel_format(actual_info.pixel_format);
+            let enc_config = EncoderConfig {
+                dimensions: actual_dimensions,
+                fps: actual_info.fps.max(1),
+                bitrate_kbps: config.bitrate_kbps,
+                keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
+                input_format,
+                vaapi_device: None,
+            };
+            let BuiltEncoder {
+                encoder,
+                warnings: enc_warnings,
+                ..
+            } = build_encoder(config.encoder, enc_config)?;
+            fresh_warnings.extend(enc_warnings);
+            let mac_disp = parse_macos_source_display_id(&actual_info.display_id);
+            let (inj, inj_warnings) = build_host_input_injector(config, mac_disp)?;
+            fresh_warnings.extend(inj_warnings);
+            (
+                HostPipelineChoice::RawAndEncoder { source, encoder },
+                inj,
+                fresh_warnings,
             )
-            .await
-        }
-        HostPipelineChoice::RawAndEncoder { source, encoder } => {
-            run_host_stream_with_input(session, source, encoder, run_params, injector, shutdown)
+        };
+
+        let client_id = session
+            .peer_fingerprint()
+            .map_or_else(|| "ephemeral-client".to_string(), |fp| fp.to_hex_colon());
+        let _ = lifecycle.on_session_start(&client_id, None);
+
+        let clipboard_task = if let Ok(acceptor) = session.clipboard_acceptor() {
+            let host_origin_id =
+                u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x484F_5354;
+            Some(tokio::spawn(async move {
+                if let Ok(channel) = acceptor.accept().await {
+                    run_clipboard_sync_loop(channel, host_origin_id).await;
+                }
+            }))
+        } else {
+            None
+        };
+
+        let run_params = HostStreamRunParams {
+            video: video_params.clone(),
+            max_frames: config.frames,
+            warnings: active_warnings,
+        };
+        let report = match active_pipeline {
+            HostPipelineChoice::DirectEncoded(mut direct_source) => {
+                if config.frames == 0 {
+                    let _ = direct_source.request_keyframe();
+                }
+                run_host_encoded_stream_with_input(
+                    session,
+                    direct_source,
+                    run_params,
+                    active_injector,
+                    shutdown.clone(),
+                )
                 .await
+            }
+            HostPipelineChoice::RawAndEncoder { source, encoder } => {
+                run_host_stream_with_input(
+                    session,
+                    source,
+                    encoder,
+                    run_params,
+                    active_injector,
+                    shutdown.clone(),
+                )
+                .await
+            }
+        };
+
+        if let Some(task) = clipboard_task {
+            task.abort();
         }
-    };
+        let _ = lifecycle.on_client_cancelled();
+        eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+
+        match report {
+            Ok(rep) => {
+                last_report = Some(rep);
+                if !config.serve {
+                    break;
+                }
+            }
+            Err(err) => {
+                if !config.serve {
+                    server.close();
+                    return Err(err);
+                }
+            }
+        }
+    }
 
     server.close();
-    report
+    Ok(last_report.unwrap_or(HostRunReport {
+        schema_version: SCHEMA_VERSION,
+        platform: current_platform_id().to_string(),
+        protocol_version: ProtocolVersion::CURRENT.to_string(),
+        codec: active_codec.as_str().to_string(),
+        encoder_backend: video_params.encoder_backend.as_str().to_string(),
+        hardware_accelerated: video_params.hardware_accelerated,
+        width: video_params.width,
+        height: video_params.height,
+        target_fps: video_params.fps,
+        frames_sent: 0,
+        datagrams_sent: 0,
+        keyframe_requests_handled: 0,
+        rtt_ms: 0.0,
+        input_control_negotiated: offer_input,
+        input_backend: "serve-idle".to_string(),
+        pointer_events_received: 0,
+        input_events_received: 0,
+        warnings: Vec::new(),
+    }))
+}
+
+/// Safe, non-destructive [`HostStateBackend`] for live host sessions that snapshots the active
+/// stream dimensions and guarantees open applications and user sign-in are always preserved.
+struct SafeLiveHostStateBackend {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+impl SafeLiveHostStateBackend {
+    const fn new(width: u32, height: u32, fps: u32) -> Self {
+        Self { width, height, fps }
+    }
+}
+
+impl HostStateBackend for SafeLiveHostStateBackend {
+    fn capture_pre_session_state(&self) -> Result<PreSessionState, MvpError> {
+        Ok(PreSessionState {
+            was_locked: false,
+            display_layout: DisplayLayoutSnapshot {
+                displays: vec![DisplayMode {
+                    display_id: "active-display".to_string(),
+                    width: self.width,
+                    height: self.height,
+                    scale_percent: 100,
+                    refresh_hz: self.fps,
+                    primary: true,
+                }],
+            },
+            preserve_open_apps: true,
+            keep_user_signed_in: true,
+        })
+    }
+
+    fn apply_session_display_layout(
+        &mut self,
+        _layout: &DisplayLayoutSnapshot,
+    ) -> Result<(), MvpError> {
+        Ok(())
+    }
+
+    fn restore_display_layout(&mut self, _layout: &DisplayLayoutSnapshot) -> Result<(), MvpError> {
+        Ok(())
+    }
+
+    fn lock_screen(&mut self) -> Result<(), MvpError> {
+        Ok(())
+    }
+}
+
+/// Runs a bidirectional [`ClipboardSyncEngine`] loop over a live QUIC [`ClipboardChannel`].
+pub(crate) async fn run_clipboard_sync_loop(mut channel: ClipboardChannel, local_origin_id: u64) {
+    let (sender, receiver) = channel.split();
+    let engine = Arc::new(Mutex::new(ClipboardSyncEngine::new(
+        SystemClipboardBackend,
+        local_origin_id,
+        true,
+    )));
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            incoming = receiver.recv_message() => {
+                match incoming {
+                    Ok(ClipboardMessage::TextUpdate { seq, origin_id, text }) => {
+                        let eng = Arc::clone(&engine);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = eng.lock() {
+                                let _ = guard.apply_remote_update(seq, origin_id, &text);
+                            }
+                        })
+                        .await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ = poll_interval.tick() => {
+                let eng = Arc::clone(&engine);
+                let outbound = tokio::task::spawn_blocking(move || {
+                    eng.lock()
+                        .ok()
+                        .and_then(|mut guard| guard.poll_local_change().ok().flatten())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(update) = outbound {
+                    if sender
+                        .send_text_update(update.seq, update.origin_id, update.text)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Executes the `quickmote-m2 client` CLI workflow: connects to the configured QUIC host,

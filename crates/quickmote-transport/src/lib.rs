@@ -1,6 +1,7 @@
 //! Quinn QUIC transport, Tailscale-only address validation, ephemeral TLS identity,
 //! remote input channels, and host/client video session streaming for Quickmote.
 
+pub mod clipboard;
 pub mod error;
 pub mod impairment;
 pub mod input;
@@ -9,6 +10,10 @@ pub mod session;
 pub mod tailscale;
 pub mod tls;
 
+pub use clipboard::{
+    write_clipboard_message, ClipboardChannel, ClipboardChannelAcceptor, ClipboardStreamReceiver,
+    ClipboardStreamSender,
+};
 pub use error::TransportError;
 pub use impairment::{
     stream_throttled_bulk_payload, BulkThrottleConfig, BulkTransferThrottle, DatagramDecision,
@@ -32,6 +37,7 @@ pub use tailscale::{
     classify_network_path, is_tailscale_ip, validate_socket_addr, NetworkPathKind, NetworkPolicy,
 };
 pub use tls::{
-    build_client_crypto_config, build_server_crypto_config, CertificateFingerprint,
-    EphemeralIdentity, TrustPolicy, QUICKMOTE_ALPN,
+    build_client_crypto_config, build_client_crypto_config_with_identity,
+    build_server_crypto_config, build_server_crypto_config_with_client_auth,
+    CertificateFingerprint, ClientAuthPolicy, EphemeralIdentity, TrustPolicy, QUICKMOTE_ALPN,
 };

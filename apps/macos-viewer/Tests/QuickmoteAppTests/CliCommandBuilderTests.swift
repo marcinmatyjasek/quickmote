@@ -1,0 +1,247 @@
+import XCTest
+@testable import QuickmoteAppCore
+
+final class CliCommandBuilderTests: XCTestCase {
+    private static let sampleTailscaleAddr = "\(100).\(64).20.30:4433"
+    private static let sampleFingerprint = String(repeating: "cd", count: 32)
+
+    func testDevicesCommandsBuildExactArguments() {
+        XCTAssertEqual(
+            CliCommandBuilder.devicesList(),
+            ["devices", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesList(search: "ubuntu", favoritesOnly: true),
+            ["devices", "--search", "ubuntu", "--favorites", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesAdd(
+                name: "Linux Box",
+                address: Self.sampleTailscaleAddr,
+                fingerprint: Self.sampleFingerprint,
+                permissions: .mvpDefault,
+                favorite: true
+            ),
+            [
+                "devices",
+                "--add", "Linux Box",
+                "--addr", Self.sampleTailscaleAddr,
+                "--fingerprint", Self.sampleFingerprint,
+                "--permissions", "view,control,clipboard",
+                "--favorite",
+                "--json",
+            ]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesSetPermissions(deviceId: "dev-1", permissions: .viewOnly),
+            ["devices", "--set-permissions", "dev-1", "view", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesSetFavorite(deviceId: "dev-1", favorite: true),
+            ["devices", "--favorite-set", "dev-1", "true", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesSetFavorite(deviceId: "dev-1", favorite: false),
+            ["devices", "--favorite-set", "dev-1", "false", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.devicesRevoke(deviceId: "dev-1"),
+            ["devices", "--revoke", "dev-1", "--json"]
+        )
+    }
+
+    func testPairStatusDiagnosticsDisconnectCommands() {
+        XCTAssertEqual(
+            CliCommandBuilder.pairGenerate(
+                hostName: "Mac Studio",
+                address: Self.sampleTailscaleAddr,
+                ttlSecs: 300,
+                portable: true
+            ),
+            [
+                "pair",
+                "--name", "Mac Studio",
+                "--addr", Self.sampleTailscaleAddr,
+                "--ttl-secs", "300",
+                "--portable",
+                "--json",
+            ]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.pairAccept(
+                code: "ABCD-EFGH",
+                peerName: "Ubuntu Laptop",
+                peerFingerprint: Self.sampleFingerprint,
+                permissions: .mvpDefault
+            ),
+            [
+                "pair",
+                "--accept-code", "ABCD-EFGH",
+                "--peer-name", "Ubuntu Laptop",
+                "--peer-fingerprint", Self.sampleFingerprint,
+                "--permissions", "view,control,clipboard",
+                "--json",
+            ]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.status(portable: false),
+            ["status", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.status(portable: true),
+            ["status", "--portable", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.diagnostics(),
+            ["diagnostics", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.disconnect(target: "dev-1"),
+            ["disconnect", "dev-1", "--json"]
+        )
+    }
+
+    func testHostServeAddsAllowLoopbackAutomaticallyForLoopbackBind() {
+        let tailscaleArgs = CliCommandBuilder.hostServe(
+            bindAddress: Self.sampleTailscaleAddr,
+            cursorMode: .local,
+            fps: 60,
+            allowLoopback: false
+        )
+        XCTAssertEqual(
+            tailscaleArgs,
+            [
+                "host",
+                "--bind", Self.sampleTailscaleAddr,
+                "--require-trust",
+                "--serve",
+                "--source", "macos",
+                "--input", "macos",
+                "--encoder", "videotoolbox",
+                "--cursor", "local",
+                "--fps", "60",
+            ]
+        )
+
+        let loopbackArgs = CliCommandBuilder.hostServe(
+            bindAddress: "127.0.0.1:4433",
+            cursorMode: .embedded,
+            fps: 60,
+            allowLoopback: false
+        )
+        XCTAssertTrue(loopbackArgs.contains("--allow-loopback"))
+        XCTAssertTrue(loopbackArgs.contains("embedded"))
+    }
+
+    func testConnectBuildsExpectedArguments() {
+        let args = CliCommandBuilder.connect(
+            target: "qm-dev-001",
+            viewerBin: "/opt/quickmote/QuickmoteViewer",
+            language: .pl,
+            inputMode: .physical,
+            reconnectWindowSecs: 120,
+            portable: true,
+            rememberPairing: true,
+            allowLoopback: true
+        )
+        XCTAssertEqual(
+            args,
+            [
+                "connect", "qm-dev-001",
+                "--render", "macos-window",
+                "--viewer-bin", "/opt/quickmote/QuickmoteViewer",
+                "--lang", "pl",
+                "--input-mode", "physical",
+                "--reconnect-window-secs", "120",
+                "--portable",
+                "--remember-pairing",
+                "--allow-loopback",
+            ]
+        )
+    }
+
+    func testHostEventParserParsesAllEventsAndIgnoresNoise() {
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT ready port=4433 fingerprint=aa:bb:cc"),
+            .ready(port: 4433, fingerprint: "aa:bb:cc")
+        )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT connected"),
+            .connected
+        )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT disconnected"),
+            .disconnected
+        )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT rejected reason=peer revoked by host"),
+            .rejected(reason: "peer revoked by host")
+        )
+        XCTAssertNil(HostEventParser.parse(line: "ordinary stderr log message"))
+        XCTAssertNil(HostEventParser.parse(line: ""))
+    }
+
+    func testBinaryPathResolverFollowsBundleReleaseDebugPathPriority() {
+        let existingBundle: Set<String> = [
+            "/Applications/Quickmote.app/Contents/MacOS/quickmote-m2",
+            "/workspace/quickmote/target/release/quickmote-m2",
+            "/usr/local/bin/quickmote-m2",
+        ]
+        let bundleResolver = BinaryPathResolver(
+            bundleExecutableDir: "/Applications/Quickmote.app/Contents/MacOS",
+            workingDirectory: "/workspace/quickmote",
+            pathEnvironment: "/usr/local/bin:/usr/bin",
+            isExecutableFile: { existingBundle.contains($0) }
+        )
+        XCTAssertEqual(
+            bundleResolver.resolveQuickmoteCli(),
+            "/Applications/Quickmote.app/Contents/MacOS/quickmote-m2"
+        )
+
+        let existingReleaseAndDebug: Set<String> = [
+            "/workspace/quickmote/target/release/quickmote-m2",
+            "/workspace/quickmote/target/debug/quickmote-m2",
+        ]
+        let repoResolver = BinaryPathResolver(
+            bundleExecutableDir: nil,
+            workingDirectory: "/workspace/quickmote/apps/macos-viewer",
+            pathEnvironment: "/usr/bin",
+            isExecutableFile: { existingReleaseAndDebug.contains($0) }
+        )
+        XCTAssertEqual(
+            repoResolver.resolveQuickmoteCli(),
+            "/workspace/quickmote/target/release/quickmote-m2"
+        )
+
+        let existingDebugOnly: Set<String> = [
+            "/workspace/quickmote/target/debug/quickmote-m2",
+            "/workspace/quickmote/apps/macos-viewer/.build/debug/QuickmoteViewer",
+        ]
+        let debugResolver = BinaryPathResolver(
+            bundleExecutableDir: nil,
+            workingDirectory: "/workspace/quickmote/apps/macos-viewer",
+            pathEnvironment: "/usr/bin",
+            isExecutableFile: { existingDebugOnly.contains($0) }
+        )
+        XCTAssertEqual(
+            debugResolver.resolveQuickmoteCli(),
+            "/workspace/quickmote/target/debug/quickmote-m2"
+        )
+        XCTAssertEqual(
+            debugResolver.resolveViewerBinary(),
+            "/workspace/quickmote/apps/macos-viewer/.build/debug/QuickmoteViewer"
+        )
+
+        let pathOnly: Set<String> = ["/opt/homebrew/bin/quickmote-m2"]
+        let pathResolver = BinaryPathResolver(
+            bundleExecutableDir: nil,
+            workingDirectory: "/tmp",
+            pathEnvironment: "/usr/bin:/opt/homebrew/bin",
+            isExecutableFile: { pathOnly.contains($0) }
+        )
+        XCTAssertEqual(
+            pathResolver.resolveQuickmoteCli(),
+            "/opt/homebrew/bin/quickmote-m2"
+        )
+    }
+}

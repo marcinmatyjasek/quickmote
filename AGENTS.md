@@ -38,6 +38,7 @@ Checks configured in `proofly.config.json`:
 - `m4-verify` — runtime M4 in-process VideoToolbox/quality/adaptive/impairment/matrix/RustDesk-comparison deliverables & Change Goal verification (`scripts/proofly/m4-verify.mjs`, runs after all core checks pass)
 - `large-screen-verify` — runtime `5120 × 1440` large-screen QUIC transport, hardware HEVC VideoToolbox (`>= 60 FPS` loopback & MVP click latency), quality/Wayland/Swift HEVC suites, and before/after benchmark verification (`scripts/proofly/large-screen-verify.mjs`, runs after all core checks pass)
 - `m5-verify` — runtime M5 macOS host (`ScreenCaptureKit` capture, `CGEvent` input injection, Linux-to-macOS keymap/Polish translation, native Linux GTK4 viewer, live `verify-macos`, M5 docs) & Change Goal verification (`scripts/proofly/m5-verify.mjs`, runs after all core checks pass)
+- `m6-verify` — runtime M6 Complete MVP (persistent/portable mutual-TLS identity, single-use pairing, trust/permissions/revocation, 2-min auto-reconnect & host state restoration, QUIC clipboard sync, Tailscale peer catalog, MVP CLI & live `verify-mvp`, M6 docs) & Change Goal verification (`scripts/proofly/m6-verify.mjs`, runs after all core checks pass)
 
 Treat `UNVERIFIED` honestly — report it with the reason instead of treating it as a pass.
 

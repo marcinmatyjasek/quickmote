@@ -78,6 +78,15 @@ fn sample_messages() -> Vec<ControlMessage> {
         ControlMessage::SessionEnd {
             reason: "user disconnected".to_string(),
         },
+        ControlMessage::SessionCancel {
+            reason: "user cancelled session".to_string(),
+        },
+        ControlMessage::AccessDenied {
+            reason: "client certificate revoked by host".to_string(),
+        },
+        ControlMessage::PermissionUpdate {
+            permissions_bits: 0x0000_0063,
+        },
     ]
 }
 
@@ -234,5 +243,37 @@ fn invalid_tags_booleans_and_utf8_are_rejected_without_panicking() {
     assert!(matches!(
         decode_control_payload(&bad_bool_payload),
         Err(ProtocolError::InvalidTag { .. })
+    ));
+}
+
+#[test]
+fn m6_control_messages_use_expected_wire_tags_and_validate_utf8() {
+    let cancel_frame = encode_control_message(&ControlMessage::SessionCancel {
+        reason: "explicit cancel".to_string(),
+    })
+    .expect("SessionCancel encodes");
+    assert_eq!(cancel_frame[4], 8, "SessionCancel must use wire tag 8");
+
+    let denied_frame = encode_control_message(&ControlMessage::AccessDenied {
+        reason: "Odmowa dostępu / Access denied".to_string(),
+    })
+    .expect("AccessDenied encodes");
+    assert_eq!(denied_frame[4], 9, "AccessDenied must use wire tag 9");
+
+    let perm_frame = encode_control_message(&ControlMessage::PermissionUpdate {
+        permissions_bits: 0x1234_5678,
+    })
+    .expect("PermissionUpdate encodes");
+    assert_eq!(perm_frame[4], 10, "PermissionUpdate must use wire tag 10");
+    assert_eq!(&perm_frame[5..9], &0x1234_5678u32.to_be_bytes());
+
+    // Invalid UTF-8 in SessionCancel (tag 8) and AccessDenied (tag 9)
+    assert!(matches!(
+        decode_control_payload(&[8u8, 0, 2, 0xFF, 0xFE]),
+        Err(ProtocolError::InvalidUtf8 { field: "reason" })
+    ));
+    assert!(matches!(
+        decode_control_payload(&[9u8, 0, 2, 0xC0, 0xAF]),
+        Err(ProtocolError::InvalidUtf8 { field: "reason" })
     ));
 }

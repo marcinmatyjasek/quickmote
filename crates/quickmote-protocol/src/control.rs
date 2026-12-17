@@ -15,6 +15,9 @@ const TAG_KEYFRAME_REQUEST: u8 = 4;
 const TAG_PING: u8 = 5;
 const TAG_PONG: u8 = 6;
 const TAG_SESSION_END: u8 = 7;
+const TAG_SESSION_CANCEL: u8 = 8;
+const TAG_ACCESS_DENIED: u8 = 9;
+const TAG_PERMISSION_UPDATE: u8 = 10;
 
 /// Reason a receiver is requesting an immediate IDR keyframe from the host encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,6 +97,22 @@ pub enum ControlMessage {
     SessionEnd {
         /// Human-readable shutdown reason.
         reason: String,
+    },
+    /// Explicit user-initiated session cancellation so the host restores pre-session state
+    /// immediately rather than waiting for the reconnect grace window.
+    SessionCancel {
+        /// Human-readable cancellation reason.
+        reason: String,
+    },
+    /// Host rejection of an untrusted, revoked, busy, or non-view-permitted peer.
+    AccessDenied {
+        /// Human-readable explanation suitable for display to the user.
+        reason: String,
+    },
+    /// Host push notification carrying live permission changes or revocation updates.
+    PermissionUpdate {
+        /// Updated active permission bitmask.
+        permissions_bits: u32,
     },
 }
 
@@ -189,6 +208,18 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
         ControlMessage::SessionEnd { reason } => {
             payload.push(TAG_SESSION_END);
             write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::SessionCancel { reason } => {
+            payload.push(TAG_SESSION_CANCEL);
+            write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::AccessDenied { reason } => {
+            payload.push(TAG_ACCESS_DENIED);
+            write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::PermissionUpdate { permissions_bits } => {
+            payload.push(TAG_PERMISSION_UPDATE);
+            payload.extend_from_slice(&permissions_bits.to_be_bytes());
         }
     }
 
@@ -374,6 +405,18 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
         TAG_SESSION_END => {
             let reason = reader.read_string("reason")?;
             ControlMessage::SessionEnd { reason }
+        }
+        TAG_SESSION_CANCEL => {
+            let reason = reader.read_string("reason")?;
+            ControlMessage::SessionCancel { reason }
+        }
+        TAG_ACCESS_DENIED => {
+            let reason = reader.read_string("reason")?;
+            ControlMessage::AccessDenied { reason }
+        }
+        TAG_PERMISSION_UPDATE => {
+            let permissions_bits = reader.read_u32()?;
+            ControlMessage::PermissionUpdate { permissions_bits }
         }
         other => {
             return Err(ProtocolError::InvalidTag {

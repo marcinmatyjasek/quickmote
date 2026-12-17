@@ -1,0 +1,420 @@
+import Foundation
+
+/// Complete English (`en`) and Polish (`pl`) localized strings for the Quickmote macOS app.
+public struct AppStrings: Equatable, Sendable {
+    public let appName: String
+    public let subtitle: String
+
+    // Tabs
+    public let tabDevices: String
+    public let tabDiagnostics: String
+    public let tabSettings: String
+
+    // Host status header
+    public let acceptIncomingConnections: String
+    public let hostStopped: String
+    public let hostStarting: String
+    public let hostListening: String
+    public let hostClientConnected: String
+    public let hostErrorPrefix: String
+    public let addressLabel: String
+    public let fingerprintLabel: String
+    public let notAvailable: String
+    public let copyAction: String
+    public let copiedFeedback: String
+    public let refreshAction: String
+
+    // Devices view
+    public let searchPlaceholder: String
+    public let favoritesSection: String
+    public let otherDevicesSection: String
+    public let connect: String
+    public let disconnect: String
+    public let connecting: String
+    public let connectedBadge: String
+    public let pairDeviceQr: String
+    public let addDevice: String
+    public let addOrPairButton: String
+    public let permissions: String
+    public let revoke: String
+    public let wake: String
+    public let wakePlannedTooltip: String
+    public let onlineStatus: String
+    public let offlineStatus: String
+    public let pairedBadge: String
+    public let unpairedBadge: String
+    public let directBadge: String
+    public let relayedBadge: String
+    public let manualBadge: String
+    public let favoriteToggleTooltip: String
+    public let emptyDevicesTitle: String
+    public let emptyDevicesSubtitle: String
+    public let revokeConfirmTitle: String
+    public let revokeConfirmMessage: String
+    public let cancel: String
+    public let save: String
+    public let close: String
+
+    // Permissions
+    public let permissionsSheetTitle: String
+    public let permissionView: String
+    public let permissionViewDesc: String
+    public let permissionControl: String
+    public let permissionControlDesc: String
+    public let permissionClipboard: String
+    public let permissionClipboardDesc: String
+
+    // Pairing sheet
+    public let pairingSheetTitle: String
+    public let generateCodeButton: String
+    public let regenerateCodeButton: String
+    public let pairingCodeLabel: String
+    public let expiresInPrefix: String
+    public let expiredLabel: String
+    public let copyCode: String
+    public let copyQrUri: String
+    public let acceptClientSectionTitle: String
+    public let acceptClientCodeField: String
+    public let acceptClientNameField: String
+    public let acceptClientFingerprintField: String
+    public let acceptClientButton: String
+    public let pairingAcceptedBanner: String
+    public let confirmationCodeLabel: String
+    public let hostAddressUsedLabel: String
+
+    // Add device sheet
+    public let addDeviceSheetTitle: String
+    public let pasteQrUriLabel: String
+    public let pasteQrUriPlaceholder: String
+    public let parseQrUriButton: String
+    public let qrParsedSuccess: String
+    public let deviceNameLabel: String
+    public let deviceAddressLabel: String
+    public let deviceFingerprintLabel: String
+    public let markFavoriteToggle: String
+    public let addDeviceSubmit: String
+
+    // Diagnostics view
+    public let diagnosticsTitle: String
+    public let platformCardTitle: String
+    public let encodersCardTitle: String
+    public let decodersCardTitle: String
+    public let tailscaleCardTitle: String
+    public let resourcesCardTitle: String
+    public let trustCardTitle: String
+    public let processRssLabel: String
+    public let binarySizeLabel: String
+    public let pairedDevicesCountLabel: String
+    public let activeSessionsCountLabel: String
+    public let tailscalePeersLabel: String
+    public let tailscaleOnlineLabel: String
+    public let tailscaleDirectLabel: String
+    public let tailscaleRelayedLabel: String
+    public let tailscaleAvailableLabel: String
+    public let tailscaleUnavailableLabel: String
+    public let localIdentityCardTitle: String
+    public let storageModeLabel: String
+    public let deviceIdLabel: String
+
+    // Settings view
+    public let settingsTitle: String
+    public let languageLabel: String
+    public let hostSectionTitle: String
+    public let hostPortLabel: String
+    public let hostFpsLabel: String
+    public let cursorModeLabel: String
+    public let cursorLocal: String
+    public let cursorEmbedded: String
+    public let clientSectionTitle: String
+    public let inputModeLabel: String
+    public let inputAutoTranslate: String
+    public let inputPhysical: String
+    public let portableModeLabel: String
+    public let portableModeHelp: String
+    public let rememberPairingLabel: String
+    public let allowLoopbackLabel: String
+    public let allowLoopbackHelp: String
+    public let binariesSectionTitle: String
+    public let cliBinaryLabel: String
+    public let viewerBinaryLabel: String
+    public let binaryMissingWarning: String
+
+    // Menu Bar
+    public let menuOpenApp: String
+    public let menuHostStatusPrefix: String
+    public let menuAcceptIncoming: String
+    public let menuFavoritesHeader: String
+    public let menuPairedHeader: String
+    public let menuNoPairedDevices: String
+    public let menuLanguage: String
+    public let menuQuit: String
+
+    public static func forLanguage(_ language: AppLanguage) -> AppStrings {
+        switch language {
+        case .en: return .english
+        case .pl: return .polish
+        }
+    }
+
+    public static let english = AppStrings(
+        appName: "Quickmote",
+        subtitle: "Fast peer-to-peer remote desktop over Tailscale",
+        tabDevices: "Devices",
+        tabDiagnostics: "Diagnostics",
+        tabSettings: "Settings",
+        acceptIncomingConnections: "Accept incoming connections",
+        hostStopped: "Host off",
+        hostStarting: "Starting host…",
+        hostListening: "Listening for connections",
+        hostClientConnected: "Client connected",
+        hostErrorPrefix: "Host error",
+        addressLabel: "Address",
+        fingerprintLabel: "Fingerprint",
+        notAvailable: "Not available",
+        copyAction: "Copy",
+        copiedFeedback: "Copied",
+        refreshAction: "Refresh",
+        searchPlaceholder: "Search devices by name or address…",
+        favoritesSection: "Favorites",
+        otherDevicesSection: "Other Devices",
+        connect: "Connect",
+        disconnect: "Disconnect",
+        connecting: "Connecting…",
+        connectedBadge: "Active",
+        pairDeviceQr: "Pair Device (QR)",
+        addDevice: "Add Device",
+        addOrPairButton: "Add / Pair Device",
+        permissions: "Permissions",
+        revoke: "Revoke Access",
+        wake: "Wake",
+        wakePlannedTooltip: "Planned for 0.3",
+        onlineStatus: "Online",
+        offlineStatus: "Offline",
+        pairedBadge: "Paired",
+        unpairedBadge: "Discovered",
+        directBadge: "Direct",
+        relayedBadge: "Relayed",
+        manualBadge: "Manual",
+        favoriteToggleTooltip: "Toggle Favorite",
+        emptyDevicesTitle: "No devices yet",
+        emptyDevicesSubtitle: "Pair a computer via QR code or add a paired device manually to get started.",
+        revokeConfirmTitle: "Revoke device access?",
+        revokeConfirmMessage: "This device will immediately lose access until paired again.",
+        cancel: "Cancel",
+        save: "Save",
+        close: "Close",
+        permissionsSheetTitle: "Device Permissions",
+        permissionView: "View Screen",
+        permissionViewDesc: "Allow viewing the remote desktop video stream",
+        permissionControl: "Control Input",
+        permissionControlDesc: "Allow mouse, keyboard, and trackpad control",
+        permissionClipboard: "Clipboard Sync",
+        permissionClipboardDesc: "Synchronize copied UTF-8 text between devices",
+        pairingSheetTitle: "Pair a New Device",
+        generateCodeButton: "Generate 5-Minute Pairing Code",
+        regenerateCodeButton: "Generate New Code",
+        pairingCodeLabel: "Single-use pairing code",
+        expiresInPrefix: "Expires in",
+        expiredLabel: "Code expired — generate a new code",
+        copyCode: "Copy Code",
+        copyQrUri: "Copy QR URI",
+        acceptClientSectionTitle: "Authorize Connecting Client",
+        acceptClientCodeField: "Pairing Code (e.g. ABCD-EFGH)",
+        acceptClientNameField: "Client Name (e.g. Ubuntu Laptop)",
+        acceptClientFingerprintField: "Client SHA-256 Fingerprint",
+        acceptClientButton: "Authorize Client",
+        pairingAcceptedBanner: "Client authorized and added to trust store",
+        confirmationCodeLabel: "Confirmation code",
+        hostAddressUsedLabel: "Advertised host address",
+        addDeviceSheetTitle: "Add / Pair Remote Device",
+        pasteQrUriLabel: "Quick Fill from Pairing QR URI",
+        pasteQrUriPlaceholder: "Paste quickmote://pair?host=... URI",
+        parseQrUriButton: "Auto-Fill",
+        qrParsedSuccess: "Fields populated from QR pairing URI",
+        deviceNameLabel: "Device Name",
+        deviceAddressLabel: "Address (IP:port)",
+        deviceFingerprintLabel: "Host SHA-256 Fingerprint",
+        markFavoriteToggle: "Add to Favorites",
+        addDeviceSubmit: "Save Device",
+        diagnosticsTitle: "System & Network Diagnostics",
+        platformCardTitle: "Platform",
+        encodersCardTitle: "Video Encoders",
+        decodersCardTitle: "Video Decoders",
+        tailscaleCardTitle: "Tailscale Mesh",
+        resourcesCardTitle: "Resource Footprint",
+        trustCardTitle: "Trust & Sessions",
+        processRssLabel: "CLI Process RSS",
+        binarySizeLabel: "Binary Size",
+        pairedDevicesCountLabel: "Active Paired Devices",
+        activeSessionsCountLabel: "Active Sessions",
+        tailscalePeersLabel: "Total Peers",
+        tailscaleOnlineLabel: "Online",
+        tailscaleDirectLabel: "Direct",
+        tailscaleRelayedLabel: "Relayed",
+        tailscaleAvailableLabel: "Connected",
+        tailscaleUnavailableLabel: "Unavailable",
+        localIdentityCardTitle: "Local Identity",
+        storageModeLabel: "Storage Mode",
+        deviceIdLabel: "Device ID",
+        settingsTitle: "Preferences",
+        languageLabel: "Interface Language",
+        hostSectionTitle: "Incoming Host",
+        hostPortLabel: "Listening Port",
+        hostFpsLabel: "Target Frame Rate",
+        cursorModeLabel: "Cursor Rendering",
+        cursorLocal: "Local (0 ms client cursor)",
+        cursorEmbedded: "Embedded in video stream",
+        clientSectionTitle: "Remote Viewer Client",
+        inputModeLabel: "Keyboard Mapping",
+        inputAutoTranslate: "Auto-translate shortcuts (Cmd ↔ Ctrl)",
+        inputPhysical: "Physical 1:1 keycodes",
+        portableModeLabel: "Portable Ephemeral Mode",
+        portableModeHelp: "Avoid persisting local identity files to disk unless Remember Pairing is checked.",
+        rememberPairingLabel: "Remember Pairing in Portable Mode",
+        allowLoopbackLabel: "Allow Loopback (127.0.0.1)",
+        allowLoopbackHelp: "Permit connecting to or hosting on 127.0.0.1 for local testing when Tailscale is offline.",
+        binariesSectionTitle: "Detected Engine Binaries",
+        cliBinaryLabel: "quickmote-m2 CLI",
+        viewerBinaryLabel: "QuickmoteViewer",
+        binaryMissingWarning: "Not found — build the workspace or launch from Quickmote.app",
+        menuOpenApp: "Open Quickmote",
+        menuHostStatusPrefix: "Host",
+        menuAcceptIncoming: "Accept incoming connections",
+        menuFavoritesHeader: "Favorites",
+        menuPairedHeader: "Paired Devices",
+        menuNoPairedDevices: "No paired devices",
+        menuLanguage: "Language",
+        menuQuit: "Quit Quickmote"
+    )
+
+    public static let polish = AppStrings(
+        appName: "Quickmote",
+        subtitle: "Szybki pulpit zdalny peer-to-peer przez Tailscale",
+        tabDevices: "Urządzenia",
+        tabDiagnostics: "Diagnostyka",
+        tabSettings: "Ustawienia",
+        acceptIncomingConnections: "Akceptuj połączenia przychodzące",
+        hostStopped: "Host wyłączony",
+        hostStarting: "Uruchamianie hosta…",
+        hostListening: "Nasłuchiwanie połączeń",
+        hostClientConnected: "Klient połączony",
+        hostErrorPrefix: "Błąd hosta",
+        addressLabel: "Adres",
+        fingerprintLabel: "Odcisk klucza",
+        notAvailable: "Niedostępne",
+        copyAction: "Kopiuj",
+        copiedFeedback: "Skopiowano",
+        refreshAction: "Odśwież",
+        searchPlaceholder: "Szukaj urządzeń po nazwie lub adresie…",
+        favoritesSection: "Ulubione",
+        otherDevicesSection: "Inne urządzenia",
+        connect: "Połącz",
+        disconnect: "Rozłącz",
+        connecting: "Łączenie…",
+        connectedBadge: "Aktywne",
+        pairDeviceQr: "Paruj urządzenie (QR)",
+        addDevice: "Dodaj urządzenie",
+        addOrPairButton: "Dodaj / Paruj urządzenie",
+        permissions: "Uprawnienia",
+        revoke: "Cofnij dostęp",
+        wake: "Wybudź",
+        wakePlannedTooltip: "Planowane w 0.3",
+        onlineStatus: "Online",
+        offlineStatus: "Offline",
+        pairedBadge: "Sparowane",
+        unpairedBadge: "Wykryte",
+        directBadge: "Bezpośrednie",
+        relayedBadge: "Przez przekaźnik",
+        manualBadge: "Ręczne",
+        favoriteToggleTooltip: "Przełącz ulubione",
+        emptyDevicesTitle: "Brak urządzeń",
+        emptyDevicesSubtitle: "Sparuj komputer kodem QR lub dodaj sparowane urządzenie ręcznie, aby rozpocząć.",
+        revokeConfirmTitle: "Cofnąć dostęp urządzenia?",
+        revokeConfirmMessage: "To urządzenie natychmiast straci dostęp do czasu ponownego parowania.",
+        cancel: "Anuluj",
+        save: "Zapisz",
+        close: "Zamknij",
+        permissionsSheetTitle: "Uprawnienia urządzenia",
+        permissionView: "Podgląd ekranu",
+        permissionViewDesc: "Zezwól na wyświetlanie strumienia pulpitu zdalnego",
+        permissionControl: "Sterowanie wejściem",
+        permissionControlDesc: "Zezwól na sterowanie myszą, klawiaturą i gładzikiem",
+        permissionClipboard: "Synchronizacja schowka",
+        permissionClipboardDesc: "Synchronizuj skopiowany tekst UTF-8 między urządzeniami",
+        pairingSheetTitle: "Paruj nowe urządzenie",
+        generateCodeButton: "Wygeneruj 5-minutowy kod parowania",
+        regenerateCodeButton: "Wygeneruj nowy kod",
+        pairingCodeLabel: "Jednorazowy kod parowania",
+        expiresInPrefix: "Wygasa za",
+        expiredLabel: "Kod wygasł — wygeneruj nowy kod",
+        copyCode: "Kopiuj kod",
+        copyQrUri: "Kopiuj URI QR",
+        acceptClientSectionTitle: "Autoryzuj łączącego się klienta",
+        acceptClientCodeField: "Kod parowania (np. ABCD-EFGH)",
+        acceptClientNameField: "Nazwa klienta (np. Laptop Ubuntu)",
+        acceptClientFingerprintField: "Odcisk SHA-256 klienta",
+        acceptClientButton: "Autoryzuj klienta",
+        pairingAcceptedBanner: "Klient został autoryzowany i dodany do zaufanych",
+        confirmationCodeLabel: "Kod potwierdzenia",
+        hostAddressUsedLabel: "Rozgłaszany adres hosta",
+        addDeviceSheetTitle: "Dodaj / Paruj zdalne urządzenie",
+        pasteQrUriLabel: "Szybkie uzupełnienie z URI parowania QR",
+        pasteQrUriPlaceholder: "Wklej URI quickmote://pair?host=...",
+        parseQrUriButton: "Uzupełnij",
+        qrParsedSuccess: "Pola uzupełnione na podstawie URI parowania QR",
+        deviceNameLabel: "Nazwa urządzenia",
+        deviceAddressLabel: "Adres (IP:port)",
+        deviceFingerprintLabel: "Odcisk SHA-256 hosta",
+        markFavoriteToggle: "Dodaj do ulubionych",
+        addDeviceSubmit: "Zapisz urządzenie",
+        diagnosticsTitle: "Diagnostyka systemu i sieci",
+        platformCardTitle: "Platforma",
+        encodersCardTitle: "Enkodery wideo",
+        decodersCardTitle: "Dekodery wideo",
+        tailscaleCardTitle: "Sieć Tailscale",
+        resourcesCardTitle: "Zużycie zasobów",
+        trustCardTitle: "Zaufanie i sesje",
+        processRssLabel: "Pamięć RSS CLI",
+        binarySizeLabel: "Rozmiar binarki",
+        pairedDevicesCountLabel: "Aktywne sparowane urządzenia",
+        activeSessionsCountLabel: "Aktywne sesje",
+        tailscalePeersLabel: "Wszystkie węzły",
+        tailscaleOnlineLabel: "Online",
+        tailscaleDirectLabel: "Bezpośrednie",
+        tailscaleRelayedLabel: "Przekaźnik",
+        tailscaleAvailableLabel: "Połączono",
+        tailscaleUnavailableLabel: "Niedostępne",
+        localIdentityCardTitle: "Lokalna tożsamość",
+        storageModeLabel: "Tryb zapisu",
+        deviceIdLabel: "ID urządzenia",
+        settingsTitle: "Preferencje",
+        languageLabel: "Język interfejsu",
+        hostSectionTitle: "Host przychodzący",
+        hostPortLabel: "Port nasłuchiwania",
+        hostFpsLabel: "Docelowe FPS",
+        cursorModeLabel: "Renderowanie kursora",
+        cursorLocal: "Lokalny (kursor klienta 0 ms)",
+        cursorEmbedded: "Osadzony w strumieniu wideo",
+        clientSectionTitle: "Klient podglądu zdalnego",
+        inputModeLabel: "Mapowanie klawiatury",
+        inputAutoTranslate: "Automatyczne skróty (Cmd ↔ Ctrl)",
+        inputPhysical: "Fizyczne kody klawiszy 1:1",
+        portableModeLabel: "Tryb przenośny (efemeryczny)",
+        portableModeHelp: "Nie zapisuj plików tożsamości na dysku, chyba że zaznaczono Zapamiętaj parowanie.",
+        rememberPairingLabel: "Zapamiętaj parowanie w trybie przenośnym",
+        allowLoopbackLabel: "Zezwól na loopback (127.0.0.1)",
+        allowLoopbackHelp: "Pozwala na łączenie i hostowanie na 127.0.0.1 do testów lokalnych bez Tailscale.",
+        binariesSectionTitle: "Wykryte pliki binarne silnika",
+        cliBinaryLabel: "CLI quickmote-m2",
+        viewerBinaryLabel: "QuickmoteViewer",
+        binaryMissingWarning: "Nie znaleziono — zbuduj projekt lub uruchom z Quickmote.app",
+        menuOpenApp: "Otwórz Quickmote",
+        menuHostStatusPrefix: "Host",
+        menuAcceptIncoming: "Akceptuj połączenia przychodzące",
+        menuFavoritesHeader: "Ulubione",
+        menuPairedHeader: "Sparowane urządzenia",
+        menuNoPairedDevices: "Brak sparowanych urządzeń",
+        menuLanguage: "Język",
+        menuQuit: "Zakończ Quickmote"
+    )
+}

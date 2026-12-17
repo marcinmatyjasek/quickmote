@@ -2,8 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use quickmote_transport::{
-    build_client_crypto_config, build_server_crypto_config, CertificateFingerprint,
-    EphemeralIdentity, TransportError, TrustPolicy, QUICKMOTE_ALPN,
+    build_client_crypto_config, build_client_crypto_config_with_identity,
+    build_server_crypto_config, build_server_crypto_config_with_client_auth,
+    CertificateFingerprint, ClientAuthPolicy, EphemeralIdentity, TransportError, TrustPolicy,
+    QUICKMOTE_ALPN,
 };
 
 #[test]
@@ -150,6 +152,213 @@ async fn quic_tls_pinned_fingerprint_accepts_matching_and_rejects_mismatched_cer
     let server_tofu = accept_tofu.await.unwrap();
     tofu_conn.close(0u32.into(), b"done");
     server_tofu.close(0u32.into(), b"done");
+    server_endpoint.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+}
+
+#[test]
+fn ephemeral_identity_from_der_roundtrips_and_rejects_empty_inputs() {
+    let generated = EphemeralIdentity::generate("quickmote.local").unwrap();
+    assert!(!generated.cert_der().is_empty());
+    assert!(!generated.key_der().is_empty());
+
+    let restored =
+        EphemeralIdentity::from_der(generated.cert_der().to_vec(), generated.key_der().to_vec())
+            .expect("valid DER bytes must restore identity");
+    assert_eq!(restored.fingerprint(), generated.fingerprint());
+    assert_eq!(restored.cert_der(), generated.cert_der());
+    assert_eq!(restored.key_der(), generated.key_der());
+
+    assert!(matches!(
+        EphemeralIdentity::from_der(Vec::new(), generated.key_der().to_vec()),
+        Err(TransportError::Tls(_))
+    ));
+    assert!(matches!(
+        EphemeralIdentity::from_der(generated.cert_der().to_vec(), Vec::new()),
+        Err(TransportError::Tls(_))
+    ));
+}
+
+#[tokio::test]
+async fn mutual_tls_allowlist_accepts_trusted_client_and_rejects_untrusted_or_missing_cert() {
+    let server_id = EphemeralIdentity::generate("quickmote.local").unwrap();
+    let trusted_client_id = EphemeralIdentity::generate("client-trusted.quickmote.local").unwrap();
+    let untrusted_client_id =
+        EphemeralIdentity::generate("client-revoked.quickmote.local").unwrap();
+
+    let server_crypto = build_server_crypto_config_with_client_auth(
+        &server_id,
+        ClientAuthPolicy::PinnedClientAllowList(vec![trusted_client_id.fingerprint()]),
+    )
+    .expect("mTLS server config should build");
+    let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_endpoint = quinn::Endpoint::server(server_config, bind_addr).unwrap();
+    let server_addr = server_endpoint.local_addr().unwrap();
+
+    let mut client_ep = quinn::Endpoint::client(bind_addr).unwrap();
+
+    // 1) Allowlisted client succeeds
+    let accept_trusted = tokio::spawn({
+        let ep = server_endpoint.clone();
+        async move {
+            let incoming = ep.accept().await.expect("incoming trusted connection");
+            incoming.await.expect("trusted mTLS handshake must succeed")
+        }
+    });
+    let trusted_crypto = build_client_crypto_config_with_identity(
+        TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+        Some(&trusted_client_id),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(trusted_crypto)));
+    let trusted_conn = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await
+        .expect("allowlisted client must complete mTLS handshake");
+    let server_trusted_conn = accept_trusted.await.unwrap();
+    assert!(
+        server_trusted_conn.peer_identity().is_some(),
+        "server must observe client certificate identity on mTLS connection"
+    );
+    trusted_conn.close(0u32.into(), b"done");
+    server_trusted_conn.close(0u32.into(), b"done");
+
+    // 2) Untrusted / revoked client certificate fails TLS 1.3 handshake
+    let accept_untrusted = tokio::spawn({
+        let ep = server_endpoint.clone();
+        async move {
+            let incoming = ep.accept().await.expect("incoming untrusted connection");
+            let res = incoming.await;
+            assert!(
+                res.is_err(),
+                "server must reject untrusted client certificate"
+            );
+        }
+    });
+    let untrusted_crypto = build_client_crypto_config_with_identity(
+        TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+        Some(&untrusted_client_id),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(untrusted_crypto)));
+    let untrusted_res = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await;
+    // In QUIC TLS 1.3, the client may finish sending its Finished flight before receiving the
+    // server's TLS certificate alert, so either connect fails directly or the connection closes
+    // immediately with a TLS alert before any stream can be used.
+    if let Ok(conn) = untrusted_res {
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed())
+            .await
+            .expect("server must promptly close connection for untrusted client cert");
+        assert!(
+            matches!(closed, quinn::ConnectionError::ConnectionClosed(_)),
+            "expected TLS alert ConnectionClosed for untrusted client cert, got {closed:?}"
+        );
+    }
+    accept_untrusted.await.unwrap();
+
+    // 3) Missing client certificate fails TLS 1.3 handshake when allowlist is active
+    let accept_missing = tokio::spawn({
+        let ep = server_endpoint.clone();
+        async move {
+            let incoming = ep
+                .accept()
+                .await
+                .expect("incoming unauthenticated connection");
+            let res = incoming.await;
+            assert!(
+                res.is_err(),
+                "server must reject missing client cert under PinnedClientAllowList"
+            );
+        }
+    });
+    let no_cert_crypto = build_client_crypto_config_with_identity(
+        TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+        None,
+    )
+    .unwrap();
+    client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(no_cert_crypto)));
+    let missing_res = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await;
+    if let Ok(conn) = missing_res {
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed())
+            .await
+            .expect("server must promptly close connection for missing client cert");
+        assert!(
+            matches!(closed, quinn::ConnectionError::ConnectionClosed(_)),
+            "expected TLS alert ConnectionClosed for missing client cert, got {closed:?}"
+        );
+    }
+    accept_missing.await.unwrap();
+
+    server_endpoint.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn accept_any_client_cert_requests_identity_and_allows_optional_missing_cert() {
+    let server_id = EphemeralIdentity::generate("quickmote.local").unwrap();
+    let client_id = EphemeralIdentity::generate("client.quickmote.local").unwrap();
+
+    let server_crypto = build_server_crypto_config_with_client_auth(
+        &server_id,
+        ClientAuthPolicy::AcceptAnyClientCert,
+    )
+    .unwrap();
+    let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server_endpoint = quinn::Endpoint::server(server_config, bind_addr).unwrap();
+    let server_addr = server_endpoint.local_addr().unwrap();
+    let mut client_ep = quinn::Endpoint::client(bind_addr).unwrap();
+
+    // Client presenting a certificate exposes peer_identity on server
+    let accept_with_cert = tokio::spawn({
+        let ep = server_endpoint.clone();
+        async move { ep.accept().await.unwrap().await.unwrap() }
+    });
+    let with_cert = build_client_crypto_config_with_identity(
+        TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+        Some(&client_id),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(with_cert)));
+    let c1 = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await
+        .unwrap();
+    let s1 = accept_with_cert.await.unwrap();
+    assert!(s1.peer_identity().is_some());
+    c1.close(0u32.into(), b"done");
+    s1.close(0u32.into(), b"done");
+
+    // Client without a certificate still connects with peer_identity == None
+    let accept_without_cert = tokio::spawn({
+        let ep = server_endpoint.clone();
+        async move { ep.accept().await.unwrap().await.unwrap() }
+    });
+    let without_cert = build_client_crypto_config_with_identity(
+        TrustPolicy::PinnedFingerprint(server_id.fingerprint()),
+        None,
+    )
+    .unwrap();
+    client_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(without_cert)));
+    let c2 = client_ep
+        .connect(server_addr, "quickmote.local")
+        .unwrap()
+        .await
+        .unwrap();
+    let s2 = accept_without_cert.await.unwrap();
+    assert!(s2.peer_identity().is_none());
+    c2.close(0u32.into(), b"done");
+    s2.close(0u32.into(), b"done");
+
     server_endpoint.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
 }

@@ -133,6 +133,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "M5 Verification Log"
+    },
+    "m6-verify": {
+      "description": "Verify M6 Complete MVP identity/pairing/trust/permissions/revocation, auto-reconnect & host state restoration, QUIC clipboard sync & Tailscale catalog, MVP CLI & live verify-mvp telemetry, M6 docs, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m6-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M6 Verification Log"
     }
   },
   "gates": {
@@ -151,7 +159,8 @@
         "m3-verify": { "mode": "blocking" },
         "m4-verify": { "mode": "blocking" },
         "large-screen-verify": { "mode": "blocking" },
-        "m5-verify": { "mode": "blocking" }
+        "m5-verify": { "mode": "blocking" },
+        "m6-verify": { "mode": "blocking" }
       }
     }
   }

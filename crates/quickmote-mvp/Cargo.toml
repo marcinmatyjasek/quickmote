@@ -1,0 +1,16 @@
+[package]
+name = "quickmote-mvp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Milestone M6 MVP core: persistent device identity, pairing, trust and permissions, Tailscale discovery, auto-reconnection, host state restoration, bidirectional clipboard sync, and resource evaluation"
+
+[lib]
+name = "quickmote_mvp"
+path = "src/lib.rs"
+
+[dependencies]
+quickmote-probe = { path = "../quickmote-probe" }
+quickmote-protocol = { path = "../quickmote-protocol" }
+rcgen = "0.13"
+sha2 = "0.10"

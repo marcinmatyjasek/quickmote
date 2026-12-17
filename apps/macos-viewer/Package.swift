@@ -24,6 +24,14 @@ let package = Package(
             name: "QuickmoteMacCapture",
             targets: ["QuickmoteMacCapture"]
         ),
+        .library(
+            name: "QuickmoteAppCore",
+            targets: ["QuickmoteAppCore"]
+        ),
+        .executable(
+            name: "Quickmote",
+            targets: ["Quickmote"]
+        ),
     ],
     targets: [
         .target(
@@ -53,6 +61,20 @@ let package = Package(
             name: "QuickmoteMacCaptureTests",
             dependencies: ["QuickmoteMacCaptureCore"],
             path: "Tests/QuickmoteMacCaptureTests"
+        ),
+        .target(
+            name: "QuickmoteAppCore",
+            path: "Sources/QuickmoteAppCore"
+        ),
+        .executableTarget(
+            name: "Quickmote",
+            dependencies: ["QuickmoteAppCore"],
+            path: "Sources/QuickmoteApp"
+        ),
+        .testTarget(
+            name: "QuickmoteAppTests",
+            dependencies: ["QuickmoteAppCore"],
+            path: "Tests/QuickmoteAppTests"
         ),
     ]
 )

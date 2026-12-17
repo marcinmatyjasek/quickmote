@@ -7,15 +7,18 @@ pub mod format;
 pub mod input_pipe;
 pub mod m4_bench;
 pub mod m5_verify;
+pub mod m6_mvp;
 pub mod runner;
 pub mod sink;
 
 pub use cli::{
     help_text, parse_args, version_text, CliAction, ClickLatencyBenchConfig, ClientCliConfig,
-    CompareRustDeskConfig, CursorModeChoice, DecoderChoice, EncoderChoice, HostCliConfig,
+    CompareRustDeskConfig, ConnectCliConfig, CursorModeChoice, DecoderChoice, DevicesAction,
+    DevicesCliConfig, DiagnosticsCliConfig, DisconnectCliConfig, EncoderChoice, HostCliConfig,
     HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
-    LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat, PortalSourceChoice, RenderSinkChoice,
-    VerifyMacOsConfig, ViewerLang, WaylandBackendChoice,
+    LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat, PairAction, PairCliConfig,
+    PortalSourceChoice, RenderSinkChoice, StatusCliConfig, VerifyMacOsConfig, VerifyMvpConfig,
+    ViewerLang, WakeCliConfig, WaylandBackendChoice,
 };
 pub use error::M2Error;
 pub use format::{
@@ -45,6 +48,15 @@ pub use m5_verify::{
     format_m5_verify_report, parse_mac_capture_probe_json, render_m5_verify_json,
     render_m5_verify_text, run_m5_input_translation_checks, run_verify_macos,
     M5InputTranslationChecks, M5QuicLoopbackSummary, M5VerifyReport, MacOsLiveBenchMetrics,
+};
+pub use m6_mvp::{
+    format_m6_verify_report, render_m6_verify_json, render_m6_verify_text, resolve_connect_target,
+    run_connect_cli, run_devices_cli, run_devices_cli_with_peers, run_diagnostics_cli,
+    run_disconnect_cli, run_disconnect_cli_with_hooks, run_pair_cli, run_status_cli,
+    run_verify_mvp, run_wake_cli, ActiveSessionRecord, ActiveSessionRegistry,
+    M6BidirectionalReadinessChecks, M6ClipboardSyncChecks, M6PerformanceAndResourcesSummary,
+    M6ReconnectAndRestoreChecks, M6TrustAndPairingChecks, M6VerifyReport, ResolvedConnectTarget,
+    TailscaleReachability,
 };
 pub use runner::{
     build_decoder, build_decoder_with_format, build_encoder, current_platform_id,
