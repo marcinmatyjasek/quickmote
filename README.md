@@ -6,10 +6,10 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 
 - **Architecture:** Shared Rust core for signaling, media pipeline, and bidirectional input/session state over direct peer-to-peer QUIC ([Quinn](https://github.com/quinn-rs/quinn)) across your Tailscale tailnet.
 - **Video & input pipeline:** Hardware-first H.264 encode/decode (VA-API / NVENC on Linux, VideoToolbox / `VTDecompressionSession` on macOS) with low-latency frame pacing, unreliable pointer datagrams (channel `1`), and priority-30 reliable input events.
-- **Native UIs:** SwiftUI (macOS — M2/M3 viewer in `apps/macos-viewer`), planned GTK4 (Linux/Ubuntu), and Kotlin with Jetpack Compose (Android), with English and Polish localization.
+- **Native UIs:** SwiftUI (macOS — M2/M3 viewer & M5 ScreenCaptureKit helper in `apps/macos-viewer`), GTK4 (Ubuntu/Linux — M5 viewer in `apps/linux-viewer`), and planned Kotlin/Compose (Android), with English and Polish localization.
 - **Primary performance target (live RustDesk comparison `UNVERIFIED`):** Cut RustDesk's median click-to-display latency in half at comparable visual quality while meeting absolute `< 30 ms` P50 / `< 50 ms` P95 / `< 80 ms` P99 targets. Local M4 in-process VideoToolbox loopback achieves `17.538 ms` P50 (`10.4x` faster than M3's `182.416 ms` FFmpeg pipes); live cross-host Tailscale vs RustDesk remains `UNVERIFIED`.
 
-## Current Status (Milestones M0–M4)
+## Current Status (Milestones M0–M5)
 
 - **Milestone M0 — Feasibility baseline (`quickmote-probe`):** Read-only, zero-dependency Rust CLI probe (`crates/quickmote-probe`) classifying host capabilities and the 5-state host session matrix. See [docs/m0-feasibility.md](docs/m0-feasibility.md).
 - **Milestone M1 — Capture & hardware-first H.264 encoding (`quickmote-media`, `quickmote-capture`, `quickmote-m1-bench`):** Hardware-first H.264 codec negotiation, Annex-B framing, Wayland Mutter/Portal ScreenCast capture with `0600` `restore_token` persistence, and 5-state Ubuntu verification (Scenarios 1–2 verified; 3–5 remain `UNVERIFIED`). See [docs/m1-capture-encode.md](docs/m1-capture-encode.md).
@@ -17,13 +17,14 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 - **Milestone M3 — Control Ubuntu from the Mac over QUIC (`quickmote-protocol`, `quickmote-input`, `quickmote-transport`, `quickmote-m2`, `apps/macos-viewer`):** Channel-1 pointer datagrams, priority-30 reliable `InputEvents`, macOS-to-Linux keymap + Polish diacritics (`ą ć ę ł ń ó ś ź ż`), Wayland RemoteDesktop injection, native SwiftUI input capture (`QM3P`/`QM3I`), and `click-latency-bench`. Live cross-host Tailscale control remains `UNVERIFIED`. See [docs/m3-input-control.md](docs/m3-input-control.md).
 - **Milestone M4 — Optimization, visual quality, network adaptation & RustDesk comparison (`quickmote-media`, `quickmote-transport`, `quickmote-m2`, `scripts/rustdesk-latency-bench.py`):** In-process Apple VideoToolbox (`17.538 ms` P50 720p60 loopback vs `182.416 ms` M3 FFmpeg pipes), objective PSNR/SSIM/Sobel text sharpness, adaptive bitrate/motion-to-still sharpness restoration & intentional FPS accounting, isolated network impairment matrix (`m4-matrix-bench`), and `compare-rustdesk` evaluator. Live Tailscale Quickmote vs RustDesk & high-speed camera latency remain `UNVERIFIED`. See [docs/m4-optimization-comparison.md](docs/m4-optimization-comparison.md).
 - **Large-Screen (`5120 × 1440`) Optimization:** Hardware HEVC auto-selection above 4096 px (`VideoToolbox` + Linux Wayland `nvh265enc`/`h265parse` + macOS Swift viewer `IOSurface`), unthrottled BBR QUIC datagram streaming, and zero-allocation motion metrics — lifting `5120 × 1440` loopback from `33.8` to `88.8 FPS` and click latency from `58.8/120.6 ms` (FAIL) to `16.9/27.9 ms` P50/P95 (PASS). See [docs/large-screen-5120x1440-optimization.md](docs/large-screen-5120x1440-optimization.md).
+- **Milestone M5 — Control the Mac from Ubuntu (`quickmote-capture`, `quickmote-input`, `quickmote-m2`, `apps/macos-viewer`, `apps/linux-viewer`):** Live macOS `ScreenCaptureKit` host capture (`QuickmoteMacCapture`, `1.48–1.90 ms` P50 capture, zero-picker reconnect), native CoreGraphics `CGEvent` host injection, Linux-to-macOS shortcut & Polish diacritic translation, native Linux GTK4 viewer (`--render linux-window`, EN/PL HUD), and `verify-macos` 5-state audit (`6.26 ms` 720p60 / `18.56 ms` 1440p60 QUIC loopback P50). Live cross-host Ubuntu→Mac Tailscale, locked screen, headless, and FileVault cold-reboot remain `UNVERIFIED` / documented platform limitations. See [docs/m5-macos-host.md](docs/m5-macos-host.md).
 
 ## Prerequisites
 
 - **Rust toolchain (edition 2021):** `rustc`, `cargo`, `rustfmt`, and `clippy`.
 - **FFmpeg (`ffmpeg`):** Required for live H.264 encode/decode benchmarks in `quickmote-m1-bench` and `quickmote-m2`.
 - **Swift toolchain (macOS 13+):** `swift` for building and testing `apps/macos-viewer`.
-- **Python 3 (`python3`):** Optional GTK3/Tkinter target (`scripts/click-latency-target.py`) for live click-to-display latency benchmarks.
+- **Python 3 (`python3`):** Required for the Linux GTK4 viewer (`apps/linux-viewer`, with `python3-gi` + `gir1.2-gtk-4.0` on Ubuntu) and optional latency helper scripts (`scripts/click-latency-target.py`).
 - **Tailscale:** Installed and logged into your tailnet for live peer path detection and Tailscale QUIC sessions.
 - **Proofly CLI (optional):** `proofly` for running the local verification Gate configured in `proofly.config.json`.
 - **Linux/Ubuntu host utilities:** `vainfo`, `lspci`, `nvidia-smi` (NVIDIA hosts), PipeWire, and `gstreamer1.0-tools` / `gstreamer1.0-pipewire`.
@@ -52,10 +53,18 @@ cargo run -p quickmote-m2 -- compare-rustdesk --template
 python3 scripts/rustdesk-latency-bench.py --self-test
 cargo run -p quickmote-m2 -- compare-rustdesk --quickmote <qm.json> --rustdesk <rd.json> --json
 
-# Build, test, and self-test the native macOS SwiftUI viewer
-(cd apps/macos-viewer && swift test && swift build && .build/debug/QuickmoteViewer --self-test)
+# Build, test, and self-test the native macOS SwiftUI viewer & ScreenCaptureKit helper + Linux GTK4 viewer
+(cd apps/macos-viewer && swift test && swift build && .build/debug/QuickmoteViewer --self-test && .build/debug/QuickmoteMacCapture --self-test)
+python3 apps/linux-viewer/quickmote_linux_viewer.py --self-test
 
-# Stream & control Ubuntu host over Tailscale from Mac (replace placeholders with tailnet values)
+# M5: Verify macOS host (ScreenCaptureKit -> VideoToolbox, QUIC loopback, 5-state matrix)
+cargo run --release -p quickmote-m2 -- verify-macos --text
+
+# Stream & control Mac host from Ubuntu over Tailscale (M5: Ubuntu -> Mac)
+cargo run --release -p quickmote-m2 -- host --bind <mac-tailscale-ip>:4433 --source macos --input macos --encoder videotoolbox --width 2560 --height 1440 --fps 60
+cargo run --release -p quickmote-m2 -- client --connect <mac-tailscale-ip>:4433 --fingerprint <sha256-hex> --render linux-window --input-mode auto-translate --lang pl
+
+# Stream & control Ubuntu host from Mac over Tailscale (M2–M4: Mac -> Ubuntu)
 cargo run -p quickmote-m2 -- host --bind <ubuntu-tailscale-ip>:4433 --source wayland --unattended --input auto --encoder auto
 cargo run -p quickmote-m2 -- client --connect <ubuntu-tailscale-ip>:4433 --fingerprint <sha256-hex> --render macos-window --input-mode auto-translate --lang pl
 

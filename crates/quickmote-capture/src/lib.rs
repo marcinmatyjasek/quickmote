@@ -3,6 +3,8 @@
 
 pub mod frame;
 pub mod linux;
+pub mod macos;
+pub mod macos_matrix;
 pub mod matrix;
 pub mod portal;
 pub mod synthetic;
@@ -17,6 +19,15 @@ pub use frame::{
 pub use linux::{
     build_pipewire_gstreamer_plan, build_x11grab_ffmpeg_plan, select_linux_capture_strategy,
     CaptureCommandPlan, LinuxSessionContext,
+};
+pub use macos::{
+    encode_qmmc_frame, parse_macos_capture_control_line, read_next_qmmc_frame,
+    resolve_macos_capture_binary, MacOsCaptureConfig, MacOsCaptureReady, MacOsScreenCaptureSource,
+    QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
+};
+pub use macos_matrix::{
+    evaluate_macos_m5_matrix, M5ExperimentMatrix, M5ScenarioId, M5ScenarioResult,
+    MacOsHostAuditSnapshot,
 };
 pub use matrix::{ExperimentStatus, M1ExperimentMatrix, M1ScenarioId, M1ScenarioResult};
 pub use portal::{

@@ -37,6 +37,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
     public var enableInput: Bool
     public var inputModeLabel: String
     public var touchpadPassthrough: Bool
+    public var showLocalCursor: Bool
     public var selfTest: Bool
     public var showHelp: Bool
     public var showVersion: Bool
@@ -48,6 +49,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
         enableInput: Bool = false,
         inputModeLabel: String = "auto-translate",
         touchpadPassthrough: Bool = false,
+        showLocalCursor: Bool = false,
         selfTest: Bool = false,
         showHelp: Bool = false,
         showVersion: Bool = false
@@ -58,6 +60,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
         self.enableInput = enableInput
         self.inputModeLabel = inputModeLabel
         self.touchpadPassthrough = touchpadPassthrough
+        self.showLocalCursor = showLocalCursor
         self.selfTest = selfTest
         self.showHelp = showHelp
         self.showVersion = showVersion
@@ -77,6 +80,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
       --input-mode <auto-translate|physical>
                                             Input mapping mode label (default: auto-translate)
       --touchpad-passthrough                Enable native multitouch trackpad passthrough over stdout (QM3T)
+      --show-local-cursor                   Keep native macOS local cursor visible (0ms mode when host hides cursor)
       --self-test                           Run headless binary protocol, CGImage, localization, and latency self-test
       -h, --help                            Show this help message and exit
       -V, --version                         Show version information and exit
@@ -154,6 +158,12 @@ public struct ViewerCliOptions: Equatable, Sendable {
                     throw CliParseError.unknownOption(arg)
                 }
                 options.touchpadPassthrough = true
+
+            case "--show-local-cursor":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.showLocalCursor = true
 
             case "--self-test":
                 if inlineValue != nil {

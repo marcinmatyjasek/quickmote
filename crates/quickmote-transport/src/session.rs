@@ -395,6 +395,15 @@ impl HostVideoSession {
             .contains(FeatureFlags::INPUT_CONTROL)
     }
 
+    /// Returns `true` when [`FeatureFlags::CLIENT_CURSOR`] was negotiated (host hides cursor from
+    /// video so client renders a 0 ms local cursor).
+    #[must_use]
+    pub const fn client_cursor_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::CLIENT_CURSOR)
+    }
+
     /// Takes exclusive ownership of the host-side [`HostInputReceiver`] for this session.
     ///
     /// Taking the receiver allows remote input handling to run concurrently with video streaming
@@ -865,6 +874,15 @@ impl ClientVideoSession {
         self.negotiated
             .active_features
             .contains(FeatureFlags::INPUT_CONTROL)
+    }
+
+    /// Returns `true` when [`FeatureFlags::CLIENT_CURSOR`] was negotiated (host hides cursor from
+    /// video so client renders a 0 ms local cursor).
+    #[must_use]
+    pub const fn client_cursor_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::CLIENT_CURSOR)
     }
 
     /// Takes exclusive ownership of the client-side [`ClientInputSender`] for this session.

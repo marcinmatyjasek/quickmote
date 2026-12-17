@@ -10,15 +10,17 @@ use std::time::{Duration, Instant};
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
     CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
-    DirectEncoderPreference, EncodedFrameSource, FrameSource, PortalCursorMode, PortalSourceType,
-    SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
+    DirectEncoderPreference, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
+    MacOsScreenCaptureSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
+    SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
     WaylandEncodedH264Source, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
 };
 use quickmote_input::{
     evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
-    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode, MacKeyInput,
-    NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector, RgbColor,
-    WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
+    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode,
+    LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput, MacOsCgEventInjector,
+    MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
+    RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, ClientVideoMetricsCollector,
@@ -46,13 +48,18 @@ use quickmote_transport::{
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    ClickLatencyBenchConfig, ClientCliConfig, DecoderChoice, EncoderChoice, HostCliConfig,
-    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
+    ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice, DecoderChoice, EncoderChoice,
+    HostCliConfig, HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
     LoopbackBenchConfig, PortalSourceChoice, RenderSinkChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
-use crate::input_pipe::{read_next_viewer_input, translate_viewer_input, TranslatedViewerInput};
-use crate::sink::{FrameSink, HeadlessBenchSink, MacOsWindowSink, ViewerTelemetry};
+use crate::input_pipe::{
+    read_next_viewer_input, translate_linux_viewer_input, translate_viewer_input,
+    TranslatedViewerInput,
+};
+use crate::sink::{
+    FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, ViewerTelemetry,
+};
 
 /// JSON schema version emitted by `quickmote-m2` reports.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -261,7 +268,9 @@ pub fn negotiation_offer_for_codec(
         .union(FeatureFlags::DIAGNOSTICS)
         .union(FeatureFlags::VIDEO_FEC);
     if enable_input {
-        features = features.union(FeatureFlags::INPUT_CONTROL);
+        features = features
+            .union(FeatureFlags::INPUT_CONTROL)
+            .union(FeatureFlags::CLIENT_CURSOR);
         if enable_touchpad_multitouch {
             features = features.union(FeatureFlags::TOUCHPAD_MULTITOUCH);
         }
@@ -524,6 +533,48 @@ pub fn build_decoder_with_format(
     }
 }
 
+const DEFAULT_MACOS_MAX_CAPTURE_WIDTH: u32 = 3840;
+const DEFAULT_MACOS_MAX_CAPTURE_HEIGHT: u32 = 2160;
+
+fn build_macos_capture_config(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+) -> MacOsCaptureConfig {
+    let (width, height) = if config.explicit_dimensions {
+        (config.width, config.height)
+    } else {
+        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) so ultrawide and
+        // Retina macOS displays capture crisply within H.264 hardware limits with zero black bars.
+        (
+            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
+            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+        )
+    };
+    MacOsCaptureConfig {
+        width,
+        height,
+        fps: config.fps,
+        pixel_format: preferred_wayland_capture_format(width, height),
+        display_id: config.display_id,
+        max_frames,
+        capture_bin: None,
+        start_timeout_secs: 10,
+        show_cursor: config.cursor == CursorModeChoice::Embedded,
+    }
+}
+
+/// Extracts the numeric macOS `CGDirectDisplayID` from [`CaptureSourceInfo::display_id`]
+/// (`"macos-display-<id> (...)"`), if present.
+#[must_use]
+pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
+    let rest = source_display_id.strip_prefix("macos-display-")?;
+    let digits = rest.split(|ch: char| !ch.is_ascii_digit()).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
 fn build_host_source(
     config: &HostCliConfig,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
@@ -546,17 +597,47 @@ fn build_host_source(
         HostSourceChoice::Wayland => {
             if platform != Platform::Linux {
                 return Err(M2Error::Cli(
-                    "capture source `wayland` requires a Linux host; use `--source synthetic` or `--source auto`"
+                    "capture source `wayland` requires a Linux host; use `--source macos`, `--source synthetic`, or `--source auto`"
                         .to_string(),
                 ));
             }
             let live = connect_wayland_source(config, max_frames, !config.unattended)?;
             Ok((Box::new(live), warnings))
         }
+        HostSourceChoice::MacOs => {
+            if platform != Platform::MacOs {
+                return Err(M2Error::Cli(
+                    "capture source `macos` requires a macOS host; use `--source wayland`, `--source synthetic`, or `--source auto`"
+                        .to_string(),
+                ));
+            }
+            let capture_cfg = build_macos_capture_config(config, max_frames);
+            let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
+            Ok((Box::new(live), warnings))
+        }
         HostSourceChoice::Auto => {
-            if platform != Platform::Linux {
+            if platform == Platform::MacOs {
+                let capture_cfg = build_macos_capture_config(config, max_frames);
+                match MacOsScreenCaptureSource::connect(capture_cfg) {
+                    Ok(live) => Ok((Box::new(live), warnings)),
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "Live macOS ScreenCaptureKit capture unavailable ({err}); selected synthetic frame source."
+                        )));
+                        let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+                            width: config.width,
+                            height: config.height,
+                            fps: config.fps,
+                            pixel_format: CapturePixelFormat::Bgra8,
+                            max_frames,
+                            pace_realtime: config.pace_realtime,
+                        })?;
+                        Ok((Box::new(source), warnings))
+                    }
+                }
+            } else if platform != Platform::Linux {
                 warnings.push(format!(
-                    "Live Wayland desktop capture is unavailable on `{}`; selected synthetic frame source.",
+                    "Live desktop capture is unavailable on `{}`; selected synthetic frame source.",
                     platform.as_str()
                 ));
                 let source = SyntheticFrameSource::new(SyntheticSourceConfig {
@@ -640,7 +721,10 @@ fn connect_wayland_source(
         profile: config.profile.clone(),
         token_store_dir,
         source_types,
-        cursor_mode: PortalCursorMode::Embedded,
+        cursor_mode: match config.cursor {
+            CursorModeChoice::Local => PortalCursorMode::Hidden,
+            CursorModeChoice::Embedded => PortalCursorMode::Embedded,
+        },
         allow_interactive,
         start_timeout_secs: if allow_interactive { 120 } else { 5 },
         backend_preference,
@@ -1540,11 +1624,18 @@ struct ClientInputBridge {
     sender_task: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientInputDirection {
+    MacToLinux,
+    LinuxToMac,
+}
+
 impl ClientInputBridge {
     fn start(
         mut stdout: ChildStdout,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
+        direction: ClientInputDirection,
     ) -> Self {
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, Vec<InputEventPayload>)>(256);
         let pointer_sender = input_sender.pointer_sender();
@@ -1559,31 +1650,46 @@ impl ClientInputBridge {
             InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
             InputModeChoice::Physical => KeyMappingMode::Physical,
         };
+        let linux_key_mode = match mode {
+            InputModeChoice::AutoTranslate => LinuxKeyMappingMode::AutoTranslate,
+            InputModeChoice::Physical => LinuxKeyMappingMode::Physical,
+        };
 
         std::thread::spawn(move || {
-            let mut translator = InputTranslator::new(key_mode);
+            let mut mac_translator = InputTranslator::new(key_mode);
+            let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
             loop {
                 match read_next_viewer_input(&mut stdout) {
-                    Ok(Some(msg)) => match translate_viewer_input(msg, &mut translator) {
-                        TranslatedViewerInput::Pointer(pos) => {
-                            // Zero-hop fast path: send pointer datagrams directly on Quinn without
-                            // routing through a mutex or Tokio task wakeup.
-                            if pointer_sender
-                                .send_pointer_position(pos.x_norm, pos.y_norm, pos.client_ts_us)
-                                .is_ok()
-                            {
-                                reader_sent_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(msg)) => {
+                        let translated = match direction {
+                            ClientInputDirection::MacToLinux => {
+                                translate_viewer_input(msg, &mut mac_translator)
+                            }
+                            ClientInputDirection::LinuxToMac => {
+                                translate_linux_viewer_input(msg, &mut linux_translator)
+                            }
+                        };
+                        match translated {
+                            TranslatedViewerInput::Pointer(pos) => {
+                                // Zero-hop fast path: send pointer datagrams directly on Quinn without
+                                // routing through a mutex or Tokio task wakeup.
+                                if pointer_sender
+                                    .send_pointer_position(pos.x_norm, pos.y_norm, pos.client_ts_us)
+                                    .is_ok()
+                                {
+                                    reader_sent_counter.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            TranslatedViewerInput::Events {
+                                client_ts_us,
+                                payloads,
+                            } => {
+                                if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
+                                    break;
+                                }
                             }
                         }
-                        TranslatedViewerInput::Events {
-                            client_ts_us,
-                            payloads,
-                        } => {
-                            if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
-                                break;
-                            }
-                        }
-                    },
+                    }
                     Ok(None) => break,
                     Err(err) => {
                         let mut guard = reader_warnings
@@ -1671,18 +1777,25 @@ fn spawn_macos_window_with_input(
             .negotiated()
             .active_features
             .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
-    let mut mac_sink = MacOsWindowSink::spawn_with_input_options(
+    let hide_local_cursor = !session.client_cursor_enabled();
+    let mut mac_sink = MacOsWindowSink::spawn_with_full_options(
         config.lang.as_str(),
         None,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
         touchpad_passthrough,
+        hide_local_cursor,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(stdout, sender, config.input_mode))
+            Some(ClientInputBridge::start(
+                stdout,
+                sender,
+                config.input_mode,
+                ClientInputDirection::MacToLinux,
+            ))
         } else {
             None
         }
@@ -1690,6 +1803,38 @@ fn spawn_macos_window_with_input(
         None
     };
     Ok((mac_sink, input_bridge))
+}
+
+fn spawn_linux_window_with_input(
+    config: &ClientCliConfig,
+    session: &mut ClientVideoSession,
+    input_active: bool,
+) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
+    let hide_local_cursor = !session.client_cursor_enabled();
+    let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
+        config.lang.as_str(),
+        None,
+        config.viewer_bin.as_deref(),
+        input_active,
+        config.input_mode.as_str(),
+        hide_local_cursor,
+    )?;
+    let input_bridge = if input_active {
+        if let Some(stdout) = linux_sink.take_input_stdout() {
+            let sender = session.take_input_sender()?;
+            Some(ClientInputBridge::start(
+                stdout,
+                sender,
+                config.input_mode,
+                ClientInputDirection::LinuxToMac,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((linux_sink, input_bridge))
 }
 
 struct ClientStreamOptions<'a> {
@@ -2491,6 +2636,7 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
 
 fn build_host_input_injector(
     config: &HostCliConfig,
+    captured_macos_display_id: Option<u32>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
     let platform = Platform::current();
@@ -2508,6 +2654,12 @@ fn build_host_input_injector(
         cfg
     };
 
+    let build_macos_input_cfg = || -> MacOsInputConfig {
+        let mut cfg = MacOsInputConfig::new();
+        cfg.display_id = captured_macos_display_id.or(config.display_id);
+        cfg
+    };
+
     match config.input {
         InputInjectorChoice::None => Ok((Box::new(NoopInputInjector::new()), warnings)),
         InputInjectorChoice::Fake => Ok((Box::new(FakeInputInjector::new()), warnings)),
@@ -2518,10 +2670,32 @@ fn build_host_input_injector(
             }
             Ok((Box::new(injector), warnings))
         }
+        InputInjectorChoice::MacOs => {
+            let injector = MacOsCgEventInjector::connect(build_macos_input_cfg())?;
+            Ok((Box::new(injector), warnings))
+        }
         InputInjectorChoice::Auto => {
-            if platform != Platform::Linux {
+            if platform == Platform::MacOs {
+                if matches!(config.source, HostSourceChoice::Synthetic) {
+                    warnings.push(
+                        "Synthetic capture source selected on macOS; using fake input injector (pass `--input macos` to force live CoreGraphics CGEvent injection)."
+                            .to_string(),
+                    );
+                    Ok((Box::new(FakeInputInjector::new()), warnings))
+                } else {
+                    match MacOsCgEventInjector::connect(build_macos_input_cfg()) {
+                        Ok(injector) => Ok((Box::new(injector), warnings)),
+                        Err(err) => {
+                            warnings.push(sanitize_text(&format!(
+                                "macOS CoreGraphics CGEvent input injection unavailable ({err}); selected fake input injector."
+                            )));
+                            Ok((Box::new(FakeInputInjector::new()), warnings))
+                        }
+                    }
+                }
+            } else if platform != Platform::Linux {
                 warnings.push(format!(
-                    "Live Wayland RemoteDesktop input injection is unavailable on `{}`; selected fake input injector.",
+                    "Live input injection is unavailable on `{}`; selected fake input injector.",
                     platform.as_str()
                 ));
                 Ok((Box::new(FakeInputInjector::new()), warnings))
@@ -2602,7 +2776,10 @@ fn try_connect_direct_wayland_encoded(
         profile: config.profile.clone(),
         token_store_dir,
         source_types,
-        cursor_mode: PortalCursorMode::Embedded,
+        cursor_mode: match config.cursor {
+            CursorModeChoice::Local => PortalCursorMode::Hidden,
+            CursorModeChoice::Embedded => PortalCursorMode::Embedded,
+        },
         allow_interactive,
         start_timeout_secs: if allow_interactive { 120 } else { 5 },
         backend_preference,
@@ -3152,12 +3329,14 @@ pub async fn run_host_cli(
         None => {
             let (source, src_warnings) = build_host_source(config)?;
             warnings.extend(src_warnings);
-            let input_format = convert_pixel_format(source.source_info().pixel_format);
+            let actual_info = source.source_info().clone();
+            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
+            let input_format = convert_pixel_format(actual_info.pixel_format);
             let enc_config = EncoderConfig {
-                dimensions,
-                fps: config.fps,
+                dimensions: actual_dimensions,
+                fps: actual_info.fps.max(1),
                 bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(config.fps),
+                keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
                 input_format,
                 vaapi_device: None,
             };
@@ -3168,13 +3347,17 @@ pub async fn run_host_cli(
             } = build_encoder(config.encoder, enc_config)?;
             warnings.extend(enc_warnings);
             let video_params = VideoStreamParams {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
+                width: actual_info.width,
+                height: actual_info.height,
+                fps: actual_info.fps.max(1),
                 encoder_backend: negotiated_encoder.backend,
                 hardware_accelerated: negotiated_encoder.backend.is_hardware(),
             };
-            let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
+            let label = format!(
+                "{}:{}",
+                actual_info.kind.as_str(),
+                negotiated_encoder.backend.as_str()
+            );
             (
                 HostPipelineChoice::RawAndEncoder { source, encoder },
                 video_params,
@@ -3183,7 +3366,14 @@ pub async fn run_host_cli(
         }
     };
 
-    let (injector, input_warnings) = build_host_input_injector(config)?;
+    let captured_macos_display_id = match &pipeline {
+        HostPipelineChoice::RawAndEncoder { source, .. } => {
+            parse_macos_source_display_id(&source.source_info().display_id)
+        }
+        HostPipelineChoice::DirectEncoded(_) => None,
+    };
+
+    let (injector, input_warnings) = build_host_input_injector(config, captured_macos_display_id)?;
     warnings.extend(input_warnings);
 
     let network_policy = if config.allow_loopback {
@@ -3202,10 +3392,16 @@ pub async fn run_host_cli(
         HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
     };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
+    let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
+    if config.cursor != CursorModeChoice::Local {
+        host_offer.features = FeatureFlags::from_bits(
+            host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+        );
+    }
     let server = QuicVideoServer::bind_with_timeouts(
         config.bind,
         HostStreamConfig {
-            offer: negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec),
+            offer: host_offer,
             video: video_params.clone(),
             network_policy,
         },
@@ -3215,13 +3411,21 @@ pub async fn run_host_cli(
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
     let touchpad_label = if offer_touchpad {
-        "uinput-multitouch"
+        if Platform::current() == Platform::MacOs {
+            "macos-gestures"
+        } else {
+            "uinput-multitouch"
+        }
     } else {
         "fallback-gestures"
     };
+    let cursor_label = match config.cursor {
+        CursorModeChoice::Local => "local-0ms",
+        CursorModeChoice::Embedded => "embedded",
+    };
     let idle_label = format_idle_timeout_label(config.idle_timeout_secs);
     eprintln!(
-        "Quickmote M2 host ready ({pipeline_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
+        "Quickmote M2 host ready ({pipeline_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
     );
     for warning in &warnings {
         eprintln!("warning: {warning}");
@@ -3345,6 +3549,11 @@ pub async fn run_client_cli(
             let (mac_sink, bridge) =
                 spawn_macos_window_with_input(config, &mut session, input_active)?;
             (Box::new(mac_sink), bridge)
+        }
+        RenderSinkChoice::LinuxWindow => {
+            let (linux_sink, bridge) =
+                spawn_linux_window_with_input(config, &mut session, input_active)?;
+            (Box::new(linux_sink), bridge)
         }
     };
 

@@ -59,6 +59,7 @@ final class ViewerState: ObservableObject {
     let customTitle: String?
     let inputModeLabel: String
     let touchpadPassthroughEnabled: Bool
+    let showLocalCursor: Bool
     var localShortcuts: LocalShortcutProfile = .default
     var onRequestClose: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
@@ -99,6 +100,7 @@ final class ViewerState: ObservableObject {
         self.inputCaptureActive = options.enableInput
         self.inputModeLabel = options.inputModeLabel
         self.touchpadPassthroughEnabled = options.touchpadPassthrough
+        self.showLocalCursor = options.showLocalCursor
         self.inputWriter = options.enableInput ? InputPipeWriter(fileDescriptor: STDOUT_FILENO) : nil
     }
 

@@ -55,6 +55,9 @@ impl FeatureFlags {
     pub const VIDEO_FEC: Self = Self(1 << 8);
     /// Native virtual multitouch touchpad passthrough (`NSTouch` -> `/dev/uinput`).
     pub const TOUCHPAD_MULTITOUCH: Self = Self(1 << 9);
+    /// Host hides its cursor from the encoded video stream so the client renders a 0 ms local
+    /// hardware cursor without double-cursor ghosting.
+    pub const CLIENT_CURSOR: Self = Self(1 << 10);
 
     /// Returns an empty feature set with no flags enabled.
     #[must_use]

@@ -656,6 +656,38 @@ impl MacOsWindowSink {
         input_mode: &str,
         touchpad_passthrough: bool,
     ) -> Result<Self, M2Error> {
+        Self::spawn_with_full_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            touchpad_passthrough,
+            true,
+        )
+    }
+
+    /// Resolves and spawns `QuickmoteViewer` with explicit remote input, touchpad passthrough, and
+    /// local cursor visibility flags.
+    ///
+    /// When `hide_local_cursor` is `false` (i.e. host negotiated [`quickmote_protocol::FeatureFlags::CLIENT_CURSOR`]
+    /// and omitted its cursor from the video stream), passes `--show-local-cursor` so macOS renders
+    /// a 0 ms native local cursor without double-cursor ghosting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not expose the expected stdin/stdout pipes.
+    #[allow(clippy::too_many_arguments)] // -- explicit viewer spawn options matching MacOsWindowSink API
+    pub fn spawn_with_full_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        touchpad_passthrough: bool,
+        hide_local_cursor: bool,
+    ) -> Result<Self, M2Error> {
         let binary = resolve_viewer_binary(viewer_bin)?;
         let mut cmd = Command::new(&binary);
         cmd.args(["--lang", lang]);
@@ -669,6 +701,9 @@ impl MacOsWindowSink {
             cmd.args(["--input-mode", input_mode]);
             if touchpad_passthrough {
                 cmd.arg("--touchpad-passthrough");
+            }
+            if !hide_local_cursor {
+                cmd.arg("--show-local-cursor");
             }
             cmd.stdout(Stdio::piped());
         } else {
@@ -769,6 +804,209 @@ impl FrameSink for MacOsWindowSink {
 }
 
 impl Drop for MacOsWindowSink {
+    fn drop(&mut self) {
+        if let Some(mut pipe) = self.pipe.take() {
+            let _ = pipe.finish();
+            drop(pipe);
+        }
+        if let Some(mut child) = self.child.take() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the native Linux GTK4 `quickmote_linux_viewer.py` script path.
+///
+/// Search order:
+/// 1. Explicit `--viewer-bin <path>` when supplied.
+/// 2. `apps/linux-viewer/quickmote_linux_viewer.py` relative to current directory or workspace
+///    ancestors (up to 4 levels).
+///
+/// # Errors
+///
+/// Returns [`M2Error::Sink`] if no matching script file is found.
+pub fn resolve_linux_viewer_script(explicit: Option<&Path>) -> Result<PathBuf, M2Error> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        return Err(M2Error::Sink(
+            "specified --viewer-bin path does not exist or is not a regular file".to_string(),
+        ));
+    }
+
+    let relative = "apps/linux-viewer/quickmote_linux_viewer.py";
+    let direct = PathBuf::from(relative);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join(relative);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    Err(M2Error::Sink(
+        "could not find apps/linux-viewer/quickmote_linux_viewer.py (run from workspace root or pass `--viewer-bin <path>`)"
+            .to_string(),
+    ))
+}
+
+/// Frame sink that spawns the native Linux GTK4 viewer (`apps/linux-viewer/quickmote_linux_viewer.py`)
+/// and streams `QM2F` / `QM2M` / `QM2E` packets into its standard input via [`PipeViewerSink`],
+/// optionally reading `QM3P` / `QM3I` remote input events from its standard output.
+pub struct LinuxWindowSink {
+    pipe: Option<PipeViewerSink<ChildStdin>>,
+    input_stdout: Option<ChildStdout>,
+    child: Option<Child>,
+}
+
+impl fmt::Debug for LinuxWindowSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxWindowSink")
+            .field("pipe_open", &self.pipe.is_some())
+            .field("input_stdout_available", &self.input_stdout.is_some())
+            .field("child_active", &self.child.is_some())
+            .finish()
+    }
+}
+
+impl LinuxWindowSink {
+    /// Resolves and spawns the Linux GTK4 viewer with optional M5 remote input capture over
+    /// `stdout` (`QM3P` / `QM3I` including `"kind": "linux_key"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer script cannot be located, `python3` cannot be
+    /// spawned, or stdin/stdout pipes are unavailable.
+    pub fn spawn_with_input(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+    ) -> Result<Self, M2Error> {
+        Self::spawn_with_input_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            false,
+        )
+    }
+
+    /// Resolves and spawns the Linux GTK4 viewer with explicit remote input and local cursor
+    /// visibility flags.
+    ///
+    /// When `hide_local_cursor` is `true` (host embeds its cursor in the video stream), passes
+    /// `--hide-local-cursor` so GTK4 hides the local Ubuntu cursor over the video surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer script cannot be located, `python3` cannot be
+    /// spawned, or stdin/stdout pipes are unavailable.
+    pub fn spawn_with_input_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        hide_local_cursor: bool,
+    ) -> Result<Self, M2Error> {
+        let script = resolve_linux_viewer_script(viewer_bin)?;
+        let mut cmd = Command::new("python3");
+        cmd.arg(&script).args(["--lang", lang]);
+        if let Some(title) = window_title {
+            if !title.is_empty() {
+                cmd.args(["--title", title]);
+            }
+        }
+        if enable_input {
+            cmd.arg("--enable-input");
+            cmd.args(["--input-mode", input_mode]);
+            if hide_local_cursor {
+                cmd.arg("--hide-local-cursor");
+            }
+            cmd.stdout(Stdio::piped());
+        } else {
+            cmd.stdout(Stdio::inherit());
+        }
+        cmd.stdin(Stdio::piped()).stderr(Stdio::inherit());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| M2Error::Sink(format!("failed to spawn Linux GTK4 viewer: {err}")))?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            M2Error::Sink("failed to acquire Linux GTK4 viewer stdin pipe".to_string())
+        })?;
+        let input_stdout = if enable_input {
+            Some(child.stdout.take().ok_or_else(|| {
+                M2Error::Sink("failed to acquire Linux GTK4 viewer stdout input pipe".to_string())
+            })?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            pipe: Some(PipeViewerSink::new(stdin)),
+            input_stdout,
+            child: Some(child),
+        })
+    }
+
+    /// Takes ownership of the piped Linux GTK4 viewer standard output carrying `QM3P`/`QM3I`
+    /// remote input packets when spawned with `enable_input = true`.
+    pub fn take_input_stdout(&mut self) -> Option<ChildStdout> {
+        self.input_stdout.take()
+    }
+}
+
+impl FrameSink for LinuxWindowSink {
+    fn name(&self) -> &'static str {
+        "linux-window"
+    }
+
+    fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("Linux GTK4 viewer pipe is already closed".to_string()))?;
+        pipe.present(frame)
+    }
+
+    fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("Linux GTK4 viewer pipe is already closed".to_string()))?;
+        pipe.publish_telemetry(telemetry)
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        if let Some(mut pipe) = self.pipe.take() {
+            let _ = pipe.finish();
+            drop(pipe);
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LinuxWindowSink {
     fn drop(&mut self) {
         if let Some(mut pipe) = self.pipe.take() {
             let _ = pipe.finish();

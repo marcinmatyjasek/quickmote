@@ -125,6 +125,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "Large-Screen 5120x1440 Verification Log"
+    },
+    "m5-verify": {
+      "description": "Verify M5 macOS host ScreenCaptureKit capture, CoreGraphics CGEvent input & Linux-to-macOS keymap, native Linux GTK4 viewer, live verify-macos telemetry, M5 docs, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m5-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M5 Verification Log"
     }
   },
   "gates": {
@@ -142,7 +150,8 @@
         "m2-verify": { "mode": "blocking" },
         "m3-verify": { "mode": "blocking" },
         "m4-verify": { "mode": "blocking" },
-        "large-screen-verify": { "mode": "blocking" }
+        "large-screen-verify": { "mode": "blocking" },
+        "m5-verify": { "mode": "blocking" }
       }
     }
   }

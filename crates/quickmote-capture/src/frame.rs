@@ -65,6 +65,8 @@ pub enum CaptureSourceKind {
     X11Grab,
     /// Headless virtual monitor output.
     HeadlessVirtual,
+    /// macOS `ScreenCaptureKit` (`SCStream`) host capture bridge.
+    MacOsScreenCaptureKit,
 }
 
 impl CaptureSourceKind {
@@ -75,6 +77,7 @@ impl CaptureSourceKind {
             Self::WaylandPortalPipeWire => "wayland-portal-pipewire",
             Self::X11Grab => "x11grab",
             Self::HeadlessVirtual => "headless-virtual",
+            Self::MacOsScreenCaptureKit => "macos-screencapturekit",
         }
     }
 }

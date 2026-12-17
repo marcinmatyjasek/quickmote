@@ -5,7 +5,7 @@
 
 use std::io::Read;
 
-use quickmote_input::{InputTranslator, MacKeyInput};
+use quickmote_input::{InputTranslator, LinuxKeyInput, LinuxToMacInputTranslator, MacKeyInput};
 use quickmote_probe::sanitize::{json_quote, parse_json, JsonValue};
 use quickmote_protocol::{
     ButtonState, InputEventPayload, KeyState, ModifierFlags, MouseButton, PointerPositionDatagram,
@@ -81,6 +81,19 @@ pub enum ViewerInputMessage {
         /// Active keyboard modifier bitmask.
         modifiers: ModifierFlags,
         /// Optional composed characters reported by macOS.
+        characters: Option<String>,
+        /// Client monotonic timestamp in microseconds.
+        client_ts_us: u64,
+    },
+    /// Raw Linux keyboard event (`QM3I` with `"kind": "linux_key"`).
+    LinuxKey {
+        /// Linux evdev keycode (`xkb_hardware_keycode - 8`).
+        evdev_code: u16,
+        /// Press, release, or repeat state.
+        state: KeyState,
+        /// Active keyboard modifier bitmask.
+        modifiers: ModifierFlags,
+        /// Optional composed printable/Polish character reported by GTK4/XKB.
         characters: Option<String>,
         /// Client monotonic timestamp in microseconds.
         client_ts_us: u64,
@@ -188,6 +201,20 @@ pub fn translate_viewer_input(
                 payloads,
             }
         }
+        ViewerInputMessage::LinuxKey {
+            evdev_code,
+            state,
+            modifiers,
+            characters: _,
+            client_ts_us,
+        } => TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads: vec![InputEventPayload::KeyEvent {
+                evdev_code,
+                state,
+                modifiers,
+            }],
+        },
         ViewerInputMessage::UnicodeText { text, client_ts_us } => {
             let payloads = split_unicode_text_payloads(&text);
             TranslatedViewerInput::Events {
@@ -198,6 +225,114 @@ pub fn translate_viewer_input(
         ViewerInputMessage::ReleaseAll { client_ts_us } => {
             let mode = translator.mode().clone();
             *translator = InputTranslator::new(mode);
+            TranslatedViewerInput::Events {
+                client_ts_us,
+                payloads: vec![InputEventPayload::ReleaseAll],
+            }
+        }
+        ViewerInputMessage::TouchpadFrame {
+            contacts,
+            client_ts_us,
+        } => TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads: vec![InputEventPayload::TouchpadFrame { contacts }],
+        },
+    }
+}
+
+/// Translates a [`ViewerInputMessage`] from the Linux GTK4 viewer pipe into QUIC wire payloads
+/// using `translator` (targeting a macOS host).
+///
+/// Handles [`ViewerInputMessage::LinuxKey`] through [`LinuxToMacInputTranslator::translate_key`],
+/// resets translator state on [`ViewerInputMessage::ReleaseAll`], and forwards pointer, mouse,
+/// scroll, Unicode text, and touchpad frames identically to [`translate_viewer_input`].
+#[must_use]
+pub fn translate_linux_viewer_input(
+    msg: ViewerInputMessage,
+    translator: &mut LinuxToMacInputTranslator,
+) -> TranslatedViewerInput {
+    match msg {
+        ViewerInputMessage::Pointer {
+            x_norm,
+            y_norm,
+            client_ts_us,
+        } => TranslatedViewerInput::Pointer(PointerPositionDatagram {
+            sequence: 0,
+            x_norm,
+            y_norm,
+            client_ts_us,
+        }),
+        ViewerInputMessage::MouseButton {
+            button,
+            state,
+            x_norm,
+            y_norm,
+            client_ts_us,
+        } => TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads: vec![InputEventPayload::MouseButton {
+                button,
+                state,
+                x_norm,
+                y_norm,
+            }],
+        },
+        ViewerInputMessage::MouseScroll {
+            dx_120,
+            dy_120,
+            client_ts_us,
+        } => TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads: vec![InputEventPayload::MouseScroll { dx_120, dy_120 }],
+        },
+        ViewerInputMessage::LinuxKey {
+            evdev_code,
+            state,
+            modifiers,
+            characters,
+            client_ts_us,
+        } => {
+            let input = LinuxKeyInput {
+                evdev_code,
+                state,
+                modifiers,
+                characters,
+            };
+            let payloads = translator.translate_key(&input);
+            TranslatedViewerInput::Events {
+                client_ts_us,
+                payloads,
+            }
+        }
+        ViewerInputMessage::Key {
+            mac_keycode,
+            state,
+            modifiers,
+            characters,
+            client_ts_us,
+        } => {
+            let mut mac_translator =
+                InputTranslator::new(quickmote_input::KeyMappingMode::Physical);
+            let payloads = mac_translator.translate_key(&MacKeyInput {
+                mac_keycode,
+                state,
+                modifiers,
+                characters,
+            });
+            TranslatedViewerInput::Events {
+                client_ts_us,
+                payloads,
+            }
+        }
+        ViewerInputMessage::UnicodeText { text, client_ts_us } => {
+            let payloads = split_unicode_text_payloads(&text);
+            TranslatedViewerInput::Events {
+                client_ts_us,
+                payloads,
+            }
+        }
+        ViewerInputMessage::ReleaseAll { client_ts_us } => {
+            translator.reset();
             TranslatedViewerInput::Events {
                 client_ts_us,
                 payloads: vec![InputEventPayload::ReleaseAll],
@@ -314,6 +449,32 @@ pub fn encode_viewer_input(msg: &ViewerInputMessage) -> Result<Vec<u8>, M2Error>
             let json = format!(
                 "{{\"kind\":\"key\",\"mac_keycode\":{},\"state\":\"{}\",\"modifiers\":{},\"characters\":{},\"client_ts_us\":{}}}",
                 mac_keycode,
+                state_str,
+                modifiers.bits(),
+                chars_json,
+                client_ts_us
+            );
+            frame_event_json(&json)
+        }
+        ViewerInputMessage::LinuxKey {
+            evdev_code,
+            state,
+            modifiers,
+            characters,
+            client_ts_us,
+        } => {
+            let state_str = match state {
+                KeyState::Pressed => "pressed",
+                KeyState::Released => "released",
+                KeyState::Repeat => "repeat",
+            };
+            let chars_json = match characters {
+                Some(s) => escape_json_string(s),
+                None => "null".to_string(),
+            };
+            let json = format!(
+                "{{\"kind\":\"linux_key\",\"evdev_code\":{},\"state\":\"{}\",\"modifiers\":{},\"characters\":{},\"client_ts_us\":{}}}",
+                evdev_code,
                 state_str,
                 modifiers.bits(),
                 chars_json,
@@ -601,6 +762,19 @@ fn decode_event_payload(payload: &[u8]) -> Result<ViewerInputMessage, M2Error> {
             let characters = optional_str(&root, "characters")?;
             Ok(ViewerInputMessage::Key {
                 mac_keycode,
+                state,
+                modifiers: ModifierFlags::from_bits(modifiers_raw),
+                characters,
+                client_ts_us,
+            })
+        }
+        "linux_key" => {
+            let evdev_code = required_u16(&root, "evdev_code")?;
+            let state = parse_key_state(required_str(&root, "state")?)?;
+            let modifiers_raw = required_u8(&root, "modifiers")?;
+            let characters = optional_str(&root, "characters")?;
+            Ok(ViewerInputMessage::LinuxKey {
+                evdev_code,
                 state,
                 modifiers: ModifierFlags::from_bits(modifiers_raw),
                 characters,

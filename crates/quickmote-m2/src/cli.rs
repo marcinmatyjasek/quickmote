@@ -24,6 +24,8 @@ pub enum HostSourceChoice {
     Synthetic,
     /// Linux Wayland ScreenCast portal + PipeWire capture.
     Wayland,
+    /// macOS live ScreenCaptureKit display capture (`QuickmoteMacCapture`).
+    MacOs,
     /// Automatic selection for the current host platform.
     Auto,
 }
@@ -65,6 +67,8 @@ pub enum RenderSinkChoice {
     Headless,
     /// Native macOS SwiftUI viewer window spawned over `QM2F`/`QM2H`/`QM2M`/`QM2E` stdin pipe.
     MacOsWindow,
+    /// Native Linux GTK4 viewer window spawned over `QM2F`/`QM2M`/`QM2E` stdin pipe (`apps/linux-viewer`).
+    LinuxWindow,
 }
 
 /// UI language for the native macOS viewer window.
@@ -110,10 +114,12 @@ pub enum PortalSourceChoice {
 /// Host remote input injector selection for `--input`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputInjectorChoice {
-    /// Automatic host selection (Wayland RemoteDesktop on Linux with fake fallback; fake on macOS).
+    /// Automatic host selection (Wayland RemoteDesktop on Linux; CoreGraphics CGEvent on macOS with `--source macos`, fake otherwise).
     Auto,
     /// Require live Linux Wayland RemoteDesktop injection (`mutter` / `portal`).
     Wayland,
+    /// Require live macOS CoreGraphics `CGEvent` injection (`AXIsProcessTrusted` preflight).
+    MacOs,
     /// Deterministic in-memory recording injector for benchmarks and tests.
     Fake,
     /// Disable host input control completely and omit `FeatureFlags::INPUT_CONTROL`.
@@ -151,6 +157,27 @@ impl InputModeChoice {
     }
 }
 
+/// Host cursor capture mode for remote desktop sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorModeChoice {
+    /// Hide host cursor in captured video and negotiate [`quickmote_protocol::FeatureFlags::CLIENT_CURSOR`] so the
+    /// viewer renders a 0 ms native local cursor without double-cursor ghosting (default).
+    Local,
+    /// Embed the host OS cursor inside captured video frames; viewers hide their local cursor.
+    Embedded,
+}
+
+impl CursorModeChoice {
+    /// Returns the canonical lowercase CLI identifier (`"local"` or `"embedded"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
 /// Parsed options for the `host` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCliConfig {
@@ -170,10 +197,14 @@ pub struct HostCliConfig {
     pub profile: String,
     /// Video encoder backend choice (default: [`EncoderChoice::Auto`]).
     pub encoder: EncoderChoice,
-    /// Frame width in pixels (default: `1280`).
+    /// Frame width in pixels (default: `1280`; macOS live capture uses native aspect-preserving resolution up to `3840x2160` unless explicitly overridden).
     pub width: u32,
-    /// Frame height in pixels (default: `720`).
+    /// Frame height in pixels (default: `720`; macOS live capture uses native aspect-preserving resolution up to `3840x2160` unless explicitly overridden).
     pub height: u32,
+    /// Whether `--width` or `--height` was explicitly specified on the command line.
+    pub explicit_dimensions: bool,
+    /// Optional explicit macOS `CGDirectDisplayID` to capture and target for input injection.
+    pub display_id: Option<u32>,
     /// Target frame rate in frames per second (default: `60`).
     pub fps: u32,
     /// Target average encoding bitrate in kilobits per second (default: `12000`).
@@ -186,6 +217,8 @@ pub struct HostCliConfig {
     pub input: InputInjectorChoice,
     /// Wayland RemoteDesktop D-Bus backend preference (default: [`InputBackendChoice::Auto`]).
     pub input_backend: InputBackendChoice,
+    /// Host cursor rendering strategy (default: [`CursorModeChoice::Local`] for 0 ms client cursor).
+    pub cursor: CursorModeChoice,
     /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
     pub idle_timeout_secs: u64,
     /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
@@ -383,6 +416,45 @@ impl Default for CompareRustDeskConfig {
     }
 }
 
+/// Parsed options for the `verify-macos` subcommand (Milestone M5 macOS host audit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyMacOsConfig {
+    /// Capture and loopback benchmark width in pixels (default: `1280`).
+    pub width: u32,
+    /// Capture and loopback benchmark height in pixels (default: `720`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Number of live ScreenCaptureKit + VideoToolbox frames to measure (default: `30`).
+    pub frames: u64,
+    /// Number of click-to-display latency probes in the macOS QUIC loopback run (default: `10`).
+    pub clicks: u32,
+    /// Target average encoding bitrate in kilobits per second (default: `6000`).
+    pub bitrate_kbps: u32,
+    /// Pace synthetic loopback capture at target FPS (default: `false`).
+    pub pace_realtime: bool,
+    /// Optional explicit path to the `QuickmoteMacCapture` Swift helper executable.
+    pub capture_bin: Option<PathBuf>,
+    /// Output format for the M5 macOS host verification report (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for VerifyMacOsConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            frames: 30,
+            clicks: 10,
+            bitrate_kbps: 6000,
+            pace_realtime: false,
+            capture_bin: None,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
 /// Parsed top-level CLI action for `quickmote-m2`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
@@ -402,6 +474,8 @@ pub enum CliAction {
     M4MatrixBench(M4MatrixBenchConfig),
     /// Print a RustDesk measurement template or compare Quickmote vs RustDesk measurements.
     CompareRustDesk(CompareRustDeskConfig),
+    /// Run the Milestone M5 macOS host capture, input, QUIC loopback, and 5-state feasibility audit.
+    VerifyMacOs(VerifyMacOsConfig),
 }
 
 /// Returns formatted CLI help text.
@@ -419,23 +493,26 @@ SUBCOMMANDS:\n\
     click-latency-bench  Measure real-clock click-to-display latency over QUIC loopback or a live remote host\n\
     m4-matrix-bench      Run the M4 isolated 4-scenario benchmark matrix (clean, loss, bandwidth, bulk)\n\
     compare-rustdesk     Emit a RustDesk measurement template or compare Quickmote vs RustDesk JSON reports\n\
+    verify-macos         Run the M5 macOS host ScreenCaptureKit, CGEvent, QUIC loopback, and 5-state audit\n\
 \n\
 HOST OPTIONS:\n\
     --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
     --allow-loopback                                 Permit loopback bind addresses for local testing\n\
-    --source <auto|synthetic|wayland>                Capture source (default: auto)\n\
+    --source <auto|synthetic|wayland|macos>          Capture source (default: auto)\n\
     --wayland-backend <auto|mutter|portal>           Wayland D-Bus backend (default: auto)\n\
     --unattended                                     Require zero-picker capture on Wayland\n\
     --portal-source <monitor|virtual>                Wayland ScreenCast source type (default: monitor)\n\
     --encoder <auto|vaapi|nvenc|videotoolbox|x264|fake>  Encoder backend (default: auto)\n\
-    --width <u32>                                    Frame width (default: 1280)\n\
-    --height <u32>                                   Frame height (default: 720)\n\
+    --width <u32>                                    Frame width (default: 1280; macOS host defaults to native up to 3840x2160)\n\
+    --height <u32>                                   Frame height (default: 720; macOS host defaults to native up to 3840x2160)\n\
+    --display <u32>                                  Explicit macOS CGDirectDisplayID to capture and inject input on\n\
     --fps <u32>                                      Target FPS (default: 60)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
-    --input <auto|wayland|fake|none>                 Remote input injector (default: auto)\n\
+    --input <auto|wayland|macos|fake|none>           Remote input injector (default: auto)\n\
     --input-backend <auto|mutter|portal>             Wayland RemoteDesktop D-Bus backend (default: auto)\n\
+    --cursor <local|embedded>                        Cursor mode: local (0ms client cursor, default) or embedded (host video cursor)\n\
     --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
@@ -444,8 +521,8 @@ CLIENT OPTIONS:\n\
     --allow-loopback                                 Permit loopback target addresses for local testing\n\
     --fingerprint <hex>                              Pinned server TLS SHA-256 fingerprint (colon or plain hex)\n\
     --decoder <auto|videotoolbox|software|fake>      Decoder backend (default: auto)\n\
-    --render <headless|macos-window>                 Presentation sink (default: headless)\n\
-    --viewer-bin <path>                              Explicit path to QuickmoteViewer executable\n\
+    --render <headless|macos-window|linux-window>    Presentation sink (default: headless)\n\
+    --viewer-bin <path>                              Explicit path to QuickmoteViewer binary or Linux GTK4 script\n\
     --lang <en|pl>                                   Viewer UI language (default: en)\n\
     --max-frames <u64>                               Stop after N rendered frames (default: 0 = until stream ends)\n\
     --input | --no-input                             Enable or disable M3 remote input forwarding (default: --input)\n\
@@ -499,6 +576,17 @@ COMPARE-RUSTDESK OPTIONS:\n\
     --rustdesk <path>                                Path to RustDeskMeasurement JSON report\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
+VERIFY-MACOS OPTIONS:\n\
+    --width <u32>                                    Capture and loopback width (default: 1280)\n\
+    --height <u32>                                   Capture and loopback height (default: 720)\n\
+    --fps <u32>                                      Target FPS (default: 60)\n\
+    --frames <u64>                                   Live ScreenCaptureKit frames to encode (default: 30)\n\
+    --clicks <u32>                                   QUIC loopback click latency probes (default: 10)\n\
+    --bitrate-kbps <u32>                             Target encoding bitrate in kbps (default: 6000)\n\
+    --pace-realtime                                  Pace synthetic loopback capture at target FPS\n\
+    --capture-bin <path>                             Explicit path to QuickmoteMacCapture executable\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
 GLOBAL OPTIONS:\n\
     -h, --help                                       Print help information and exit\n\
     -V, --version                                    Print version information and exit\n"
@@ -533,8 +621,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
         "click-latency-bench" => parse_click_latency_bench_args(&args[1..]),
         "m4-matrix-bench" => parse_m4_matrix_bench_args(&args[1..]),
         "compare-rustdesk" => parse_compare_rustdesk_args(&args[1..]),
+        "verify-macos" => parse_verify_macos_args(&args[1..]),
         unknown => Err(M2Error::Cli(format!(
-            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, or `compare-rustdesk`; run with `--help`)"
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, or `verify-macos`; run with `--help`)"
         ))),
     }
 }
@@ -550,12 +639,15 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut encoder = EncoderChoice::Auto;
     let mut width = 1280u32;
     let mut height = 720u32;
+    let mut explicit_dimensions = false;
+    let mut display_id: Option<u32> = None;
     let mut fps = 60u32;
     let mut bitrate_kbps = 12_000u32;
     let mut frames = 0u64;
     let mut pace_realtime = false;
     let mut input = InputInjectorChoice::Auto;
     let mut input_backend = InputBackendChoice::Auto;
+    let mut cursor = CursorModeChoice::Local;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
     let mut selected_format: Option<OutputFormat> = None;
 
@@ -575,9 +667,10 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                     "auto" => HostSourceChoice::Auto,
                     "synthetic" => HostSourceChoice::Synthetic,
                     "wayland" => HostSourceChoice::Wayland,
+                    "macos" => HostSourceChoice::MacOs,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--source` value `{other}` (expected auto|synthetic|wayland)"
+                            "invalid `--source` value `{other}` (expected auto|synthetic|wayland|macos)"
                         )));
                     }
                 };
@@ -622,10 +715,16 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
             "--width" => {
                 let val = next_value(args, &mut idx, "--width")?;
                 width = parse_positive_u32(val, "--width")?;
+                explicit_dimensions = true;
             }
             "--height" => {
                 let val = next_value(args, &mut idx, "--height")?;
                 height = parse_positive_u32(val, "--height")?;
+                explicit_dimensions = true;
+            }
+            "--display" => {
+                let val = next_value(args, &mut idx, "--display")?;
+                display_id = Some(parse_positive_u32(val, "--display")?);
             }
             "--fps" => {
                 let val = next_value(args, &mut idx, "--fps")?;
@@ -645,11 +744,12 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                 input = match val {
                     "auto" => InputInjectorChoice::Auto,
                     "wayland" => InputInjectorChoice::Wayland,
+                    "macos" => InputInjectorChoice::MacOs,
                     "fake" => InputInjectorChoice::Fake,
                     "none" => InputInjectorChoice::None,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--input` value `{other}` (expected auto|wayland|fake|none)"
+                            "invalid `--input` value `{other}` (expected auto|wayland|macos|fake|none)"
                         )));
                     }
                 };
@@ -663,6 +763,18 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                     other => {
                         return Err(M2Error::Cli(format!(
                             "invalid `--input-backend` value `{other}` (expected auto|mutter|portal)"
+                        )));
+                    }
+                };
+            }
+            "--cursor" => {
+                let val = next_value(args, &mut idx, "--cursor")?;
+                cursor = match val {
+                    "local" => CursorModeChoice::Local,
+                    "embedded" => CursorModeChoice::Embedded,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--cursor` value `{other}` (expected local|embedded)"
                         )));
                     }
                 };
@@ -697,12 +809,15 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         encoder,
         width,
         height,
+        explicit_dimensions,
+        display_id,
         fps,
         bitrate_kbps,
         frames,
         pace_realtime,
         input,
         input_backend,
+        cursor,
         idle_timeout_secs,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
@@ -747,9 +862,10 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                 render = match val {
                     "headless" => RenderSinkChoice::Headless,
                     "macos-window" => RenderSinkChoice::MacOsWindow,
+                    "linux-window" => RenderSinkChoice::LinuxWindow,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--render` value `{other}` (expected headless|macos-window)"
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window)"
                         )));
                     }
                 };
@@ -1089,6 +1205,64 @@ fn parse_percent_f64(val: &str, flag: &str) -> Result<f64, M2Error> {
         )));
     }
     Ok(parsed)
+}
+
+fn parse_verify_macos_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = VerifyMacOsConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                cfg.width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                cfg.height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                cfg.fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--frames" => {
+                let val = next_value(args, &mut idx, "--frames")?;
+                cfg.frames = parse_positive_u64(val, "--frames")?;
+            }
+            "--clicks" => {
+                let val = next_value(args, &mut idx, "--clicks")?;
+                cfg.clicks = parse_positive_u32(val, "--clicks")?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                cfg.bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--pace-realtime" => cfg.pace_realtime = true,
+            "--capture-bin" => {
+                let val = next_value(args, &mut idx, "--capture-bin")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--capture-bin` path must not be empty".to_string(),
+                    ));
+                }
+                cfg.capture_bin = Some(PathBuf::from(val));
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `verify-macos` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::VerifyMacOs(cfg))
 }
 
 fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, M2Error> {

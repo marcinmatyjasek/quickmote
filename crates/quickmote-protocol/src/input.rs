@@ -312,6 +312,8 @@ impl ModifierFlags {
     pub const SUPER: Self = Self(1 << 3);
     /// AltGr (Right Alt / ISO Level 3 Shift) modifier bit (`1 << 4`).
     pub const ALT_GR: Self = Self(1 << 4);
+    /// Caps Lock modifier bit (`1 << 5`).
+    pub const CAPS_LOCK: Self = Self(1 << 5);
 
     /// Returns an empty modifier bitmask with no modifiers active.
     #[must_use]
