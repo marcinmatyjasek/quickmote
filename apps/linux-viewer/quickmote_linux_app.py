@@ -36,16 +36,19 @@ from app_core import (  # noqa: E402
     HostEvent,
     PairAcceptResult,
     PairChallengeView,
+    PairRemoteResult,
     StatusSnapshot,
     default_host_name,
     detect_local_tailscale_ipv4,
     load_settings,
+    normalize_remote_address,
     parse_app_cli_args,
     parse_devices_json,
     parse_diagnostics_json,
     parse_host_event_line,
     parse_pair_accept_json,
     parse_pair_challenge_json,
+    parse_pair_remote_json,
     parse_qr_pairing_uri,
     parse_status_json,
     resolve_quickmote_binary,
@@ -95,9 +98,9 @@ def _extract_error_message(proc: subprocess.CompletedProcess[str]) -> str:
     stderr = (proc.stderr or "").strip()
     stdout = (proc.stdout or "").strip()
     if stderr:
-        return stderr.splitlines()[-1]
+        return stderr
     if stdout:
-        return stdout.splitlines()[-1]
+        return stdout
     return f"Command exited with status {proc.returncode}"
 
 
@@ -165,6 +168,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             self._lang_btn: Any = None
             self._refresh_btn: Any = None
             self._stack: Any = None
+            self._banner_box: Any = None
+            self._banner_label: Any = None
+            self._banner_dismiss_btn: Any = None
             self._status_bar_label: Any = None
             self._identity_bar_label: Any = None
 
@@ -272,6 +278,19 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 opacity: 0.72;
                 font-size: 12px;
             }
+            .qm-banner {
+                padding: 10px 14px;
+                border-bottom: 1px solid alpha(currentColor, 0.14);
+                font-size: 13px;
+            }
+            .qm-banner-info {
+                background-color: rgba(46, 160, 67, 0.15);
+                color: #2ea043;
+            }
+            .qm-banner-error {
+                background-color: rgba(248, 81, 73, 0.16);
+                color: #f85149;
+            }
             """
             provider = Gtk.CssProvider()
             if hasattr(provider, "load_from_string"):
@@ -296,6 +315,27 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
         def _set_status_bar(self, message: str) -> None:
             if self._status_bar_label is not None:
                 self._status_bar_label.set_label(message)
+
+        def _show_banner(self, message: str, is_error: bool = False) -> None:
+            if self._banner_box is None or self._banner_label is None:
+                self._set_status_bar(message)
+                return
+            self._banner_box.remove_css_class("qm-banner-error")
+            self._banner_box.remove_css_class("qm-banner-info")
+            self._banner_box.add_css_class(
+                "qm-banner-error" if is_error else "qm-banner-info"
+            )
+            self._banner_label.set_label(message)
+            self._banner_box.set_visible(True)
+            first_line = message.splitlines()[0] if message else ""
+            if first_line:
+                self._set_status_bar(first_line)
+
+        def _clear_banner(self) -> None:
+            if self._banner_box is not None:
+                self._banner_box.set_visible(False)
+            if self._banner_label is not None:
+                self._banner_label.set_label("")
 
         def _set_host_badge(self, key: str, css_class: str, **kwargs: Any) -> None:
             self._host_state_key = key
@@ -379,9 +419,30 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             header.pack_end(pair_btn)
             self._pair_btn = pair_btn
 
-            # Root layout: stack + bottom status bar
+            # Root layout: notification banner + stack + bottom status bar
             root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
             window.set_child(root_box)
+
+            banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            banner_box.add_css_class("qm-banner")
+            banner_box.set_visible(False)
+
+            banner_lbl = Gtk.Label(label="")
+            banner_lbl.set_xalign(0.0)
+            banner_lbl.set_hexpand(True)
+            banner_lbl.set_wrap(True)
+            banner_lbl.set_selectable(True)
+            banner_box.append(banner_lbl)
+            self._banner_label = banner_lbl
+
+            banner_dismiss_btn = Gtk.Button(label=self._t("banner_dismiss"))
+            banner_dismiss_btn.set_valign(Gtk.Align.START)
+            banner_dismiss_btn.connect("clicked", lambda _b: self._clear_banner())
+            banner_box.append(banner_dismiss_btn)
+            self._banner_dismiss_btn = banner_dismiss_btn
+
+            root_box.append(banner_box)
+            self._banner_box = banner_box
 
             devices_page = self._build_devices_page()
             diagnostics_page = self._build_diagnostics_page()
@@ -588,6 +649,8 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 self._diag_heading.set_label(self._t("diag_title"))
             if self._settings_heading is not None:
                 self._settings_heading.set_label(self._t("settings_title"))
+            if self._banner_dismiss_btn is not None:
+                self._banner_dismiss_btn.set_label(self._t("banner_dismiss"))
 
             self._render_device_lists()
             self._render_diagnostics_view()
@@ -824,12 +887,19 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             )
             actions.append(fav_btn)
 
-            # Connect / Disconnect
+            # Connect / Disconnect / Pair
             is_active = self._is_device_session_active(device.device_id)
             if is_active:
                 conn_btn = Gtk.Button(label=self._t("btn_disconnect"))
                 conn_btn.add_css_class("destructive-action")
                 conn_btn.connect("clicked", lambda _b, d=device: self._disconnect_device(d))
+            elif not device.paired:
+                conn_btn = Gtk.Button(label=self._t("btn_pair_device"))
+                conn_btn.add_css_class("suggested-action")
+                conn_btn.set_sensitive(self._builder is not None)
+                conn_btn.connect(
+                    "clicked", lambda _b, d=device: self._open_pair_remote_dialog(d)
+                )
             else:
                 conn_btn = Gtk.Button(label=self._t("btn_connect"))
                 conn_btn.add_css_class("suggested-action")
@@ -972,9 +1042,10 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
         def _start_host_process(self) -> None:
             if self._builder is None:
                 self._set_host_switch_programmatic(False)
-                self._set_status_bar(self._t("status_bar_binary_missing"))
+                self._show_banner(self._t("status_bar_binary_missing"), is_error=True)
                 return
 
+            self._clear_banner()
             self._set_host_badge("host_status_starting", "badge-warn")
 
             def worker() -> None:
@@ -1005,14 +1076,18 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 with self._host_lock:
                     self._host_proc = proc
 
-                last_err_line = ""
+                err_lines: list[str] = []
                 assert proc.stderr is not None
                 for raw_line in proc.stderr:
                     event = parse_host_event_line(raw_line)
                     if event is not None:
                         GLib.idle_add(self._on_host_event, event)
-                    elif raw_line.strip():
-                        last_err_line = raw_line.strip()
+                    else:
+                        cleaned = raw_line.strip()
+                        if cleaned:
+                            err_lines.append(cleaned)
+                            if len(err_lines) > 20:
+                                err_lines = err_lines[-20:]
 
                 rc = proc.wait()
                 with self._host_lock:
@@ -1020,14 +1095,15 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                     if was_current:
                         self._host_proc = None
                 if was_current:
-                    GLib.idle_add(self._on_host_exited, rc, last_err_line)
+                    full_err = "\n".join(err_lines)
+                    GLib.idle_add(self._on_host_exited, rc, full_err)
 
             threading.Thread(target=worker, name="quickmote-host-serve", daemon=True).start()
 
         def _on_host_start_failed(self, reason: str) -> bool:
             self._set_host_switch_programmatic(False)
             self._set_host_badge("host_status_error", "badge-err")
-            self._set_status_bar(reason)
+            self._show_banner(reason, is_error=True)
             return False
 
         def _on_host_event(self, event: HostEvent) -> bool:
@@ -1046,13 +1122,22 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                     "badge-warn",
                     reason=event.reason or "unauthorized",
                 )
+            elif event.kind == "paired":
+                msg = (
+                    self._t("host_event_paired", peer=event.detail)
+                    if event.detail
+                    else self._t("host_event_paired_generic")
+                )
+                self._show_banner(msg, is_error=False)
+                self._refresh_all()
             return False
 
-        def _on_host_exited(self, returncode: int, last_err_line: str) -> bool:
+        def _on_host_exited(self, returncode: int, err_message: str) -> bool:
             self._set_host_switch_programmatic(False)
-            if returncode not in (0, -signal.SIGINT, 130) and last_err_line:
+            if returncode not in (0, -signal.SIGINT, 130):
                 self._set_host_badge("host_status_error", "badge-err")
-                self._set_status_bar(last_err_line)
+                msg = err_message or f"Host exited with status {returncode}"
+                self._show_banner(msg, is_error=True)
             else:
                 self._set_host_badge("host_status_off", "badge-muted")
             return False
@@ -1356,6 +1441,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             gen_box.append(copy_row)
 
             gen_err_lbl = Gtk.Label(label="")
+            gen_err_lbl.set_xalign(0.0)
+            gen_err_lbl.set_wrap(True)
+            gen_err_lbl.set_selectable(True)
             gen_err_lbl.add_css_class("badge-err")
             gen_err_lbl.set_visible(False)
             gen_box.append(gen_err_lbl)
@@ -1512,6 +1600,191 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             outer.append(footer)
 
             dialog.present()
+
+        # ------------------------------------------------------------------
+        # Modal Dialog 1b: 1-Step Remote QUIC Pairing (from unpaired device row)
+        # ------------------------------------------------------------------
+
+        def _open_pair_remote_dialog(self, device: DeviceEntry) -> None:
+            if self._builder is None:
+                self._show_banner(self._t("status_bar_binary_missing"), is_error=True)
+                return
+
+            dialog = Gtk.Window(transient_for=self._window, modal=True)
+            dialog.set_title(self._t("dialog_pair_remote_title"))
+            dialog.set_default_size(540, 380)
+
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(16)
+            box.set_margin_bottom(16)
+            box.set_margin_start(16)
+            box.set_margin_end(16)
+            dialog.set_child(box)
+
+            intro_lbl = Gtk.Label(
+                label=self._t("dialog_pair_remote_instructions", name=device.name)
+            )
+            intro_lbl.set_xalign(0.0)
+            intro_lbl.set_wrap(True)
+            box.append(intro_lbl)
+
+            qr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            qr_entry = Gtk.Entry()
+            qr_entry.set_hexpand(True)
+            qr_entry.set_placeholder_text(self._t("dialog_pair_remote_qr_placeholder"))
+            qr_entry.add_css_class("qm-mono")
+            parse_btn = Gtk.Button(label=self._t("dialog_add_parse_qr_btn"))
+            qr_row.append(qr_entry)
+            qr_row.append(parse_btn)
+            box.append(qr_row)
+
+            grid = Gtk.Grid()
+            grid.set_column_spacing(12)
+            grid.set_row_spacing(8)
+
+            name_entry = Gtk.Entry()
+            name_entry.set_hexpand(True)
+            name_entry.set_text(device.name)
+
+            addr_entry = Gtk.Entry()
+            addr_entry.set_hexpand(True)
+            addr_entry.add_css_class("qm-mono")
+            addr_entry.set_text(normalize_remote_address(device.address or ""))
+
+            code_entry = Gtk.Entry()
+            code_entry.set_hexpand(True)
+            code_entry.set_placeholder_text(
+                self._t("dialog_pair_remote_code_placeholder")
+            )
+            code_entry.add_css_class("qm-mono")
+
+            grid.attach(Gtk.Label(label=self._t("dialog_add_name"), xalign=0.0), 0, 0, 1, 1)
+            grid.attach(name_entry, 1, 0, 1, 1)
+            grid.attach(Gtk.Label(label=self._t("dialog_add_addr"), xalign=0.0), 0, 1, 1, 1)
+            grid.attach(addr_entry, 1, 1, 1, 1)
+            grid.attach(
+                Gtk.Label(label=self._t("dialog_pair_remote_code_label"), xalign=0.0),
+                0,
+                2,
+                1,
+                1,
+            )
+            grid.attach(code_entry, 1, 2, 1, 1)
+            box.append(grid)
+
+            chk_fav = Gtk.CheckButton(label=self._t("dialog_add_favorite"))
+            chk_fav.set_active(device.favorite)
+            box.append(chk_fav)
+
+            err_lbl = Gtk.Label(label="")
+            err_lbl.set_xalign(0.0)
+            err_lbl.set_wrap(True)
+            err_lbl.set_selectable(True)
+            err_lbl.add_css_class("badge-err")
+            err_lbl.set_visible(False)
+            box.append(err_lbl)
+
+            qr_state: dict[str, Optional[str]] = {
+                "expected_fp": None,
+                "qr_addr": None,
+            }
+
+            def apply_qr_text(raw_uri: str) -> bool:
+                trimmed = raw_uri.strip()
+                if not trimmed:
+                    return False
+                try:
+                    info = parse_qr_pairing_uri(trimmed)
+                except AppCoreError as exc:
+                    err_lbl.set_label(str(exc))
+                    err_lbl.set_visible(True)
+                    return False
+                err_lbl.set_visible(False)
+                normalized_qr_addr = normalize_remote_address(info.host_addr)
+                if info.host_name:
+                    name_entry.set_text(info.host_name)
+                addr_entry.set_text(normalized_qr_addr)
+                code_entry.set_text(info.code)
+                qr_state["expected_fp"] = info.host_fingerprint
+                qr_state["qr_addr"] = normalized_qr_addr
+                return True
+
+            parse_btn.connect("clicked", lambda _w: apply_qr_text(qr_entry.get_text() or ""))
+            qr_entry.connect("activate", lambda _w: apply_qr_text(qr_entry.get_text() or ""))
+
+            footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            footer.set_halign(Gtk.Align.END)
+            cancel_btn = Gtk.Button(label=self._t("btn_cancel"))
+            cancel_btn.connect("clicked", lambda _b: dialog.close())
+            pair_btn = Gtk.Button(label=self._t("dialog_pair_remote_submit"))
+            pair_btn.add_css_class("suggested-action")
+
+            def on_submit(_widget: Any) -> None:
+                raw_code = (code_entry.get_text() or "").strip()
+                if raw_code.startswith("quickmote://pair?"):
+                    if not apply_qr_text(raw_code):
+                        return
+                    raw_code = (code_entry.get_text() or "").strip()
+
+                name_val = (name_entry.get_text() or "").strip()
+                addr_val = (addr_entry.get_text() or "").strip()
+                if not addr_val or not raw_code:
+                    err_lbl.set_label(self._t("err_missing_fields"))
+                    err_lbl.set_visible(True)
+                    return
+
+                err_lbl.set_visible(False)
+                normalized_addr = normalize_remote_address(addr_val)
+                pinned_fp = (
+                    qr_state["expected_fp"]
+                    if qr_state["qr_addr"] == normalized_addr
+                    else None
+                )
+
+                assert self._builder is not None
+                cmd = self._builder.pair_remote(
+                    remote_address=normalized_addr,
+                    code=raw_code,
+                    client_name=default_host_name(),
+                    peer_name=name_val or None,
+                    expected_fingerprint=pinned_fp,
+                    favorite=bool(chk_fav.get_active()),
+                    allow_loopback=self._settings.allow_loopback,
+                )
+
+                pair_btn.set_sensitive(False)
+                self._set_status_bar(
+                    self._t("dialog_pair_remote_pairing", name=name_val or device.name)
+                )
+
+                def on_ok(out: str) -> None:
+                    try:
+                        res: PairRemoteResult = parse_pair_remote_json(out)
+                        paired_name = res.host_name
+                    except AppCoreError:
+                        paired_name = name_val or device.name
+                    dialog.close()
+                    self._show_banner(
+                        self._t("dialog_pair_remote_success", name=paired_name),
+                        is_error=False,
+                    )
+                    self._refresh_all()
+
+                def on_err(msg: str) -> None:
+                    pair_btn.set_sensitive(True)
+                    err_lbl.set_label(msg)
+                    err_lbl.set_visible(True)
+
+                self._run_cli_async(cmd, on_ok, on_error=on_err, timeout=20.0)
+
+            pair_btn.connect("clicked", on_submit)
+            code_entry.connect("activate", on_submit)
+            footer.append(cancel_btn)
+            footer.append(pair_btn)
+            box.append(footer)
+
+            dialog.present()
+            code_entry.grab_focus()
 
         # ------------------------------------------------------------------
         # Modal Dialog 2: Add / Pair Device Dialog (QR URI auto-fill + manual)

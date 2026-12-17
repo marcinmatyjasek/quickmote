@@ -543,6 +543,24 @@ pub enum PairAction {
         /// Granted permissions for the peer (default: [`DevicePermissions::mvp_default`]).
         permissions: DevicePermissions,
     },
+    /// Perform one-step mutual-TLS pairing with a remote Quickmote host over QUIC using its
+    /// single-use pairing code (`quickmote-m2 pair --remote <ip:port> --code <XXXX-XXXX>`).
+    Remote {
+        /// Remote host QUIC socket address (`ip:port`).
+        remote_addr: SocketAddr,
+        /// Single-use pairing code shown by the host.
+        code: String,
+        /// Human-readable name for this client device sent to the host.
+        client_name: String,
+        /// Optional friendly override name to store for the host in this client's trust store.
+        host_name_override: Option<String>,
+        /// Optional expected host SHA-256 fingerprint (e.g. from QR URI).
+        expected_fingerprint: Option<CertificateFingerprint>,
+        /// Whether to mark the paired host as a favorite immediately.
+        favorite: bool,
+        /// Permit loopback target addresses for local testing.
+        allow_loopback: bool,
+    },
 }
 
 /// Parsed options for the `pair` MVP subcommand.
@@ -1706,6 +1724,11 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut peer_name: Option<String> = None;
     let mut peer_fp: Option<DeviceFingerprint> = None;
     let mut permissions: Option<DevicePermissions> = None;
+    let mut remote_addr: Option<SocketAddr> = None;
+    let mut remote_code: Option<String> = None;
+    let mut expected_fp: Option<CertificateFingerprint> = None;
+    let mut favorite = false;
+    let mut allow_loopback = false;
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -1765,6 +1788,26 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
                     .map_err(|err| M2Error::Cli(format!("invalid `--permissions` value: {err}")))?;
                 permissions = Some(parsed);
             }
+            "--remote" => {
+                let val = next_value(args, &mut idx, "--remote")?;
+                remote_addr = Some(parse_socket_addr(val, "--remote")?);
+            }
+            "--code" => {
+                let val = next_value(args, &mut idx, "--code")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--code` must not be empty".to_string()));
+                }
+                remote_code = Some(val.to_string());
+            }
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                expected_fp = Some(
+                    CertificateFingerprint::parse_hex(val)
+                        .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint`: {err}")))?,
+                );
+            }
+            "--favorite" => favorite = true,
+            "--allow-loopback" => allow_loopback = true,
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -1776,10 +1819,36 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
         idx += 1;
     }
 
-    let action = if let Some(code) = accept_code {
-        if name.is_some() || addr.is_some() || ttl_secs.is_some() {
+    let action = if let Some(remote_addr) = remote_addr {
+        if accept_code.is_some() || addr.is_some() || ttl_secs.is_some() || peer_fp.is_some() {
             return Err(M2Error::Cli(
-                "`--name`, `--addr`, and `--ttl-secs` cannot be combined with `--accept-code`"
+                "`--remote` cannot be combined with `--accept-code`, `--addr`, `--ttl-secs`, or `--peer-fingerprint`"
+                    .to_string(),
+            ));
+        }
+        let code = remote_code.ok_or_else(|| {
+            M2Error::Cli("`pair --remote <ip:port>` requires `--code <XXXX-XXXX>`".to_string())
+        })?;
+        PairAction::Remote {
+            remote_addr,
+            code,
+            client_name: name.unwrap_or_else(default_local_device_name),
+            host_name_override: peer_name,
+            expected_fingerprint: expected_fp,
+            favorite,
+            allow_loopback,
+        }
+    } else if let Some(code) = accept_code {
+        if name.is_some()
+            || addr.is_some()
+            || ttl_secs.is_some()
+            || remote_code.is_some()
+            || expected_fp.is_some()
+            || favorite
+            || allow_loopback
+        {
+            return Err(M2Error::Cli(
+                "`--name`, `--addr`, `--ttl-secs`, `--code`, `--fingerprint`, `--favorite`, and `--allow-loopback` cannot be combined with `--accept-code`"
                     .to_string(),
             ));
         }
@@ -1796,14 +1865,21 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
             permissions: permissions.unwrap_or_else(DevicePermissions::mvp_default),
         }
     } else {
-        if peer_name.is_some() || peer_fp.is_some() || permissions.is_some() {
+        if peer_name.is_some()
+            || peer_fp.is_some()
+            || permissions.is_some()
+            || remote_code.is_some()
+            || expected_fp.is_some()
+            || favorite
+            || allow_loopback
+        {
             return Err(M2Error::Cli(
-                "`--peer-name`, `--peer-fingerprint`, and `--permissions` require `--accept-code <code>`"
+                "`--peer-name`, `--peer-fingerprint`, `--permissions`, `--code`, `--fingerprint`, `--favorite`, and `--allow-loopback` require `--accept-code` or `--remote`"
                     .to_string(),
             ));
         }
         PairAction::Generate {
-            name: name.unwrap_or_else(|| "quickmote-host".to_string()),
+            name: name.unwrap_or_else(default_local_device_name),
             addr: addr.unwrap_or_else(|| "127.0.0.1:4433".to_string()),
             ttl_secs: ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS),
         }
@@ -2287,4 +2363,13 @@ fn select_format(slot: &mut Option<OutputFormat>, next: OutputFormat) -> Result<
     }
     *slot = Some(next);
     Ok(())
+}
+
+fn default_local_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "quickmote-host".to_string())
 }

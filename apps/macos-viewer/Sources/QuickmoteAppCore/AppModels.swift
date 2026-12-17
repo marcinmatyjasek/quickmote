@@ -274,6 +274,31 @@ public struct PairAcceptResponse: Codable, Equatable, Sendable {
     }
 }
 
+/// Response emitted by `quickmote-m2 pair --remote ... --json`.
+public struct PairRemoteResponse: Codable, Equatable, Sendable {
+    public let schemaVersion: Int?
+    public let command: String?
+    public let action: String?
+    public let paired: Bool
+    public let hostDeviceId: String
+    public let hostName: String
+    public let hostFingerprint: String
+    public let address: String
+    public let permissions: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case command
+        case action
+        case paired
+        case hostDeviceId = "host_device_id"
+        case hostName = "host_name"
+        case hostFingerprint = "host_fingerprint"
+        case address
+        case permissions
+    }
+}
+
 /// Response emitted by `quickmote-m2 diagnostics --json`.
 /// Supports both `encoder_capabilities`/`decoder_capabilities` (canonical Rust CLI output)
 /// and `encoders`/`decoders` keys.
@@ -468,6 +493,7 @@ public enum HostEvent: Equatable, Sendable {
     case connected
     case disconnected
     case rejected(reason: String)
+    case paired(peer: String)
 }
 
 /// Persistent user preferences for the Quickmote macOS desktop application.

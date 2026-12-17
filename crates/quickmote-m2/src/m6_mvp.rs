@@ -46,9 +46,9 @@ use quickmote_protocol::{
     ModifierFlags, NegotiationOffer, ProtocolVersion,
 };
 use quickmote_transport::{
-    CertificateFingerprint, ClientAuthPolicy, ClientConnectConfig, ClientRecvEvent,
-    ClientVideoSession, EphemeralIdentity, HostStreamConfig, NetworkPolicy, QuicVideoServer,
-    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    pair_over_quic, CertificateFingerprint, ClientAuthPolicy, ClientConnectConfig, ClientRecvEvent,
+    ClientVideoSession, EphemeralIdentity, HostStreamConfig, NetworkPolicy, QuicPairApproval,
+    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::watch;
 
@@ -806,7 +806,185 @@ pub fn run_pair_cli(config: &PairCliConfig) -> Result<String, M2Error> {
                 }
             }
         }
+        PairAction::Remote { .. } => Err(M2Error::Cli(
+            "`pair --remote` requires the async entrypoint (`run_pair_cli_async`)".to_string(),
+        )),
     }
+}
+
+/// Async entrypoint for the `pair` MVP subcommand, supporting local code generation, manual code
+/// acceptance, and one-step mutual-TLS pairing with a remote host over QUIC (`--remote`).
+///
+/// # Errors
+///
+/// Returns [`M2Error`] if pairing handshake, code validation, or trust-store persistence fails.
+pub async fn run_pair_cli_async(config: &PairCliConfig) -> Result<String, M2Error> {
+    let PairAction::Remote {
+        remote_addr,
+        code,
+        client_name,
+        host_name_override,
+        expected_fingerprint,
+        favorite,
+        allow_loopback,
+    } = &config.action
+    else {
+        return run_pair_cli(config);
+    };
+
+    let now_secs = unix_now_secs();
+    let dir = if config.portable {
+        None
+    } else {
+        Some(resolve_effective_config_dir(config.config_dir.as_deref())?)
+    };
+    let storage_mode = match &dir {
+        Some(path) => StorageMode::Persistent { dir: path.clone() },
+        None => StorageMode::PortableEphemeral,
+    };
+    let identity = load_or_create_identity(&storage_mode, client_name)?;
+    let client_tls =
+        EphemeralIdentity::from_der(identity.cert_der.clone(), identity.key_der.clone())?;
+
+    let network_policy = if *allow_loopback {
+        NetworkPolicy::TailscaleOrLoopback
+    } else {
+        NetworkPolicy::TailscaleOnly
+    };
+    let trust_policy = match *expected_fingerprint {
+        Some(fp) => TrustPolicy::PinnedFingerprint(fp),
+        None => TrustPolicy::PrototypeTrustOnFirstUse,
+    };
+    let paired = pair_over_quic(
+        *remote_addr,
+        network_policy,
+        trust_policy,
+        TransportTimeouts::default(),
+        &client_tls,
+        code,
+        client_name,
+    )
+    .await?;
+
+    let host_fp = DeviceFingerprint::parse_hex(&paired.host_fingerprint.to_hex_colon())?;
+    let granted_perms = DevicePermissions::from_bits(paired.permissions_bits);
+    let display_name = host_name_override
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| paired.host_name.clone());
+    let host_device_id = if paired.host_device_id.trim().is_empty() {
+        derive_device_id_from_fp(&host_fp)
+    } else {
+        paired.host_device_id.clone()
+    };
+
+    if let Some(ref cfg_dir) = dir {
+        let mut trust = FileTrustStore::open(cfg_dir.join(TRUST_STORE_FILE))?;
+        trust.upsert_device(PairedDevice {
+            device_id: host_device_id.clone(),
+            name: display_name.clone(),
+            fingerprint: host_fp,
+            address: Some(remote_addr.to_string()),
+            favorite: *favorite,
+            permissions: if granted_perms.contains(DevicePermissions::VIEW) {
+                granted_perms
+            } else {
+                DevicePermissions::mvp_default()
+            },
+            paired_at_secs: now_secs,
+            last_seen_secs: Some(now_secs),
+            revoked: false,
+        })?;
+    }
+
+    match config.output_format {
+        OutputFormat::Json => {
+            let mut out = String::new();
+            out.push_str("{\n");
+            let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
+            out.push_str("  \"command\": \"pair\",\n");
+            out.push_str("  \"action\": \"remote\",\n");
+            out.push_str("  \"paired\": true,\n");
+            let _ = writeln!(
+                out,
+                "  \"host_device_id\": {},",
+                json_quote_raw(&host_device_id)
+            );
+            let _ = writeln!(out, "  \"host_name\": {},", json_quote_raw(&display_name));
+            let _ = writeln!(
+                out,
+                "  \"host_fingerprint\": {},",
+                json_quote_raw(&host_fp.to_hex_colon())
+            );
+            let _ = writeln!(
+                out,
+                "  \"address\": {},",
+                json_quote_raw(&remote_addr.to_string())
+            );
+            let _ = writeln!(
+                out,
+                "  \"permissions\": {}",
+                json_quote_raw(&granted_perms.to_string())
+            );
+            out.push_str("}\n");
+            Ok(out)
+        }
+        OutputFormat::Text => {
+            let mut out = String::new();
+            let _ = writeln!(out, "Paired with Quickmote Host");
+            let _ = writeln!(out, "  Host        : {display_name}");
+            let _ = writeln!(out, "  Host ID     : {host_device_id}");
+            let _ = writeln!(out, "  Address     : {remote_addr}");
+            let _ = writeln!(out, "  Fingerprint : {}", host_fp.to_hex_colon());
+            let _ = writeln!(out, "  Permissions : {granted_perms}");
+            Ok(out)
+        }
+    }
+}
+
+/// Redeems a pending single-use host pairing code on behalf of an incoming mutual-TLS client and
+/// persists the client in the host's [`FileTrustStore`].
+pub(crate) fn redeem_pending_pairing_and_trust_client(
+    config_dir: &Path,
+    code: &str,
+    client_name: &str,
+    client_fp: &DeviceFingerprint,
+) -> Result<QuicPairApproval, String> {
+    let now_secs = unix_now_secs();
+    let mut pending = PendingPairingStore::open(config_dir.join(PENDING_PAIRINGS_FILE))
+        .map_err(|err| format!("failed to open pending pairings store: {err}"))?;
+    let challenge = pending
+        .redeem(code, now_secs)
+        .map_err(|err| err.to_string())?;
+
+    let peer_device_id = derive_device_id_from_fp(client_fp);
+    let clean_client_name = if client_name.trim().is_empty() {
+        peer_device_id.clone()
+    } else {
+        client_name.trim().to_string()
+    };
+    let perms = DevicePermissions::mvp_default();
+    let mut trust = FileTrustStore::open(config_dir.join(TRUST_STORE_FILE))
+        .map_err(|err| format!("failed to open host trust store: {err}"))?;
+    trust
+        .upsert_device(PairedDevice {
+            device_id: peer_device_id,
+            name: clean_client_name,
+            fingerprint: *client_fp,
+            address: None,
+            favorite: false,
+            permissions: perms,
+            paired_at_secs: now_secs,
+            last_seen_secs: Some(now_secs),
+            revoked: false,
+        })
+        .map_err(|err| format!("failed to store paired client: {err}"))?;
+
+    Ok(QuicPairApproval {
+        host_device_id: challenge.host_device_id,
+        host_name: challenge.host_name,
+        permissions_bits: perms.bits(),
+    })
 }
 
 /// Resolves a `connect <target>` argument against the local trust store (by device ID or name) or

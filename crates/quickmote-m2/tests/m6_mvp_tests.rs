@@ -1256,3 +1256,144 @@ fn disconnect_prunes_dead_pids_and_signals_live_client_process() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn one_step_quic_pairing_mutually_trusts_host_and_client_and_allows_immediate_connect() {
+    let host_dir = temp_test_dir("one-step-pair-host");
+    let client_dir = temp_test_dir("one-step-pair-client");
+
+    // 1. Host generates a single-use pairing code in host_dir
+    let pair_gen_json = run_pair_cli(&PairCliConfig {
+        config_dir: Some(host_dir.clone()),
+        portable: false,
+        action: PairAction::Generate {
+            name: "ubuntu-host".to_string(),
+            addr: "127.0.0.1:4433".to_string(),
+            ttl_secs: 300,
+        },
+        output_format: OutputFormat::Json,
+    })
+    .expect("generate host pairing code");
+    let gen_parsed = parse_json(&pair_gen_json).expect("valid JSON");
+    let code = gen_parsed
+        .get("code")
+        .and_then(|v| v.as_str())
+        .expect("code")
+        .to_string();
+
+    // 2. Host starts QUIC server using its persistent identity & accept_session_or_pair
+    let host_identity = load_or_create_identity(
+        &StorageMode::Persistent {
+            dir: host_dir.clone(),
+        },
+        "ubuntu-host",
+    )
+    .expect("load host identity");
+    let host_tls = EphemeralIdentity::from_der(
+        host_identity.cert_der.clone(),
+        host_identity.key_der.clone(),
+    )
+    .unwrap();
+    let dims = VideoDimensions::new(64, 64).unwrap();
+    let server = QuicVideoServer::bind_with_identity(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: quickmote_m2::negotiation_offer(true),
+            video: VideoStreamParams {
+                width: dims.width,
+                height: dims.height,
+                fps: 60,
+                encoder_backend: EncoderBackendKind::Fake,
+                hardware_accelerated: false,
+            },
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+        TransportTimeouts::default(),
+        host_tls,
+        ClientAuthPolicy::AcceptAnyClientCert,
+    )
+    .unwrap();
+    let host_addr = server.local_addr().unwrap();
+
+    let host_dir_task = host_dir.clone();
+    let server_task = tokio::spawn(async move {
+        // First connection: 1-step PairRequest
+        let incoming = server
+            .accept_session_or_pair(
+                |_fp, _offer| Err("expected PairRequest first".to_string()),
+                move |peer_fp, req_code, req_client_name| {
+                    let fp = peer_fp.ok_or_else(|| "missing client cert".to_string())?;
+                    let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                        .map_err(|e| e.to_string())?;
+                    // Redeem through pair --accept-code flow
+                    let accept_out = run_pair_cli(&PairCliConfig {
+                        config_dir: Some(host_dir_task.clone()),
+                        portable: false,
+                        action: PairAction::Accept {
+                            code: req_code.to_string(),
+                            peer_name: req_client_name.to_string(),
+                            peer_fingerprint: dev_fp,
+                            permissions: DevicePermissions::mvp_default(),
+                        },
+                        output_format: OutputFormat::Json,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    assert!(accept_out.contains("\"paired\": true"));
+                    Ok(quickmote_transport::QuicPairApproval {
+                        host_device_id: "qm-ubuntu-host".to_string(),
+                        host_name: "ubuntu-host".to_string(),
+                        permissions_bits: DevicePermissions::mvp_default().bits(),
+                    })
+                },
+            )
+            .await
+            .expect("accept pairing");
+        assert!(matches!(
+            incoming,
+            quickmote_transport::IncomingPeerConnection::Paired { .. }
+        ));
+        server.close();
+    });
+
+    // 3. Client runs one-step `pair --remote <host_addr> --code <code>`
+    let pair_remote_out = quickmote_m2::run_pair_cli_async(&PairCliConfig {
+        config_dir: Some(client_dir.clone()),
+        portable: false,
+        action: PairAction::Remote {
+            remote_addr: host_addr,
+            code,
+            client_name: "mac-client".to_string(),
+            host_name_override: Some("ubuntu-host".to_string()),
+            expected_fingerprint: None,
+            favorite: true,
+            allow_loopback: true,
+        },
+        output_format: OutputFormat::Json,
+    })
+    .await
+    .expect("1-step remote QUIC pairing must succeed");
+    server_task.await.expect("server task");
+
+    let remote_parsed = parse_json(&pair_remote_out).expect("valid JSON");
+    assert_eq!(
+        remote_parsed.get("paired").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // 4. Verify BOTH host and client trust stores now contain each other
+    let host_store = FileTrustStore::open(host_dir.join("trust-store.json")).unwrap();
+    assert_eq!(host_store.list_active().len(), 1);
+    assert_eq!(host_store.list_active()[0].name, "mac-client");
+
+    let client_store = FileTrustStore::open(client_dir.join("trust-store.json")).unwrap();
+    assert_eq!(client_store.list_active().len(), 1);
+    assert_eq!(client_store.list_active()[0].name, "ubuntu-host");
+    assert!(client_store.list_active()[0].favorite);
+    assert_eq!(
+        client_store.list_active()[0].fingerprint,
+        host_identity.fingerprint
+    );
+
+    let _ = fs::remove_dir_all(&host_dir);
+    let _ = fs::remove_dir_all(&client_dir);
+}

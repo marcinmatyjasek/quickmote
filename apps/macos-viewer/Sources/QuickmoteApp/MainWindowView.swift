@@ -1,3 +1,4 @@
+import AppKit
 import QuickmoteAppCore
 import SwiftUI
 
@@ -17,6 +18,7 @@ struct MainWindowView: View {
     @State private var searchQuery: String = ""
     @State private var showPairingSheet: Bool = false
     @State private var showAddDeviceSheet: Bool = false
+    @State private var pairingTargetDevice: DeviceEntry?
     @State private var editingPermissionsDevice: DeviceEntry?
     @State private var pendingRevokeDevice: DeviceEntry?
     @State private var copiedField: String?
@@ -50,6 +52,9 @@ struct MainWindowView: View {
         }
         .sheet(isPresented: $showAddDeviceSheet) {
             AddDeviceSheetView(store: store)
+        }
+        .sheet(item: $pairingTargetDevice) { device in
+            AddDeviceSheetView(store: store, prefillDevice: device)
         }
         .sheet(item: $editingPermissionsDevice) { device in
             PermissionsSheetView(store: store, device: device)
@@ -104,6 +109,7 @@ struct MainWindowView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .lineLimit(1)
+                        .help(hostStatusSubtitle)
                 }
             }
 
@@ -214,14 +220,41 @@ struct MainWindowView: View {
         }
     }
 
+    private func isScreenRecordingPermissionError(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.contains("permission_denied") || lower.contains("screen recording")
+    }
+
+    private func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private func bannerView(text: String, isWarning: Bool, onDismiss: @escaping () -> Void) -> some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .top, spacing: 10) {
             Image(systemName: isWarning ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
                 .foregroundColor(isWarning ? .orange : .red)
-            Text(text)
-                .font(.callout)
-                .lineLimit(2)
-            Spacer()
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(text)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+
+                if !isWarning && isScreenRecordingPermissionError(text) {
+                    Button {
+                        openScreenRecordingSettings()
+                    } label: {
+                        Label(s.openPrivacySettings, systemImage: "lock.shield")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Spacer(minLength: 8)
             Button {
                 onDismiss()
             } label: {
@@ -229,9 +262,10 @@ struct MainWindowView: View {
                     .font(.caption)
             }
             .buttonStyle(.plain)
+            .padding(.top, 2)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         .background((isWarning ? Color.orange : Color.red).opacity(0.12))
     }
 
@@ -402,6 +436,7 @@ struct MainWindowView: View {
                         strings: s,
                         onConnect: { store.connect(to: device) },
                         onDisconnect: { store.disconnect(deviceId: device.deviceId) },
+                        onPair: { pairingTargetDevice = device },
                         onToggleFavorite: { store.toggleFavorite(device: device) },
                         onEditPermissions: { editingPermissionsDevice = device },
                         onRevoke: { pendingRevokeDevice = device }
@@ -453,6 +488,7 @@ struct DeviceRowView: View {
     let strings: AppStrings
     let onConnect: () -> Void
     let onDisconnect: () -> Void
+    let onPair: () -> Void
     let onToggleFavorite: () -> Void
     let onEditPermissions: () -> Void
     let onRevoke: () -> Void
@@ -521,6 +557,14 @@ struct DeviceRowView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
+                    .controlSize(.small)
+                } else if !device.paired {
+                    Button {
+                        onPair()
+                    } label: {
+                        Label(strings.pairButton, systemImage: "qrcode")
+                    }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 } else {
                     Button {

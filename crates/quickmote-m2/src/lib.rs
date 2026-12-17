@@ -52,8 +52,8 @@ pub use m5_verify::{
 pub use m6_mvp::{
     format_m6_verify_report, render_m6_verify_json, render_m6_verify_text, resolve_connect_target,
     run_connect_cli, run_devices_cli, run_devices_cli_with_peers, run_diagnostics_cli,
-    run_disconnect_cli, run_disconnect_cli_with_hooks, run_pair_cli, run_status_cli,
-    run_verify_mvp, run_wake_cli, ActiveSessionRecord, ActiveSessionRegistry,
+    run_disconnect_cli, run_disconnect_cli_with_hooks, run_pair_cli, run_pair_cli_async,
+    run_status_cli, run_verify_mvp, run_wake_cli, ActiveSessionRecord, ActiveSessionRegistry,
     M6BidirectionalReadinessChecks, M6ClipboardSyncChecks, M6PerformanceAndResourcesSummary,
     M6ReconnectAndRestoreChecks, M6TrustAndPairingChecks, M6VerifyReport, ResolvedConnectTarget,
     TailscaleReachability,

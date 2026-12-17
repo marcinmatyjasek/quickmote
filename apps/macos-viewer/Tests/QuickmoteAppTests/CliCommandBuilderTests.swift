@@ -101,6 +101,104 @@ final class CliCommandBuilderTests: XCTestCase {
         )
     }
 
+    func testPairRemoteBuildsArgumentsNormalizesPortAndAutoAddsLoopback() {
+        let bareTailscaleIp = "\(100).\(64).20.30"
+        XCTAssertEqual(
+            CliCommandBuilder.pairRemote(
+                remoteAddress: bareTailscaleIp,
+                code: "ABCD-2345",
+                clientName: "MacBook Pro",
+                peerName: "Ubuntu Workstation",
+                expectedFingerprint: Self.sampleFingerprint,
+                favorite: true,
+                allowLoopback: false
+            ),
+            [
+                "pair",
+                "--remote", "\(bareTailscaleIp):4433",
+                "--code", "ABCD-2345",
+                "--name", "MacBook Pro",
+                "--peer-name", "Ubuntu Workstation",
+                "--fingerprint", Self.sampleFingerprint,
+                "--favorite",
+                "--json",
+            ]
+        )
+
+        // Preserves explicit custom port and omits optional nil/empty flags
+        XCTAssertEqual(
+            CliCommandBuilder.pairRemote(
+                remoteAddress: "\(bareTailscaleIp):5443",
+                code: "WXYZ-6789",
+                clientName: nil,
+                peerName: "   ",
+                expectedFingerprint: "",
+                favorite: false,
+                allowLoopback: false
+            ),
+            [
+                "pair",
+                "--remote", "\(bareTailscaleIp):5443",
+                "--code", "WXYZ-6789",
+                "--json",
+            ]
+        )
+
+        // Auto-adds --allow-loopback for 127.0.0.1 (with or without port)
+        let loopbackBare = CliCommandBuilder.pairRemote(
+            remoteAddress: "127.0.0.1",
+            code: "ABCD-2345",
+            clientName: nil,
+            peerName: nil,
+            expectedFingerprint: nil,
+            favorite: false,
+            allowLoopback: false
+        )
+        XCTAssertEqual(
+            loopbackBare,
+            [
+                "pair",
+                "--remote", "127.0.0.1:4433",
+                "--code", "ABCD-2345",
+                "--allow-loopback",
+                "--json",
+            ]
+        )
+
+        // Auto-adds --allow-loopback and brackets/port for bare ::1
+        let ipv6Loopback = CliCommandBuilder.pairRemote(
+            remoteAddress: "::1",
+            code: "ABCD-2345",
+            clientName: nil,
+            peerName: nil,
+            expectedFingerprint: nil,
+            favorite: false,
+            allowLoopback: false
+        )
+        XCTAssertEqual(
+            ipv6Loopback,
+            [
+                "pair",
+                "--remote", "[::1]:4433",
+                "--code", "ABCD-2345",
+                "--allow-loopback",
+                "--json",
+            ]
+        )
+
+        // Explicit allowLoopback flag on non-loopback address
+        let explicitLoopback = CliCommandBuilder.pairRemote(
+            remoteAddress: Self.sampleTailscaleAddr,
+            code: "ABCD-2345",
+            clientName: nil,
+            peerName: nil,
+            expectedFingerprint: nil,
+            favorite: false,
+            allowLoopback: true
+        )
+        XCTAssertTrue(explicitLoopback.contains("--allow-loopback"))
+    }
+
     func testHostServeAddsAllowLoopbackAutomaticallyForLoopbackBind() {
         let tailscaleArgs = CliCommandBuilder.hostServe(
             bindAddress: Self.sampleTailscaleAddr,
@@ -177,6 +275,15 @@ final class CliCommandBuilderTests: XCTestCase {
             HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT rejected reason=peer revoked by host"),
             .rejected(reason: "peer revoked by host")
         )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT paired peer=MacBook Pro"),
+            .paired(peer: "MacBook Pro")
+        )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT paired peer=ubuntu-laptop"),
+            .paired(peer: "ubuntu-laptop")
+        )
+        XCTAssertNil(HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT paired peer="))
         XCTAssertNil(HostEventParser.parse(line: "ordinary stderr log message"))
         XCTAssertNil(HostEventParser.parse(line: ""))
     }

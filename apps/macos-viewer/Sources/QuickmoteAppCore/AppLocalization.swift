@@ -17,6 +17,8 @@ public struct AppStrings: Equatable, Sendable {
     public let hostListening: String
     public let hostClientConnected: String
     public let hostErrorPrefix: String
+    public let hostPairedNotice: String
+    public let openPrivacySettings: String
     public let addressLabel: String
     public let fingerprintLabel: String
     public let notAvailable: String
@@ -33,6 +35,14 @@ public struct AppStrings: Equatable, Sendable {
     public let connecting: String
     public let connectedBadge: String
     public let pairDeviceQr: String
+    public let pairButton: String
+    public let pairWithDeviceTitle: String
+    public let pairWithCodeTab: String
+    public let manualAddTab: String
+    public let pairWithCodeInstructions: String
+    public let pairingCodeFieldLabel: String
+    public let pairingCodePlaceholder: String
+    public let optionalLabel: String
     public let addDevice: String
     public let addOrPairButton: String
     public let permissions: String
@@ -168,6 +178,8 @@ public struct AppStrings: Equatable, Sendable {
         hostListening: "Listening for connections",
         hostClientConnected: "Client connected",
         hostErrorPrefix: "Host error",
+        hostPairedNotice: "Paired new client",
+        openPrivacySettings: "Open Screen Recording Settings",
         addressLabel: "Address",
         fingerprintLabel: "Fingerprint",
         notAvailable: "Not available",
@@ -182,6 +194,14 @@ public struct AppStrings: Equatable, Sendable {
         connecting: "Connecting…",
         connectedBadge: "Active",
         pairDeviceQr: "Pair Device (QR)",
+        pairButton: "Pair",
+        pairWithDeviceTitle: "Pair with Device",
+        pairWithCodeTab: "Pair with Code",
+        manualAddTab: "Manual",
+        pairWithCodeInstructions: "On the host device, enable Incoming Connections and open Pair (QR), then enter the 8-character code or paste the QR URI below.",
+        pairingCodeFieldLabel: "Pairing Code",
+        pairingCodePlaceholder: "e.g. ABCD-2345",
+        optionalLabel: "optional",
         addDevice: "Add Device",
         addOrPairButton: "Add / Pair Device",
         permissions: "Permissions",
@@ -299,6 +319,8 @@ public struct AppStrings: Equatable, Sendable {
         hostListening: "Nasłuchiwanie połączeń",
         hostClientConnected: "Klient połączony",
         hostErrorPrefix: "Błąd hosta",
+        hostPairedNotice: "Sparowano nowego klienta",
+        openPrivacySettings: "Otwórz ustawienia nagrywania ekranu",
         addressLabel: "Adres",
         fingerprintLabel: "Odcisk klucza",
         notAvailable: "Niedostępne",
@@ -313,6 +335,14 @@ public struct AppStrings: Equatable, Sendable {
         connecting: "Łączenie…",
         connectedBadge: "Aktywne",
         pairDeviceQr: "Paruj urządzenie (QR)",
+        pairButton: "Paruj",
+        pairWithDeviceTitle: "Paruj z urządzeniem",
+        pairWithCodeTab: "Paruj kodem",
+        manualAddTab: "Ręcznie",
+        pairWithCodeInstructions: "Na urządzeniu hosta włącz Akceptuj połączenia przychodzące i kliknij Paruj (QR), a następnie wpisz 8-znakowy kod lub wklej URI QR poniżej.",
+        pairingCodeFieldLabel: "Kod parowania",
+        pairingCodePlaceholder: "np. ABCD-2345",
+        optionalLabel: "opcjonalnie",
         addDevice: "Dodaj urządzenie",
         addOrPairButton: "Dodaj / Paruj urządzenie",
         permissions: "Uprawnienia",

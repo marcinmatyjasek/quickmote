@@ -169,6 +169,35 @@ final class AppModelsTests: XCTestCase {
         XCTAssertEqual(accepted.peerDeviceId, "qm-peer-9")
         XCTAssertEqual(accepted.peerName, "Ubuntu Desktop")
         XCTAssertEqual(accepted.permissions, "view,control,clipboard")
+
+        let remoteJson = """
+        {
+          "schema_version": 1,
+          "command": "pair",
+          "action": "remote",
+          "paired": true,
+          "host_device_id": "qm-host-99",
+          "host_name": "Linux Studio",
+          "host_fingerprint": "\(Self.sampleColonFingerprint)",
+          "address": "\(Self.sampleTailscaleAddr)",
+          "permissions": "view,control,clipboard"
+        }
+        """
+        let remote = try JSONDecoder().decode(PairRemoteResponse.self, from: Data(remoteJson.utf8))
+        XCTAssertTrue(remote.paired)
+        XCTAssertEqual(remote.action, "remote")
+        XCTAssertEqual(remote.hostDeviceId, "qm-host-99")
+        XCTAssertEqual(remote.hostName, "Linux Studio")
+        XCTAssertEqual(remote.hostFingerprint, Self.sampleColonFingerprint)
+        XCTAssertEqual(remote.address, Self.sampleTailscaleAddr)
+        XCTAssertEqual(remote.permissions, "view,control,clipboard")
+    }
+
+    func testHostEventPairedEquality() {
+        let event = HostEvent.paired(peer: "MacBook Pro")
+        XCTAssertEqual(event, .paired(peer: "MacBook Pro"))
+        XCTAssertNotEqual(event, .paired(peer: "Linux Laptop"))
+        XCTAssertNotEqual(event, .connected)
     }
 
     func testDecodeDiagnosticsSupportsBothRustAndShortEncoderKeys() throws {

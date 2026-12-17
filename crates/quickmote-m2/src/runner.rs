@@ -48,8 +48,8 @@ use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
     ClientInputSender, ClientRecvEvent, ClientVideoSession, ClipboardChannel, EphemeralIdentity,
     HostControlEvent, HostInputEvent, HostInputReceiver, HostStreamConfig, HostTransportStats,
-    HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer, TransportError,
-    TransportTimeouts, TrustPolicy, VideoStreamParams,
+    HostVideoSession, IncomingPeerConnection, NetworkPathKind, NetworkPolicy, QuicVideoServer,
+    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -3496,30 +3496,46 @@ pub async fn run_host_cli(
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
             let trust_path = cfg_dir.join("trust-store.json");
+            let pair_dir = cfg_dir.clone();
             tokio::select! {
-                res = server.accept_session_with_authorizer(move |peer_fp, offer| {
-                    let Some(fp) = peer_fp else {
-                        return Err("client did not present a mutual-TLS device certificate".to_string());
-                    };
-                    let store = FileTrustStore::open(&trust_path)
-                        .map_err(|err| format!("failed to open host trust store: {err}"))?;
-                    let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
-                        .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
-                    let authorized = store
-                        .authorize_connection(&dev_fp, offer.features)
-                        .map_err(|err| err.to_string())?;
-                    Ok(authorized.effective_features)
-                }) => Some(res),
+                res = server.accept_session_or_pair(
+                    move |peer_fp, offer| {
+                        let Some(fp) = peer_fp else {
+                            return Err("client did not present a mutual-TLS device certificate".to_string());
+                        };
+                        let store = FileTrustStore::open(&trust_path)
+                            .map_err(|err| format!("failed to open host trust store: {err}"))?;
+                        let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                            .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
+                        let authorized = store
+                            .authorize_connection(&dev_fp, offer.features)
+                            .map_err(|err| err.to_string())?;
+                        Ok(authorized.effective_features)
+                    },
+                    move |peer_fp, code, client_name| {
+                        let Some(fp) = peer_fp else {
+                            return Err("client did not present a mutual-TLS device certificate".to_string());
+                        };
+                        let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                            .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
+                        crate::m6_mvp::redeem_pending_pairing_and_trust_client(
+                            &pair_dir,
+                            code,
+                            client_name,
+                            &dev_fp,
+                        )
+                    },
+                ) => Some(res),
                 () = wait_for_shutdown(&mut shutdown) => None,
             }
         } else {
             tokio::select! {
-                res = server.accept_session() => Some(res),
+                res = server.accept_session() => Some(res.map(IncomingPeerConnection::Session)),
                 () = wait_for_shutdown(&mut shutdown) => None,
             }
         };
 
-        let Some(session_res) = accept_res else {
+        let Some(incoming_res) = accept_res else {
             if config.serve {
                 break;
             }
@@ -3529,8 +3545,13 @@ pub async fn run_host_cli(
             )));
         };
 
-        let session = match session_res {
-            Ok(session) => session,
+        let session = match incoming_res {
+            Ok(IncomingPeerConnection::Session(session)) => session,
+            Ok(IncomingPeerConnection::Paired { client_name, .. }) => {
+                let clean = sanitize_text(&client_name);
+                eprintln!("QUICKMOTE_HOST_EVENT paired peer={clean}");
+                continue;
+            }
             Err(err) => {
                 let clean = sanitize_text(&err.to_string());
                 eprintln!("QUICKMOTE_HOST_EVENT rejected reason={clean}");

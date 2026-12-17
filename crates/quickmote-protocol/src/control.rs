@@ -18,6 +18,8 @@ const TAG_SESSION_END: u8 = 7;
 const TAG_SESSION_CANCEL: u8 = 8;
 const TAG_ACCESS_DENIED: u8 = 9;
 const TAG_PERMISSION_UPDATE: u8 = 10;
+const TAG_PAIR_REQUEST: u8 = 11;
+const TAG_PAIR_RESPONSE: u8 = 12;
 
 /// Reason a receiver is requesting an immediate IDR keyframe from the host encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,6 +115,26 @@ pub enum ControlMessage {
     PermissionUpdate {
         /// Updated active permission bitmask.
         permissions_bits: u32,
+    },
+    /// Client one-step pairing request over mutual-TLS QUIC presenting a single-use pairing code.
+    PairRequest {
+        /// Single-use pairing code displayed by the host (e.g. `"ABCD-2345"`).
+        code: String,
+        /// Human-readable client device name to record in the host trust store.
+        client_name: String,
+    },
+    /// Host reply to [`ControlMessage::PairRequest`] confirming pairing and granted permissions.
+    PairResponse {
+        /// `true` when the pairing code was redeemed and the client was trusted.
+        accepted: bool,
+        /// Host's stable device identifier.
+        host_device_id: String,
+        /// Host's human-readable device name.
+        host_name: String,
+        /// Granted permission bitmask for this newly paired client.
+        permissions_bits: u32,
+        /// Human-readable status or rejection reason.
+        reason: String,
     },
 }
 
@@ -220,6 +242,25 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
         ControlMessage::PermissionUpdate { permissions_bits } => {
             payload.push(TAG_PERMISSION_UPDATE);
             payload.extend_from_slice(&permissions_bits.to_be_bytes());
+        }
+        ControlMessage::PairRequest { code, client_name } => {
+            payload.push(TAG_PAIR_REQUEST);
+            write_string(&mut payload, "code", code)?;
+            write_string(&mut payload, "client_name", client_name)?;
+        }
+        ControlMessage::PairResponse {
+            accepted,
+            host_device_id,
+            host_name,
+            permissions_bits,
+            reason,
+        } => {
+            payload.push(TAG_PAIR_RESPONSE);
+            payload.push(u8::from(*accepted));
+            write_string(&mut payload, "host_device_id", host_device_id)?;
+            write_string(&mut payload, "host_name", host_name)?;
+            payload.extend_from_slice(&permissions_bits.to_be_bytes());
+            write_string(&mut payload, "reason", reason)?;
         }
     }
 
@@ -417,6 +458,25 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
         TAG_PERMISSION_UPDATE => {
             let permissions_bits = reader.read_u32()?;
             ControlMessage::PermissionUpdate { permissions_bits }
+        }
+        TAG_PAIR_REQUEST => {
+            let code = reader.read_string("code")?;
+            let client_name = reader.read_string("client_name")?;
+            ControlMessage::PairRequest { code, client_name }
+        }
+        TAG_PAIR_RESPONSE => {
+            let accepted = reader.read_bool("accepted")?;
+            let host_device_id = reader.read_string("host_device_id")?;
+            let host_name = reader.read_string("host_name")?;
+            let permissions_bits = reader.read_u32()?;
+            let reason = reader.read_string("reason")?;
+            ControlMessage::PairResponse {
+                accepted,
+                host_device_id,
+                host_name,
+                permissions_bits,
+                reason,
+            }
         }
         other => {
             return Err(ProtocolError::InvalidTag {

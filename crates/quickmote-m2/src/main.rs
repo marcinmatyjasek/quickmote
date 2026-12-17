@@ -12,7 +12,7 @@ use quickmote_m2::m4_bench::{format_m4_matrix_report, run_compare_rustdesk, run_
 use quickmote_m2::m5_verify::{format_m5_verify_report, run_verify_macos};
 use quickmote_m2::m6_mvp::{
     format_m6_verify_report, run_connect_cli, run_devices_cli, run_diagnostics_cli,
-    run_disconnect_cli, run_pair_cli, run_status_cli, run_verify_mvp, run_wake_cli,
+    run_disconnect_cli, run_pair_cli_async, run_status_cli, run_verify_mvp, run_wake_cli,
 };
 use quickmote_m2::runner::{
     run_click_latency_bench, run_client_cli, run_host_cli, run_loopback_bench,
@@ -151,7 +151,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Pair(config) => match run_pair_cli(&config) {
+        CliAction::Pair(config) => match run_pair_cli_async(&config).await {
             Ok(rendered) => {
                 print!("{rendered}");
                 ExitCode::SUCCESS

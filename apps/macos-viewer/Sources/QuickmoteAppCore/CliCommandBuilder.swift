@@ -128,6 +128,84 @@ public enum CliCommandBuilder {
         return args
     }
 
+    /// Normalizes a remote host address, appending `:<defaultPort>` when no port is present
+    /// and wrapping bare IPv6 addresses in brackets.
+    public static func normalizeRemoteAddress(_ raw: String, defaultPort: UInt16 = 4433) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+
+        if trimmed.hasPrefix("[") {
+            if trimmed.contains("]:") {
+                return trimmed
+            }
+            if trimmed.hasSuffix("]") {
+                return "\(trimmed):\(defaultPort)"
+            }
+            return trimmed
+        }
+
+        let colonCount = trimmed.filter { $0 == ":" }.count
+        if colonCount == 0 {
+            return "\(trimmed):\(defaultPort)"
+        }
+        if colonCount == 1 {
+            return trimmed
+        }
+        // Bare IPv6 address (e.g. `::1`)
+        return "[\(trimmed)]:\(defaultPort)"
+    }
+
+    public static func pairRemote(
+        remoteAddress: String,
+        code: String,
+        clientName: String? = nil,
+        peerName: String? = nil,
+        expectedFingerprint: String? = nil,
+        favorite: Bool = false,
+        allowLoopback: Bool = false,
+        configDir: String? = nil
+    ) -> [String] {
+        let normalizedAddress = normalizeRemoteAddress(remoteAddress)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var args = ["pair"]
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append(contentsOf: [
+            "--remote", normalizedAddress,
+            "--code", trimmedCode,
+        ])
+        if let clientName {
+            let trimmed = clientName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(contentsOf: ["--name", trimmed])
+            }
+        }
+        if let peerName {
+            let trimmed = peerName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(contentsOf: ["--peer-name", trimmed])
+            }
+        }
+        if let expectedFingerprint {
+            let trimmed = expectedFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(contentsOf: ["--fingerprint", trimmed])
+            }
+        }
+        if favorite {
+            args.append("--favorite")
+        }
+        let isLoopbackAddr = normalizedAddress.hasPrefix("127.0.0.1:")
+            || normalizedAddress.hasPrefix("[::1]:")
+        if allowLoopback || isLoopbackAddr {
+            args.append("--allow-loopback")
+        }
+        args.append("--json")
+        return args
+    }
+
     public static func status(
         portable: Bool = false,
         configDir: String? = nil
@@ -253,6 +331,19 @@ public enum HostEventParser {
                 return .rejected(reason: String(remainder.dropFirst("reason=".count)))
             }
             return .rejected(reason: remainder)
+        }
+        if body.hasPrefix("paired ") {
+            let remainder = String(body.dropFirst("paired ".count))
+            let peer: String
+            if remainder.hasPrefix("peer=") {
+                peer = String(remainder.dropFirst("peer=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                peer = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !peer.isEmpty {
+                return .paired(peer: peer)
+            }
+            return nil
         }
         if body.hasPrefix("ready ") {
             let parts = body.dropFirst("ready ".count).split(separator: " ")

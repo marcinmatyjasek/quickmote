@@ -128,6 +128,44 @@ pub struct ClientConnectConfig {
     pub reassembler: FrameReassemblerConfig,
 }
 
+/// Result returned by a host pairing callback when approving a [`ControlMessage::PairRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicPairApproval {
+    /// Stable host device identifier returned to the client.
+    pub host_device_id: String,
+    /// Human-readable host name returned to the client.
+    pub host_name: String,
+    /// Permission bitmask granted to the newly paired client.
+    pub permissions_bits: u32,
+}
+
+/// Outcome of an incoming connection handled by [`QuicVideoServer::accept_session_or_pair`].
+#[derive(Debug)]
+pub enum IncomingPeerConnection {
+    /// Normal authorized streaming session ready for video, input, and clipboard traffic.
+    Session(HostVideoSession),
+    /// One-step mutual-TLS pairing completed and persisted; host should stay listening.
+    Paired {
+        /// Cryptographically verified SHA-256 certificate fingerprint of the newly paired client.
+        peer_fingerprint: CertificateFingerprint,
+        /// Human-readable name advertised by the client.
+        client_name: String,
+    },
+}
+
+/// Result returned to the client by [`pair_over_quic`] after redeeming a single-use code with a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicPairResult {
+    /// Stable device identifier of the paired host.
+    pub host_device_id: String,
+    /// Human-readable name of the paired host.
+    pub host_name: String,
+    /// Cryptographically verified SHA-256 TLS certificate fingerprint of the paired host.
+    pub host_fingerprint: CertificateFingerprint,
+    /// Permission bitmask granted by the host.
+    pub permissions_bits: u32,
+}
+
 /// Control events processed by [`HostVideoSession::handle_control_once`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostControlEvent {
@@ -335,6 +373,42 @@ impl QuicVideoServer {
             &NegotiationOffer,
         ) -> Result<FeatureFlags, String>,
     {
+        match self
+            .accept_session_or_pair(authorizer, |_fp, _code, _name| {
+                Err("in-band pairing is disabled on this host".to_string())
+            })
+            .await?
+        {
+            IncomingPeerConnection::Session(session) => Ok(session),
+            IncomingPeerConnection::Paired { .. } => Err(TransportError::ControlStream(
+                "unexpected pairing outcome when pairing is disabled".to_string(),
+            )),
+        }
+    }
+
+    /// Accepts the next incoming QUIC connection, handling either a normal authorized `Hello`
+    /// session or a one-step mutual-TLS [`ControlMessage::PairRequest`] redeeming a single-use
+    /// pairing code on the same host port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::AccessDenied`] when authorization or pairing is rejected,
+    /// [`TransportError::SessionEnded`] if the server endpoint is closed,
+    /// [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on transport
+    /// failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session_or_pair<FAuth, FPair>(
+        &self,
+        authorizer: FAuth,
+        pair_handler: FPair,
+    ) -> Result<IncomingPeerConnection, TransportError>
+    where
+        FAuth: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+        ) -> Result<FeatureFlags, String>,
+        FPair:
+            FnOnce(Option<CertificateFingerprint>, &str, &str) -> Result<QuicPairApproval, String>,
+    {
         let incoming =
             self.endpoint.accept().await.ok_or_else(|| {
                 TransportError::SessionEnded("server endpoint closed".to_string())
@@ -351,11 +425,75 @@ impl QuicVideoServer {
 
         apply_control_stream_priority(&control_send)?;
 
-        let hello = read_control_message(&mut control_recv).await?;
-        let client_offer = match hello {
+        let peer_fp = extract_peer_fingerprint(&connection);
+        let first_msg = read_control_message(&mut control_recv).await?;
+        let client_offer = match first_msg {
             ControlMessage::Hello { offer, .. } => offer,
+            ControlMessage::PairRequest { code, client_name } => {
+                match pair_handler(peer_fp, &code, &client_name) {
+                    Ok(approval) => {
+                        let Some(verified_fp) = peer_fp else {
+                            let reason = "client did not present a mutual-TLS device certificate"
+                                .to_string();
+                            let _ = write_control_message(
+                                &mut control_send,
+                                &ControlMessage::PairResponse {
+                                    accepted: false,
+                                    host_device_id: String::new(),
+                                    host_name: String::new(),
+                                    permissions_bits: 0,
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                            let _ = control_send.finish();
+                            let _ =
+                                tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                                    .await;
+                            return Err(TransportError::AccessDenied(reason));
+                        };
+                        let _ = write_control_message(
+                            &mut control_send,
+                            &ControlMessage::PairResponse {
+                                accepted: true,
+                                host_device_id: approval.host_device_id,
+                                host_name: approval.host_name,
+                                permissions_bits: approval.permissions_bits,
+                                reason: "paired".to_string(),
+                            },
+                        )
+                        .await;
+                        let _ = control_send.finish();
+                        let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                            .await;
+                        return Ok(IncomingPeerConnection::Paired {
+                            peer_fingerprint: verified_fp,
+                            client_name,
+                        });
+                    }
+                    Err(reason) => {
+                        let _ = write_control_message(
+                            &mut control_send,
+                            &ControlMessage::PairResponse {
+                                accepted: false,
+                                host_device_id: String::new(),
+                                host_name: String::new(),
+                                permissions_bits: 0,
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                        let _ = control_send.finish();
+                        let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                            .await;
+                        return Err(TransportError::AccessDenied(reason));
+                    }
+                }
+            }
             other => {
-                let err_msg = format!("expected Hello as first control message, got {other:?}");
+                let err_msg = format!(
+                    "expected Hello or PairRequest as first control message, got {other:?}"
+                );
                 let _ = write_control_message(
                     &mut control_send,
                     &ControlMessage::SessionEnd {
@@ -369,7 +507,6 @@ impl QuicVideoServer {
             }
         };
 
-        let peer_fp = extract_peer_fingerprint(&connection);
         let allowed_features = match authorizer(peer_fp, &client_offer) {
             Ok(features) => features,
             Err(reason) => {
@@ -435,14 +572,14 @@ impl QuicVideoServer {
         };
         write_control_message(&mut control_send, &welcome).await?;
 
-        Ok(HostVideoSession {
+        Ok(IncomingPeerConnection::Session(HostVideoSession {
             connection,
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
             negotiated,
             started_at: Instant::now(),
             input_receiver_taken: false,
-        })
+        }))
     }
 
     /// Closes the server endpoint immediately.
@@ -1574,6 +1711,99 @@ fn map_connection_error(err: quinn::ConnectionError) -> TransportError {
             TransportError::SessionEnded("connection closed locally".to_string())
         }
         other => TransportError::QuicConnection(other.to_string()),
+    }
+}
+
+/// Performs a one-step mutual-TLS pairing handshake with a Quickmote host over QUIC by redeeming a
+/// single-use pairing code (`code`) while presenting the client's device certificate (`client_identity`).
+///
+/// On success, returns the host's cryptographically verified TLS 1.3 leaf certificate fingerprint,
+/// device ID, name, and granted permissions so both sides immediately trust each other across restarts.
+///
+/// # Errors
+///
+/// Returns [`TransportError::DisallowedAddress`] if `remote` violates `network_policy`,
+/// [`TransportError::AccessDenied`] if the host rejects the pairing code, or
+/// [`TransportError::QuicConnect`] / [`TransportError::ControlStream`] on transport failure.
+pub async fn pair_over_quic(
+    remote: SocketAddr,
+    network_policy: NetworkPolicy,
+    trust_policy: TrustPolicy,
+    timeouts: TransportTimeouts,
+    client_identity: &EphemeralIdentity,
+    code: &str,
+    client_name: &str,
+) -> Result<QuicPairResult, TransportError> {
+    validate_socket_addr(remote, network_policy)?;
+
+    let client_crypto =
+        build_client_crypto_config_with_identity(trust_policy, Some(client_identity))?;
+    let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
+    client_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
+
+    let bind_addr = client_bind_addr_for(remote);
+    let udp_socket = bind_tuned_udp_socket(bind_addr)?;
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    endpoint.set_default_client_config(client_config);
+
+    let connecting = endpoint
+        .connect(remote, QUICKMOTE_SERVER_NAME)
+        .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+    let connection = connecting
+        .await
+        .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+
+    let host_fingerprint = extract_peer_fingerprint(&connection).ok_or_else(|| {
+        TransportError::Tls("host did not present a verifiable TLS leaf certificate".to_string())
+    })?;
+
+    let (mut control_send, mut control_recv) = connection
+        .open_bi()
+        .await
+        .map_err(|err| TransportError::ControlStream(err.to_string()))?;
+    apply_control_stream_priority(&control_send)?;
+
+    write_control_message(
+        &mut control_send,
+        &ControlMessage::PairRequest {
+            code: code.to_string(),
+            client_name: client_name.to_string(),
+        },
+    )
+    .await?;
+
+    let response = read_control_message(&mut control_recv).await?;
+    let _ = control_send.finish();
+    connection.close(0u32.into(), b"pair done");
+    endpoint.close(0u32.into(), b"pair done");
+
+    match response {
+        ControlMessage::PairResponse {
+            accepted: true,
+            host_device_id,
+            host_name,
+            permissions_bits,
+            ..
+        } => Ok(QuicPairResult {
+            host_device_id,
+            host_name,
+            host_fingerprint,
+            permissions_bits,
+        }),
+        ControlMessage::PairResponse {
+            accepted: false,
+            reason,
+            ..
+        }
+        | ControlMessage::AccessDenied { reason } => Err(TransportError::AccessDenied(reason)),
+        other => Err(TransportError::ControlStream(format!(
+            "expected PairResponse from host, got {other:?}"
+        ))),
     }
 }
 

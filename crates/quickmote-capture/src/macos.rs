@@ -387,6 +387,16 @@ pub fn resolve_macos_capture_binary(explicit: Option<&Path>) -> Result<PathBuf, 
         )));
     }
 
+    // Check sibling binary next to the current executable first (e.g. Quickmote.app/Contents/MacOS/).
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("QuickmoteMacCapture");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
     let cwd = env::current_dir().map_err(|err| {
         CaptureError::Io(format!(
             "failed to read current working directory while locating QuickmoteMacCapture: {err}"

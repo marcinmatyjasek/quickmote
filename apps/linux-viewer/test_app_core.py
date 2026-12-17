@@ -23,17 +23,20 @@ from app_core import (
     HostEvent,
     PairAcceptResult,
     PairChallengeView,
+    PairRemoteResult,
     QrPairingInfo,
     StatusSnapshot,
     TailscaleSummary,
     is_loopback_address,
     load_settings,
+    normalize_remote_address,
     parse_app_cli_args,
     parse_devices_json,
     parse_diagnostics_json,
     parse_host_event_line,
     parse_pair_accept_json,
     parse_pair_challenge_json,
+    parse_pair_remote_json,
     parse_qr_pairing_uri,
     parse_status_json,
     resolve_quickmote_binary,
@@ -252,6 +255,34 @@ class TestStatusPairAndDiagnosticsParsers(unittest.TestCase):
         self.assertEqual(accepted.confirmation_code, "482910")
         self.assertEqual(accepted.peer_name, "Mac Client")
 
+    def test_parse_pair_remote_json(self) -> None:
+        addr = _sample_tailnet_addr(55, 4433)
+        res = parse_pair_remote_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "command": "pair",
+                    "action": "remote",
+                    "paired": True,
+                    "host_device_id": "qm-host-55",
+                    "host_name": "Mac Studio",
+                    "host_fingerprint": SAMPLE_FP_COLON,
+                    "address": addr,
+                    "permissions": "view,control,clipboard",
+                }
+            )
+        )
+        self.assertIsInstance(res, PairRemoteResult)
+        self.assertTrue(res.paired)
+        self.assertEqual(res.host_device_id, "qm-host-55")
+        self.assertEqual(res.host_name, "Mac Studio")
+        self.assertEqual(res.host_fingerprint, SAMPLE_FP_COLON)
+        self.assertEqual(res.address, addr)
+        self.assertEqual(res.permissions, "view,control,clipboard")
+
+        with self.assertRaises(AppCoreError):
+            parse_pair_remote_json("{bad json")
+
     def test_parse_diagnostics_json(self) -> None:
         diag = parse_diagnostics_json(
             json.dumps(
@@ -352,6 +383,22 @@ class TestHostEventParser(unittest.TestCase):
             ),
             HostEvent(kind="rejected", reason="access denied: revoked peer"),
         )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer=MacBook Pro\n"),
+            HostEvent(kind="paired", detail="MacBook Pro"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer=ubuntu-client"),
+            HostEvent(kind="paired", detail="ubuntu-client"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer="),
+            HostEvent(kind="paired", detail=None),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired"),
+            HostEvent(kind="paired", detail=None),
+        )
 
     def test_ignores_non_event_stderr_lines(self) -> None:
         self.assertIsNone(parse_host_event_line("Listening on port 4433"))
@@ -435,6 +482,20 @@ class TestAppLocalization(unittest.TestCase):
         self.assertNotEqual(en.t("btn_connect"), pl.t("btn_connect"))
         self.assertNotEqual(en.t("wake_planned_tooltip"), pl.t("wake_planned_tooltip"))
 
+        # Verify 1-step pairing and paired host event EN/PL strings
+        self.assertEqual(en.t("btn_pair_device"), "Pair")
+        self.assertEqual(pl.t("btn_pair_device"), "Paruj")
+        self.assertEqual(en.t("host_event_paired_generic"), "Paired new client")
+        self.assertEqual(pl.t("host_event_paired_generic"), "Sparowano nowego klienta")
+        self.assertIn("Paired new client", en.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", en.t("host_event_paired", peer="Mac"))
+        self.assertIn("Sparowano nowego klienta", pl.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", pl.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", en.t("dialog_pair_remote_instructions", name="Mac"))
+        self.assertIn("Mac", pl.t("dialog_pair_remote_instructions", name="Mac"))
+        self.assertTrue(en.t("dialog_pair_remote_code_placeholder").strip())
+        self.assertTrue(pl.t("dialog_pair_remote_code_placeholder").strip())
+
     def test_unknown_language_falls_back_to_english(self) -> None:
         loc = AppLocalization.for_language("de")
         self.assertEqual(loc.lang, "en")
@@ -506,9 +567,88 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
     def test_is_loopback_address(self) -> None:
         self.assertTrue(is_loopback_address("127.0.0.1:4433"))
         self.assertTrue(is_loopback_address("[::1]:4433"))
+        self.assertTrue(is_loopback_address("::1"))
         self.assertTrue(is_loopback_address("localhost:4433"))
         self.assertFalse(is_loopback_address(_sample_tailnet_addr(10, 4433)))
         self.assertFalse(is_loopback_address("192.0.2.10:4433"))
+
+    def test_normalize_remote_address(self) -> None:
+        bare_tailnet = f"{100}.{64}.10.22"
+        self.assertEqual(normalize_remote_address(bare_tailnet), f"{bare_tailnet}:4433")
+        self.assertEqual(normalize_remote_address(f"{bare_tailnet}:5555"), f"{bare_tailnet}:5555")
+        self.assertEqual(normalize_remote_address("127.0.0.1"), "127.0.0.1:4433")
+        self.assertEqual(normalize_remote_address("::1"), "[::1]:4433")
+        self.assertEqual(normalize_remote_address("[::1]"), "[::1]:4433")
+        self.assertEqual(normalize_remote_address("[::1]:5432"), "[::1]:5432")
+        self.assertEqual(normalize_remote_address("localhost"), "localhost:4433")
+        self.assertEqual(normalize_remote_address(""), "")
+
+    def test_command_builder_pair_remote(self) -> None:
+        bare_tailnet = f"{100}.{64}.10.88"
+        addr_with_port = _sample_tailnet_addr(88, 5443)
+        builder = CliCommandBuilder(
+            binary="/opt/quickmote-m2",
+            config_dir="/tmp/qm-cfg",
+            viewer_bin="/opt/quickmote_linux_viewer.py",
+        )
+
+        # Bare Tailscale IP auto-appends :4433 and does not include --allow-loopback
+        self.assertEqual(
+            builder.pair_remote(remote_address=bare_tailnet, code="ABCD-EFGH"),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--remote",
+                f"{bare_tailnet}:4433",
+                "--code",
+                "ABCD-EFGH",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+
+        # Full options with custom port and explicit allow_loopback=True
+        self.assertEqual(
+            builder.pair_remote(
+                remote_address=addr_with_port,
+                code=" WXYZ-2345 ",
+                client_name="Ubuntu Laptop",
+                peer_name="Mac Studio",
+                expected_fingerprint=SAMPLE_FP_PLAIN,
+                favorite=True,
+                allow_loopback=True,
+            ),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--remote",
+                addr_with_port,
+                "--code",
+                "WXYZ-2345",
+                "--name",
+                "Ubuntu Laptop",
+                "--peer-name",
+                "Mac Studio",
+                "--fingerprint",
+                SAMPLE_FP_PLAIN,
+                "--favorite",
+                "--allow-loopback",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+
+        # Loopback IPv4 without port auto-appends :4433 and --allow-loopback
+        loop_v4 = builder.pair_remote(remote_address="127.0.0.1", code="1234-5678")
+        self.assertIn("127.0.0.1:4433", loop_v4)
+        self.assertIn("--allow-loopback", loop_v4)
+
+        # Loopback IPv6 without port auto-brackets and appends :4433 and --allow-loopback
+        loop_v6 = builder.pair_remote(remote_address="::1", code="1234-5678")
+        self.assertIn("[::1]:4433", loop_v6)
+        self.assertIn("--allow-loopback", loop_v6)
 
     def test_command_builder_all_subcommands(self) -> None:
         addr = _sample_tailnet_addr(77, 4433)
@@ -766,6 +906,19 @@ class TestAppCliAndSelfTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
         self.assertIn("SELF_TEST_OK", proc.stdout)
+
+    def test_extract_error_message_preserves_full_multiline_stderr(self) -> None:
+        import quickmote_linux_app
+
+        proc = subprocess.CompletedProcess(
+            args=["quickmote-m2", "host"],
+            returncode=1,
+            stdout="",
+            stderr="Error: Wayland portal capture failed\nHint: grant ScreenCast permission\n",
+        )
+        msg = quickmote_linux_app._extract_error_message(proc)
+        self.assertIn("Error: Wayland portal capture failed", msg)
+        self.assertIn("Hint: grant ScreenCast permission", msg)
 
 
 if __name__ == "__main__":

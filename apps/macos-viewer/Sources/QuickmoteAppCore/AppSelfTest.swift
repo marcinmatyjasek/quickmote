@@ -112,11 +112,21 @@ public enum AppSelfTest {
                 inputMode: .autoTranslate
             )
             let event = HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT ready port=4433 fingerprint=aa:bb")
+            let pairedEvent = HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT paired peer=Demo Client")
+            let pairRemoteArgs = CliCommandBuilder.pairRemote(
+                remoteAddress: "127.0.0.1",
+                code: "ABCD-2345",
+                clientName: "SelfTest"
+            )
             guard hostArgs.contains("--serve"),
                   hostArgs.contains("--allow-loopback"),
                   connectArgs.contains("--render"),
                   connectArgs.contains("macos-window"),
-                  event == .ready(port: 4433, fingerprint: "aa:bb")
+                  event == .ready(port: 4433, fingerprint: "aa:bb"),
+                  pairedEvent == .paired(peer: "Demo Client"),
+                  pairRemoteArgs.contains("--remote"),
+                  pairRemoteArgs.contains("127.0.0.1:4433"),
+                  pairRemoteArgs.contains("--allow-loopback")
             else {
                 return SelfTestResult(passed: false, marker: "SELF_TEST_FAIL", checks: completed, error: "CLI builder/event parser mismatch")
             }

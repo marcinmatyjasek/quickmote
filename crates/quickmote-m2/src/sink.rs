@@ -553,6 +553,16 @@ pub fn resolve_viewer_binary(explicit: Option<&Path>) -> Result<PathBuf, M2Error
         ));
     }
 
+    // Check sibling binary next to the current executable first (e.g. Quickmote.app/Contents/MacOS/).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("QuickmoteViewer");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
     let relative_candidates = [
         "apps/macos-viewer/.build/release/QuickmoteViewer",
         "apps/macos-viewer/.build/debug/QuickmoteViewer",
@@ -839,6 +849,16 @@ pub fn resolve_linux_viewer_script(explicit: Option<&Path>) -> Result<PathBuf, M
         return Err(M2Error::Sink(
             "specified --viewer-bin path does not exist or is not a regular file".to_string(),
         ));
+    }
+
+    // Check relative to current executable's repo root if launched from a desktop shortcut.
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("apps/linux-viewer/quickmote_linux_viewer.py");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
     }
 
     let relative = "apps/linux-viewer/quickmote_linux_viewer.py";

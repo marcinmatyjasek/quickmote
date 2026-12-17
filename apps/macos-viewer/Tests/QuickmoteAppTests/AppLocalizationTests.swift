@@ -54,6 +54,20 @@ final class AppLocalizationTests: XCTestCase {
         XCTAssertNotEqual(en.menuQuit, pl.menuQuit)
         XCTAssertNotEqual(en.emptyDevicesTitle, pl.emptyDevicesTitle)
         XCTAssertNotEqual(en.copyAction, pl.copyAction)
+
+        XCTAssertEqual(en.pairButton, "Pair")
+        XCTAssertEqual(pl.pairButton, "Paruj")
+        XCTAssertEqual(en.pairWithDeviceTitle, "Pair with Device")
+        XCTAssertEqual(pl.pairWithDeviceTitle, "Paruj z urządzeniem")
+        XCTAssertEqual(en.pairingCodePlaceholder, "e.g. ABCD-2345")
+        XCTAssertEqual(pl.pairingCodePlaceholder, "np. ABCD-2345")
+        XCTAssertEqual(en.openPrivacySettings, "Open Screen Recording Settings")
+        XCTAssertEqual(pl.openPrivacySettings, "Otwórz ustawienia nagrywania ekranu")
+        XCTAssertEqual(en.hostPairedNotice, "Paired new client")
+        XCTAssertEqual(pl.hostPairedNotice, "Sparowano nowego klienta")
+        XCTAssertNotEqual(en.pairWithCodeInstructions, pl.pairWithCodeInstructions)
+        XCTAssertFalse(en.pairWithCodeInstructions.isEmpty)
+        XCTAssertFalse(pl.pairWithCodeInstructions.isEmpty)
     }
 
     func testAppLanguageParsing() {

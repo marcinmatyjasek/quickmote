@@ -307,6 +307,34 @@ def parse_pair_accept_json(raw: Union[str, Mapping[str, Any]]) -> PairAcceptResu
 
 
 @dataclass(frozen=True)
+class PairRemoteResult:
+    """One-step QUIC pairing result from ``pair --remote ... --code ... --json``."""
+
+    paired: bool
+    host_device_id: str
+    host_name: str
+    host_fingerprint: str
+    address: str
+    permissions: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PairRemoteResult:
+        return cls(
+            paired=_req_bool(data, "paired", "pair-remote"),
+            host_device_id=_req_str(data, "host_device_id", "pair-remote"),
+            host_name=_req_str(data, "host_name", "pair-remote"),
+            host_fingerprint=_req_str(data, "host_fingerprint", "pair-remote"),
+            address=_req_str(data, "address", "pair-remote"),
+            permissions=_req_str(data, "permissions", "pair-remote"),
+        )
+
+
+def parse_pair_remote_json(raw: Union[str, Mapping[str, Any]]) -> PairRemoteResult:
+    """Parses ``quickmote-m2 pair --remote ... --code ... --json`` output."""
+    return PairRemoteResult.from_dict(_load_json_object(raw, "pair-remote"))
+
+
+@dataclass(frozen=True)
 class DiagnosticsSnapshot:
     """Sanitized local diagnostics returned by ``quickmote-m2 diagnostics --json``."""
 
@@ -435,10 +463,11 @@ _HOST_EVENT_PREFIX = "QUICKMOTE_HOST_EVENT "
 class HostEvent:
     """Structured event parsed from ``quickmote-m2 host --serve`` stderr lines."""
 
-    kind: str  # "ready", "connected", "disconnected", "rejected"
+    kind: str  # "ready", "connected", "disconnected", "rejected", "paired"
     port: Optional[int] = None
     fingerprint: Optional[str] = None
     reason: Optional[str] = None
+    detail: Optional[str] = None
 
 
 def parse_host_event_line(line: str) -> Optional[HostEvent]:
@@ -479,6 +508,10 @@ def parse_host_event_line(line: str) -> Optional[HostEvent]:
     if kind == "rejected":
         reason = rest[len("reason=") :].strip() if rest.startswith("reason=") else rest
         return HostEvent(kind="rejected", reason=reason or None)
+
+    if kind == "paired":
+        peer = rest[len("peer=") :].strip() if rest.startswith("peer=") else rest.strip()
+        return HostEvent(kind="paired", detail=peer or None)
 
     return None
 
@@ -635,7 +668,11 @@ _EN_STRINGS: dict[str, str] = {
     "host_status_connected": "Host: Client Connected",
     "host_status_rejected": "Host: Rejected ({reason})",
     "host_status_error": "Host: Error",
+    "host_event_paired": "Paired new client: {peer}",
+    "host_event_paired_generic": "Paired new client",
+    "banner_dismiss": "Dismiss",
     "btn_pair": "Pair (Code/QR)",
+    "btn_pair_device": "Pair",
     "btn_refresh": "Refresh",
     "btn_add_pair_device": "+ Add / Pair Device",
     "tab_devices": "Devices",
@@ -714,6 +751,14 @@ _EN_STRINGS: dict[str, str] = {
     "dialog_pair_peer_fp": "Client SHA-256 Fingerprint",
     "dialog_pair_accept_btn": "Accept & Trust Client",
     "dialog_pair_accepted_msg": "Paired {name}! Confirmation code: {code}",
+    "dialog_pair_remote_title": "Pair Device",
+    "dialog_pair_remote_instructions": "On {name}, enable Incoming Connections and click 'Pair (Code/QR)' to generate a single-use code, then enter the code or paste the QR URI below.",
+    "dialog_pair_remote_code_label": "Pairing Code",
+    "dialog_pair_remote_code_placeholder": "XXXX-XXXX",
+    "dialog_pair_remote_qr_placeholder": "Paste quickmote://pair?... URI to auto-fill (optional)",
+    "dialog_pair_remote_submit": "Pair",
+    "dialog_pair_remote_pairing": "Pairing with {name}...",
+    "dialog_pair_remote_success": "Paired with {name}",
     "dialog_add_title": "Add / Pair Remote Device",
     "dialog_add_qr_hint": "Paste a quickmote://pair?... URI to auto-fill:",
     "dialog_add_parse_qr_btn": "Auto-Fill from QR URI",
@@ -745,7 +790,11 @@ _PL_STRINGS: dict[str, str] = {
     "host_status_connected": "Host: Klient połączony",
     "host_status_rejected": "Host: Odrzucono ({reason})",
     "host_status_error": "Host: Błąd",
+    "host_event_paired": "Sparowano nowego klienta: {peer}",
+    "host_event_paired_generic": "Sparowano nowego klienta",
+    "banner_dismiss": "Zamknij",
     "btn_pair": "Paruj (Kod/QR)",
+    "btn_pair_device": "Paruj",
     "btn_refresh": "Odśwież",
     "btn_add_pair_device": "+ Dodaj / Paruj urządzenie",
     "tab_devices": "Urządzenia",
@@ -824,6 +873,14 @@ _PL_STRINGS: dict[str, str] = {
     "dialog_pair_peer_fp": "Odcisk SHA-256 klienta",
     "dialog_pair_accept_btn": "Zaakceptuj i zaufaj klientowi",
     "dialog_pair_accepted_msg": "Sparowano {name}! Kod potwierdzenia: {code}",
+    "dialog_pair_remote_title": "Paruj urządzenie",
+    "dialog_pair_remote_instructions": "Na urządzeniu {name} włącz Połączenia przychodzące i kliknij 'Paruj (Kod/QR)', aby wygenerować jednorazowy kod, a następnie wpisz kod lub wklej URI QR poniżej.",
+    "dialog_pair_remote_code_label": "Kod parowania",
+    "dialog_pair_remote_code_placeholder": "XXXX-XXXX",
+    "dialog_pair_remote_qr_placeholder": "Wklej URI quickmote://pair?..., aby wypełnić automatycznie (opcjonalnie)",
+    "dialog_pair_remote_submit": "Paruj",
+    "dialog_pair_remote_pairing": "Parowanie z {name}...",
+    "dialog_pair_remote_success": "Sparowano z {name}",
     "dialog_add_title": "Dodaj / Paruj zdalne urządzenie",
     "dialog_add_qr_hint": "Wklej URI quickmote://pair?..., aby wypełnić automatycznie:",
     "dialog_add_parse_qr_btn": "Wypełnij z QR URI",
@@ -934,6 +991,31 @@ def is_loopback_address(addr: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def normalize_remote_address(addr: str, default_port: int = 4433) -> str:
+    """Ensures a remote host address includes a port (default ``:4433``), bracketing bare IPv6."""
+    trimmed = addr.strip()
+    if not trimmed:
+        return trimmed
+    if trimmed.startswith("["):
+        end_bracket = trimmed.find("]")
+        if end_bracket != -1:
+            after = trimmed[end_bracket + 1 :]
+            if after.startswith(":") and len(after) > 1:
+                return trimmed
+            return f"{trimmed[: end_bracket + 1]}:{default_port}"
+        return trimmed
+    try:
+        ip = ipaddress.ip_address(trimmed)
+        if isinstance(ip, ipaddress.IPv6Address):
+            return f"[{trimmed}]:{default_port}"
+        return f"{trimmed}:{default_port}"
+    except ValueError:
+        pass
+    if ":" in trimmed:
+        return trimmed
+    return f"{trimmed}:{default_port}"
 
 
 def detect_local_tailscale_ipv4(timeout_secs: float = 2.0) -> Optional[str]:
@@ -1107,6 +1189,39 @@ class CliCommandBuilder:
             "--permissions",
             _format_permissions(permissions),
         ]
+        self._append_config_dir(cmd)
+        cmd.append("--json")
+        return cmd
+
+    def pair_remote(
+        self,
+        remote_address: str,
+        code: str,
+        client_name: Optional[str] = None,
+        peer_name: Optional[str] = None,
+        expected_fingerprint: Optional[str] = None,
+        favorite: bool = False,
+        allow_loopback: bool = False,
+    ) -> list[str]:
+        normalized_addr = normalize_remote_address(remote_address)
+        cmd = [
+            self.binary,
+            "pair",
+            "--remote",
+            normalized_addr,
+            "--code",
+            code.strip(),
+        ]
+        if client_name and client_name.strip():
+            cmd.extend(["--name", client_name.strip()])
+        if peer_name and peer_name.strip():
+            cmd.extend(["--peer-name", peer_name.strip()])
+        if expected_fingerprint and expected_fingerprint.strip():
+            cmd.extend(["--fingerprint", expected_fingerprint.strip()])
+        if favorite:
+            cmd.append("--favorite")
+        if allow_loopback or is_loopback_address(normalized_addr):
+            cmd.append("--allow-loopback")
         self._append_config_dir(cmd)
         cmd.append("--json")
         return cmd
@@ -1421,6 +1536,8 @@ def run_self_test() -> str:
     assert ev_ready is not None and ev_ready.kind == "ready" and ev_ready.port == 4433
     ev_rej = parse_host_event_line("QUICKMOTE_HOST_EVENT rejected reason=access denied")
     assert ev_rej is not None and ev_rej.reason == "access denied"
+    ev_paired = parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer=MacBook Pro")
+    assert ev_paired is not None and ev_paired.kind == "paired" and ev_paired.detail == "MacBook Pro"
     assert parse_host_event_line("noise line") is None
 
     # 7. Settings model & portable no-write check
@@ -1441,6 +1558,10 @@ def run_self_test() -> str:
     assert "--allow-loopback" not in builder.host_cmd(sample_addr)
     assert "--render" in builder.connect_cmd("Mac Studio", lang="pl")
     assert "--json" in builder.disconnect_cmd("Mac Studio")
+    pair_remote_loop = builder.pair_remote("127.0.0.1", "ABCD-EFGH")
+    assert "127.0.0.1:4433" in pair_remote_loop and "--allow-loopback" in pair_remote_loop
+    pair_remote_ts = builder.pair_remote(sample_addr.split(":", 1)[0], "ABCD-EFGH")
+    assert sample_addr in pair_remote_ts and "--allow-loopback" not in pair_remote_ts
 
     return (
         "SELF_TEST_OK: 9/9 checks passed "

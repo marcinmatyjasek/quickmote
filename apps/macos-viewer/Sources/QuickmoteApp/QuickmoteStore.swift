@@ -46,7 +46,13 @@ final class QuickmoteStore: ObservableObject {
     @Published var status: StatusResponse?
     @Published var diagnostics: DiagnosticsResponse?
     @Published var localTailscaleIp: String?
-    @Published var hostState: HostRuntimeState = .stopped
+    @Published var hostState: HostRuntimeState = .stopped {
+        didSet {
+            if case .error(let detail) = hostState {
+                errorMessage = detail
+            }
+        }
+    }
     @Published var hostNotice: String?
     @Published var activeSessionIds: Set<String> = []
     @Published var isRefreshing: Bool = false
@@ -58,7 +64,7 @@ final class QuickmoteStore: ObservableObject {
     private var hostProcess: Process?
     private var hostBindIp: String = "127.0.0.1"
     private var hostStoppingIntentionally: Bool = false
-    private var hostStderrTail: String = ""
+    private var hostStderrLines: [String] = []
     private var activeConnections: [String: Process] = [:]
     private var refreshTimer: Timer?
 
@@ -193,8 +199,9 @@ final class QuickmoteStore: ObservableObject {
 
         hostBindIp = bindIp
         hostStoppingIntentionally = false
-        hostStderrTail = ""
+        hostStderrLines = []
         hostNotice = nil
+        errorMessage = nil
         hostState = .starting
 
         let bindAddress = "\(bindIp):\(settings.hostPort)"
@@ -242,19 +249,25 @@ final class QuickmoteStore: ObservableObject {
         process.terminationHandler = { [weak self] proc in
             stderrPipe.fileHandleForReading.readabilityHandler = nil
             stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            let remainingData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            var trailingLines = lineAccumulator.append(remainingData)
+            trailingLines.append(contentsOf: lineAccumulator.flushRemaining())
             let exitCode = proc.terminationStatus
             let reason = proc.terminationReason
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                for line in trailingLines {
+                    self.handleHostStderrLine(line)
+                }
                 if self.hostProcess === proc {
                     self.hostProcess = nil
                 }
                 if self.hostStoppingIntentionally || (reason == .exit && exitCode == 0) {
                     self.hostState = .stopped
                 } else {
-                    let detail = self.hostStderrTail.isEmpty
+                    let detail = self.hostStderrLines.isEmpty
                         ? "Host exited with code \(exitCode)"
-                        : self.hostStderrTail
+                        : self.hostStderrLines.joined(separator: "\n")
                     self.hostState = .error(detail)
                 }
             }
@@ -299,9 +312,15 @@ final class QuickmoteStore: ObservableObject {
                 hostState = .listening(address: addr, fingerprint: fp)
             case .rejected(let reason):
                 hostNotice = reason
+            case .paired(let peer):
+                hostNotice = "\(strings.hostPairedNotice): \(peer)"
+                refreshAll()
             }
         } else {
-            hostStderrTail = trimmed
+            hostStderrLines.append(trimmed)
+            if hostStderrLines.count > 12 {
+                hostStderrLines.removeFirst(hostStderrLines.count - 12)
+            }
         }
     }
 
@@ -495,6 +514,34 @@ final class QuickmoteStore: ObservableObject {
         return response
     }
 
+    func pairRemote(
+        remoteAddress: String,
+        code: String,
+        peerName: String? = nil,
+        expectedFingerprint: String? = nil,
+        favorite: Bool = false
+    ) async -> Bool {
+        do {
+            let _: PairRemoteResponse = try await runCliJson(
+                CliCommandBuilder.pairRemote(
+                    remoteAddress: remoteAddress,
+                    code: code,
+                    clientName: hostDisplayName,
+                    peerName: peerName,
+                    expectedFingerprint: expectedFingerprint,
+                    favorite: favorite,
+                    allowLoopback: settings.allowLoopback
+                )
+            )
+            errorMessage = nil
+            refreshAll()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
     func shutdownAllProcesses() {
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -640,6 +687,15 @@ private final class HostLineBuffer: @unchecked Sendable {
             lines.append(String(decoding: lineData, as: UTF8.self))
         }
         return lines
+    }
+
+    func flushRemaining() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !buffer.isEmpty else { return [] }
+        let trailing = String(decoding: buffer, as: UTF8.self)
+        buffer.removeAll()
+        return trailing.isEmpty ? [] : [trailing]
     }
 }
 

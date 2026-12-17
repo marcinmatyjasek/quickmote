@@ -277,3 +277,31 @@ fn m6_control_messages_use_expected_wire_tags_and_validate_utf8() {
         Err(ProtocolError::InvalidUtf8 { field: "reason" })
     ));
 }
+
+#[test]
+fn pair_request_and_pair_response_round_trip() {
+    let req = ControlMessage::PairRequest {
+        code: "ABCD-2345".to_string(),
+        client_name: "MacBook Pro".to_string(),
+    };
+    let req_bytes = encode_control_message(&req).expect("encode PairRequest");
+    assert_eq!(req_bytes[4], 11);
+    assert_eq!(
+        decode_control_message(&req_bytes).expect("decode PairRequest"),
+        req
+    );
+
+    let resp = ControlMessage::PairResponse {
+        accepted: true,
+        host_device_id: "qm-host-1".to_string(),
+        host_name: "Ubuntu Desktop".to_string(),
+        permissions_bits: 0b111,
+        reason: "paired".to_string(),
+    };
+    let resp_bytes = encode_control_message(&resp).expect("encode PairResponse");
+    assert_eq!(resp_bytes[4], 12);
+    assert_eq!(
+        decode_control_message(&resp_bytes).expect("decode PairResponse"),
+        resp
+    );
+}
