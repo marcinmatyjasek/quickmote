@@ -330,6 +330,10 @@ class EvdevTouchpadReader:
             daemon=True,
         )
         self._thread.start()
+        self._err_stream.write(
+            f"Touchpad evdev 3/4-finger capture active: {name} ({path})\n"
+        )
+        self._err_stream.flush()
         return True
 
     def _set_grab(self, grab: bool) -> None:
@@ -337,7 +341,9 @@ class EvdevTouchpadReader:
         if fd is None:
             return
         try:
-            fcntl.ioctl(fd, EVIOCGRAB, struct.pack("i", 1 if grab else 0))
+            # Linux evdev EVIOCGRAB takes an integer flag directly (1 = grab, 0 = ungrab),
+            # NOT a pointer to packed bytes (a non-NULL pointer is always treated as grab=1).
+            fcntl.ioctl(fd, EVIOCGRAB, 1 if grab else 0)
         except OSError:
             pass
 

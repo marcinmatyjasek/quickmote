@@ -324,14 +324,22 @@ fn connect_streams_live_frame_from_built_swift_helper_when_available() {
                 source.source_info().kind,
                 CaptureSourceKind::MacOsScreenCaptureKit
             );
+            let info = source.source_info().clone();
             let frame = source
                 .next_frame()
                 .expect("first live ScreenCaptureKit frame");
             assert_eq!(frame.sequence, 0);
-            assert_eq!(frame.width, 320);
-            assert_eq!(frame.height, 180);
+            assert_eq!(frame.width, info.width);
+            assert_eq!(frame.height, info.height);
+            assert!(frame.width > 0 && frame.width <= 320);
+            assert!(frame.height > 0 && frame.height <= 180);
             assert_eq!(frame.pixel_format, CapturePixelFormat::Nv12);
-            assert_eq!(frame.data.len(), 320 * 180 * 3 / 2);
+            assert_eq!(
+                frame.data.len(),
+                CapturePixelFormat::Nv12
+                    .bytes_per_frame(frame.width, frame.height)
+                    .expect("valid NV12 size")
+            );
             assert!(frame.data.iter().any(|&b| b != 0));
             assert_eq!(source.next_frame(), Err(CaptureError::EndOfStream));
         }

@@ -445,8 +445,9 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 scroll.connect("scroll", self._on_scroll)
                 picture.add_controller(scroll)
 
-                # Native GTK4 2-finger pinch-to-zoom -> QM3T
+                # Native GTK4 2-finger pinch-to-zoom -> QM3T (CAPTURE phase prevents scroll controller from stealing pinch)
                 zoom = Gtk.GestureZoom()
+                zoom.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                 zoom.connect("begin", self._on_zoom_begin)
                 zoom.connect("scale-changed", self._on_zoom_scale_changed)
                 zoom.connect("end", self._on_zoom_end)

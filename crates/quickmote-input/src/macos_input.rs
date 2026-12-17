@@ -10,7 +10,7 @@ use std::ffi::c_void;
 #[cfg(target_os = "macos")]
 use std::ptr;
 #[cfg(target_os = "macos")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
@@ -58,11 +58,63 @@ impl MacOsTouchpadGestureState {
     }
 }
 
+/// Delay between consecutive events in a synthetic macOS gesture chord so WindowServer and Dock
+/// `SymbolicHotKeys` (Mission Control, App Exposé, Spaces) never drop a 0ms down+up pulse.
+#[cfg(target_os = "macos")]
+const GESTURE_CHORD_STEP_DELAY: Duration = Duration::from_millis(12);
+
+/// Returns extra hardware `CGEventFlags` bits that real Apple keyboards emit for arrow, navigation,
+/// and function keys (`kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn` for arrow keys,
+/// required by macOS Mission Control / App Exposé `com.apple.symbolichotkeys`).
+#[must_use]
+const fn hardware_extra_flags_for_mac_keycode(mac_keycode: u16) -> u64 {
+    match mac_keycode {
+        mac::VK_LEFT_ARROW | mac::VK_RIGHT_ARROW | mac::VK_UP_ARROW | mac::VK_DOWN_ARROW => {
+            MacOsModifierMask::NUMERIC_PAD.0 | MacOsModifierMask::SECONDARY_FN.0
+        }
+        mac::VK_HOME
+        | mac::VK_END
+        | mac::VK_PAGE_UP
+        | mac::VK_PAGE_DOWN
+        | mac::VK_FORWARD_DELETE
+        | mac::VK_F1
+        | mac::VK_F2
+        | mac::VK_F3
+        | mac::VK_F4
+        | mac::VK_F5
+        | mac::VK_F6
+        | mac::VK_F7
+        | mac::VK_F8
+        | mac::VK_F9
+        | mac::VK_F10
+        | mac::VK_F11
+        | mac::VK_F12 => MacOsModifierMask::SECONDARY_FN.0,
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
+const fn is_mac_modifier_keycode(mac_keycode: u16) -> bool {
+    matches!(
+        mac_keycode,
+        mac::VK_COMMAND
+            | mac::VK_RIGHT_COMMAND
+            | mac::VK_SHIFT
+            | mac::VK_RIGHT_SHIFT
+            | mac::VK_OPTION
+            | mac::VK_RIGHT_OPTION
+            | mac::VK_CONTROL
+            | mac::VK_RIGHT_CONTROL
+            | mac::VK_CAPS_LOCK
+    )
+}
+
 fn plan_key_chord(
     modifier_keycode: u16,
     modifier_mask: u64,
     key_keycode: u16,
 ) -> Vec<MacOsPlannedEvent> {
+    let key_flags = modifier_mask | hardware_extra_flags_for_mac_keycode(key_keycode);
     vec![
         MacOsPlannedEvent::Key {
             mac_keycode: modifier_keycode,
@@ -72,12 +124,12 @@ fn plan_key_chord(
         MacOsPlannedEvent::Key {
             mac_keycode: key_keycode,
             key_down: true,
-            flags: modifier_mask,
+            flags: key_flags,
         },
         MacOsPlannedEvent::Key {
             mac_keycode: key_keycode,
             key_down: false,
-            flags: modifier_mask,
+            flags: key_flags,
         },
         MacOsPlannedEvent::Key {
             mac_keycode: modifier_keycode,
@@ -179,6 +231,10 @@ impl MacOsModifierMask {
     pub const ALTERNATE: Self = Self(0x0008_0000);
     /// Command modifier mask (`kCGEventFlagMaskCommand = 0x0010_0000`).
     pub const COMMAND: Self = Self(0x0010_0000);
+    /// Numeric pad / arrow key mask (`kCGEventFlagMaskNumericPad = 0x0020_0000`).
+    pub const NUMERIC_PAD: Self = Self(0x0020_0000);
+    /// Secondary function key mask (`kCGEventFlagMaskSecondaryFn = 0x0080_0000`).
+    pub const SECONDARY_FN: Self = Self(0x0080_0000);
 }
 
 /// Converts Quickmote wire [`ModifierFlags`] into Apple CoreGraphics `CGEventFlags` bits.
@@ -470,7 +526,8 @@ impl MacOsEventPlanner {
         Ok(MacOsPlannedEvent::Key {
             mac_keycode,
             key_down,
-            flags: modifier_flags_to_cg_flags(modifiers),
+            flags: modifier_flags_to_cg_flags(modifiers)
+                | hardware_extra_flags_for_mac_keycode(mac_keycode),
         })
     }
 
@@ -709,6 +766,7 @@ mod ffi {
     pub const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
     pub const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
     pub const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+    pub const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
 
     pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
     pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
@@ -763,6 +821,7 @@ mod ffi {
             string_length: usize,
             unicode_string: *const u16,
         );
+        pub fn CGEventSetType(event: CGEventRef, event_type: u32);
         pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
         pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
         pub fn CGEventPost(tap: u32, event: CGEventRef);
@@ -1046,6 +1105,9 @@ impl MacOsCgEventInjector {
                             "CGEventCreateKeyboardEvent returned null".to_owned(),
                         ));
                     }
+                    if is_mac_modifier_keycode(*mac_keycode) {
+                        ffi::CGEventSetType(cg_event, ffi::K_CG_EVENT_FLAGS_CHANGED);
+                    }
                     ffi::CGEventSetFlags(cg_event, *flags);
                     ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
                     ffi::CFRelease(cg_event.cast());
@@ -1114,7 +1176,10 @@ impl InputInjector for MacOsCgEventInjector {
         {
             let _ = self.ensure_active()?;
             let events = self.planner.plan_touchpad_frame(contacts);
-            for event in &events {
+            for (idx, event) in events.iter().enumerate() {
+                if idx > 0 {
+                    std::thread::sleep(GESTURE_CHORD_STEP_DELAY);
+                }
                 self.post_planned_event(event)?;
             }
             Ok(())

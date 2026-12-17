@@ -472,6 +472,9 @@ fn planner_translates_three_and_four_finger_swipes_to_mission_control_and_spaces
         .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.5))
         .is_empty());
     let up = planner.plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.38));
+    let arrow_ctrl_flags = MacOsModifierMask::CONTROL.0
+        | MacOsModifierMask::NUMERIC_PAD.0
+        | MacOsModifierMask::SECONDARY_FN.0;
     assert_eq!(
         up,
         vec![
@@ -483,12 +486,12 @@ fn planner_translates_three_and_four_finger_swipes_to_mission_control_and_spaces
             MacOsPlannedEvent::Key {
                 mac_keycode: mac::VK_UP_ARROW,
                 key_down: true,
-                flags: MacOsModifierMask::CONTROL.0,
+                flags: arrow_ctrl_flags,
             },
             MacOsPlannedEvent::Key {
                 mac_keycode: mac::VK_UP_ARROW,
                 key_down: false,
-                flags: MacOsModifierMask::CONTROL.0,
+                flags: arrow_ctrl_flags,
             },
             MacOsPlannedEvent::Key {
                 mac_keycode: mac::VK_CONTROL,

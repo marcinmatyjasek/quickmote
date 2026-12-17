@@ -669,6 +669,21 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
     sigtermSource.setEventHandler { writer.requestStop(exitCode: 0) }
     sigtermSource.resume()
 
+    // Watch stdin EOF when launched by quickmote-m2 over a pipe so a SIGKILLed parent never
+    // leaves an orphaned QuickmoteMacCapture process holding ScreenCaptureKit open.
+    if isatty(STDIN_FILENO) == 0 {
+        DispatchQueue.global(qos: .utility).async {
+            var buf = [UInt8](repeating: 0, count: 64)
+            while true {
+                let n = read(STDIN_FILENO, &buf, buf.count)
+                if n <= 0 {
+                    writer.requestStop(exitCode: 0)
+                    return
+                }
+            }
+        }
+    }
+
     // Emit READY handshake on stderr now that ScreenCaptureKit is active.
     let readyLine = QmmcFrameCodec.formatReadyLine(
         width: plan.outputWidth,

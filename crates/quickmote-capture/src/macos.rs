@@ -422,6 +422,7 @@ pub struct MacOsScreenCaptureSource {
     stopped: bool,
     reader: Option<Box<dyn Read + Send>>,
     child: Option<Child>,
+    _stdin_keepalive: Option<std::process::ChildStdin>,
     stderr_thread: Option<JoinHandle<String>>,
 }
 
@@ -462,7 +463,7 @@ impl MacOsScreenCaptureSource {
                 cmd.arg("--hide-cursor");
             }
 
-            cmd.stdin(Stdio::null())
+            cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 
@@ -472,6 +473,8 @@ impl MacOsScreenCaptureSource {
                     bin_path.display()
                 ))
             })?;
+
+            let stdin_keepalive = child.stdin.take();
 
             let stdout = child.stdout.take().ok_or_else(|| {
                 CaptureError::Io("failed to acquire stdout pipe from QuickmoteMacCapture".into())
@@ -567,6 +570,7 @@ impl MacOsScreenCaptureSource {
                 stopped: false,
                 reader: Some(Box::new(BufReader::new(stdout))),
                 child: Some(child),
+                _stdin_keepalive: stdin_keepalive,
                 stderr_thread: Some(stderr_thread),
             })
         }
@@ -584,6 +588,7 @@ impl MacOsScreenCaptureSource {
             stopped: false,
             reader: Some(reader),
             child: None,
+            _stdin_keepalive: None,
             stderr_thread: None,
         }
     }
@@ -595,6 +600,7 @@ impl MacOsScreenCaptureSource {
     }
 
     fn shutdown_child(&mut self) {
+        drop(self._stdin_keepalive.take());
         drop(self.reader.take());
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_millis(500);
