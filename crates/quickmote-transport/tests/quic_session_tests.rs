@@ -1404,3 +1404,120 @@ fn effective_reassembly_age_scales_for_wan_rtt_without_inflating_lan() {
         500_000
     );
 }
+
+#[tokio::test]
+async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let features = FeatureFlags::VIDEO_HEVC
+        .union(FeatureFlags::VIDEO_FEC)
+        .union(FeatureFlags::KEYFRAME_REQUEST);
+    let offer = NegotiationOffer {
+        min_version: ProtocolVersion::CURRENT,
+        max_version: ProtocolVersion::CURRENT,
+        features,
+        codecs: vec![Codec::Hevc, Codec::H264],
+        app_version: "0.1.0".to_string(),
+    };
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: VideoStreamParams {
+                width: 5120,
+                height: 1440,
+                fps: 60,
+                encoder_backend: EncoderBackendKind::VideoToolbox,
+                hardware_accelerated: true,
+            },
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    // Realistic 5120x1440 frame sizes: 1x 500 KB HEVC keyframe + 5x 250 KB P-frames.
+    let mut packets = Vec::new();
+    for seq in 0u64..6 {
+        let mut payload = if seq == 0 {
+            vec![
+                0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x01, // VPS
+                0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x02, // SPS
+                0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x03, // PPS
+                0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x04, // IDR
+            ]
+        } else {
+            vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x05]
+        };
+        payload.resize(
+            if seq == 0 { 500_000 } else { 250_000 },
+            (seq as u8).wrapping_mul(29).wrapping_add(7),
+        );
+        packets.push(EncodedPacket {
+            sequence: seq,
+            codec: Codec::Hevc,
+            backend: EncoderBackendKind::VideoToolbox,
+            is_keyframe: seq == 0,
+            capture_start_us: seq * 16_666,
+            capture_done_us: seq * 16_666 + 400,
+            encode_start_us: seq * 16_666 + 400,
+            encode_done_us: seq * 16_666 + 8_000,
+            payload,
+        });
+    }
+
+    let expected = packets.clone();
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept");
+        assert_eq!(host.negotiated().codec, Codec::Hevc);
+        assert!(host.max_datagram_size() <= usize::from(TAILSCALE_SAFE_QUIC_MTU));
+        let mut total_dgrams = 0usize;
+        for pkt in &packets {
+            total_dgrams += host.send_video_packet_paced(pkt).await.expect("send large");
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = host.send_session_end("stream complete").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        host.close();
+        server.close();
+        total_dgrams
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer,
+            preferred_width: 5120,
+            preferred_height: 1440,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("connect");
+    assert_eq!(client.negotiated().codec, Codec::Hevc);
+
+    let mut received = Vec::new();
+    while let ClientRecvEvent::Frame { frame, .. } = client.recv_next_frame().await.expect("recv") {
+        received.push(frame);
+        if received.len() == expected.len() {
+            break;
+        }
+    }
+
+    let total_dgrams = host_task.await.expect("host done");
+    assert!(
+        total_dgrams > 1_500,
+        "5120x1440 test frames must span >1500 Tailscale-safe datagrams"
+    );
+    assert_eq!(received.len(), expected.len());
+    assert!(received[0].has_param_sets);
+    for (got, want) in received.iter().zip(expected.iter()) {
+        assert_eq!(got.sequence, want.sequence);
+        assert_eq!(got.payload, want.payload);
+    }
+    client.close();
+}

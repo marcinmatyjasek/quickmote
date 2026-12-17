@@ -473,14 +473,14 @@ mod macos_decoder_and_roundtrip_tests {
     }
 
     #[test]
-    fn native_decoder_rejects_non_h264_and_invalid_payloads() {
+    fn native_decoder_rejects_unsupported_codec_and_invalid_payloads() {
         let mut decoder =
             NativeVideoToolboxDecoder::new(decoder_config(320, 180, PixelFormat::Bgra8))
                 .expect("create decoder");
 
-        let hevc_pkt = EncodedPacket {
+        let av1_pkt = EncodedPacket {
             sequence: 0,
-            codec: Codec::Hevc,
+            codec: Codec::Av1,
             backend: EncoderBackendKind::VideoToolbox,
             is_keyframe: true,
             capture_start_us: 0,
@@ -490,14 +490,14 @@ mod macos_decoder_and_roundtrip_tests {
             payload: vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88],
         };
         assert!(matches!(
-            decoder.decode(&hevc_pkt),
+            decoder.decode(&av1_pkt),
             Err(MediaError::InvalidConfig { .. })
         ));
 
         let invalid_payload = EncodedPacket {
             codec: Codec::H264,
             payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
-            ..hevc_pkt
+            ..av1_pkt
         };
         assert!(matches!(
             decoder.decode(&invalid_payload),
@@ -788,4 +788,102 @@ mod macos_decoder_and_roundtrip_tests {
             "p95 combined in-process encode+decode latency ({p95_us} us) exceeded 50 ms budget"
         );
     }
+
+    #[test]
+    fn native_hevc_hardware_roundtrip_at_5120x1440_nv12() {
+        use quickmote_media::{
+            contains_hevc_keyframe, contains_hevc_parameter_sets, recommended_videotoolbox_codec,
+        };
+
+        let dims = VideoDimensions::new(5120, 1440).expect("5120x1440 dims");
+        assert_eq!(recommended_videotoolbox_codec(dims), Codec::Hevc);
+        assert_eq!(
+            recommended_videotoolbox_codec(VideoDimensions::new(1920, 1080).unwrap()),
+            Codec::H264
+        );
+
+        let enc_cfg = EncoderConfig {
+            dimensions: dims,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            keyframe_interval: 60,
+            input_format: PixelFormat::Nv12,
+            vaapi_device: None,
+        };
+        let mut encoder = NativeVideoToolboxEncoder::new_auto(enc_cfg).expect("create HEVC enc");
+        assert_eq!(encoder.codec(), Codec::Hevc);
+        assert!(
+            encoder.is_hardware_accelerated(),
+            "HEVC at 5120x1440 should use Apple Silicon hardware media engine"
+        );
+
+        let mut decoder = NativeVideoToolboxDecoder::new(DecoderConfig {
+            dimensions: dims,
+            output_format: PixelFormat::Nv12,
+            policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::VideoToolbox),
+        })
+        .expect("create HEVC dec");
+
+        for seq in 0..4u64 {
+            let frame = make_nv12_frame(seq, 5120, 1440, 80 + (seq as u8) * 20, 110, 150);
+            let pkts = encoder.encode(&frame).expect("encode 5120x1440 HEVC");
+            assert_eq!(pkts.len(), 1);
+            assert_eq!(pkts[0].codec, Codec::Hevc);
+            if seq == 0 {
+                assert!(pkts[0].is_keyframe);
+                assert!(contains_hevc_keyframe(&pkts[0].payload));
+                assert!(contains_hevc_parameter_sets(&pkts[0].payload));
+            }
+            let decoded = decoder.decode(&pkts[0]).expect("decode 5120x1440 HEVC");
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded[0].dimensions, dims);
+            assert_eq!(decoded[0].pixel_format, PixelFormat::Nv12);
+            assert!(decoded[0].validate().is_ok());
+        }
+        assert!(decoder.is_hardware_accelerated());
+    }
+}
+
+#[test]
+fn hevc_annexb_hvcc_roundtrip_and_recommended_codec() {
+    use quickmote_media::{
+        hevc_annexb_to_hvcc, hvcc_to_annexb, recommended_videotoolbox_codec, Codec, VideoDimensions,
+    };
+
+    assert_eq!(
+        recommended_videotoolbox_codec(VideoDimensions::new(4096, 2160).unwrap()),
+        Codec::H264
+    );
+    assert_eq!(
+        recommended_videotoolbox_codec(VideoDimensions::new(5120, 1440).unwrap()),
+        Codec::Hevc
+    );
+
+    let vps = [0x40u8, 0x01, 0x0C, 0x01];
+    let sps = [0x42u8, 0x01, 0x01, 0x60];
+    let pps = [0x44u8, 0x01, 0xC1, 0x73];
+    let idr = [0x26u8, 0x01, 0xAF, 0x08, 0x99];
+
+    let mut annex_b = Vec::new();
+    for nal in [&vps[..], &sps[..], &pps[..], &idr[..]] {
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        annex_b.extend_from_slice(nal);
+    }
+
+    let au = hevc_annexb_to_hvcc(&annex_b).expect("convert HEVC Annex-B to HVCC");
+    assert_eq!(au.vps.as_deref(), Some(&vps[..]));
+    assert_eq!(au.sps.as_deref(), Some(&sps[..]));
+    assert_eq!(au.pps.as_deref(), Some(&pps[..]));
+    assert!(au.is_keyframe);
+    assert_eq!(au.hvcc_data.len(), 4 + idr.len());
+
+    let rebuilt = hvcc_to_annexb(
+        &au.hvcc_data,
+        au.vps.as_deref(),
+        au.sps.as_deref(),
+        au.pps.as_deref(),
+        true,
+    )
+    .expect("convert HVCC back to Annex-B");
+    assert_eq!(rebuilt, annex_b);
 }

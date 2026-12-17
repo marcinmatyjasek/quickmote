@@ -16,7 +16,32 @@
 //! | 46..48 | 2    | `payload_len` (`u16`) |
 //! | 48..   | `payload_len` | Fragment payload slice |
 
-use quickmote_media::{contains_parameter_sets, Codec, EncodedPacket};
+use quickmote_media::{
+    contains_hevc_parameter_sets, contains_parameter_sets, Codec, EncodedPacket,
+};
+
+fn packet_has_inline_param_sets(packet: &EncodedPacket) -> bool {
+    match packet.codec {
+        Codec::H264 => contains_parameter_sets(&packet.payload),
+        Codec::Hevc => contains_hevc_parameter_sets(&packet.payload),
+        Codec::Av1 => false,
+    }
+}
+
+/// XORs `src` into `dst` (up to `dst.len().min(src.len())`) using 8-byte word chunks so
+/// multi-hundred-fragment large-screen FEC parity runs at memory bandwidth speed.
+pub(crate) fn xor_slice_in_place(dst: &mut [u8], src: &[u8]) {
+    let limit = dst.len().min(src.len());
+    let (dst_chunks, dst_rem) = dst[..limit].as_chunks_mut::<8>();
+    let (src_chunks, src_rem) = src[..limit].as_chunks::<8>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        let word = u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s);
+        *d = word.to_ne_bytes();
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= s;
+    }
+}
 
 use crate::error::ProtocolError;
 
@@ -235,7 +260,7 @@ pub fn fragment_encoded_packet(
     if packet.is_keyframe {
         flags |= FLAG_KEYFRAME;
     }
-    if packet.codec == Codec::H264 && contains_parameter_sets(&packet.payload) {
+    if packet_has_inline_param_sets(packet) {
         flags |= FLAG_HAS_PARAM_SETS;
     }
 
@@ -320,7 +345,7 @@ pub fn fragment_encoded_packet_with_fec(
     if packet.is_keyframe {
         flags |= FLAG_KEYFRAME;
     }
-    if packet.codec == Codec::H264 && contains_parameter_sets(&packet.payload) {
+    if packet_has_inline_param_sets(packet) {
         flags |= FLAG_HAS_PARAM_SETS;
     }
 
@@ -334,6 +359,8 @@ pub fn fragment_encoded_packet_with_fec(
         FEC_BLOCK_DATA_FRAGMENTS
     };
     let mut next_parity_idx = 0usize;
+
+    let mut xor_scratch = Vec::with_capacity(max_chunk_bytes);
 
     for block_start in (0..fragment_count).step_by(block_size) {
         let block_end = (block_start + block_size).min(fragment_count);
@@ -369,7 +396,8 @@ pub fn fragment_encoded_packet_with_fec(
             }
 
             let mut xor_len = 0u16;
-            let mut xor_bytes = vec![0u8; max_len];
+            xor_scratch.clear();
+            xor_scratch.resize(max_len, 0u8);
             for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
                 let start = idx * max_chunk_bytes;
                 let end = (start + max_chunk_bytes).min(packet.payload.len());
@@ -381,9 +409,7 @@ pub fn fragment_encoded_packet_with_fec(
                     }
                 })?;
                 xor_len ^= chunk_len;
-                for (dst, &src) in xor_bytes.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_in_place(&mut xor_scratch, chunk);
             }
 
             let parity_payload_len = 2 + max_len;
@@ -409,7 +435,7 @@ pub fn fragment_encoded_packet_with_fec(
                 payload_len,
             );
             buf.extend_from_slice(&xor_len.to_be_bytes());
-            buf.extend_from_slice(&xor_bytes);
+            buf.extend_from_slice(&xor_scratch);
             datagrams.push(buf);
             next_parity_idx += 1;
         }

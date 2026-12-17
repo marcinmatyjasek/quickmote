@@ -390,13 +390,43 @@ fn pipe_viewer_sink_rejects_empty_oversized_and_non_h264_qm2h_packets() {
         .expect_err("oversized QM2H payload must be rejected");
     assert!(matches!(err, M2Error::Sink(_)));
 
-    // Non-H.264 codec rejected
-    let mut hevc_pkt = make_h264_packet(2, true, vec![0x00, 0x00, 0x00, 0x01, 0x40]);
-    hevc_pkt.codec = Codec::Hevc;
+    // Unsupported codec (AV1) rejected
+    let mut av1_pkt = make_h264_packet(2, true, vec![0x00, 0x00, 0x00, 0x01, 0x40]);
+    av1_pkt.codec = Codec::Av1;
     let err = sink
-        .present_h264(&hevc_pkt, dims)
-        .expect_err("non-H264 codec must be rejected by QM2H");
+        .present_h264(&av1_pkt, dims)
+        .expect_err("unsupported codec must be rejected by QM2H");
     assert!(matches!(err, M2Error::Sink(_)));
+
+    // HEVC packets succeed and set PIPE_H264_FLAG_HEVC (0x02) alongside keyframe bit
+    let mut hevc_key = make_h264_packet(
+        4,
+        true,
+        vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01,
+        ],
+    );
+    hevc_key.codec = Codec::Hevc;
+    let mut hevc_delta = make_h264_packet(5, false, vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01]);
+    hevc_delta.codec = Codec::Hevc;
+    let ultrawide = VideoDimensions::new(5120, 1440).expect("5120x1440");
+    sink.present_encoded(&hevc_key, ultrawide)
+        .expect("HEVC keyframe accepted");
+    sink.present_encoded(&hevc_delta, ultrawide)
+        .expect("HEVC delta accepted");
+    let raw = sink.into_inner();
+    let flags_key = u32::from_be_bytes(raw[24..28].try_into().unwrap());
+    assert_eq!(
+        flags_key,
+        quickmote_m2::PIPE_H264_FLAG_KEYFRAME | quickmote_m2::PIPE_H264_FLAG_HEVC
+    );
+    let second_offset = 8 + PIPE_H264_SUBHEADER_BYTES + hevc_key.payload.len();
+    let flags_delta = u32::from_be_bytes(
+        raw[second_offset + 24..second_offset + 28]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(flags_delta, quickmote_m2::PIPE_H264_FLAG_HEVC);
 
     // HeadlessBenchSink does not support QM2H passthrough
     let mut headless = HeadlessBenchSink::new();

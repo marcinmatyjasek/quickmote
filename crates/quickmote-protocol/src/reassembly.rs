@@ -7,7 +7,8 @@ use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 use crate::error::ProtocolError;
 use crate::video_datagram::{
     fec_parity_count, fec_parity_group, fec_parity_index_for_data, parse_video_datagram,
-    FecParityGroup, VideoDatagramHeader, FEC_BLOCK_DATA_FRAGMENTS, FLAG_FEC_PARITY,
+    xor_slice_in_place, FecParityGroup, VideoDatagramHeader, FEC_BLOCK_DATA_FRAGMENTS,
+    FLAG_FEC_PARITY,
 };
 
 const FRAME_FLAGS_MASK: u8 = !FLAG_FEC_PARITY;
@@ -302,10 +303,7 @@ impl InflightFrame {
         let mut recovered = parity_data[..recovered_len].to_vec();
         for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
             if let Some(frag) = self.fragments[idx].as_deref() {
-                let limit = frag.len().min(recovered_len);
-                for (dst, &src) in recovered[..limit].iter_mut().zip(frag[..limit].iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_in_place(&mut recovered, frag);
             }
         }
 
@@ -406,6 +404,7 @@ pub struct FrameReassembler {
     last_keyframe_request_us: Option<u64>,
     last_delivered_seq: Option<u64>,
     discarded_up_to: Option<u64>,
+    earliest_expiry_us: Option<u64>,
 }
 
 impl FrameReassembler {
@@ -422,6 +421,7 @@ impl FrameReassembler {
             last_keyframe_request_us: None,
             last_delivered_seq: None,
             discarded_up_to: None,
+            earliest_expiry_us: None,
         }
     }
 
@@ -452,7 +452,19 @@ impl FrameReassembler {
 
     /// Dynamically updates the maximum in-flight frame age (e.g., scaled to observed QUIC RTT).
     pub fn set_max_frame_age_us(&mut self, max_frame_age_us: u64) {
-        self.config.max_frame_age_us = max_frame_age_us.max(MIN_FRAME_AGE_US);
+        let clamped = max_frame_age_us.max(MIN_FRAME_AGE_US);
+        if self.config.max_frame_age_us != clamped {
+            self.config.max_frame_age_us = clamped;
+            self.refresh_earliest_expiry();
+        }
+    }
+
+    fn refresh_earliest_expiry(&mut self) {
+        self.earliest_expiry_us = self
+            .inflight
+            .values()
+            .map(|frame| self.frame_expiry_at_us(frame))
+            .min();
     }
 
     /// Returns the remaining delay in microseconds until the earliest in-flight frame expires at
@@ -460,12 +472,7 @@ impl FrameReassembler {
     /// in flight.
     #[must_use]
     pub fn next_expiry_delay_us(&self, now_us: u64) -> Option<u64> {
-        let earliest_expiry = self
-            .inflight
-            .values()
-            .map(|frame| self.frame_expiry_at_us(frame))
-            .min()?;
-        Some(earliest_expiry.saturating_sub(now_us))
+        Some(self.earliest_expiry_us?.saturating_sub(now_us))
     }
 
     /// Feeds one raw video datagram received at monotonic timestamp `now_us`.
@@ -500,7 +507,11 @@ impl FrameReassembler {
                     frame.would_complete_with(&header, slice) && !self.is_expired(frame, now_us)
                 }));
 
-        if !completes_fresh_keyframe {
+        if !completes_fresh_keyframe
+            && self
+                .earliest_expiry_us
+                .is_some_and(|earliest| now_us >= earliest)
+        {
             self.expire_stale_into(now_us, &mut output);
             if self.is_late_or_discarded(header.frame_seq) {
                 if !header.is_fec_parity() {
@@ -512,8 +523,13 @@ impl FrameReassembler {
             }
         }
 
+        let mut expiry_dirty = false;
         if let Some(existing) = self.inflight.get_mut(&header.frame_seq) {
+            let was_large = existing.fragments.len() >= LARGE_FRAME_MIN_FRAGMENTS;
             existing.insert_fragment(&header, slice, now_us)?;
+            if was_large {
+                expiry_dirty = true;
+            }
         } else {
             if self.awaiting_keyframe
                 && !header.is_keyframe()
@@ -533,8 +549,13 @@ impl FrameReassembler {
                 return Ok(output);
             }
 
-            self.inflight
-                .insert(header.frame_seq, InflightFrame::new(header, slice, now_us));
+            let frame = InflightFrame::new(header, slice, now_us);
+            let frame_expiry = self.frame_expiry_at_us(&frame);
+            self.inflight.insert(header.frame_seq, frame);
+            self.earliest_expiry_us = Some(
+                self.earliest_expiry_us
+                    .map_or(frame_expiry, |prev| prev.min(frame_expiry)),
+            );
         }
 
         let is_complete = self
@@ -545,14 +566,19 @@ impl FrameReassembler {
         if is_complete && header.is_keyframe() {
             self.deliver_keyframe_jump(header.frame_seq, now_us, &mut output);
             self.drain_consecutive_ready(now_us, &mut output);
+            self.refresh_earliest_expiry();
             return Ok(output);
         }
 
+        let prev_len = self.inflight.len();
         if !self.awaiting_keyframe {
             self.drain_consecutive_ready(now_us, &mut output);
         }
 
         self.enforce_inflight_limit(now_us, &mut output);
+        if expiry_dirty || self.inflight.len() != prev_len {
+            self.refresh_earliest_expiry();
+        }
         Ok(output)
     }
 
@@ -729,5 +755,6 @@ impl FrameReassembler {
         self.awaiting_keyframe = true;
         self.last_keyframe_request_us = Some(now_us);
         output.request_keyframe = true;
+        self.refresh_earliest_expiry();
     }
 }

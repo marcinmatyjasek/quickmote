@@ -320,13 +320,13 @@ pub fn generate_text_sharpness_test_frame(
     RawFrame::new(sequence, dimensions, PixelFormat::Bgra8, timestamps, data)
 }
 
-/// Extracts Rec.709 luma values in `[0.0, 255.0]` after validating frame dimensions and byte size.
-fn extract_luma(
+/// Validates frame dimensions and byte size, returning `(width, height, pixel_count)`.
+fn validate_frame_slice(
     data: &[u8],
     width: u32,
     height: u32,
     format: PixelFormat,
-) -> Result<(usize, usize, Vec<f64>), MediaError> {
+) -> Result<(usize, usize, usize), MediaError> {
     VideoDimensions::new(width, height)?;
     let expected =
         format
@@ -363,28 +363,40 @@ fn extract_luma(
             height,
             reason: "pixel count overflow".to_string(),
         })?;
+    Ok((w, h, pixel_count))
+}
+
+/// Extracts Rec.709 luma values in `[0.0, 255.0]` as compact `f32` samples after validating frame
+/// dimensions and byte size.
+fn extract_luma(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<(usize, usize, Vec<f32>), MediaError> {
+    let (w, h, pixel_count) = validate_frame_slice(data, width, height, format)?;
 
     let mut luma = Vec::with_capacity(pixel_count);
     match format {
         PixelFormat::Bgra8 => {
             for px in data.as_chunks::<4>().0 {
-                let y = 0.2126 * f64::from(px[2])
-                    + 0.7152 * f64::from(px[1])
-                    + 0.0722 * f64::from(px[0]);
+                let y = 0.2126_f32 * f32::from(px[2])
+                    + 0.7152_f32 * f32::from(px[1])
+                    + 0.0722_f32 * f32::from(px[0]);
                 luma.push(y);
             }
         }
         PixelFormat::Rgb24 => {
             for px in data.as_chunks::<3>().0 {
-                let y = 0.2126 * f64::from(px[0])
-                    + 0.7152 * f64::from(px[1])
-                    + 0.0722 * f64::from(px[2]);
+                let y = 0.2126_f32 * f32::from(px[0])
+                    + 0.7152_f32 * f32::from(px[1])
+                    + 0.0722_f32 * f32::from(px[2]);
                 luma.push(y);
             }
         }
         PixelFormat::Nv12 => {
             for &y in &data[..pixel_count] {
-                luma.push(f64::from(y));
+                luma.push(f32::from(y));
             }
         }
     }
@@ -415,10 +427,10 @@ pub fn compute_psnr(
     Ok(compute_psnr_from_luma(&ref_y, &cand_y))
 }
 
-fn compute_psnr_from_luma(ref_y: &[f64], cand_y: &[f64]) -> f64 {
+fn compute_psnr_from_luma(ref_y: &[f32], cand_y: &[f32]) -> f64 {
     let mut sq_err = 0.0f64;
     for (&r, &c) in ref_y.iter().zip(cand_y.iter()) {
-        let diff = r - c;
+        let diff = f64::from(r - c);
         sq_err += diff * diff;
     }
     let mse = sq_err / (ref_y.len() as f64);
@@ -451,7 +463,7 @@ pub fn compute_ssim(
     Ok(compute_ssim_from_luma(&ref_y, &cand_y, w, h))
 }
 
-fn compute_ssim_from_luma(ref_y: &[f64], cand_y: &[f64], width: usize, height: usize) -> f64 {
+fn compute_ssim_from_luma(ref_y: &[f32], cand_y: &[f32], width: usize, height: usize) -> f64 {
     const WINDOW: usize = 8;
     const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
     const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
@@ -469,32 +481,28 @@ fn compute_ssim_from_luma(ref_y: &[f64], cand_y: &[f64], width: usize, height: u
 
             let mut sum_x = 0.0f64;
             let mut sum_y = 0.0f64;
+            let mut sum_x2 = 0.0f64;
+            let mut sum_y2 = 0.0f64;
+            let mut sum_xy = 0.0f64;
             for y in y0..y1 {
                 let row = y * width;
-                for x in x0..x1 {
-                    sum_x += ref_y[row + x];
-                    sum_y += cand_y[row + x];
+                let ref_row = &ref_y[row + x0..row + x1];
+                let cand_row = &cand_y[row + x0..row + x1];
+                for (&rx, &cy) in ref_row.iter().zip(cand_row.iter()) {
+                    let x = f64::from(rx);
+                    let y = f64::from(cy);
+                    sum_x += x;
+                    sum_y += y;
+                    sum_x2 += x * x;
+                    sum_y2 += y * y;
+                    sum_xy += x * y;
                 }
             }
             let mu_x = sum_x / n;
             let mu_y = sum_y / n;
-
-            let mut var_x = 0.0f64;
-            let mut var_y = 0.0f64;
-            let mut cov_xy = 0.0f64;
-            for y in y0..y1 {
-                let row = y * width;
-                for x in x0..x1 {
-                    let dx = ref_y[row + x] - mu_x;
-                    let dy = cand_y[row + x] - mu_y;
-                    var_x += dx * dx;
-                    var_y += dy * dy;
-                    cov_xy += dx * dy;
-                }
-            }
-            var_x /= n;
-            var_y /= n;
-            cov_xy /= n;
+            let var_x = (sum_x2 / n - mu_x * mu_x).max(0.0);
+            let var_y = (sum_y2 / n - mu_y * mu_y).max(0.0);
+            let cov_xy = sum_xy / n - mu_x * mu_y;
 
             let numerator = (2.0 * mu_x * mu_y + C1) * (2.0 * cov_xy + C2);
             let denominator = (mu_x * mu_x + mu_y * mu_y + C1) * (var_x + var_y + C2);
@@ -520,7 +528,7 @@ fn compute_ssim_from_luma(ref_y: &[f64], cand_y: &[f64], width: usize, height: u
 
 /// Minimum Sobel gradient magnitude on the reference luma plane to classify a pixel as a strong
 /// text or hairline UI edge for edge-contrast retention measurement.
-const STRONG_EDGE_THRESHOLD: f64 = 60.0;
+const STRONG_EDGE_THRESHOLD: f32 = 60.0;
 
 /// Objective text sharpness and edge-retention measurements comparing a candidate frame against
 /// its reference frame.
@@ -538,19 +546,16 @@ pub struct TextSharpnessMetrics {
     pub edge_contrast_retention: f64,
 }
 
-fn sobel_gradient(luma: &[f64], width: usize, x: usize, y: usize) -> (f64, f64) {
-    let top = (y - 1) * width;
-    let mid = y * width;
-    let bot = (y + 1) * width;
-
-    let tl = luma[top + (x - 1)];
-    let tc = luma[top + x];
-    let tr = luma[top + (x + 1)];
-    let ml = luma[mid + (x - 1)];
-    let mr = luma[mid + (x + 1)];
-    let bl = luma[bot + (x - 1)];
-    let bc = luma[bot + x];
-    let br = luma[bot + (x + 1)];
+#[inline(always)]
+fn sobel_gradient_rows(top: &[f32], mid: &[f32], bot: &[f32], x: usize) -> (f32, f32) {
+    let tl = top[x - 1];
+    let tc = top[x];
+    let tr = top[x + 1];
+    let ml = mid[x - 1];
+    let mr = mid[x + 1];
+    let bl = bot[x - 1];
+    let bc = bot[x];
+    let br = bot[x + 1];
 
     let gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
     let gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
@@ -578,8 +583,8 @@ pub fn compute_text_sharpness(
 }
 
 fn compute_text_sharpness_from_luma(
-    ref_y: &[f64],
-    cand_y: &[f64],
+    ref_y: &[f32],
+    cand_y: &[f32],
     width: usize,
     height: usize,
 ) -> TextSharpnessMetrics {
@@ -599,22 +604,45 @@ fn compute_text_sharpness_from_luma(
     let mut strong_retained_sum = 0.0f64;
 
     for y in 1..(height - 1) {
-        for x in 1..(width - 1) {
-            let (rgx, rgy) = sobel_gradient(ref_y, width, x, y);
-            let (cgx, cgy) = sobel_gradient(cand_y, width, x, y);
+        let top_off = (y - 1) * width;
+        let mid_off = y * width;
+        let bot_off = (y + 1) * width;
 
-            let ref_mag = rgx.hypot(rgy);
-            let cand_mag = cgx.hypot(cgy);
-            ref_energy_sum += ref_mag;
-            cand_energy_sum += cand_mag;
+        let r_top = &ref_y[top_off..top_off + width];
+        let r_mid = &ref_y[mid_off..mid_off + width];
+        let r_bot = &ref_y[bot_off..bot_off + width];
+        let c_top = &cand_y[top_off..top_off + width];
+        let c_mid = &cand_y[mid_off..mid_off + width];
+        let c_bot = &cand_y[bot_off..bot_off + width];
+
+        let mut row_ref_energy = 0.0f64;
+        let mut row_cand_energy = 0.0f64;
+
+        for x in 1..(width - 1) {
+            let (rgx, rgy) = sobel_gradient_rows(r_top, r_mid, r_bot, x);
+            let (cgx, cgy) = sobel_gradient_rows(c_top, c_mid, c_bot, x);
+
+            // Max |gx|, |gy| <= 1020.0, so gx*gx + gy*gy <= 2.08e6 << f32::MAX (hardware fsqrt).
+            let ref_mag = (rgx * rgx + rgy * rgy).sqrt();
+            let cand_mag = (cgx * cgx + cgy * cgy).sqrt();
+            row_ref_energy += f64::from(ref_mag);
+            row_cand_energy += f64::from(cand_mag);
 
             if ref_mag >= STRONG_EDGE_THRESHOLD {
-                let projected = (cgx * rgx + cgy * rgy) / ref_mag;
-                let retained = (ref_mag - (projected - ref_mag).abs()).max(0.0);
-                strong_ref_sum += ref_mag;
+                let rgx64 = f64::from(rgx);
+                let rgy64 = f64::from(rgy);
+                let cgx64 = f64::from(cgx);
+                let cgy64 = f64::from(cgy);
+                let ref_mag64 = (rgx64 * rgx64 + rgy64 * rgy64).sqrt();
+                let projected = (cgx64 * rgx64 + cgy64 * rgy64) / ref_mag64;
+                let retained = (ref_mag64 - (projected - ref_mag64).abs()).max(0.0);
+                strong_ref_sum += ref_mag64;
                 strong_retained_sum += retained;
             }
         }
+
+        ref_energy_sum += row_ref_energy;
+        cand_energy_sum += row_cand_energy;
     }
 
     let reference_edge_energy = ref_energy_sum / interior_count;
@@ -774,13 +802,47 @@ pub fn estimate_frame_motion(
     height: u32,
     format: PixelFormat,
 ) -> Result<f64, MediaError> {
-    let (_, _, prev_y) = extract_luma(prev, width, height, format)?;
-    let (_, _, curr_y) = extract_luma(curr, width, height, format)?;
+    let (_, _, pixel_count) = validate_frame_slice(prev, width, height, format)?;
+    let _ = validate_frame_slice(curr, width, height, format)?;
 
-    let mut abs_diff_sum = 0.0f64;
-    for (&a, &b) in prev_y.iter().zip(curr_y.iter()) {
-        abs_diff_sum += (a - b).abs();
-    }
-    let normalized = abs_diff_sum / (prev_y.len() as f64 * 255.0);
+    let abs_diff_sum: f64 = match format {
+        PixelFormat::Nv12 => {
+            let mut sum = 0u64;
+            for (&a, &b) in prev[..pixel_count].iter().zip(&curr[..pixel_count]) {
+                sum += u64::from(a.abs_diff(b));
+            }
+            sum as f64
+        }
+        PixelFormat::Bgra8 => {
+            // Fixed-point Rec.709 weights scaled by 10_000 (2126 + 7152 + 722 = 10_000) for exact
+            // zero-allocation integer streaming without 59 MB temporary Vec allocations.
+            let mut sum = 0u64;
+            for (p, c) in prev.as_chunks::<4>().0.iter().zip(curr.as_chunks::<4>().0) {
+                let ya = 2126i32 * i32::from(p[2])
+                    + 7152i32 * i32::from(p[1])
+                    + 722i32 * i32::from(p[0]);
+                let yb = 2126i32 * i32::from(c[2])
+                    + 7152i32 * i32::from(c[1])
+                    + 722i32 * i32::from(c[0]);
+                sum += u64::from(ya.abs_diff(yb));
+            }
+            (sum as f64) / 10_000.0
+        }
+        PixelFormat::Rgb24 => {
+            let mut sum = 0u64;
+            for (p, c) in prev.as_chunks::<3>().0.iter().zip(curr.as_chunks::<3>().0) {
+                let ya = 2126i32 * i32::from(p[0])
+                    + 7152i32 * i32::from(p[1])
+                    + 722i32 * i32::from(p[2]);
+                let yb = 2126i32 * i32::from(c[0])
+                    + 7152i32 * i32::from(c[1])
+                    + 722i32 * i32::from(c[2]);
+                sum += u64::from(ya.abs_diff(yb));
+            }
+            (sum as f64) / 10_000.0
+        }
+    };
+
+    let normalized = abs_diff_sum / (pixel_count as f64 * 255.0);
     Ok(normalized.clamp(0.0, 1.0))
 }

@@ -30,8 +30,7 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 24;
-const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(250);
+const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
 
@@ -475,11 +474,11 @@ impl HostVideoSession {
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
     /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Uses Quinn's backpressure-aware `send_datagram_wait` so saturated WAN links never silently
-    /// evict mid-frame fragments from Quinn's outbound queue. Small frames (`<= 24` fragments —
-    /// the common P-frame case) transmit immediately with zero added delay; large multi-fragment
-    /// bursts micro-pace every 24 fragments by 250 microseconds to avoid WireGuard/Wi-Fi TX tail
-    /// drops without stalling WAN keyframe delivery.
+    /// Uses Quinn's backpressure-aware `send_datagram_wait` paired with Quinn's built-in BBR
+    /// packet pacer so saturated WAN links never silently evict mid-frame fragments and large
+    /// ultrawide frames (`5120x1440` keyframes / motion bursts) never suffer Tokio 1 ms
+    /// timer-wheel sleep stalls. On multi-hundred-fragment frames, cooperatively yields every
+    /// 64 fragments so concurrent control and input tasks remain immediately responsive.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -500,8 +499,8 @@ impl HostVideoSession {
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
-                tokio::time::sleep(LARGE_FRAME_PACING_INTERVAL).await;
+            if sent < count && sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
+                tokio::task::yield_now().await;
             }
         }
         Ok(count)
@@ -1007,15 +1006,39 @@ impl ClientVideoSession {
         let mut dropped: Vec<(u64, DropReason)> = Vec::new();
         let mut keyframe_requested = false;
 
-        loop {
-            let effective_age =
-                effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
-            self.reassembler.set_max_frame_age_us(effective_age);
+        let effective_age =
+            effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
+        self.reassembler.set_max_frame_age_us(effective_age);
 
-            let expiry_sleep = self
-                .reassembler
-                .next_expiry_delay_us(self.elapsed_us())
-                .map(|delay_us| tokio::time::sleep(Duration::from_micros(delay_us.max(1_000))));
+        // Reuse a single pinned expiry timer across all datagrams of a frame so multi-hundred-
+        // fragment ultrawide frames do not allocate and cancel a Tokio timer on every fragment.
+        let expiry_timer = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(expiry_timer);
+        let mut expiry_armed = false;
+        let mut armed_deadline_us = 0u64;
+
+        loop {
+            let now_us = self.elapsed_us();
+            match self.reassembler.next_expiry_delay_us(now_us) {
+                Some(delay_us) => {
+                    let target_us = now_us.saturating_add(delay_us.max(1_000));
+                    // Re-arm only when unarmed or when a substantially earlier/later deadline is needed.
+                    if !expiry_armed
+                        || target_us < armed_deadline_us
+                        || target_us.saturating_sub(armed_deadline_us) >= 10_000
+                    {
+                        expiry_timer.as_mut().reset(
+                            tokio::time::Instant::now()
+                                + Duration::from_micros(delay_us.max(1_000)),
+                        );
+                        expiry_armed = true;
+                        armed_deadline_us = target_us;
+                    }
+                }
+                None => {
+                    expiry_armed = false;
+                }
+            }
 
             tokio::select! {
                 biased;
@@ -1031,8 +1054,8 @@ impl ClientVideoSession {
                             }
                             datagrams_received += 1;
                             bytes_received += bytes.len();
-                            let now_us = self.elapsed_us();
-                            let output = self.reassembler.push_datagram(&bytes, now_us)?;
+                            let recv_now_us = self.elapsed_us();
+                            let output = self.reassembler.push_datagram(&bytes, recv_now_us)?;
                             dropped.extend(output.dropped);
 
                             if output.request_keyframe {
@@ -1128,13 +1151,13 @@ impl ClientVideoSession {
                     }
                 }
 
-                () = async {
-                    if let Some(sleep) = expiry_sleep {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                () = &mut expiry_timer, if expiry_armed => {
+                    expiry_armed = false;
+                    let refreshed_age = effective_reassembly_age_us(
+                        self.base_max_frame_age_us,
+                        self.connection.rtt(),
+                    );
+                    self.reassembler.set_max_frame_age_us(refreshed_age);
                     let output = self.reassembler.expire_stale(self.elapsed_us());
                     dropped.extend(output.dropped);
                     if output.request_keyframe {

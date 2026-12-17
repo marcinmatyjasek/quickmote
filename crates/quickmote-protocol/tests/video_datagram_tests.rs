@@ -377,3 +377,34 @@ fn block_fec_interleaves_parity_across_large_multi_block_frames() {
         })
     ));
 }
+
+#[test]
+fn fragment_encoded_packet_with_fec_marks_hevc_parameter_sets() {
+    let mut payload = vec![
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, // HEVC VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, // HEVC SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xCC, // HEVC PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD, // HEVC IDR
+    ];
+    payload.resize(10_000, 0x5A);
+
+    let pkt = EncodedPacket {
+        sequence: 11,
+        codec: Codec::Hevc,
+        backend: EncoderBackendKind::VideoToolbox,
+        is_keyframe: true,
+        capture_start_us: 100,
+        capture_done_us: 200,
+        encode_start_us: 200,
+        encode_done_us: 1_200,
+        payload,
+    };
+
+    let dgrams = fragment_encoded_packet_with_fec(&pkt, 1_150).unwrap();
+    assert!(dgrams.len() > 10);
+    for dgram in &dgrams {
+        let (hdr, _) = parse_video_datagram(dgram).unwrap();
+        assert!(hdr.is_keyframe());
+        assert!(hdr.has_param_sets());
+    }
+}

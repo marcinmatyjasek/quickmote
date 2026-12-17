@@ -1,14 +1,52 @@
-//! In-process Apple VideoToolbox H.264 hardware encoder/decoder and cross-platform H.264
-//! Annex-B <-> AVCC bitstream conversion helpers.
+//! In-process Apple VideoToolbox H.264 & HEVC (H.265) hardware encoder/decoder and cross-platform
+//! Annex-B <-> AVCC/HVCC bitstream conversion helpers.
 
-use crate::h264::{parse_annex_b_nals, NalUnitType};
-use crate::types::MediaError;
+use crate::h264::{parse_annex_b_hevc_nals, parse_annex_b_nals, HevcNalUnitType, NalUnitType};
+use crate::types::{Codec, MediaError, VideoDimensions};
 
-/// Four-byte Annex-B H.264 NAL unit start code (`0x00 0x00 0x00 0x01`).
+/// Four-byte Annex-B NAL unit start code (`0x00 0x00 0x00 0x01`).
 const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// H.264 filler data NAL unit type (`12`).
 const NAL_TYPE_FILLER_DATA: u8 = 12;
+
+/// HEVC filler data NAL unit type (`38`).
+const HEVC_NAL_TYPE_FILLER_DATA: u8 = 38;
+
+/// Maximum width or height supported by hardware H.264 encoders/decoders on Apple Silicon and
+/// NVIDIA NVENC (`4096 px`). Streams exceeding this dimension automatically prefer hardware HEVC
+/// (`Codec::Hevc`, which supports up to 8K in hardware) instead of falling back to CPU H.264.
+pub const H264_MAX_HARDWARE_DIMENSION: u32 = 4096;
+
+/// Returns the recommended VideoToolbox codec for `dimensions`: [`Codec::Hevc`] whenever width or
+/// height exceeds [`H264_MAX_HARDWARE_DIMENSION`] (`4096 px`, such as `5120x1440` ultrawide
+/// displays), and [`Codec::H264`] otherwise.
+#[must_use]
+pub const fn recommended_videotoolbox_codec(dimensions: VideoDimensions) -> Codec {
+    if dimensions.width > H264_MAX_HARDWARE_DIMENSION
+        || dimensions.height > H264_MAX_HARDWARE_DIMENSION
+    {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    }
+}
+
+/// Parsed HEVC (H.265) Access Unit converted from Annex-B start-code framing into 4-byte
+/// length-prefixed HVCC framing suitable for Apple VideoToolbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HvccAccessUnit {
+    /// Extracted Video Parameter Set (HEVC NAL type 32), if present in the Access Unit.
+    pub vps: Option<Vec<u8>>,
+    /// Extracted Sequence Parameter Set (HEVC NAL type 33), if present in the Access Unit.
+    pub sps: Option<Vec<u8>>,
+    /// Extracted Picture Parameter Set (HEVC NAL type 34), if present in the Access Unit.
+    pub pps: Option<Vec<u8>>,
+    /// Concatenated 4-byte big-endian length-prefixed VCL and SEI NAL units.
+    pub hvcc_data: Vec<u8>,
+    /// `true` if the Access Unit contains at least one IRAP keyframe slice (types `16..=21`).
+    pub is_keyframe: bool,
+}
 
 /// Parsed H.264 Access Unit converted from Annex-B start-code framing into 4-byte length-prefixed
 /// AVCC framing suitable for Apple VideoToolbox.
@@ -179,6 +217,138 @@ pub fn avcc_to_annexb(
     Ok(out)
 }
 
+/// Converts an Annex-B HEVC (H.265) Access Unit (3- or 4-byte start codes) into an
+/// [`HvccAccessUnit`].
+///
+/// Extracts VPS (type 32), SPS (type 33), and PPS (type 34) parameter sets, omits AUD (type 35)
+/// and filler data (type 38), writes all VCL slices and SEI NAL units into `hvcc_data` with
+/// 4-byte big-endian length prefixes, and sets [`HvccAccessUnit::is_keyframe`] when an IRAP
+/// slice (`16..=21`) is present.
+///
+/// # Errors
+///
+/// Returns [`MediaError::InvalidConfig`] if `annex_b` contains no valid Annex-B NAL units or if a
+/// single NAL unit exceeds `u32::MAX` bytes.
+pub fn hevc_annexb_to_hvcc(annex_b: &[u8]) -> Result<HvccAccessUnit, MediaError> {
+    let nals = parse_annex_b_hevc_nals(annex_b);
+    if nals.is_empty() {
+        return Err(MediaError::InvalidConfig {
+            reason: "Annex-B HEVC buffer contains no valid NAL units".to_string(),
+        });
+    }
+
+    let mut vps = None;
+    let mut sps = None;
+    let mut pps = None;
+    let mut is_keyframe = false;
+    let mut hvcc_data = Vec::with_capacity(annex_b.len());
+
+    for nal in nals {
+        if nal.payload.is_empty() {
+            continue;
+        }
+        match nal.nal_type {
+            HevcNalUnitType::Vps => vps = Some(nal.payload.to_vec()),
+            HevcNalUnitType::Sps => sps = Some(nal.payload.to_vec()),
+            HevcNalUnitType::Pps => pps = Some(nal.payload.to_vec()),
+            HevcNalUnitType::Aud | HevcNalUnitType::Other(HEVC_NAL_TYPE_FILLER_DATA) => {}
+            HevcNalUnitType::IrapSlice(_) => {
+                is_keyframe = true;
+                push_avcc_nal(&mut hvcc_data, nal.payload)?;
+            }
+            HevcNalUnitType::NonIrapSlice(_) | HevcNalUnitType::Sei => {
+                push_avcc_nal(&mut hvcc_data, nal.payload)?;
+            }
+            HevcNalUnitType::Other(_) => {}
+        }
+    }
+
+    Ok(HvccAccessUnit {
+        vps,
+        sps,
+        pps,
+        hvcc_data,
+        is_keyframe,
+    })
+}
+
+/// Converts a 4-byte big-endian length-prefixed HVCC HEVC sample buffer into an Annex-B byte
+/// stream (`00 00 00 01` start codes).
+///
+/// When `include_param_sets` is `true`, any non-empty `vps`, `sps`, and `pps` slices are
+/// prepended with 4-byte Annex-B start codes ahead of the converted sample NAL units.
+///
+/// # Errors
+///
+/// Returns [`MediaError::InvalidConfig`] if `hvcc` contains a truncated 4-byte length header, a
+/// zero-length NAL unit, or a NAL length that extends past the end of `hvcc`.
+pub fn hvcc_to_annexb(
+    hvcc: &[u8],
+    vps: Option<&[u8]>,
+    sps: Option<&[u8]>,
+    pps: Option<&[u8]>,
+    include_param_sets: bool,
+) -> Result<Vec<u8>, MediaError> {
+    let param_extra = if include_param_sets {
+        vps.map_or(0, |v| if v.is_empty() { 0 } else { 4 + v.len() })
+            + sps.map_or(0, |s| if s.is_empty() { 0 } else { 4 + s.len() })
+            + pps.map_or(0, |p| if p.is_empty() { 0 } else { 4 + p.len() })
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(hvcc.len().saturating_add(param_extra));
+
+    if include_param_sets {
+        for ps in [vps, sps, pps].into_iter().flatten() {
+            if !ps.is_empty() {
+                out.extend_from_slice(&ANNEX_B_START_CODE);
+                out.extend_from_slice(ps);
+            }
+        }
+    }
+
+    let mut offset = 0usize;
+    while offset < hvcc.len() {
+        let remaining = hvcc.len() - offset;
+        if remaining < 4 {
+            return Err(MediaError::InvalidConfig {
+                reason: format!(
+                    "truncated HVCC NAL length prefix at offset {offset}: only {remaining} byte(s) remain"
+                ),
+            });
+        }
+        let nal_len = u32::from_be_bytes([
+            hvcc[offset],
+            hvcc[offset + 1],
+            hvcc[offset + 2],
+            hvcc[offset + 3],
+        ]) as usize;
+        offset += 4;
+
+        if nal_len == 0 {
+            return Err(MediaError::InvalidConfig {
+                reason: format!("invalid zero-length HVCC NAL unit at offset {offset}"),
+            });
+        }
+
+        let end = offset
+            .checked_add(nal_len)
+            .filter(|&end| end <= hvcc.len())
+            .ok_or_else(|| MediaError::InvalidConfig {
+                reason: format!(
+                    "truncated HVCC NAL payload at offset {offset}: declared {nal_len} bytes, only {} remain",
+                    hvcc.len() - offset
+                ),
+            })?;
+
+        out.extend_from_slice(&ANNEX_B_START_CODE);
+        out.extend_from_slice(&hvcc[offset..end]);
+        offset = end;
+    }
+
+    Ok(out)
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{c_int, c_void};
@@ -191,12 +361,15 @@ mod macos {
 
     use crate::decoder::{DecodedFrame, DecoderBackendKind, DecoderConfig, VideoDecoder};
     use crate::encoder::VideoEncoder;
-    use crate::h264::contains_keyframe;
+    use crate::h264::{contains_hevc_keyframe, contains_keyframe};
     use crate::types::{
         Codec, EncodedPacket, EncoderBackendKind, EncoderConfig, MediaError, PixelFormat, RawFrame,
         VideoDimensions,
     };
-    use crate::videotoolbox::{annexb_to_avcc, avcc_to_annexb};
+    use crate::videotoolbox::{
+        annexb_to_avcc, avcc_to_annexb, hevc_annexb_to_hvcc, hvcc_to_annexb,
+        recommended_videotoolbox_codec,
+    };
 
     type OsStatus = i32;
     type CvReturn = i32;
@@ -218,6 +391,7 @@ mod macos {
     type CfMutableDictionaryRef = *mut c_void;
     type CfArrayRef = *const c_void;
     type CvPixelBufferRef = *mut c_void;
+    type CvPixelBufferPoolRef = *mut c_void;
     type CvImageBufferRef = *mut c_void;
     type CmBlockBufferRef = *mut c_void;
     type CmFormatDescriptionRef = *const c_void;
@@ -229,6 +403,7 @@ mod macos {
     const NO_ERR: OsStatus = 0;
     const VT_PROPERTY_NOT_SUPPORTED_ERR: OsStatus = -12_900;
     const CM_VIDEO_CODEC_TYPE_H264: CmVideoCodecType = u32::from_be_bytes(*b"avc1");
+    const CM_VIDEO_CODEC_TYPE_HEVC: CmVideoCodecType = u32::from_be_bytes(*b"hvc1");
     const CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW_FLAG: CmBlockBufferFlags = 1;
     const CV_PIXEL_FORMAT_32BGRA: OsType = u32::from_be_bytes(*b"BGRA");
     const CV_PIXEL_FORMAT_420V: OsType = u32::from_be_bytes(*b"420v");
@@ -330,6 +505,12 @@ mod macos {
             pixel_buffer_attributes: CfDictionaryRef,
             pixel_buffer_out: *mut CvPixelBufferRef,
         ) -> CvReturn;
+        #[link_name = "CVPixelBufferPoolCreatePixelBuffer"]
+        fn cv_pixel_buffer_pool_create_pixel_buffer(
+            allocator: CfAllocatorRef,
+            pixel_buffer_pool: CvPixelBufferPoolRef,
+            pixel_buffer_out: *mut CvPixelBufferRef,
+        ) -> CvReturn;
         #[link_name = "CVPixelBufferLockBaseAddress"]
         fn cv_pixel_buffer_lock_base_address(
             pixel_buffer: CvPixelBufferRef,
@@ -360,6 +541,12 @@ mod macos {
         fn cv_pixel_buffer_get_height(pixel_buffer: CvPixelBufferRef) -> usize;
         #[link_name = "kCVPixelBufferPixelFormatTypeKey"]
         static CV_PIXEL_BUFFER_PIXEL_FORMAT_TYPE_KEY: CfStringRef;
+        #[link_name = "kCVPixelBufferWidthKey"]
+        static CV_PIXEL_BUFFER_WIDTH_KEY: CfStringRef;
+        #[link_name = "kCVPixelBufferHeightKey"]
+        static CV_PIXEL_BUFFER_HEIGHT_KEY: CfStringRef;
+        #[link_name = "kCVPixelBufferIOSurfacePropertiesKey"]
+        static CV_PIXEL_BUFFER_IO_SURFACE_PROPERTIES_KEY: CfStringRef;
 
         // CoreMedia
         #[link_name = "CMTimeMake"]
@@ -435,6 +622,25 @@ mod macos {
             parameter_set_count_out: *mut usize,
             nal_unit_header_length_out: *mut c_int,
         ) -> OsStatus;
+        #[link_name = "CMVideoFormatDescriptionCreateFromHEVCParameterSets"]
+        fn cm_video_format_description_create_from_hevc_parameter_sets(
+            allocator: CfAllocatorRef,
+            parameter_set_count: usize,
+            parameter_set_pointers: *const *const u8,
+            parameter_set_sizes: *const usize,
+            nal_unit_header_length: c_int,
+            extensions: CfDictionaryRef,
+            format_description_out: *mut CmFormatDescriptionRef,
+        ) -> OsStatus;
+        #[link_name = "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex"]
+        fn cm_video_format_description_get_hevc_parameter_set_at_index(
+            video_desc: CmFormatDescriptionRef,
+            parameter_set_index: usize,
+            parameter_set_pointer_out: *mut *const u8,
+            parameter_set_size_out: *mut usize,
+            parameter_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut c_int,
+        ) -> OsStatus;
         #[link_name = "kCMSampleAttachmentKey_NotSync"]
         static CM_SAMPLE_ATTACHMENT_KEY_NOT_SYNC: CfStringRef;
         #[link_name = "kCMSampleAttachmentKey_DisplayImmediately"]
@@ -446,6 +652,13 @@ mod macos {
             session: VtSessionRef,
             property_key: CfStringRef,
             property_value: CfTypeRef,
+        ) -> OsStatus;
+        #[link_name = "VTSessionCopyProperty"]
+        fn vt_session_copy_property(
+            session: VtSessionRef,
+            property_key: CfStringRef,
+            allocator: CfAllocatorRef,
+            property_value_out: *mut CfTypeRef,
         ) -> OsStatus;
         #[link_name = "VTCompressionSessionCreate"]
         fn vt_compression_session_create(
@@ -460,6 +673,10 @@ mod macos {
             output_callback_ref_con: *mut c_void,
             compression_session_out: *mut VtCompressionSessionRef,
         ) -> OsStatus;
+        #[link_name = "VTCompressionSessionGetPixelBufferPool"]
+        fn vt_compression_session_get_pixel_buffer_pool(
+            session: VtCompressionSessionRef,
+        ) -> CvPixelBufferPoolRef;
         #[link_name = "VTCompressionSessionPrepareToEncodeFrames"]
         fn vt_compression_session_prepare_to_encode_frames(
             session: VtCompressionSessionRef,
@@ -515,22 +732,34 @@ mod macos {
         static VT_COMPRESSION_PROPERTY_KEY_PROFILE_LEVEL: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_AverageBitRate"]
         static VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE: CfStringRef;
+        #[link_name = "kVTCompressionPropertyKey_ConstantBitRate"]
+        static VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE: CfStringRef;
+        #[link_name = "kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality"]
+        static VT_COMPRESSION_PROPERTY_KEY_PRIORITIZE_SPEED: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_MaxKeyFrameInterval"]
         static VT_COMPRESSION_PROPERTY_KEY_MAX_KEY_FRAME_INTERVAL: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_ExpectedFrameRate"]
         static VT_COMPRESSION_PROPERTY_KEY_EXPECTED_FRAME_RATE: CfStringRef;
+        #[link_name = "kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder"]
+        static VT_COMPRESSION_PROPERTY_KEY_USING_HW_ENCODER: CfStringRef;
+        #[link_name = "kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder"]
+        static VT_VIDEO_ENCODER_SPEC_ENABLE_HW_ACCELERATED_ENCODER: CfStringRef;
         #[link_name = "kVTProfileLevel_H264_High_AutoLevel"]
         static VT_PROFILE_LEVEL_H264_HIGH_AUTO_LEVEL: CfStringRef;
         #[link_name = "kVTProfileLevel_H264_Main_AutoLevel"]
         static VT_PROFILE_LEVEL_H264_MAIN_AUTO_LEVEL: CfStringRef;
         #[link_name = "kVTProfileLevel_H264_Baseline_AutoLevel"]
         static VT_PROFILE_LEVEL_H264_BASELINE_AUTO_LEVEL: CfStringRef;
+        #[link_name = "kVTProfileLevel_HEVC_Main_AutoLevel"]
+        static VT_PROFILE_LEVEL_HEVC_MAIN_AUTO_LEVEL: CfStringRef;
         #[link_name = "kVTEncodeFrameOptionKey_ForceKeyFrame"]
         static VT_ENCODE_FRAME_OPTION_KEY_FORCE_KEY_FRAME: CfStringRef;
         #[link_name = "kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder"]
         static VT_VIDEO_DECODER_SPEC_ENABLE_HW_ACCELERATED_DECODER: CfStringRef;
         #[link_name = "kVTDecompressionPropertyKey_RealTime"]
         static VT_DECOMPRESSION_PROPERTY_KEY_REAL_TIME: CfStringRef;
+        #[link_name = "kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder"]
+        static VT_DECOMPRESSION_PROPERTY_KEY_USING_HW_DECODER: CfStringRef;
     }
 
     /// RAII wrapper for owned CoreFoundation / CoreVideo / CoreMedia references released via
@@ -723,7 +952,24 @@ mod macos {
         Ok(())
     }
 
-    fn create_pixel_buffer_from_frame(frame: &RawFrame) -> Result<OwnedCf, MediaError> {
+    fn query_vt_bool_property(session: VtSessionRef, key: CfStringRef) -> Option<bool> {
+        let mut raw_val: CfTypeRef = ptr::null();
+        // SAFETY: `session` and `key` are valid VideoToolbox/CoreFoundation references;
+        // `VTSessionCopyProperty` writes a retained CFTypeRef into `raw_val` on success.
+        let status = unsafe { vt_session_copy_property(session, key, ptr::null(), &mut raw_val) };
+        if status != NO_ERR || raw_val.is_null() {
+            return None;
+        }
+        // SAFETY: `raw_val` is non-null and retained by `VTSessionCopyProperty`.
+        let owned = unsafe { OwnedCf::from_raw(raw_val) }?;
+        // SAFETY: The queried VideoToolbox hardware-acceleration property is a CFBooleanRef.
+        Some(unsafe { cf_boolean_get_value(owned.as_const_ptr()) != 0 })
+    }
+
+    fn create_pixel_buffer_from_frame(
+        frame: &RawFrame,
+        pool: CvPixelBufferPoolRef,
+    ) -> Result<OwnedCf, MediaError> {
         let width = frame.dimensions.width as usize;
         let height = frame.dimensions.height as usize;
         let cv_pixel_format = match frame.pixel_format {
@@ -732,27 +978,38 @@ mod macos {
         };
 
         let mut raw_pb: CvPixelBufferRef = ptr::null_mut();
-        // SAFETY: `raw_pb` is a valid out-pointer; `CVPixelBufferCreate` returns a retained
-        // `CVPixelBufferRef` when status is `NO_ERR`.
-        let status = unsafe {
-            cv_pixel_buffer_create(
-                ptr::null(),
-                width,
-                height,
-                cv_pixel_format,
-                ptr::null(),
-                &mut raw_pb,
-            )
-        };
-        if status != NO_ERR || raw_pb.is_null() {
-            return Err(MediaError::EncoderProcess {
-                message: format!("CVPixelBufferCreate failed (OSStatus {status})"),
-            });
+        if !pool.is_null() {
+            // SAFETY: `pool` is the session-owned `CVPixelBufferPoolRef` and `raw_pb` is a valid
+            // out-pointer; returns a retained `CVPixelBufferRef` recycled from the IOSurface pool.
+            let pool_status =
+                unsafe { cv_pixel_buffer_pool_create_pixel_buffer(ptr::null(), pool, &mut raw_pb) };
+            if pool_status != NO_ERR {
+                raw_pb = ptr::null_mut();
+            }
         }
-        // SAFETY: `raw_pb` is non-null and retained by `CVPixelBufferCreate`.
+        if raw_pb.is_null() {
+            // SAFETY: `raw_pb` is a valid out-pointer; `CVPixelBufferCreate` returns a retained
+            // `CVPixelBufferRef` when status is `NO_ERR`.
+            let status = unsafe {
+                cv_pixel_buffer_create(
+                    ptr::null(),
+                    width,
+                    height,
+                    cv_pixel_format,
+                    ptr::null(),
+                    &mut raw_pb,
+                )
+            };
+            if status != NO_ERR || raw_pb.is_null() {
+                return Err(MediaError::EncoderProcess {
+                    message: format!("CVPixelBufferCreate failed (OSStatus {status})"),
+                });
+            }
+        }
+        // SAFETY: `raw_pb` is non-null and retained by CoreVideo.
         let pb = unsafe { OwnedCf::from_raw(raw_pb.cast_const()) }.ok_or_else(|| {
             MediaError::EncoderProcess {
-                message: "CVPixelBufferCreate returned null buffer".to_string(),
+                message: "CVPixelBuffer creation returned null buffer".to_string(),
             }
         })?;
 
@@ -771,17 +1028,24 @@ mod macos {
                         message: "invalid BGRA CVPixelBuffer base address or stride".to_string(),
                     });
                 }
-                for row in 0..height {
-                    let src_offset = row * row_bytes;
-                    let dst_offset = row * dst_stride;
-                    // SAFETY: `dst_offset + row_bytes <= height * dst_stride` within the locked
-                    // `CVPixelBuffer` allocation, and `src_offset + row_bytes <= frame.data.len()`.
+                if dst_stride == row_bytes {
+                    // SAFETY: Both source and destination buffers are contiguous `height * row_bytes`.
                     unsafe {
-                        ptr::copy_nonoverlapping(
-                            frame.data.as_ptr().add(src_offset),
-                            base.add(dst_offset),
-                            row_bytes,
-                        );
+                        ptr::copy_nonoverlapping(frame.data.as_ptr(), base, height * row_bytes);
+                    }
+                } else {
+                    for row in 0..height {
+                        let src_offset = row * row_bytes;
+                        let dst_offset = row * dst_stride;
+                        // SAFETY: `dst_offset + row_bytes <= height * dst_stride` within the locked
+                        // `CVPixelBuffer` allocation, and `src_offset + row_bytes <= frame.data.len()`.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                frame.data.as_ptr().add(src_offset),
+                                base.add(dst_offset),
+                                row_bytes,
+                            );
+                        }
                     }
                 }
             }
@@ -842,26 +1106,44 @@ mod macos {
                     });
                 }
 
-                for row in 0..height {
-                    // SAFETY: Source and destination row slices are within bounds of `frame.data`
-                    // and the locked NV12 Y plane respectively.
+                if y_stride == width {
+                    // SAFETY: Y plane is tightly packed (`height * width` bytes).
                     unsafe {
-                        ptr::copy_nonoverlapping(
-                            frame.data.as_ptr().add(row * width),
-                            y_base.add(row * y_stride),
-                            width,
-                        );
+                        ptr::copy_nonoverlapping(frame.data.as_ptr(), y_base, y_plane_len);
+                    }
+                } else {
+                    for row in 0..height {
+                        // SAFETY: Source and destination row slices are within bounds of `frame.data`
+                        // and the locked NV12 Y plane respectively.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                frame.data.as_ptr().add(row * width),
+                                y_base.add(row * y_stride),
+                                width,
+                            );
+                        }
                     }
                 }
-                for row in 0..uv_height {
-                    // SAFETY: Source and destination row slices are within bounds of `frame.data`
-                    // and the locked NV12 UV plane respectively.
+                if uv_stride == width {
+                    // SAFETY: UV plane is tightly packed (`uv_height * width` bytes).
                     unsafe {
                         ptr::copy_nonoverlapping(
-                            frame.data.as_ptr().add(y_plane_len + row * width),
-                            uv_base.add(row * uv_stride),
-                            width,
+                            frame.data.as_ptr().add(y_plane_len),
+                            uv_base,
+                            uv_height * width,
                         );
+                    }
+                } else {
+                    for row in 0..uv_height {
+                        // SAFETY: Source and destination row slices are within bounds of `frame.data`
+                        // and the locked NV12 UV plane respectively.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                frame.data.as_ptr().add(y_plane_len + row * width),
+                                uv_base.add(row * uv_stride),
+                                width,
+                            );
+                        }
                     }
                 }
             }
@@ -883,15 +1165,71 @@ mod macos {
     }
 
     struct EncoderCallbackState {
+        codec: Codec,
         buffer: Mutex<EncoderCallbackBuffer>,
     }
 
     impl EncoderCallbackState {
-        fn new() -> Self {
+        fn new(codec: Codec) -> Self {
             Self {
+                codec,
                 buffer: Mutex::new(EncoderCallbackBuffer::default()),
             }
         }
+    }
+
+    fn extract_hevc_parameter_set(
+        format_desc: CmFormatDescriptionRef,
+        index: usize,
+    ) -> Option<Vec<u8>> {
+        if format_desc.is_null() {
+            return None;
+        }
+        let mut ptr_out: *const u8 = ptr::null();
+        let mut size_out: usize = 0;
+        // SAFETY: `format_desc` is a valid `CMFormatDescriptionRef` borrowed from `CMSampleBuffer`.
+        let status = unsafe {
+            cm_video_format_description_get_hevc_parameter_set_at_index(
+                format_desc,
+                index,
+                &mut ptr_out,
+                &mut size_out,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if status != NO_ERR || ptr_out.is_null() || size_out == 0 {
+            return None;
+        }
+        // SAFETY: VideoToolbox guarantees `ptr_out` points to `size_out` valid bytes for the
+        // lifetime of `format_desc`.
+        Some(unsafe { slice::from_raw_parts(ptr_out, size_out) }.to_vec())
+    }
+
+    fn hvcc_contains_irap(hvcc: &[u8]) -> bool {
+        let mut offset = 0usize;
+        while offset + 4 <= hvcc.len() {
+            let nal_len = u32::from_be_bytes([
+                hvcc[offset],
+                hvcc[offset + 1],
+                hvcc[offset + 2],
+                hvcc[offset + 3],
+            ]) as usize;
+            offset += 4;
+            if nal_len == 0
+                || offset
+                    .checked_add(nal_len)
+                    .is_none_or(|end| end > hvcc.len())
+            {
+                break;
+            }
+            let nal_type = (hvcc[offset] >> 1) & 0x3F;
+            if (16..=21).contains(&nal_type) {
+                return true;
+            }
+            offset += nal_len;
+        }
+        false
     }
 
     fn extract_h264_parameter_set(
@@ -1025,31 +1363,70 @@ mod macos {
                 return;
             }
 
-            let is_keyframe = sample_buffer_is_sync(sample_buffer) || avcc_contains_idr(&avcc);
             // SAFETY: `sample_buffer` is non-null and valid.
             let format_desc = unsafe { cm_sample_buffer_get_format_description(sample_buffer) };
-            let sps = if is_keyframe {
-                extract_h264_parameter_set(format_desc, 0)
-            } else {
-                None
-            };
-            let pps = if is_keyframe {
-                extract_h264_parameter_set(format_desc, 1)
-            } else {
-                None
+            let converted = match state.codec {
+                Codec::Hevc => {
+                    let is_keyframe =
+                        sample_buffer_is_sync(sample_buffer) || hvcc_contains_irap(&avcc);
+                    let vps = if is_keyframe {
+                        extract_hevc_parameter_set(format_desc, 0)
+                    } else {
+                        None
+                    };
+                    let sps = if is_keyframe {
+                        extract_hevc_parameter_set(format_desc, 1)
+                    } else {
+                        None
+                    };
+                    let pps = if is_keyframe {
+                        extract_hevc_parameter_set(format_desc, 2)
+                    } else {
+                        None
+                    };
+                    hvcc_to_annexb(
+                        &avcc,
+                        vps.as_deref(),
+                        sps.as_deref(),
+                        pps.as_deref(),
+                        is_keyframe,
+                    )
+                    .map(|payload| {
+                        let kf = is_keyframe || contains_hevc_keyframe(&payload);
+                        (payload, kf)
+                    })
+                }
+                _ => {
+                    let is_keyframe =
+                        sample_buffer_is_sync(sample_buffer) || avcc_contains_idr(&avcc);
+                    let sps = if is_keyframe {
+                        extract_h264_parameter_set(format_desc, 0)
+                    } else {
+                        None
+                    };
+                    let pps = if is_keyframe {
+                        extract_h264_parameter_set(format_desc, 1)
+                    } else {
+                        None
+                    };
+                    avcc_to_annexb(&avcc, sps.as_deref(), pps.as_deref(), is_keyframe).map(
+                        |payload| {
+                            let kf = is_keyframe || contains_keyframe(&payload);
+                            (payload, kf)
+                        },
+                    )
+                }
             };
 
-            match avcc_to_annexb(&avcc, sps.as_deref(), pps.as_deref(), is_keyframe) {
-                Ok(payload) => {
-                    let is_keyframe = is_keyframe || contains_keyframe(&payload);
+            match converted {
+                Ok((payload, is_keyframe)) => {
                     guard.samples.push(EncodedSample {
                         payload,
                         is_keyframe,
                     });
                 }
                 Err(err) => {
-                    guard.error =
-                        Some(format!("failed converting VideoToolbox AVCC sample: {err}"));
+                    guard.error = Some(format!("failed converting VideoToolbox sample: {err}"));
                 }
             }
         }));
@@ -1092,10 +1469,14 @@ mod macos {
         }
     }
 
-    /// In-process Apple VideoToolbox H.264 hardware encoder implementing [`VideoEncoder`] with
-    /// synchronous per-frame completion and zero multi-frame buffering.
+    /// In-process Apple VideoToolbox H.264 / HEVC hardware encoder implementing [`VideoEncoder`]
+    /// with pooled `IOSurface` pixel buffers, synchronous per-frame completion, and zero
+    /// multi-frame buffering.
     pub struct NativeVideoToolboxEncoder {
         config: EncoderConfig,
+        codec: Codec,
+        hardware_accelerated: bool,
+        use_constant_bitrate: bool,
         // `session` must be invalidated and released before `callback_state` is dropped.
         session: Option<CompressionSessionGuard>,
         callback_state: RawBoxState<EncoderCallbackState>,
@@ -1112,6 +1493,8 @@ mod macos {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("NativeVideoToolboxEncoder")
                 .field("config", &self.config)
+                .field("codec", &self.codec)
+                .field("hardware_accelerated", &self.hardware_accelerated)
                 .field("frames_encoded", &self.frames_encoded)
                 .field("force_next_keyframe", &self.force_next_keyframe)
                 .finish_non_exhaustive()
@@ -1135,7 +1518,42 @@ mod macos {
         /// fails validation, or [`MediaError::EncoderProcess`] if VideoToolbox session creation or
         /// configuration fails.
         pub fn new(config: EncoderConfig) -> Result<Self, MediaError> {
+            Self::with_codec(config, Codec::H264)
+        }
+
+        /// Creates a new in-process Apple VideoToolbox encoder automatically choosing hardware
+        /// [`Codec::Hevc`] when dimensions exceed [`super::H264_MAX_HARDWARE_DIMENSION`] (`4096 px`,
+        /// e.g. `5120x1440`) and [`Codec::H264`] otherwise.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MediaError`] if validation or VideoToolbox session creation fails.
+        pub fn new_auto(config: EncoderConfig) -> Result<Self, MediaError> {
+            let codec = recommended_videotoolbox_codec(config.dimensions);
+            Self::with_codec(config, codec)
+        }
+
+        /// Creates a new in-process Apple VideoToolbox encoder for the requested `codec`
+        /// ([`Codec::H264`] or [`Codec::Hevc`]).
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MediaError::InvalidConfig`] for unsupported codecs,
+        /// [`MediaError::InvalidDimensions`] if `config` fails validation, or
+        /// [`MediaError::EncoderProcess`] if VideoToolbox session creation or configuration fails.
+        pub fn with_codec(config: EncoderConfig, codec: Codec) -> Result<Self, MediaError> {
             config.validate()?;
+
+            let cm_codec = match codec {
+                Codec::H264 => CM_VIDEO_CODEC_TYPE_H264,
+                Codec::Hevc => CM_VIDEO_CODEC_TYPE_HEVC,
+                Codec::Av1 => {
+                    return Err(MediaError::InvalidConfig {
+                        reason: "VideoToolbox encoder supports h264 and hevc codecs only"
+                            .to_string(),
+                    });
+                }
+            };
 
             let width = i32::try_from(config.dimensions.width).map_err(|_| {
                 MediaError::InvalidDimensions {
@@ -1152,8 +1570,40 @@ mod macos {
                 }
             })?;
 
-            let callback_state = RawBoxState::new(EncoderCallbackState::new());
+            let callback_state = RawBoxState::new(EncoderCallbackState::new(codec));
             let ref_con = callback_state.as_ref_con();
+
+            // Request hardware acceleration and an IOSurface-backed pixel buffer pool so large
+            // frames (e.g. 5120x1440) avoid per-frame kernel allocation and CPU/GPU staging copies.
+            // SAFETY: Static CoreFoundation/CoreVideo/VideoToolbox constants are valid.
+            let (hw_spec_key, cf_true, pix_fmt_key, width_key, height_key, iosurface_key) = unsafe {
+                (
+                    VT_VIDEO_ENCODER_SPEC_ENABLE_HW_ACCELERATED_ENCODER,
+                    CF_BOOLEAN_TRUE,
+                    CV_PIXEL_BUFFER_PIXEL_FORMAT_TYPE_KEY,
+                    CV_PIXEL_BUFFER_WIDTH_KEY,
+                    CV_PIXEL_BUFFER_HEIGHT_KEY,
+                    CV_PIXEL_BUFFER_IO_SURFACE_PROPERTIES_KEY,
+                )
+            };
+            let encoder_spec = make_cf_dictionary(&[hw_spec_key], &[cf_true])?;
+            let cv_pix_fmt = match config.input_format {
+                PixelFormat::Bgra8 | PixelFormat::Rgb24 => CV_PIXEL_FORMAT_32BGRA,
+                PixelFormat::Nv12 => CV_PIXEL_FORMAT_420V,
+            };
+            let cf_pix_fmt = make_cf_number_i32(cv_pix_fmt as i32)?;
+            let cf_width = make_cf_number_i32(width)?;
+            let cf_height = make_cf_number_i32(height)?;
+            let cf_empty_dict = make_cf_dictionary(&[], &[])?;
+            let source_attrs = make_cf_dictionary(
+                &[pix_fmt_key, width_key, height_key, iosurface_key],
+                &[
+                    cf_pix_fmt.as_const_ptr(),
+                    cf_width.as_const_ptr(),
+                    cf_height.as_const_ptr(),
+                    cf_empty_dict.as_const_ptr(),
+                ],
+            )?;
 
             let mut session_raw: VtCompressionSessionRef = ptr::null_mut();
             // SAFETY: All pointers are valid; `ref_con` points to the heap-allocated
@@ -1163,9 +1613,9 @@ mod macos {
                     ptr::null(),
                     width,
                     height,
-                    CM_VIDEO_CODEC_TYPE_H264,
-                    ptr::null(),
-                    ptr::null(),
+                    cm_codec,
+                    encoder_spec.as_const_ptr(),
+                    source_attrs.as_const_ptr(),
                     ptr::null(),
                     Some(compression_output_callback),
                     ref_con,
@@ -1175,7 +1625,7 @@ mod macos {
             if create_status != NO_ERR || session_raw.is_null() {
                 return Err(MediaError::EncoderProcess {
                     message: format!(
-                        "VTCompressionSessionCreate failed (OSStatus {create_status})"
+                        "VTCompressionSessionCreate({codec}) failed (OSStatus {create_status})"
                     ),
                 });
             }
@@ -1186,7 +1636,8 @@ mod macos {
                 })?,
             };
 
-            configure_compression_session(session.as_ptr(), &config)?;
+            let use_constant_bitrate =
+                configure_compression_session(session.as_ptr(), &config, codec)?;
 
             // SAFETY: `session` is valid and configured.
             let prep_status =
@@ -1199,8 +1650,16 @@ mod macos {
                 });
             }
 
+            // SAFETY: Static VideoToolbox property key is valid.
+            let hw_key = unsafe { VT_COMPRESSION_PROPERTY_KEY_USING_HW_ENCODER };
+            let hardware_accelerated =
+                query_vt_bool_property(session.as_ptr(), hw_key).unwrap_or(false);
+
             Ok(Self {
                 config,
+                codec,
+                hardware_accelerated,
+                use_constant_bitrate,
                 session: Some(session),
                 callback_state,
                 frames_encoded: 0,
@@ -1208,8 +1667,14 @@ mod macos {
             })
         }
 
-        /// Updates the target average bitrate (`kVTCompressionPropertyKey_AverageBitRate`) live on
-        /// the active VideoToolbox session without recreating it.
+        /// Returns `true` when Apple VideoToolbox actually selected the hardware media engine
+        /// rather than falling back to CPU software encoding (e.g., H.264 width > 4096 px).
+        #[must_use]
+        pub const fn is_hardware_accelerated(&self) -> bool {
+            self.hardware_accelerated
+        }
+
+        /// Updates the target bitrate live on the active VideoToolbox session without recreating it.
         ///
         /// # Errors
         ///
@@ -1229,18 +1694,41 @@ mod macos {
                 })?;
             let bitrate_bps = i64::from(bitrate_kbps) * 1_000;
             let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
-            // SAFETY: `session` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
-            let status = unsafe {
-                vt_session_set_property(
-                    session.as_ptr(),
-                    VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
-                    cf_bitrate.as_const_ptr(),
-                )
+            let status = if self.use_constant_bitrate {
+                // SAFETY: `session` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
+                let cbr_status = unsafe {
+                    vt_session_set_property(
+                        session.as_ptr(),
+                        VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE,
+                        cf_bitrate.as_const_ptr(),
+                    )
+                };
+                if cbr_status == NO_ERR {
+                    cbr_status
+                } else {
+                    // SAFETY: `session` and `cf_bitrate` are valid references.
+                    unsafe {
+                        vt_session_set_property(
+                            session.as_ptr(),
+                            VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
+                            cf_bitrate.as_const_ptr(),
+                        )
+                    }
+                }
+            } else {
+                // SAFETY: `session` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
+                unsafe {
+                    vt_session_set_property(
+                        session.as_ptr(),
+                        VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
+                        cf_bitrate.as_const_ptr(),
+                    )
+                }
             };
             if status != NO_ERR {
                 return Err(MediaError::EncoderProcess {
                     message: format!(
-                        "failed updating VideoToolbox AverageBitRate to {bitrate_kbps} kbps (OSStatus {status})"
+                        "failed updating VideoToolbox bitrate to {bitrate_kbps} kbps (OSStatus {status})"
                     ),
                 });
             }
@@ -1268,7 +1756,8 @@ mod macos {
     fn configure_compression_session(
         session: VtCompressionSessionRef,
         config: &EncoderConfig,
-    ) -> Result<(), MediaError> {
+        codec: Codec,
+    ) -> Result<bool, MediaError> {
         // SAFETY: Static CoreFoundation/VideoToolbox keys and booleans are valid process-lifetime
         // constants.
         let (
@@ -1277,6 +1766,8 @@ mod macos {
             key_max_delay,
             key_profile,
             key_bitrate,
+            key_cbr,
+            key_prioritize_speed,
             key_keyframe_interval,
             key_expected_fps,
             cf_true,
@@ -1284,6 +1775,7 @@ mod macos {
             profile_high,
             profile_main,
             profile_baseline,
+            profile_hevc_main,
         ) = unsafe {
             (
                 VT_COMPRESSION_PROPERTY_KEY_REAL_TIME,
@@ -1291,6 +1783,8 @@ mod macos {
                 VT_COMPRESSION_PROPERTY_KEY_MAX_FRAME_DELAY_COUNT,
                 VT_COMPRESSION_PROPERTY_KEY_PROFILE_LEVEL,
                 VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
+                VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE,
+                VT_COMPRESSION_PROPERTY_KEY_PRIORITIZE_SPEED,
                 VT_COMPRESSION_PROPERTY_KEY_MAX_KEY_FRAME_INTERVAL,
                 VT_COMPRESSION_PROPERTY_KEY_EXPECTED_FRAME_RATE,
                 CF_BOOLEAN_TRUE,
@@ -1298,11 +1792,18 @@ mod macos {
                 VT_PROFILE_LEVEL_H264_HIGH_AUTO_LEVEL,
                 VT_PROFILE_LEVEL_H264_MAIN_AUTO_LEVEL,
                 VT_PROFILE_LEVEL_H264_BASELINE_AUTO_LEVEL,
+                VT_PROFILE_LEVEL_HEVC_MAIN_AUTO_LEVEL,
             )
         };
 
         set_vt_property_required(session, key_real_time, cf_true, "RealTime")?;
         set_vt_property_required(session, key_reordering, cf_false, "AllowFrameReordering")?;
+
+        // Best-effort speed priority hint for low-latency interactive streaming.
+        // SAFETY: `session`, `key_prioritize_speed`, and `cf_true` are valid references.
+        unsafe {
+            let _ = vt_session_set_property(session, key_prioritize_speed, cf_true);
+        }
 
         let cf_zero_delay = make_cf_number_i32(0)?;
         // SAFETY: `session`, `key_max_delay`, and `cf_zero_delay` are valid references.
@@ -1317,34 +1818,71 @@ mod macos {
             });
         }
 
-        // Try H.264 High AutoLevel, falling back to Main then Baseline if unsupported.
-        let mut profile_ok = false;
-        let mut last_profile_status = NO_ERR;
-        for profile in [profile_high, profile_main, profile_baseline] {
-            // SAFETY: `session`, `key_profile`, and `profile` are valid references.
-            let status = unsafe { vt_session_set_property(session, key_profile, profile) };
-            if status == NO_ERR {
-                profile_ok = true;
-                break;
+        match codec {
+            Codec::Hevc => {
+                // SAFETY: `session`, `key_profile`, and `profile_hevc_main` are valid references.
+                let status =
+                    unsafe { vt_session_set_property(session, key_profile, profile_hevc_main) };
+                if status != NO_ERR && status != VT_PROPERTY_NOT_SUPPORTED_ERR {
+                    return Err(MediaError::EncoderProcess {
+                        message: format!(
+                            "VTSessionSetProperty(ProfileLevel HEVC Main) failed (OSStatus {status})"
+                        ),
+                    });
+                }
             }
-            last_profile_status = status;
-        }
-        if !profile_ok {
-            return Err(MediaError::EncoderProcess {
-                message: format!(
-                    "VTSessionSetProperty(ProfileLevel) failed for High/Main/Baseline (OSStatus {last_profile_status})"
-                ),
-            });
+            _ => {
+                // Try H.264 High AutoLevel, falling back to Main then Baseline if unsupported.
+                let mut profile_ok = false;
+                let mut last_profile_status = NO_ERR;
+                for profile in [profile_high, profile_main, profile_baseline] {
+                    // SAFETY: `session`, `key_profile`, and `profile` are valid references.
+                    let status = unsafe { vt_session_set_property(session, key_profile, profile) };
+                    if status == NO_ERR {
+                        profile_ok = true;
+                        break;
+                    }
+                    last_profile_status = status;
+                }
+                if !profile_ok {
+                    return Err(MediaError::EncoderProcess {
+                        message: format!(
+                            "VTSessionSetProperty(ProfileLevel) failed for High/Main/Baseline (OSStatus {last_profile_status})"
+                        ),
+                    });
+                }
+            }
         }
 
         let bitrate_bps = i64::from(config.bitrate_kbps) * 1_000;
         let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
-        set_vt_property_required(
-            session,
-            key_bitrate,
-            cf_bitrate.as_const_ptr(),
-            "AverageBitRate",
-        )?;
+        let use_constant_bitrate = if codec == Codec::Hevc {
+            // Single-pass hardware CBR cuts Apple Silicon HEVC 5120x1440 encode latency to ~9 ms
+            // (>100 FPS) with tight frame-to-frame stability; fall back to AverageBitRate if
+            // unsupported on older macOS hardware.
+            // SAFETY: `session`, `key_cbr`, and `cf_bitrate` are valid references.
+            let cbr_status =
+                unsafe { vt_session_set_property(session, key_cbr, cf_bitrate.as_const_ptr()) };
+            if cbr_status == NO_ERR {
+                true
+            } else {
+                set_vt_property_required(
+                    session,
+                    key_bitrate,
+                    cf_bitrate.as_const_ptr(),
+                    "AverageBitRate",
+                )?;
+                false
+            }
+        } else {
+            set_vt_property_required(
+                session,
+                key_bitrate,
+                cf_bitrate.as_const_ptr(),
+                "AverageBitRate",
+            )?;
+            false
+        };
 
         let gop = i32::try_from(config.keyframe_interval).unwrap_or(i32::MAX);
         let cf_gop = make_cf_number_i32(gop)?;
@@ -1364,7 +1902,7 @@ mod macos {
             "ExpectedFrameRate",
         )?;
 
-        Ok(())
+        Ok(use_constant_bitrate)
     }
 
     impl VideoEncoder for NativeVideoToolboxEncoder {
@@ -1373,7 +1911,7 @@ mod macos {
         }
 
         fn codec(&self) -> Codec {
-            Codec::H264
+            self.codec
         }
 
         fn encode(&mut self, frame: &RawFrame) -> Result<Vec<EncodedPacket>, MediaError> {
@@ -1387,7 +1925,9 @@ mod macos {
                 })?;
 
             let encode_start_instant = Instant::now();
-            let pixel_buffer = create_pixel_buffer_from_frame(frame)?;
+            // SAFETY: `session` is valid; returns the session-owned `CVPixelBufferPoolRef` (or null).
+            let pool = unsafe { vt_compression_session_get_pixel_buffer_pool(session.as_ptr()) };
+            let pixel_buffer = create_pixel_buffer_from_frame(frame, pool)?;
 
             let force_idr = self.force_next_keyframe || self.frames_encoded == 0;
             let frame_props = if force_idr {
@@ -1487,7 +2027,7 @@ mod macos {
                 .into_iter()
                 .map(|sample| EncodedPacket {
                     sequence: frame.sequence,
-                    codec: Codec::H264,
+                    codec: self.codec,
                     backend: EncoderBackendKind::VideoToolbox,
                     is_keyframe: sample.is_keyframe,
                     capture_start_us: frame.timestamps.capture_start_us,
@@ -1531,7 +2071,7 @@ mod macos {
                 .into_iter()
                 .map(|sample| EncodedPacket {
                     sequence: self.frames_encoded.saturating_sub(1),
-                    codec: Codec::H264,
+                    codec: self.codec,
                     backend: EncoderBackendKind::VideoToolbox,
                     is_keyframe: sample.is_keyframe,
                     capture_start_us: 0,
@@ -1627,7 +2167,7 @@ mod macos {
                     output_format.ffmpeg_pix_fmt()
                 )
             })?;
-        let mut data = vec![0u8; expected_bytes];
+        let mut data = Vec::with_capacity(expected_bytes);
 
         match output_format {
             PixelFormat::Bgra8 => {
@@ -1641,15 +2181,16 @@ mod macos {
                         "invalid BGRA decoded CVPixelBuffer base address or stride".to_string()
                     );
                 }
-                for row in 0..height {
-                    // SAFETY: Source row lies within `height * src_stride` and destination row
-                    // lies within `data`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            base.add(row * src_stride),
-                            data.as_mut_ptr().add(row * row_bytes),
-                            row_bytes,
-                        );
+                if src_stride == row_bytes {
+                    // SAFETY: Buffer is contiguous `height * row_bytes` while locked.
+                    let src = unsafe { slice::from_raw_parts(base, height * row_bytes) };
+                    data.extend_from_slice(src);
+                } else {
+                    for row in 0..height {
+                        // SAFETY: Source row lies within `height * src_stride`.
+                        let src_row =
+                            unsafe { slice::from_raw_parts(base.add(row * src_stride), row_bytes) };
+                        data.extend_from_slice(src_row);
                     }
                 }
             }
@@ -1660,7 +2201,6 @@ mod macos {
                 // SAFETY: `pixel_buffer` is locked and valid.
                 let src_stride = unsafe { cv_pixel_buffer_get_bytes_per_row(pixel_buffer) };
                 let src_row_bytes = width * 4;
-                let dst_row_bytes = width * 3;
                 if base.is_null() || src_stride < src_row_bytes {
                     return Err(
                         "invalid BGRA decoded CVPixelBuffer base address or stride for RGB24 output"
@@ -1671,13 +2211,11 @@ mod macos {
                     // SAFETY: `row * src_stride + src_row_bytes` is within the locked buffer.
                     let src_row =
                         unsafe { slice::from_raw_parts(base.add(row * src_stride), src_row_bytes) };
-                    let dst_row = &mut data[row * dst_row_bytes..(row + 1) * dst_row_bytes];
                     let (src_pixels, _) = src_row.as_chunks::<4>();
-                    let (dst_pixels, _) = dst_row.as_chunks_mut::<3>();
-                    for (src_px, dst_px) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
-                        dst_px[0] = src_px[2]; // R
-                        dst_px[1] = src_px[1]; // G
-                        dst_px[2] = src_px[0]; // B
+                    for src_px in src_pixels {
+                        data.push(src_px[2]); // R
+                        data.push(src_px[1]); // G
+                        data.push(src_px[0]); // B
                     }
                 }
             }
@@ -1702,24 +2240,28 @@ mod macos {
                         "invalid NV12 decoded CVPixelBuffer plane addresses or strides".to_string(),
                     );
                 }
-                for row in 0..height {
-                    // SAFETY: Both row spans are within bounds of the locked Y plane and `data`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            y_base.add(row * y_stride),
-                            data.as_mut_ptr().add(row * width),
-                            width,
-                        );
+                if y_stride == width {
+                    // SAFETY: Y plane is tightly packed (`height * width` bytes).
+                    let src = unsafe { slice::from_raw_parts(y_base, y_plane_len) };
+                    data.extend_from_slice(src);
+                } else {
+                    for row in 0..height {
+                        // SAFETY: Source row lies within `height * y_stride`.
+                        let src_row =
+                            unsafe { slice::from_raw_parts(y_base.add(row * y_stride), width) };
+                        data.extend_from_slice(src_row);
                     }
                 }
-                for row in 0..uv_height {
-                    // SAFETY: Both row spans are within bounds of the locked UV plane and `data`.
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            uv_base.add(row * uv_stride),
-                            data.as_mut_ptr().add(y_plane_len + row * width),
-                            width,
-                        );
+                if uv_stride == width {
+                    // SAFETY: UV plane is tightly packed (`uv_height * width` bytes).
+                    let src = unsafe { slice::from_raw_parts(uv_base, uv_height * width) };
+                    data.extend_from_slice(src);
+                } else {
+                    for row in 0..uv_height {
+                        // SAFETY: Source row lies within `uv_height * uv_stride`.
+                        let src_row =
+                            unsafe { slice::from_raw_parts(uv_base.add(row * uv_stride), width) };
+                        data.extend_from_slice(src_row);
                     }
                 }
             }
@@ -1774,11 +2316,14 @@ mod macos {
         }));
     }
 
-    /// In-process Apple VideoToolbox H.264 hardware decoder implementing [`VideoDecoder`] with
-    /// synchronous per-packet decoding (zero frame reordering / zero multi-frame pipe delay).
+    /// In-process Apple VideoToolbox H.264 & HEVC hardware decoder implementing [`VideoDecoder`]
+    /// with synchronous per-packet decoding (zero frame reordering / zero multi-frame pipe delay).
     pub struct NativeVideoToolboxDecoder {
         config: DecoderConfig,
         base_instant: Instant,
+        active_codec: Option<Codec>,
+        hardware_accelerated: bool,
+        vps: Option<Vec<u8>>,
         sps: Option<Vec<u8>>,
         pps: Option<Vec<u8>>,
         // `session` must be invalidated and released before `format_description` and
@@ -1798,6 +2343,9 @@ mod macos {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("NativeVideoToolboxDecoder")
                 .field("config", &self.config)
+                .field("active_codec", &self.active_codec)
+                .field("hardware_accelerated", &self.hardware_accelerated)
+                .field("has_vps", &self.vps.is_some())
                 .field("has_sps", &self.sps.is_some())
                 .field("has_pps", &self.pps.is_some())
                 .field("session_active", &self.session.is_some())
@@ -1816,11 +2364,11 @@ mod macos {
     }
 
     impl NativeVideoToolboxDecoder {
-        /// Creates a new in-process Apple VideoToolbox H.264 decoder configured for `config`.
+        /// Creates a new in-process Apple VideoToolbox H.264/HEVC decoder configured for `config`.
         ///
         /// The underlying `VTDecompressionSession` is created lazily upon receiving the first
-        /// SPS/PPS parameter sets and automatically rebuilt whenever SPS/PPS change (e.g.,
-        /// mid-stream resolution changes).
+        /// parameter sets (`SPS`/`PPS` for H.264 or `VPS`/`SPS`/`PPS` for HEVC) and automatically
+        /// rebuilt whenever codec or parameter sets change.
         ///
         /// # Errors
         ///
@@ -1831,6 +2379,9 @@ mod macos {
             Ok(Self {
                 config,
                 base_instant: Instant::now(),
+                active_codec: None,
+                hardware_accelerated: false,
+                vps: None,
                 sps: None,
                 pps: None,
                 session: None,
@@ -1840,11 +2391,94 @@ mod macos {
             })
         }
 
-        fn rebuild_session(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), MediaError> {
+        /// Returns `true` when the active VideoToolbox decompression session is using hardware
+        /// decoding.
+        #[must_use]
+        pub const fn is_hardware_accelerated(&self) -> bool {
+            self.hardware_accelerated
+        }
+
+        fn rebuild_session_with_format_desc(
+            &mut self,
+            codec: Codec,
+            format_desc: OwnedCf,
+        ) -> Result<(), MediaError> {
             // Tear down any existing session before replacing format description.
             self.session.take();
             self.format_description.take();
 
+            // Request hardware-accelerated decoding with IOSurface-backed destination buffers.
+            // SAFETY: Static CoreFoundation/CoreVideo/VideoToolbox constants are valid.
+            let (hw_key, cf_true, pix_fmt_key, iosurface_key, real_time_key, using_hw_key) = unsafe {
+                (
+                    VT_VIDEO_DECODER_SPEC_ENABLE_HW_ACCELERATED_DECODER,
+                    CF_BOOLEAN_TRUE,
+                    CV_PIXEL_BUFFER_PIXEL_FORMAT_TYPE_KEY,
+                    CV_PIXEL_BUFFER_IO_SURFACE_PROPERTIES_KEY,
+                    VT_DECOMPRESSION_PROPERTY_KEY_REAL_TIME,
+                    VT_DECOMPRESSION_PROPERTY_KEY_USING_HW_DECODER,
+                )
+            };
+            let decoder_spec = make_cf_dictionary(&[hw_key], &[cf_true])?;
+
+            let target_cv_pix_fmt = match self.config.output_format {
+                PixelFormat::Bgra8 | PixelFormat::Rgb24 => CV_PIXEL_FORMAT_32BGRA,
+                PixelFormat::Nv12 => CV_PIXEL_FORMAT_420V,
+            };
+            let cf_pix_fmt = make_cf_number_i32(target_cv_pix_fmt as i32)?;
+            let cf_empty_dict = make_cf_dictionary(&[], &[])?;
+            let dest_attrs = make_cf_dictionary(
+                &[pix_fmt_key, iosurface_key],
+                &[cf_pix_fmt.as_const_ptr(), cf_empty_dict.as_const_ptr()],
+            )?;
+
+            let callback_record = VtDecompressionOutputCallbackRecord {
+                decompression_output_callback: Some(decompression_output_callback),
+                decompression_output_ref_con: self.callback_state.as_ref_con(),
+            };
+
+            let mut session_raw: VtDecompressionSessionRef = ptr::null_mut();
+            // SAFETY: All pointers are valid; `callback_state` is heap-pinned in `self` and
+            // outlives `DecompressionSessionGuard`.
+            let sess_status = unsafe {
+                vt_decompression_session_create(
+                    ptr::null(),
+                    format_desc.as_const_ptr(),
+                    decoder_spec.as_const_ptr(),
+                    dest_attrs.as_const_ptr(),
+                    &callback_record,
+                    &mut session_raw,
+                )
+            };
+            if sess_status != NO_ERR || session_raw.is_null() {
+                return Err(MediaError::EncoderProcess {
+                    message: format!(
+                        "VTDecompressionSessionCreate({codec}) failed (OSStatus {sess_status})"
+                    ),
+                });
+            }
+
+            let session = DecompressionSessionGuard {
+                ptr: NonNull::new(session_raw).ok_or_else(|| MediaError::EncoderProcess {
+                    message: "VTDecompressionSessionCreate returned null session".to_string(),
+                })?,
+            };
+
+            // Best-effort low-latency real-time hint (supported on macOS 10.10+).
+            // SAFETY: `session`, `real_time_key`, and `cf_true` are valid references.
+            unsafe {
+                let _ = vt_session_set_property(session.as_ptr(), real_time_key, cf_true);
+            }
+
+            self.hardware_accelerated =
+                query_vt_bool_property(session.as_ptr(), using_hw_key).unwrap_or(false);
+            self.active_codec = Some(codec);
+            self.format_description = Some(format_desc);
+            self.session = Some(session);
+            Ok(())
+        }
+
+        fn rebuild_h264_session(&mut self, sps: &[u8], pps: &[u8]) -> Result<(), MediaError> {
             let param_ptrs = [sps.as_ptr(), pps.as_ptr()];
             let param_sizes = [sps.len(), pps.len()];
             let mut format_desc_raw: CmFormatDescriptionRef = ptr::null();
@@ -1873,67 +2507,45 @@ mod macos {
                         .to_string(),
                 }
             })?;
+            self.rebuild_session_with_format_desc(Codec::H264, format_desc)
+        }
 
-            // Request hardware-accelerated H.264 decoding.
-            // SAFETY: Static CoreFoundation/VideoToolbox constants are valid.
-            let (hw_key, cf_true, pix_fmt_key, real_time_key) = unsafe {
-                (
-                    VT_VIDEO_DECODER_SPEC_ENABLE_HW_ACCELERATED_DECODER,
-                    CF_BOOLEAN_TRUE,
-                    CV_PIXEL_BUFFER_PIXEL_FORMAT_TYPE_KEY,
-                    VT_DECOMPRESSION_PROPERTY_KEY_REAL_TIME,
-                )
-            };
-            let decoder_spec = make_cf_dictionary(&[hw_key], &[cf_true])?;
-
-            let target_cv_pix_fmt = match self.config.output_format {
-                PixelFormat::Bgra8 | PixelFormat::Rgb24 => CV_PIXEL_FORMAT_32BGRA,
-                PixelFormat::Nv12 => CV_PIXEL_FORMAT_420V,
-            };
-            let cf_pix_fmt = make_cf_number_i32(target_cv_pix_fmt as i32)?;
-            let dest_attrs = make_cf_dictionary(&[pix_fmt_key], &[cf_pix_fmt.as_const_ptr()])?;
-
-            let callback_record = VtDecompressionOutputCallbackRecord {
-                decompression_output_callback: Some(decompression_output_callback),
-                decompression_output_ref_con: self.callback_state.as_ref_con(),
-            };
-
-            let mut session_raw: VtDecompressionSessionRef = ptr::null_mut();
-            // SAFETY: All pointers are valid; `callback_state` is heap-pinned in `self` and
-            // outlives `DecompressionSessionGuard`.
-            let sess_status = unsafe {
-                vt_decompression_session_create(
+        fn rebuild_hevc_session(
+            &mut self,
+            vps: &[u8],
+            sps: &[u8],
+            pps: &[u8],
+        ) -> Result<(), MediaError> {
+            let param_ptrs = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+            let param_sizes = [vps.len(), sps.len(), pps.len()];
+            let mut format_desc_raw: CmFormatDescriptionRef = ptr::null();
+            // SAFETY: `param_ptrs` and `param_sizes` each have 3 valid entries pointing to VPS/SPS/PPS.
+            let fmt_status = unsafe {
+                cm_video_format_description_create_from_hevc_parameter_sets(
                     ptr::null(),
-                    format_desc.as_const_ptr(),
-                    decoder_spec.as_const_ptr(),
-                    dest_attrs.as_const_ptr(),
-                    &callback_record,
-                    &mut session_raw,
+                    3,
+                    param_ptrs.as_ptr(),
+                    param_sizes.as_ptr(),
+                    4,
+                    ptr::null(),
+                    &mut format_desc_raw,
                 )
             };
-            if sess_status != NO_ERR || session_raw.is_null() {
+            if fmt_status != NO_ERR || format_desc_raw.is_null() {
                 return Err(MediaError::EncoderProcess {
                     message: format!(
-                        "VTDecompressionSessionCreate failed (OSStatus {sess_status})"
+                        "CMVideoFormatDescriptionCreateFromHEVCParameterSets failed (OSStatus {fmt_status})"
                     ),
                 });
             }
-
-            let session = DecompressionSessionGuard {
-                ptr: NonNull::new(session_raw).ok_or_else(|| MediaError::EncoderProcess {
-                    message: "VTDecompressionSessionCreate returned null session".to_string(),
-                })?,
-            };
-
-            // Best-effort low-latency real-time hint (supported on macOS 10.10+).
-            // SAFETY: `session`, `real_time_key`, and `cf_true` are valid references.
-            unsafe {
-                let _ = vt_session_set_property(session.as_ptr(), real_time_key, cf_true);
-            }
-
-            self.format_description = Some(format_desc);
-            self.session = Some(session);
-            Ok(())
+            // SAFETY: `format_desc_raw` is non-null and retained by CoreMedia.
+            let format_desc = unsafe { OwnedCf::from_raw(format_desc_raw) }.ok_or_else(|| {
+                MediaError::EncoderProcess {
+                    message: "CMVideoFormatDescriptionCreateFromHEVCParameterSets returned null"
+                        .to_string(),
+                }
+            })?;
+            self.rebuild_session_with_format_desc(Codec::Hevc, format_desc)
         }
     }
 
@@ -2058,43 +2670,75 @@ mod macos {
         }
 
         fn decode(&mut self, packet: &EncodedPacket) -> Result<Vec<DecodedFrame>, MediaError> {
-            if packet.codec != Codec::H264 {
-                return Err(MediaError::InvalidConfig {
-                    reason: format!(
-                        "H.264 decoder cannot decode packet with codec `{}`",
-                        packet.codec
-                    ),
-                });
-            }
-
             let decode_start_instant = Instant::now();
-            let au = annexb_to_avcc(&packet.payload)?;
-
-            let mut param_sets_changed = false;
-            if let Some(new_sps) = au.sps {
-                if self.sps.as_deref() != Some(new_sps.as_slice()) {
-                    self.sps = Some(new_sps);
-                    param_sets_changed = true;
+            let (sample_data, is_keyframe) = match packet.codec {
+                Codec::H264 => {
+                    let au = annexb_to_avcc(&packet.payload)?;
+                    let mut param_sets_changed = self.active_codec != Some(Codec::H264);
+                    if let Some(new_sps) = au.sps {
+                        if self.sps.as_deref() != Some(new_sps.as_slice()) {
+                            self.sps = Some(new_sps);
+                            param_sets_changed = true;
+                        }
+                    }
+                    if let Some(new_pps) = au.pps {
+                        if self.pps.as_deref() != Some(new_pps.as_slice()) {
+                            self.pps = Some(new_pps);
+                            param_sets_changed = true;
+                        }
+                    }
+                    if param_sets_changed || self.session.is_none() {
+                        if let (Some(sps), Some(pps)) = (self.sps.clone(), self.pps.clone()) {
+                            self.rebuild_h264_session(&sps, &pps)?;
+                        }
+                    }
+                    (au.avcc_data, au.is_keyframe)
                 }
-            }
-            if let Some(new_pps) = au.pps {
-                if self.pps.as_deref() != Some(new_pps.as_slice()) {
-                    self.pps = Some(new_pps);
-                    param_sets_changed = true;
+                Codec::Hevc => {
+                    let au = hevc_annexb_to_hvcc(&packet.payload)?;
+                    let mut param_sets_changed = self.active_codec != Some(Codec::Hevc);
+                    if let Some(new_vps) = au.vps {
+                        if self.vps.as_deref() != Some(new_vps.as_slice()) {
+                            self.vps = Some(new_vps);
+                            param_sets_changed = true;
+                        }
+                    }
+                    if let Some(new_sps) = au.sps {
+                        if self.sps.as_deref() != Some(new_sps.as_slice()) {
+                            self.sps = Some(new_sps);
+                            param_sets_changed = true;
+                        }
+                    }
+                    if let Some(new_pps) = au.pps {
+                        if self.pps.as_deref() != Some(new_pps.as_slice()) {
+                            self.pps = Some(new_pps);
+                            param_sets_changed = true;
+                        }
+                    }
+                    if param_sets_changed || self.session.is_none() {
+                        if let (Some(vps), Some(sps), Some(pps)) =
+                            (self.vps.clone(), self.sps.clone(), self.pps.clone())
+                        {
+                            self.rebuild_hevc_session(&vps, &sps, &pps)?;
+                        }
+                    }
+                    (au.hvcc_data, au.is_keyframe)
                 }
-            }
-
-            if param_sets_changed || self.session.is_none() {
-                if let (Some(sps), Some(pps)) = (self.sps.clone(), self.pps.clone()) {
-                    self.rebuild_session(&sps, &pps)?;
+                Codec::Av1 => {
+                    return Err(MediaError::InvalidConfig {
+                        reason: format!(
+                            "VideoToolbox decoder does not support codec `{}`",
+                            packet.codec
+                        ),
+                    });
                 }
-            }
+            };
 
-            if au.avcc_data.is_empty() {
+            if sample_data.is_empty() {
                 return Ok(Vec::new());
             }
 
-            if !self.seen_keyframe && !au.is_keyframe {
+            if !self.seen_keyframe && !is_keyframe {
                 return Ok(Vec::new());
             }
 
@@ -2104,10 +2748,10 @@ mod macos {
                 return Ok(Vec::new());
             };
 
-            let block_buffer = make_block_buffer(&au.avcc_data)?;
+            let block_buffer = make_block_buffer(&sample_data)?;
             let sample_buffer = make_sample_buffer(
                 &block_buffer,
-                au.avcc_data.len(),
+                sample_data.len(),
                 format_desc,
                 packet.sequence,
             )?;
@@ -2163,7 +2807,7 @@ mod macos {
                 return Ok(Vec::new());
             };
 
-            if au.is_keyframe {
+            if is_keyframe {
                 self.seen_keyframe = true;
             }
 
@@ -2188,7 +2832,7 @@ mod macos {
                 dimensions,
                 pixel_format: self.config.output_format,
                 backend: DecoderBackendKind::VideoToolbox,
-                is_keyframe: au.is_keyframe,
+                is_keyframe,
                 capture_start_us: packet.capture_start_us,
                 capture_done_us: packet.capture_done_us,
                 encode_start_us: packet.encode_start_us,

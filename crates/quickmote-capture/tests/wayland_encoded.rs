@@ -3,11 +3,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use quickmote_capture::{
-    build_direct_gst_pipeline_desc, encode_qmeh_frame, parse_encoded_bridge_control_line,
-    read_next_qmeh_frame, CaptureError, CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind,
-    DirectEncoderKind, DirectEncoderPreference, EncodedCaptureFrame, EncodedFrameSource,
-    PortalCursorMode, PortalSourceType, WaylandBackendPreference, WaylandEncodedConfig,
-    WaylandEncodedH264Source, WaylandEncodedReady, ENCODED_FRAME_FLAG_KEYFRAME,
+    build_direct_gst_pipeline_desc, build_direct_gst_pipeline_desc_for_codec, encode_qmeh_frame,
+    parse_encoded_bridge_control_line, read_next_qmeh_frame, CaptureError, CapturePixelFormat,
+    CaptureSourceInfo, CaptureSourceKind, DirectEncoderKind, DirectEncoderPreference,
+    DirectVideoCodec, EncodedCaptureFrame, EncodedFrameSource, PortalCursorMode, PortalSourceType,
+    WaylandBackendPreference, WaylandEncodedConfig, WaylandEncodedH264Source, WaylandEncodedReady,
+    DIRECT_H264_MAX_HARDWARE_DIMENSION, ENCODED_FRAME_FLAG_HEVC, ENCODED_FRAME_FLAG_KEYFRAME,
     ENCODED_FRAME_HEADER_BYTES, ENCODED_FRAME_MAGIC, MAX_ENCODED_FRAME_BYTES,
     WAYLAND_ENCODED_BRIDGE_SCRIPT,
 };
@@ -150,6 +151,7 @@ fn parse_encoded_bridge_control_line_parses_all_encoder_kinds_and_tokens() {
             WaylandEncodedReady {
                 backend: "mutter-screencast".to_string(),
                 encoder: expected_enc,
+                codec: DirectVideoCodec::H264,
                 pipewire_node_id: 77,
                 stream_width: 2560,
                 stream_height: 1440,
@@ -493,6 +495,10 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("GstForceKeyUnit"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("video_event_new_upstream_force_key_unit"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvh264enc"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvh265enc"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("nvh265enc"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("h265parse"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("choose_codec_and_candidates"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("BGRx"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("cudaconvert"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("cudascale"));
@@ -559,4 +565,42 @@ fn classify_unexpected_bridge_eof_surfaces_gst_errors_and_nonzero_exits() {
         matches!(nonzero, CaptureError::Io(ref msg) if msg.contains("exit_code=1")),
         "expected CaptureError::Io on non-zero exit, got {nonzero:?}"
     );
+}
+
+#[test]
+fn ultrawide_5120x1440_selects_direct_hevc_pipeline_and_parses_hevc_ready_line() {
+    assert_eq!(DIRECT_H264_MAX_HARDWARE_DIMENSION, 4096);
+    assert_eq!(ENCODED_FRAME_FLAG_HEVC, 0x02);
+    assert_eq!(
+        DirectVideoCodec::recommended_for_dimensions(3840, 2160),
+        DirectVideoCodec::H264
+    );
+    assert_eq!(
+        DirectVideoCodec::recommended_for_dimensions(5120, 1440),
+        DirectVideoCodec::Hevc
+    );
+
+    let hevc_nvenc = build_direct_gst_pipeline_desc_for_codec(
+        81,
+        None,
+        5120,
+        1440,
+        24_000,
+        120,
+        DirectEncoderKind::NvencCuda,
+        DirectVideoCodec::Hevc,
+    )
+    .expect("5120x1440 HEVC NVENC CUDA pipeline");
+    assert!(hevc_nvenc.contains("nvh265enc"));
+    assert!(hevc_nvenc.contains("h265parse config-interval=-1"));
+    assert!(hevc_nvenc.contains("video/x-h265,stream-format=byte-stream,alignment=au"));
+    assert!(hevc_nvenc.contains("width=5120,height=1440"));
+    assert!(!hevc_nvenc.contains("videorate"));
+
+    let ready_hevc = "READY backend=mutter-screencast encoder=nvenc-cuda codec=hevc node_id=88 stream_width=5120 stream_height=1440 used_restore_token=false display_picker_shown=false restore_token=";
+    let parsed = parse_encoded_bridge_control_line(ready_hevc).expect("HEVC READY line");
+    assert_eq!(parsed.codec, DirectVideoCodec::Hevc);
+    assert_eq!(parsed.encoder, DirectEncoderKind::NvencCuda);
+    assert_eq!(parsed.stream_width, 5120);
+    assert_eq!(parsed.stream_height, 1440);
 }

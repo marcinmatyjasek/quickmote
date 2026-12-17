@@ -29,8 +29,9 @@ pub use encoder::{
     probe_ffmpeg_encoders, FakeVideoEncoder, FfmpegH264Encoder, VideoEncoder,
 };
 pub use h264::{
-    contains_keyframe, contains_parameter_sets, parse_annex_b_nals, AnnexBAccessUnitSplitter,
-    NalUnit, NalUnitType,
+    contains_hevc_keyframe, contains_hevc_parameter_sets, contains_keyframe,
+    contains_parameter_sets, parse_annex_b_hevc_nals, parse_annex_b_nals, AnnexBAccessUnitSplitter,
+    HevcNalUnit, HevcNalUnitType, NalUnit, NalUnitType,
 };
 pub use metrics::{MetricsCollector, PercentileSummary, PipelineMetricsSummary};
 pub use negotiate::{
@@ -46,7 +47,9 @@ pub use types::{
     PixelFormat, RawFrame, VideoDimensions,
 };
 pub use videotoolbox::{
-    annexb_to_avcc, avcc_to_annexb, is_native_videotoolbox_available, AvccAccessUnit,
+    annexb_to_avcc, avcc_to_annexb, hevc_annexb_to_hvcc, hvcc_to_annexb,
+    is_native_videotoolbox_available, recommended_videotoolbox_codec, AvccAccessUnit,
+    HvccAccessUnit, H264_MAX_HARDWARE_DIMENSION,
 };
 #[cfg(target_os = "macos")]
 pub use videotoolbox::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};

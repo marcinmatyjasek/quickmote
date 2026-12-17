@@ -15,6 +15,7 @@ public enum PipeProtocolConstants {
     public static let endOfStreamMagic = "QM2E"
 
     public static let h264FlagKeyframe: UInt32 = 0x01
+    public static let h264FlagHevc: UInt32 = 0x02
 }
 
 /// Decoded messages produced by `PipeFrameDecoder`.
@@ -146,7 +147,10 @@ public enum PipeMessageEncoder {
             )
         }
         let payloadLen = UInt32(payloadLenU64)
-        let flags: UInt32 = packet.isKeyframe ? PipeProtocolConstants.h264FlagKeyframe : 0
+        var flags: UInt32 = packet.isKeyframe ? PipeProtocolConstants.h264FlagKeyframe : 0
+        if packet.isHevc {
+            flags |= PipeProtocolConstants.h264FlagHevc
+        }
 
         var out = Data()
         out.reserveCapacity(PipeProtocolConstants.headerByteCount + Int(payloadLen))
@@ -374,6 +378,7 @@ public struct PipeFrameDecoder: Sendable {
 
         let annexBData = buffer.subdata(in: annexBStart..<annexBEnd)
         let isKeyframe = (flags & PipeProtocolConstants.h264FlagKeyframe) != 0
+        let isHevc = (flags & PipeProtocolConstants.h264FlagHevc) != 0
 
         return .h264Frame(
             H264FramePacket(
@@ -383,7 +388,8 @@ public struct PipeFrameDecoder: Sendable {
                 isKeyframe: isKeyframe,
                 captureUs: captureUs,
                 encodeUs: encodeUs,
-                annexBData: annexBData
+                annexBData: annexBData,
+                isHevc: isHevc
             )
         )
     }
