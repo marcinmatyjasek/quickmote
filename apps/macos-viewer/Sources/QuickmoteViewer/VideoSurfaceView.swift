@@ -121,9 +121,19 @@ final class VideoLayerNSView: NSView {
         targetLayer.contentsGravity = .resizeAspect
         targetLayer.backgroundColor = NSColor.black.cgColor
         targetLayer.magnificationFilter = .linear
-        targetLayer.minificationFilter = .linear
+        targetLayer.minificationFilter = .trilinear
+        targetLayer.contentsScale = window?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
         targetLayer.drawsAsynchronously = true
         self.layer = targetLayer
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let scale = window?.backingScaleFactor, scale > 0 {
+            layer?.contentsScale = scale
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -151,6 +161,9 @@ final class VideoLayerNSView: NSView {
             pointerInsideVideoRect = false
             updateLocalCursorVisibility()
             return
+        }
+        if window.backingScaleFactor > 0 {
+            layer?.contentsScale = window.backingScaleFactor
         }
         NotificationCenter.default.addObserver(
             self,

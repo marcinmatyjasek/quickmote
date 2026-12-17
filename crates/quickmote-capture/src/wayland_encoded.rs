@@ -28,8 +28,65 @@ pub const ENCODED_FRAME_MAGIC: &[u8; 4] = b"QMEH";
 /// `4B magic + 4B flags + 8B capture_us + 8B encode_us + 4B payload_len` (all little-endian).
 pub const ENCODED_FRAME_HEADER_BYTES: usize = 28;
 
-/// `QMEH` packet header flag bit indicating an H.264 keyframe (IDR / non-delta unit).
+/// `QMEH` packet header flag bit indicating a keyframe (IDR / IRAP / non-delta unit).
 pub const ENCODED_FRAME_FLAG_KEYFRAME: u32 = 0x01;
+
+/// `QMEH` packet header flag bit indicating an HEVC (H.265) Annex-B Access Unit instead of H.264.
+pub const ENCODED_FRAME_FLAG_HEVC: u32 = 0x02;
+
+/// Maximum single-axis dimension (width or height) guaranteed for hardware H.264 NVENC/VideoToolbox.
+/// Larger displays (such as 5120x1440 ultrawide) automatically select hardware HEVC.
+pub const DIRECT_H264_MAX_HARDWARE_DIMENSION: u32 = 4096;
+
+/// Video codec produced by a direct GStreamer capture-and-encode pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DirectVideoCodec {
+    /// ITU-T H.264 / AVC Annex-B byte-stream (`h264parse`).
+    #[default]
+    H264,
+    /// ITU-T H.265 / HEVC Annex-B byte-stream (`h265parse`) for >4096 px hardware acceleration.
+    Hevc,
+}
+
+impl DirectVideoCodec {
+    /// Returns the recommended direct video codec for the given frame dimensions.
+    ///
+    /// Returns [`Self::Hevc`] when `width` or `height` exceeds
+    /// [`DIRECT_H264_MAX_HARDWARE_DIMENSION`] (4096 px) so ultrawide and >4K streams remain
+    /// hardware-accelerated on NVENC and VideoToolbox instead of falling back to CPU H.264.
+    #[must_use]
+    pub const fn recommended_for_dimensions(width: u32, height: u32) -> Self {
+        if width > DIRECT_H264_MAX_HARDWARE_DIMENSION || height > DIRECT_H264_MAX_HARDWARE_DIMENSION
+        {
+            Self::Hevc
+        } else {
+            Self::H264
+        }
+    }
+
+    /// Returns the stable lowercase wire identifier for this codec.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+
+    fn from_wire_str(value: &str) -> Option<Self> {
+        match value {
+            "h264" | "avc" => Some(Self::H264),
+            "hevc" | "h265" => Some(Self::Hevc),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DirectVideoCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Maximum permitted encoded H.264 Access Unit payload size in bytes (16 MiB).
 pub const MAX_ENCODED_FRAME_BYTES: u32 = 16 * 1024 * 1024;
@@ -48,6 +105,8 @@ import time
 MAX_ENCODED_FRAME_BYTES = 16 * 1024 * 1024
 ENCODED_FRAME_MAGIC = b"QMEH"
 ENCODED_FRAME_FLAG_KEYFRAME = 0x01
+ENCODED_FRAME_FLAG_HEVC = 0x02
+H264_MAX_HARDWARE_DIMENSION = 4096
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -209,7 +268,7 @@ def set_enum_candidates(elem, name, candidates):
     return False
 
 
-def candidate_encoders(pref):
+def candidate_encoders(pref, codec="h264"):
     if pref == "nvenc":
         order = ["nvenc-cuda", "nvenc"]
     elif pref == "vaapi":
@@ -219,12 +278,16 @@ def candidate_encoders(pref):
     else:
         order = ["nvenc-cuda", "nvenc", "vaapi", "x264"]
 
+    nvenc_elem = "nvh265enc" if codec == "hevc" else "nvh264enc"
+    va_elems = ("vah265enc", "vaapih265enc") if codec == "hevc" else ("vah264enc", "vaapih264enc")
+    sw_elem = "x265enc" if codec == "hevc" else "x264enc"
+
     available = []
     for kind in order:
         if kind == "nvenc-cuda":
             if (
                 has_element("cudaupload")
-                and has_element("nvh264enc")
+                and has_element(nvenc_elem)
                 and (
                     has_element("cudaconvertscale")
                     or (has_element("cudaconvert") and has_element("cudascale"))
@@ -235,51 +298,97 @@ def candidate_encoders(pref):
             if (
                 has_element("videoconvert")
                 and has_element("videoscale")
-                and has_element("nvh264enc")
+                and has_element(nvenc_elem)
             ):
                 available.append(kind)
         elif kind == "vaapi":
             if (
                 has_element("videoconvert")
                 and has_element("videoscale")
-                and (has_element("vah264enc") or has_element("vaapih264enc"))
+                and (has_element(va_elems[0]) or has_element(va_elems[1]))
             ):
                 available.append(kind)
         elif kind == "x264":
             if (
                 has_element("videoconvert")
                 and has_element("videoscale")
-                and has_element("x264enc")
+                and has_element(sw_elem)
             ):
                 available.append(kind)
     return available
 
 
+def choose_codec_and_candidates(encoder_pref, width, height):
+    wants_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
+    if wants_hevc and has_element("h265parse"):
+        hevc_candidates = candidate_encoders(encoder_pref, codec="hevc")
+        if hevc_candidates:
+            return "hevc", hevc_candidates
+    return "h264", candidate_encoders(encoder_pref, codec="h264")
+
+
+def nvenc_vbv_kbits(bitrate_kbps):
+    # Bound VBV to ~200 ms of bitrate capped at 2400 kbits (~300 KB) so 4K/ultrawide IDR keyframes
+    # stay crisp without overflowing WAN QUIC datagram budgets and triggering loss cascades.
+    return min(2400, max(600, bitrate_kbps // 5))
+
+
+def nvenc_max_bitrate_kbps(bitrate_kbps):
+    return max(bitrate_kbps, (bitrate_kbps * 5) // 4)
+
+
 def configure_nvh264enc(enc, bitrate_kbps, gop_size):
-    vbv_kbits = max(200, (bitrate_kbps * 2) // 60)
+    vbv_kbits = nvenc_vbv_kbits(bitrate_kbps)
+    max_bitrate_kbps = nvenc_max_bitrate_kbps(bitrate_kbps)
     set_enum_candidates(
         enc,
         "preset",
-        ["low-latency-hp", "p1", "low-latency", "p2", "low-latency-hq", "hq"],
+        ["low-latency-hq", "p4", "p3", "hq", "low-latency", "p2", "low-latency-hp"],
     )
     set_prop_if_supported(enc, "zerolatency", True)
-    set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr"])
+    set_enum_candidates(enc, "rc-mode", ["vbr", "cbr-hq", "cbr-ld-hq", "cbr"])
     set_prop_if_supported(enc, "bitrate", bitrate_kbps)
-    set_prop_if_supported(enc, "max-bitrate", bitrate_kbps)
+    set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
+    set_prop_if_supported(enc, "qp-min", 10)
+    set_prop_if_supported(enc, "qp-max", 32)
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
-    set_prop_if_supported(enc, "spatial-aq", False)
+    set_prop_if_supported(enc, "spatial-aq", True)
+    set_prop_if_supported(enc, "aq-strength", 8)
     set_prop_if_supported(enc, "temporal-aq", False)
     set_prop_if_supported(enc, "aud", False)
     set_prop_if_supported(enc, "repeat-sequence-header", True)
 
 
+def configure_nvh265enc(enc, bitrate_kbps, gop_size):
+    configure_nvh264enc(enc, bitrate_kbps, gop_size)
+
+
+def apply_live_bitrate(enc, kind, new_bitrate_kbps):
+    if enc is None or new_bitrate_kbps <= 0:
+        return False
+    changed = set_prop_if_supported(enc, "bitrate", int(new_bitrate_kbps))
+    if kind in ("nvenc", "nvenc-cuda"):
+        set_prop_if_supported(enc, "max-bitrate", nvenc_max_bitrate_kbps(int(new_bitrate_kbps)))
+        set_prop_if_supported(enc, "vbv-buffer-size", nvenc_vbv_kbits(int(new_bitrate_kbps)))
+    return changed
+
+
 def build_pipeline_for_encoder(
-    kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+    kind,
+    node_id,
+    pw_fd,
+    width,
+    height,
+    bitrate_kbps,
+    gop_size,
+    prefer_src_size=False,
+    codec="h264",
+    same_dimensions=False,
 ):
-    pipeline = Gst.Pipeline.new(f"quickmote-direct-{kind}")
+    pipeline = Gst.Pipeline.new(f"quickmote-direct-{kind}-{codec}")
     if pipeline is None:
         raise RuntimeError("failed to allocate Gst.Pipeline")
 
@@ -293,6 +402,12 @@ def build_pipeline_for_encoder(
     set_prop_if_supported(src, "do-timestamp", True)
 
     elements = [src]
+    src_caps_str = (
+        f"video/x-raw,width={width},height={height};video/x-raw"
+        if prefer_src_size
+        else "video/x-raw"
+    )
+    is_hevc = codec == "hevc"
 
     if kind == "nvenc-cuda":
         src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
@@ -300,7 +415,7 @@ def build_pipeline_for_encoder(
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
         if src_caps is None or upload is None or raw_caps is None:
             raise RuntimeError("failed to create CUDA upload/caps elements")
-        src_caps.set_property("caps", Gst.Caps.from_string("video/x-raw"))
+        src_caps.set_property("caps", Gst.Caps.from_string(src_caps_str))
 
         cuda_ops = []
         if has_element("cudaconvertscale"):
@@ -318,88 +433,134 @@ def build_pipeline_for_encoder(
         raw_caps.set_property(
             "caps",
             Gst.Caps.from_string(
+                f"video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709;"
                 f"video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height}"
             ),
         )
-        enc = Gst.ElementFactory.make("nvh264enc", "enc")
+        nvenc_elem = "nvh265enc" if is_hevc else "nvh264enc"
+        enc = Gst.ElementFactory.make(nvenc_elem, "enc")
         if enc is None:
-            raise RuntimeError("failed to create nvh264enc element")
-        configure_nvh264enc(enc, bitrate_kbps, gop_size)
+            raise RuntimeError(f"failed to create {nvenc_elem} element")
+        if is_hevc:
+            configure_nvh265enc(enc, bitrate_kbps, gop_size)
+        else:
+            configure_nvh264enc(enc, bitrate_kbps, gop_size)
         elements.extend([src_caps, upload, *cuda_ops, raw_caps, enc])
     else:
+        if prefer_src_size:
+            src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
+            if src_caps is None:
+                raise RuntimeError("failed to create source capsfilter element")
+            src_caps.set_property("caps", Gst.Caps.from_string(src_caps_str))
+            elements.append(src_caps)
+
         vconv = Gst.ElementFactory.make("videoconvert", "vconv")
-        vscale = Gst.ElementFactory.make("videoscale", "vscale")
         raw_caps = Gst.ElementFactory.make("capsfilter", "raw_caps")
-        if vconv is None or vscale is None or raw_caps is None:
-            raise RuntimeError("failed to create videoconvert/videoscale elements")
+        if vconv is None or raw_caps is None:
+            raise RuntimeError("failed to create videoconvert/capsfilter elements")
         set_prop_if_supported(vconv, "n-threads", 4)
-        set_prop_if_supported(vscale, "n-threads", 4)
-        set_enum_candidates(vscale, "method", ["bilinear", 1])
+
+        cpu_ops = [vconv]
+        if not same_dimensions:
+            vscale = Gst.ElementFactory.make("videoscale", "vscale")
+            if vscale is None:
+                raise RuntimeError("failed to create videoscale element")
+            set_prop_if_supported(vscale, "n-threads", 4)
+            set_enum_candidates(vscale, "method", ["lanczos", 3, "bicubic", 2, "bilinear", 1])
+            cpu_ops.append(vscale)
 
         if kind == "nvenc":
             raw_caps_str = (
+                f"video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height},colorimetry=bt709;"
                 f"video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height}"
             )
         elif kind == "x264":
-            raw_caps_str = f"video/x-raw,format=I420,width={width},height={height}"
+            raw_caps_str = (
+                f"video/x-raw,format=I420,width={width},height={height},colorimetry=bt709;"
+                f"video/x-raw,format=I420,width={width},height={height}"
+            )
         else:
-            raw_caps_str = f"video/x-raw,format=NV12,width={width},height={height}"
+            raw_caps_str = (
+                f"video/x-raw,format=NV12,width={width},height={height},colorimetry=bt709;"
+                f"video/x-raw,format=NV12,width={width},height={height}"
+            )
         raw_caps.set_property("caps", Gst.Caps.from_string(raw_caps_str))
 
         if kind == "nvenc":
-            enc = Gst.ElementFactory.make("nvh264enc", "enc")
+            nvenc_elem = "nvh265enc" if is_hevc else "nvh264enc"
+            enc = Gst.ElementFactory.make(nvenc_elem, "enc")
             if enc is None:
-                raise RuntimeError("failed to create nvh264enc element")
-            configure_nvh264enc(enc, bitrate_kbps, gop_size)
+                raise RuntimeError(f"failed to create {nvenc_elem} element")
+            if is_hevc:
+                configure_nvh265enc(enc, bitrate_kbps, gop_size)
+            else:
+                configure_nvh264enc(enc, bitrate_kbps, gop_size)
         elif kind == "vaapi":
-            if has_element("vah264enc"):
-                enc = Gst.ElementFactory.make("vah264enc", "enc")
+            va_new = "vah265enc" if is_hevc else "vah264enc"
+            va_old = "vaapih265enc" if is_hevc else "vaapih264enc"
+            if has_element(va_new):
+                enc = Gst.ElementFactory.make(va_new, "enc")
                 if enc is None:
-                    raise RuntimeError("failed to create vah264enc element")
+                    raise RuntimeError(f"failed to create {va_new} element")
                 set_enum_candidates(enc, "rate-control", ["cbr", "vbr"])
                 set_prop_if_supported(enc, "bitrate", bitrate_kbps)
                 set_prop_if_supported(enc, "key-int-max", gop_size)
                 set_prop_if_supported(enc, "b-frames", 0)
             else:
-                enc = Gst.ElementFactory.make("vaapih264enc", "enc")
+                enc = Gst.ElementFactory.make(va_old, "enc")
                 if enc is None:
-                    raise RuntimeError("failed to create vaapih264enc element")
+                    raise RuntimeError(f"failed to create {va_old} element")
                 set_enum_candidates(enc, "rate-control", ["cbr", "vbr"])
                 set_prop_if_supported(enc, "bitrate", bitrate_kbps)
                 set_prop_if_supported(enc, "keyframe-period", gop_size)
                 set_prop_if_supported(enc, "max-bframes", 0)
         elif kind == "x264":
-            enc = Gst.ElementFactory.make("x264enc", "enc")
-            if enc is None:
-                raise RuntimeError("failed to create x264enc element")
-            set_enum_candidates(enc, "tune", ["zerolatency"])
-            set_enum_candidates(enc, "speed-preset", ["ultrafast", "superfast"])
-            set_prop_if_supported(enc, "bitrate", bitrate_kbps)
-            set_prop_if_supported(enc, "key-int-max", gop_size)
-            set_prop_if_supported(enc, "bframes", 0)
-            set_prop_if_supported(enc, "byte-stream", True)
+            if is_hevc:
+                enc = Gst.ElementFactory.make("x265enc", "enc")
+                if enc is None:
+                    raise RuntimeError("failed to create x265enc element")
+                set_enum_candidates(enc, "tune", ["zerolatency"])
+                set_enum_candidates(enc, "speed-preset", ["ultrafast", "superfast"])
+                set_prop_if_supported(enc, "bitrate", bitrate_kbps)
+                set_prop_if_supported(enc, "key-int-max", gop_size)
+            else:
+                enc = Gst.ElementFactory.make("x264enc", "enc")
+                if enc is None:
+                    raise RuntimeError("failed to create x264enc element")
+                set_enum_candidates(enc, "tune", ["zerolatency"])
+                set_enum_candidates(enc, "speed-preset", ["ultrafast", "superfast"])
+                set_prop_if_supported(enc, "bitrate", bitrate_kbps)
+                set_prop_if_supported(enc, "key-int-max", gop_size)
+                set_prop_if_supported(enc, "bframes", 0)
+                set_prop_if_supported(enc, "byte-stream", True)
         else:
             raise RuntimeError(f"unsupported encoder kind: {kind}")
 
-        elements.extend([vconv, vscale, raw_caps, enc])
+        elements.extend([*cpu_ops, raw_caps, enc])
 
-    parser = Gst.ElementFactory.make("h264parse", "parser")
-    h264_caps = Gst.ElementFactory.make("capsfilter", "h264_caps")
+    parser_name = "h265parse" if is_hevc else "h264parse"
+    parser_caps_str = (
+        "video/x-h265,stream-format=byte-stream,alignment=au"
+        if is_hevc
+        else "video/x-h264,stream-format=byte-stream,alignment=au"
+    )
+    parser = Gst.ElementFactory.make(parser_name, "parser")
+    encoded_caps = Gst.ElementFactory.make("capsfilter", "h264_caps")
     sink = Gst.ElementFactory.make("appsink", "sink")
-    if parser is None or h264_caps is None or sink is None:
-        raise RuntimeError("failed to create h264parse/appsink elements")
+    if parser is None or encoded_caps is None or sink is None:
+        raise RuntimeError(f"failed to create {parser_name}/appsink elements")
 
     set_prop_if_supported(parser, "config-interval", -1)
-    h264_caps.set_property(
+    encoded_caps.set_property(
         "caps",
-        Gst.Caps.from_string("video/x-h264,stream-format=byte-stream,alignment=au"),
+        Gst.Caps.from_string(parser_caps_str),
     )
     set_prop_if_supported(sink, "emit-signals", False)
     set_prop_if_supported(sink, "sync", False)
     set_prop_if_supported(sink, "max-buffers", 2)
     set_prop_if_supported(sink, "drop", True)
 
-    elements.extend([parser, h264_caps, sink])
+    elements.extend([parser, encoded_caps, sink])
 
     for elem in elements:
         if not pipeline.add(elem):
@@ -414,7 +575,16 @@ def build_pipeline_for_encoder(
 
 
 def start_best_pipeline(
-    candidates, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+    candidates,
+    node_id,
+    pw_fd,
+    width,
+    height,
+    bitrate_kbps,
+    gop_size,
+    prefer_src_size=False,
+    codec="h264",
+    same_dimensions=False,
 ):
     errors = []
     total = len(candidates)
@@ -422,7 +592,16 @@ def start_best_pipeline(
         pipeline = None
         try:
             pipeline, src, enc, sink = build_pipeline_for_encoder(
-                kind, node_id, pw_fd, width, height, bitrate_kbps, gop_size
+                kind,
+                node_id,
+                pw_fd,
+                width,
+                height,
+                bitrate_kbps,
+                gop_size,
+                prefer_src_size=prefer_src_size,
+                codec=codec,
+                same_dimensions=same_dimensions,
             )
             ret = pipeline.set_state(Gst.State.PLAYING)
             if ret == Gst.StateChangeReturn.FAILURE:
@@ -529,7 +708,7 @@ def main():
 
     Gst.init(None)
 
-    for core_elem in ("pipewiresrc", "h264parse", "appsink"):
+    for core_elem in ("pipewiresrc", "appsink"):
         if not has_element(core_elem):
             emit_error(
                 "encoder_unavailable",
@@ -537,11 +716,18 @@ def main():
             )
             return 1
 
-    candidates = candidate_encoders(encoder_pref)
+    active_codec, candidates = choose_codec_and_candidates(encoder_pref, width, height)
+    required_parser = "h265parse" if active_codec == "hevc" else "h264parse"
+    if not has_element(required_parser):
+        emit_error(
+            "encoder_unavailable",
+            f"missing required GStreamer element: {required_parser}",
+        )
+        return 1
     if not candidates:
         emit_error(
             "encoder_unavailable",
-            f"no GStreamer H.264 encoder plugin available for preference '{encoder_pref}'",
+            f"no GStreamer {active_codec.upper()} encoder plugin available for preference '{encoder_pref}'",
         )
         return 1
 
@@ -554,7 +740,7 @@ def main():
     stop_event = threading.Event()
     inhibit_handle = acquire_idle_inhibit(bus)
     pipeline_lock = threading.Lock()
-    active_pipeline_refs = {"enc": None, "appsink": None}
+    active_pipeline_refs = {"enc": None, "appsink": None, "kind": None, "bitrate": bitrate_kbps}
     ctrl_started = [False]
 
     def next_token(prefix):
@@ -606,16 +792,28 @@ def main():
                                 continue
                             ev = make_force_key_unit_event()
                             pushed = False
-                            if cur_enc is not None:
-                                enc_src_pad = cur_enc.get_static_pad("src")
-                                if enc_src_pad is not None:
-                                    pushed = bool(enc_src_pad.send_event(ev))
-                            if not pushed and cur_sink is not None:
+                            if cur_sink is not None:
                                 sink_pad = cur_sink.get_static_pad("sink")
                                 if sink_pad is not None:
-                                    sink_pad.push_event(make_force_key_unit_event())
+                                    pushed = bool(sink_pad.push_event(ev))
+                            if not pushed and cur_enc is not None:
+                                enc_src_pad = cur_enc.get_static_pad("src")
+                                if enc_src_pad is not None:
+                                    enc_src_pad.send_event(make_force_key_unit_event())
                         except Exception as exc:
                             sys.stderr.write(f"WARN keyframe_request_failed: {exc}\n")
+                            sys.stderr.flush()
+                    elif cmd.startswith("BITRATE "):
+                        try:
+                            new_kbps = int(cmd.split(None, 1)[1].strip())
+                            if new_kbps > 0:
+                                with pipeline_lock:
+                                    active_pipeline_refs["bitrate"] = new_kbps
+                                    cur_enc = active_pipeline_refs["enc"]
+                                    cur_kind = active_pipeline_refs["kind"]
+                                apply_live_bitrate(cur_enc, cur_kind, new_kbps)
+                        except Exception as exc:
+                            sys.stderr.write(f"WARN bitrate_update_failed: {exc}\n")
                             sys.stderr.flush()
                     elif cmd == "STOP":
                         stop_event.set()
@@ -628,7 +826,9 @@ def main():
         ctrl_thread = threading.Thread(target=stdin_control_loop, daemon=True)
         ctrl_thread.start()
 
-    def stream_encoded_frames(node_id, pw_fd, ready_builder, reacquire_fn=None):
+    def stream_encoded_frames(
+        node_id, pw_fd, ready_builder, reacquire_fn=None, same_dimensions=False
+    ):
         current_node_id = node_id
         current_pw_fd = pw_fd
         ready_sent = False
@@ -639,6 +839,8 @@ def main():
 
         try:
             while not stop_event.is_set():
+                with pipeline_lock:
+                    cur_bitrate_kbps = active_pipeline_refs["bitrate"]
                 try:
                     active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
                         candidates,
@@ -646,8 +848,11 @@ def main():
                         current_pw_fd,
                         width,
                         height,
-                        bitrate_kbps,
+                        cur_bitrate_kbps,
                         gop_size,
+                        prefer_src_size=(types_mask == 4),
+                        codec=active_codec,
+                        same_dimensions=same_dimensions,
                     )
                 except Exception as exc:
                     if not ready_sent:
@@ -674,13 +879,21 @@ def main():
                             sys.stderr.flush()
                     continue
 
-                frame_arrivals_ns = collections.deque(maxlen=16)
+                frame_arrivals_by_pts = collections.OrderedDict()
+                last_arrival_ns = [None]
                 arrivals_lock = threading.Lock()
                 src_pad = src_elem.get_static_pad("src")
                 if src_pad is not None:
-                    def on_src_buffer(_pad, _info):
+                    def on_src_buffer(_pad, info):
+                        now = time.monotonic_ns()
+                        buf_in = info.get_buffer()
+                        pts = buf_in.pts if buf_in is not None else Gst.CLOCK_TIME_NONE
                         with arrivals_lock:
-                            frame_arrivals_ns.append(time.monotonic_ns())
+                            last_arrival_ns[0] = now
+                            if pts != Gst.CLOCK_TIME_NONE:
+                                frame_arrivals_by_pts[pts] = now
+                                while len(frame_arrivals_by_pts) > 32:
+                                    frame_arrivals_by_pts.popitem(last=False)
                         return Gst.PadProbeReturn.OK
 
                     src_pad.add_probe(Gst.PadProbeType.BUFFER, on_src_buffer)
@@ -688,6 +901,7 @@ def main():
                 with pipeline_lock:
                     active_pipeline_refs["enc"] = enc_elem
                     active_pipeline_refs["appsink"] = appsink
+                    active_pipeline_refs["kind"] = active_encoder
 
                 if not ready_sent:
                     ready_line = ready_builder(active_encoder)
@@ -733,11 +947,20 @@ def main():
                         now_ns = time.monotonic_ns()
                         is_keyframe = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
                         flags = ENCODED_FRAME_FLAG_KEYFRAME if is_keyframe else 0
+                        if active_codec == "hevc":
+                            flags |= ENCODED_FRAME_FLAG_HEVC
 
                         capture_us = 0
                         encode_us = 0
+                        out_pts = buf.pts
                         with arrivals_lock:
-                            arrival_ns = frame_arrivals_ns.popleft() if frame_arrivals_ns else None
+                            if out_pts != Gst.CLOCK_TIME_NONE and out_pts in frame_arrivals_by_pts:
+                                arrival_ns = frame_arrivals_by_pts.pop(out_pts)
+                                stale_pts = [k for k in frame_arrivals_by_pts if k < out_pts]
+                                for k in stale_pts:
+                                    frame_arrivals_by_pts.pop(k, None)
+                            else:
+                                arrival_ns = last_arrival_ns[0]
                         if arrival_ns is not None and now_ns >= arrival_ns:
                             delta_us = (now_ns - arrival_ns) // 1000
                             if delta_us < 5_000_000:
@@ -962,12 +1185,18 @@ def main():
 
         def build_ready(enc_name):
             return (
-                f"READY backend=mutter-screencast encoder={enc_name} "
+                f"READY backend=mutter-screencast encoder={enc_name} codec={active_codec} "
                 f"node_id={node_id} stream_width={stream_w} stream_height={stream_h} "
                 f"used_restore_token=false display_picker_shown=false restore_token="
             )
 
-        return stream_encoded_frames(node_id, None, build_ready, reacquire_fn=reacquire_mutter)
+        return stream_encoded_frames(
+            node_id,
+            None,
+            build_ready,
+            reacquire_fn=reacquire_mutter,
+            same_dimensions=(stream_w == width and stream_h == height),
+        )
 
     def run_xdg_portal():
         if not used_token and not allow_interactive:
@@ -1276,14 +1505,19 @@ def main():
 
         def build_ready(enc_name):
             return (
-                f"READY backend=xdg-desktop-portal encoder={enc_name} "
+                f"READY backend=xdg-desktop-portal encoder={enc_name} codec={active_codec} "
                 f"node_id={int(node_id)} stream_width={stream_w} stream_height={stream_h} "
                 f"used_restore_token={'true' if used_token else 'false'} "
                 f"display_picker_shown={'true' if display_picker_shown else 'false'} "
                 f"restore_token={new_token}"
             )
 
-        return stream_encoded_frames(int(node_id), pw_fd, build_ready)
+        return stream_encoded_frames(
+            int(node_id),
+            pw_fd,
+            build_ready,
+            same_dimensions=(stream_w == width and stream_h == height),
+        )
 
     try:
         if backend_pref == "mutter":
@@ -1632,13 +1866,15 @@ impl fmt::Display for DirectEncoderKind {
     }
 }
 
-/// Parsed handshake metadata emitted by the direct Wayland PipeWire-to-H.264 bridge.
+/// Parsed handshake metadata emitted by the direct Wayland PipeWire-to-H.264/HEVC bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandEncodedReady {
     /// Active Wayland ScreenCast backend (`"mutter-screencast"` or `"xdg-desktop-portal"`).
     pub backend: String,
-    /// Active direct GStreamer H.264 encoder selected by the bridge.
+    /// Active direct GStreamer encoder selected by the bridge.
     pub encoder: DirectEncoderKind,
+    /// Active direct video codec emitted by the bridge (`H264` or `Hevc`).
+    pub codec: DirectVideoCodec,
     /// PipeWire node identifier returned by Mutter or `ScreenCast.Start`.
     pub pipewire_node_id: u32,
     /// Native compositor stream width in pixels prior to scaling.
@@ -1697,6 +1933,7 @@ pub fn parse_encoded_bridge_control_line(line: &str) -> Result<WaylandEncodedRea
 
     let mut backend = "xdg-desktop-portal".to_string();
     let mut encoder: Option<DirectEncoderKind> = None;
+    let mut codec = DirectVideoCodec::H264;
     let mut node_id: Option<u32> = None;
     let mut stream_width: Option<u32> = None;
     let mut stream_height: Option<u32> = None;
@@ -1714,6 +1951,13 @@ pub fn parse_encoded_bridge_control_line(line: &str) -> Result<WaylandEncodedRea
             }
             "encoder" => {
                 encoder = DirectEncoderKind::from_wire_str(value);
+            }
+            "codec" => {
+                codec = DirectVideoCodec::from_wire_str(value).ok_or_else(|| {
+                    CaptureError::Io(format!(
+                        "unknown codec `{value}` in encoded bridge READY line"
+                    ))
+                })?;
             }
             "node_id" => {
                 node_id = value.parse::<u32>().ok().filter(|&id| id > 0);
@@ -1750,6 +1994,7 @@ pub fn parse_encoded_bridge_control_line(line: &str) -> Result<WaylandEncodedRea
         encoder: encoder.ok_or_else(|| {
             CaptureError::Io("missing or unknown encoder in encoded bridge READY line".into())
         })?,
+        codec,
         pipewire_node_id: node_id.ok_or_else(|| {
             CaptureError::Io("missing valid node_id in encoded bridge READY line".into())
         })?,
@@ -1825,6 +2070,36 @@ pub fn build_direct_gst_pipeline_desc(
     gop_size: u32,
     encoder: DirectEncoderKind,
 ) -> Result<String, CaptureError> {
+    build_direct_gst_pipeline_desc_for_codec(
+        node_id,
+        pw_fd,
+        width,
+        height,
+        bitrate_kbps,
+        gop_size,
+        encoder,
+        DirectVideoCodec::H264,
+    )
+}
+
+/// Builds a validated low-latency GStreamer `parse_launch` pipeline description connecting
+/// `pipewiresrc` directly into a hardware or software H.264 or HEVC encoder and `appsink`.
+///
+/// # Errors
+///
+/// Returns [`CaptureError::InvalidConfig`] if `node_id == 0`, `pw_fd` is negative, `width < 2`,
+/// `height < 2`, either dimension is odd, `bitrate_kbps == 0`, or `gop_size == 0`.
+#[allow(clippy::too_many_arguments)] // -- mirrors build_direct_gst_pipeline_desc plus explicit DirectVideoCodec selection
+pub fn build_direct_gst_pipeline_desc_for_codec(
+    node_id: u32,
+    pw_fd: Option<i32>,
+    width: u32,
+    height: u32,
+    bitrate_kbps: u32,
+    gop_size: u32,
+    encoder: DirectEncoderKind,
+    codec: DirectVideoCodec,
+) -> Result<String, CaptureError> {
     if node_id == 0 {
         return Err(CaptureError::InvalidConfig(
             "PipeWire node_id must be greater than zero".into(),
@@ -1844,7 +2119,7 @@ pub fn build_direct_gst_pipeline_desc(
     }
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(CaptureError::InvalidConfig(format!(
-            "encoded dimensions {width}x{height} must be even for 4:2:0 H.264 encoding"
+            "encoded dimensions {width}x{height} must be even for 4:2:0 encoding"
         )));
     }
     if bitrate_kbps == 0 {
@@ -1863,33 +2138,62 @@ pub fn build_direct_gst_pipeline_desc(
         None => format!("pipewiresrc path={node_id} do-timestamp=true"),
     };
 
-    let sink = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true";
+    let (nvenc_elem, va_elem, sink) = match codec {
+        DirectVideoCodec::H264 => (
+            "nvh264enc",
+            "vah264enc",
+            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+        ),
+        DirectVideoCodec::Hevc => (
+            "nvh265enc",
+            "vah265enc",
+            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+        ),
+    };
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! nvh264enc preset=low-latency-hp zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=false temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=NV12,width={width},height={height} ! vah264enc rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! {va_elem} rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
         ),
-        DirectEncoderKind::X264 => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=bilinear ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
-        ),
+        DirectEncoderKind::X264 => match codec {
+            DirectVideoCodec::H264 => format!(
+                "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
+            ),
+            DirectVideoCodec::Hevc => format!(
+                "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width={width},height={height} ! x265enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size}"
+            ),
+        },
     };
 
     Ok(format!("{src} ! {middle} ! {sink}"))
 }
+
+/// Thread-safe callback that updates the active direct encoder's target bitrate (in kbps).
+pub type BitrateTrigger = Arc<dyn Fn(u32) -> Result<(), CaptureError> + Send + Sync>;
 
 /// Synchronous pull-based seam for capture sources that directly output encoded H.264 Access Units.
 pub trait EncodedFrameSource: Send {
     /// Returns static metadata describing this capture source.
     fn info(&self) -> &CaptureSourceInfo;
 
-    /// Returns the active direct H.264 encoder kind used by this source.
+    /// Returns the active direct H.264/HEVC encoder kind used by this source.
     fn encoder_kind(&self) -> DirectEncoderKind;
+
+    /// Returns the active encoded video codec produced by this source (defaults to H.264).
+    fn codec(&self) -> DirectVideoCodec {
+        DirectVideoCodec::H264
+    }
+
+    /// Returns the initially configured target bitrate in kilobits per second, when known.
+    fn initial_bitrate_kbps(&self) -> Option<u32> {
+        None
+    }
 
     /// Captures, encodes, and returns the next H.264 Access Unit, or [`CaptureError::EndOfStream`]
     /// once the stream finishes or is stopped.
@@ -1901,6 +2205,12 @@ pub trait EncodedFrameSource: Send {
     /// Returns an optional thread-safe trigger that requests a keyframe even while another thread
     /// is blocked inside [`Self::next_encoded_frame`].
     fn keyframe_trigger(&self) -> Option<Arc<dyn Fn() -> Result<(), CaptureError> + Send + Sync>> {
+        None
+    }
+
+    /// Returns an optional thread-safe trigger that updates the live encoder target bitrate (in
+    /// kilobits per second) without restarting the capture pipeline.
+    fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
         None
     }
 
@@ -1920,6 +2230,8 @@ pub struct WaylandEncodedH264Source {
     info: CaptureSourceInfo,
     active_backend: String,
     encoder_kind: DirectEncoderKind,
+    codec: DirectVideoCodec,
+    initial_bitrate_kbps: u32,
     max_frames: Option<u64>,
     frames_emitted: u64,
     stopped: bool,
@@ -2198,6 +2510,8 @@ impl WaylandEncodedH264Source {
             info,
             active_backend: ready.backend,
             encoder_kind: ready.encoder,
+            codec: ready.codec,
+            initial_bitrate_kbps: config.bitrate_kbps,
             max_frames: config.max_frames,
             frames_emitted: 0,
             stopped: false,
@@ -2270,6 +2584,14 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 
     fn encoder_kind(&self) -> DirectEncoderKind {
         self.encoder_kind
+    }
+
+    fn codec(&self) -> DirectVideoCodec {
+        self.codec
+    }
+
+    fn initial_bitrate_kbps(&self) -> Option<u32> {
+        Some(self.initial_bitrate_kbps)
     }
 
     fn next_encoded_frame(&mut self) -> Result<EncodedCaptureFrame, CaptureError> {
@@ -2394,6 +2716,34 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
             stdin.flush().map_err(|err| {
                 CaptureError::Io(format!(
                     "failed flushing KEYFRAME command to Wayland encoded bridge: {err}"
+                ))
+            })
+        }))
+    }
+
+    fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
+        let stdin_shared = Arc::clone(&self.stdin);
+        Some(Arc::new(move |bitrate_kbps: u32| {
+            if bitrate_kbps == 0 {
+                return Err(CaptureError::InvalidConfig(
+                    "live bitrate_kbps must be greater than zero".into(),
+                ));
+            }
+            let mut guard = stdin_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(stdin) = guard.as_mut() else {
+                return Err(CaptureError::EndOfStream);
+            };
+            let cmd = format!("BITRATE {bitrate_kbps}\n");
+            stdin.write_all(cmd.as_bytes()).map_err(|err| {
+                CaptureError::Io(format!(
+                    "failed sending BITRATE command to Wayland encoded bridge: {err}"
+                ))
+            })?;
+            stdin.flush().map_err(|err| {
+                CaptureError::Io(format!(
+                    "failed flushing BITRATE command to Wayland encoded bridge: {err}"
                 ))
             })
         }))

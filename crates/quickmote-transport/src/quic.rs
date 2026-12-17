@@ -23,7 +23,9 @@ pub const TAILSCALE_SAFE_QUIC_MTU: u16 = 1200;
 /// AEAD authentication tags.
 pub const TAILSCALE_SAFE_DATAGRAM_BYTES: usize = 1150;
 
-const DATAGRAM_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const BBR_INITIAL_WINDOW_BYTES: u64 = 512 * 1024;
 const UDP_SOCKET_BUFFER_CANDIDATES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 
 /// Default QUIC keep-alive ping interval keeping NAT and Tailscale paths warm indefinitely.
@@ -117,11 +119,13 @@ pub fn build_transport_config() -> quinn::TransportConfig {
 #[must_use]
 pub fn build_transport_config_with_timeouts(timeouts: TransportTimeouts) -> quinn::TransportConfig {
     let mut config = quinn::TransportConfig::default();
-    config.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
-    config.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
+    config.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_BYTES));
+    config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES);
     config.initial_mtu(TAILSCALE_SAFE_QUIC_MTU);
     config.mtu_discovery_config(None);
-    config.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(BBR_INITIAL_WINDOW_BYTES);
+    config.congestion_controller_factory(Arc::new(bbr));
     config.keep_alive_interval(timeouts.keep_alive_interval);
     match timeouts.max_idle_timeout {
         Some(duration) => {

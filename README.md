@@ -7,17 +7,16 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 - **Architecture:** Shared Rust core for signaling, media pipeline, and bidirectional input/session state over direct peer-to-peer QUIC ([Quinn](https://github.com/quinn-rs/quinn)) across your Tailscale tailnet.
 - **Video & input pipeline:** Hardware-first H.264 encode/decode (VA-API / NVENC on Linux, VideoToolbox / `VTDecompressionSession` on macOS) with low-latency frame pacing, unreliable pointer datagrams (channel `1`), and priority-30 reliable input events.
 - **Native UIs:** SwiftUI (macOS — M2/M3 viewer in `apps/macos-viewer`), planned GTK4 (Linux/Ubuntu), and Kotlin with Jetpack Compose (Android), with English and Polish localization.
-- **Primary performance target (unmeasured):** Cut RustDesk's median click-to-display latency in half at comparable visual quality. This is an unmeasured design target to be benchmarked in M4, not a measured result.
+- **Primary performance target (live RustDesk comparison `UNVERIFIED`):** Cut RustDesk's median click-to-display latency in half at comparable visual quality while meeting absolute `< 30 ms` P50 / `< 50 ms` P95 / `< 80 ms` P99 targets. Local M4 in-process VideoToolbox loopback achieves `17.538 ms` P50 (`10.4x` faster than M3's `182.416 ms` FFmpeg pipes); live cross-host Tailscale vs RustDesk remains `UNVERIFIED`.
 
-## Current Status (Milestones M0–M3)
+## Current Status (Milestones M0–M4)
 
 - **Milestone M0 — Feasibility baseline (`quickmote-probe`):** Read-only, zero-dependency Rust CLI probe (`crates/quickmote-probe`) classifying host capabilities and the 5-state host session matrix. See [docs/m0-feasibility.md](docs/m0-feasibility.md).
 - **Milestone M1 — Capture & hardware-first H.264 encoding (`quickmote-media`, `quickmote-capture`, `quickmote-m1-bench`):** Hardware-first H.264 codec negotiation, Annex-B framing, Wayland Mutter/Portal ScreenCast capture with `0600` `restore_token` persistence, and 5-state Ubuntu verification (Scenarios 1–2 verified; 3–5 remain `UNVERIFIED`). See [docs/m1-capture-encode.md](docs/m1-capture-encode.md).
 - **Milestone M2 — Ubuntu video on the Mac over QUIC & Tailscale (`quickmote-protocol`, `quickmote-media`, `quickmote-transport`, `quickmote-m2`, `apps/macos-viewer`):** Independent version/feature negotiation, Quinn QUIC video datagrams, `TailscaleOnly` enforcement, pinned SHA-256 ephemeral TLS, `QM2H` in-process VideoToolbox decoding, and the native SwiftUI viewer with EN/PL diagnostics HUD. See [docs/m2-quic-video.md](docs/m2-quic-video.md).
-- **Milestone M3 — Control Ubuntu from the Mac over QUIC (`quickmote-protocol`, `quickmote-input`, `quickmote-transport`, `quickmote-m2`, `apps/macos-viewer`):**
-  - Pointer datagrams (channel `1`, `PointerOrderFilter`) and priority-30 reliable `InputEvents` stream gated by `FeatureFlags::INPUT_CONTROL`.
-  - macOS-to-Linux keymap, Polish diacritics (`ą ć ę ł ń ó ś ź ż`) via XKB Unicode keysyms, `AutoTranslate`/`Physical`/`Custom` shortcuts with terminal `Ctrl` preservation, customizable local shortcuts (`Ctrl+Option+D/Esc/F/L/Q`), and Wayland RemoteDesktop host injection.
-  - Native macOS SwiftUI input capture (`QM3P`/`QM3I`), real-clock `click-latency-bench`, and `scripts/click-latency-target.py`. Live cross-host Ubuntu -> Mac control and Tailscale click-to-display latency remain `UNVERIFIED`. See [docs/m3-input-control.md](docs/m3-input-control.md).
+- **Milestone M3 — Control Ubuntu from the Mac over QUIC (`quickmote-protocol`, `quickmote-input`, `quickmote-transport`, `quickmote-m2`, `apps/macos-viewer`):** Channel-1 pointer datagrams, priority-30 reliable `InputEvents`, macOS-to-Linux keymap + Polish diacritics (`ą ć ę ł ń ó ś ź ż`), Wayland RemoteDesktop injection, native SwiftUI input capture (`QM3P`/`QM3I`), and `click-latency-bench`. Live cross-host Tailscale control remains `UNVERIFIED`. See [docs/m3-input-control.md](docs/m3-input-control.md).
+- **Milestone M4 — Optimization, visual quality, network adaptation & RustDesk comparison (`quickmote-media`, `quickmote-transport`, `quickmote-m2`, `scripts/rustdesk-latency-bench.py`):** In-process Apple VideoToolbox (`17.538 ms` P50 720p60 loopback vs `182.416 ms` M3 FFmpeg pipes), objective PSNR/SSIM/Sobel text sharpness, adaptive bitrate/motion-to-still sharpness restoration & intentional FPS accounting, isolated network impairment matrix (`m4-matrix-bench`), and `compare-rustdesk` evaluator. Live Tailscale Quickmote vs RustDesk & high-speed camera latency remain `UNVERIFIED`. See [docs/m4-optimization-comparison.md](docs/m4-optimization-comparison.md).
+- **Large-Screen (`5120 × 1440`) Optimization:** Hardware HEVC auto-selection above 4096 px (`VideoToolbox` + Linux Wayland `nvh265enc`/`h265parse` + macOS Swift viewer `IOSurface`), unthrottled BBR QUIC datagram streaming, and zero-allocation motion metrics — lifting `5120 × 1440` loopback from `33.8` to `88.8 FPS` and click latency from `58.8/120.6 ms` (FAIL) to `16.9/27.9 ms` P50/P95 (PASS). See [docs/large-screen-5120x1440-optimization.md](docs/large-screen-5120x1440-optimization.md).
 
 ## Prerequisites
 
@@ -40,12 +39,18 @@ cargo run -p quickmote-m1-bench -- run --source synthetic --encoder auto --width
 cargo run -p quickmote-m1-bench -- verify-ubuntu --json
 ```
 
-### M2/M3 QUIC Video, Input Control, Click-Latency Benchmark & macOS Viewer
+### M2–M4 QUIC Video, Input Control, Optimization Matrix & RustDesk Comparison
 
 ```sh
-# Local QUIC video loopback & M3 real-clock click-to-display loopback benchmarks
+# Local QUIC loopback, M3/M4 click-to-display & isolated 4-scenario M4 matrix benchmarks
 cargo run -p quickmote-m2 -- loopback-bench --width 1280 --height 720 --fps 60 --frames 30 --pace-realtime --json
-cargo run -p quickmote-m2 -- click-latency-bench --encoder fake --decoder fake --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
+cargo run --release -p quickmote-m2 -- click-latency-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
+cargo run --release -p quickmote-m2 -- m4-matrix-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
+
+# RustDesk comparison template, Python helper self-test & head-to-head evaluator
+cargo run -p quickmote-m2 -- compare-rustdesk --template
+python3 scripts/rustdesk-latency-bench.py --self-test
+cargo run -p quickmote-m2 -- compare-rustdesk --quickmote <qm.json> --rustdesk <rd.json> --json
 
 # Build, test, and self-test the native macOS SwiftUI viewer
 (cd apps/macos-viewer && swift test && swift build && .build/debug/QuickmoteViewer --self-test)

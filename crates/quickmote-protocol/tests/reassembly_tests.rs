@@ -673,3 +673,72 @@ fn fec_parity_completing_fresh_idr_triggers_stale_gop_jump_without_keyframe_requ
     assert_eq!(out.ready_frames[0].sequence, 3);
     assert_eq!(out.ready_frames[0].payload, idr3.payload);
 }
+
+#[test]
+fn block_fec_recovers_multiple_consecutive_losses_across_blocks_on_large_keyframe() {
+    let max_dgram = 600;
+    // max_chunk_bytes = 550 -> 50 data fragments = 3 full blocks of 16 + 1 trailing block of 2 (8 parity).
+    let idr = make_idr(1, 49 * 550 + 211);
+    let dgrams = fragment_encoded_packet_with_fec(&idr, max_dgram).unwrap();
+    assert_eq!(dgrams.len(), 50 + 8);
+
+    // Drop 2 consecutive fragments in block 0 (3, 4), 2 consecutive in block 1 (20, 21),
+    // 2 consecutive in block 2 (38, 39), and the shorter final fragment (49) in block 3 = 7 drops total!
+    let drop_data_indices = [3u16, 4, 20, 21, 38, 39, 49];
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    let mut now_us = 1_000u64;
+    let mut delivered = None;
+
+    for dgram in &dgrams {
+        let (hdr, _) = quickmote_protocol::parse_video_datagram(dgram).unwrap();
+        if !hdr.is_fec_parity() && drop_data_indices.contains(&hdr.frag_idx) {
+            continue;
+        }
+        let out = reassembler.push_datagram(dgram, now_us).unwrap();
+        now_us += 200;
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        if let Some(frame) = out.ready_frames.into_iter().next() {
+            delivered = Some(frame);
+        }
+    }
+
+    let frame = delivered.expect("block FEC must recover all 7 lost fragments across 4 blocks");
+    assert_eq!(frame.sequence, 1);
+    assert!(frame.is_keyframe);
+    assert_eq!(frame.payload, idr.payload);
+}
+
+#[test]
+fn active_large_keyframe_does_not_expire_while_fragments_arrive_steadily_but_expires_on_stall() {
+    let max_dgram = 600;
+    // 40 data fragments (> 16 -> large frame).
+    let idr = make_idr(1, 39 * 550 + 100);
+    let dgrams = fragment_encoded_packet(&idr, max_dgram).unwrap();
+    assert_eq!(dgrams.len(), 40);
+
+    // 60ms base age, fragments arrive every 2.5ms -> total arrival span = 97.5ms (> 60ms, < 250ms).
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    let mut delivered = None;
+    for (idx, dgram) in dgrams.iter().enumerate() {
+        let ts = 1_000 + (idx as u64) * 2_500;
+        let out = reassembler.push_datagram(dgram, ts).unwrap();
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        if let Some(frame) = out.ready_frames.into_iter().next() {
+            delivered = Some(frame);
+        }
+    }
+    let frame = delivered.expect("actively streaming large IDR must complete across 97.5ms");
+    assert_eq!(frame.payload, idr.payload);
+
+    // If a large frame stalls (no new fragments for max_frame_age_us), it still expires promptly.
+    let idr2 = make_idr(2, 39 * 550 + 100);
+    let dgrams2 = fragment_encoded_packet(&idr2, max_dgram).unwrap();
+    reassembler.push_datagram(&dgrams2[0], 200_000).unwrap();
+    reassembler.push_datagram(&dgrams2[1], 210_000).unwrap();
+    assert_eq!(reassembler.next_expiry_delay_us(220_000), Some(50_000));
+    let expired = reassembler.expire_stale(270_000);
+    assert_eq!(expired.dropped, vec![(2, DropReason::IncompleteFrame)]);
+    assert!(expired.request_keyframe);
+}

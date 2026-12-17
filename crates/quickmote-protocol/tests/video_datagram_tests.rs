@@ -339,3 +339,72 @@ fn fragment_with_fec_and_parse_validate_fec_bounds() {
         Err(ProtocolError::TruncatedFrame { .. })
     ));
 }
+
+#[test]
+fn block_fec_interleaves_parity_across_large_multi_block_frames() {
+    let max_datagram_bytes = 600;
+    // max_chunk_bytes = 600 - 48 - 2 = 550 bytes.
+    // 33 data fragments = 2 full blocks of 16 (4 parity) + 1 trailing fragment (1 parity) = 38 total.
+    let payload_len = 32 * 550 + 123;
+    let idr = sample_h264_idr_with_param_sets(10, payload_len);
+    let dgrams = fragment_encoded_packet_with_fec(&idr, max_datagram_bytes).unwrap();
+    assert_eq!(dgrams.len(), 33 + 5);
+
+    let mut data_count = 0usize;
+    let mut parity_indices = Vec::new();
+    for dgram in &dgrams {
+        assert!(dgram.len() <= max_datagram_bytes);
+        let (hdr, _) = parse_video_datagram(dgram).unwrap();
+        assert_eq!(hdr.frag_count, 33);
+        if hdr.is_fec_parity() {
+            parity_indices.push(hdr.frag_idx);
+        } else {
+            data_count += 1;
+        }
+    }
+    assert_eq!(data_count, 33);
+    assert_eq!(parity_indices, vec![0, 1, 2, 3, 4]);
+
+    // Parity index 5 for frag_count=33 (trailing block has len 1, so only parity 0..=4 exist) fails.
+    let mut invalid_tail = dgrams.last().unwrap().clone();
+    invalid_tail[9] = 0;
+    invalid_tail[10] = 5;
+    assert!(matches!(
+        parse_video_datagram(&invalid_tail),
+        Err(ProtocolError::InvalidFragmentIndex {
+            frag_idx: 5,
+            frag_count: 33
+        })
+    ));
+}
+
+#[test]
+fn fragment_encoded_packet_with_fec_marks_hevc_parameter_sets() {
+    let mut payload = vec![
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, // HEVC VPS
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, // HEVC SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xCC, // HEVC PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xDD, // HEVC IDR
+    ];
+    payload.resize(10_000, 0x5A);
+
+    let pkt = EncodedPacket {
+        sequence: 11,
+        codec: Codec::Hevc,
+        backend: EncoderBackendKind::VideoToolbox,
+        is_keyframe: true,
+        capture_start_us: 100,
+        capture_done_us: 200,
+        encode_start_us: 200,
+        encode_done_us: 1_200,
+        payload,
+    };
+
+    let dgrams = fragment_encoded_packet_with_fec(&pkt, 1_150).unwrap();
+    assert!(dgrams.len() > 10);
+    for dgram in &dgrams {
+        let (hdr, _) = parse_video_datagram(dgram).unwrap();
+        assert!(hdr.is_keyframe());
+        assert!(hdr.has_param_sets());
+    }
+}

@@ -17,7 +17,7 @@ use quickmote_capture::{
 use quickmote_input::{
     evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
     InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode, MacKeyInput,
-    NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
+    NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector, RgbColor,
     WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
@@ -28,6 +28,8 @@ use quickmote_media::{
     FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder, PixelFormat,
     RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
 };
+#[cfg(target_os = "macos")]
+use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
 use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
@@ -38,8 +40,8 @@ use quickmote_protocol::{
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
     ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
-    HostStreamConfig, HostVideoSession, NetworkPathKind, NetworkPolicy, QuicVideoServer,
-    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    HostStreamConfig, HostTransportStats, HostVideoSession, NetworkPathKind, NetworkPolicy,
+    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -233,15 +235,28 @@ pub fn negotiation_offer(enable_input: bool) -> NegotiationOffer {
     negotiation_offer_with_touchpad(enable_input, enable_input)
 }
 
-/// Builds a protocol negotiation offer supporting H.264, keyframe requests, diagnostics telemetry,
-/// video FEC, optional [`FeatureFlags::INPUT_CONTROL`], and optional
+/// Builds a protocol negotiation offer supporting H.264, HEVC, keyframe requests, diagnostics
+/// telemetry, video FEC, optional [`FeatureFlags::INPUT_CONTROL`], and optional
 /// [`FeatureFlags::TOUCHPAD_MULTITOUCH`].
 #[must_use]
 pub fn negotiation_offer_with_touchpad(
     enable_input: bool,
     enable_touchpad_multitouch: bool,
 ) -> NegotiationOffer {
+    negotiation_offer_for_codec(enable_input, enable_touchpad_multitouch, Codec::H264)
+}
+
+/// Builds a protocol negotiation offer preferring `preferred_codec` first while advertising both
+/// H.264 and HEVC so ultrawide streams (`width > 4096`) automatically negotiate hardware HEVC
+/// without breaking H.264 compatibility.
+#[must_use]
+pub fn negotiation_offer_for_codec(
+    enable_input: bool,
+    enable_touchpad_multitouch: bool,
+    preferred_codec: Codec,
+) -> NegotiationOffer {
     let mut features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::VIDEO_HEVC)
         .union(FeatureFlags::KEYFRAME_REQUEST)
         .union(FeatureFlags::DIAGNOSTICS)
         .union(FeatureFlags::VIDEO_FEC);
@@ -251,11 +266,16 @@ pub fn negotiation_offer_with_touchpad(
             features = features.union(FeatureFlags::TOUCHPAD_MULTITOUCH);
         }
     }
+    let codecs = match preferred_codec {
+        Codec::Hevc => vec![Codec::Hevc, Codec::H264],
+        Codec::H264 => vec![Codec::H264, Codec::Hevc],
+        Codec::Av1 => vec![Codec::Av1, Codec::Hevc, Codec::H264],
+    };
     NegotiationOffer {
         min_version: ProtocolVersion::CURRENT,
         max_version: ProtocolVersion::CURRENT,
         features,
-        codecs: vec![Codec::H264],
+        codecs,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
@@ -327,6 +347,33 @@ pub fn build_encoder(
             })
         }
         EncoderChoice::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                match NativeVideoToolboxEncoder::new_auto(enc_config.clone()) {
+                    Ok(native) => {
+                        let codec = native.codec();
+                        let negotiated = NegotiatedEncoder {
+                            codec,
+                            backend: EncoderBackendKind::VideoToolbox,
+                            fallback_used: false,
+                            reason: format!(
+                                "in-process Apple VideoToolbox {} encoder",
+                                codec.as_str()
+                            ),
+                        };
+                        return Ok(BuiltEncoder {
+                            encoder: Box::new(native),
+                            negotiated,
+                            warnings,
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "In-process Apple VideoToolbox encoder unavailable ({err}); falling back to FFmpeg probe."
+                        )));
+                    }
+                }
+            }
             let caps = probe_ffmpeg_encoders();
             let (negotiated, probe_warnings) = CodecNegotiator::negotiate_with_probe(
                 &caps,
@@ -355,6 +402,33 @@ pub fn build_encoder(
         | EncoderChoice::Nvenc
         | EncoderChoice::VideoToolbox
         | EncoderChoice::X264 => {
+            #[cfg(target_os = "macos")]
+            if matches!(choice, EncoderChoice::VideoToolbox) {
+                match NativeVideoToolboxEncoder::new_auto(enc_config.clone()) {
+                    Ok(native) => {
+                        let codec = native.codec();
+                        let negotiated = NegotiatedEncoder {
+                            codec,
+                            backend: EncoderBackendKind::VideoToolbox,
+                            fallback_used: false,
+                            reason: format!(
+                                "manually selected in-process Apple VideoToolbox {} encoder",
+                                codec.as_str()
+                            ),
+                        };
+                        return Ok(BuiltEncoder {
+                            encoder: Box::new(native),
+                            negotiated,
+                            warnings,
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(sanitize_text(&format!(
+                            "In-process Apple VideoToolbox encoder unavailable ({err}); falling back to FFmpeg videotoolbox."
+                        )));
+                    }
+                }
+            }
             let requested = match choice {
                 EncoderChoice::VaApi => EncoderBackendKind::VaApi,
                 EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
@@ -381,7 +455,8 @@ pub fn build_encoder(
     }
 }
 
-/// Instantiates a client video decoder according to `choice` and stream `dimensions`.
+/// Instantiates a client video decoder according to `choice` and stream `dimensions` outputting
+/// [`PixelFormat::Bgra8`].
 ///
 /// # Errors
 ///
@@ -390,35 +465,58 @@ pub fn build_decoder(
     choice: DecoderChoice,
     dimensions: VideoDimensions,
 ) -> Result<Box<dyn VideoDecoder>, M2Error> {
+    build_decoder_with_format(choice, dimensions, PixelFormat::Bgra8)
+}
+
+/// Instantiates a client video decoder according to `choice`, `dimensions`, and `output_format`.
+///
+/// # Errors
+///
+/// Returns [`M2Error::Media`] if decoder backend selection or initialization fails.
+pub fn build_decoder_with_format(
+    choice: DecoderChoice,
+    dimensions: VideoDimensions,
+    output_format: PixelFormat,
+) -> Result<Box<dyn VideoDecoder>, M2Error> {
     match choice {
         DecoderChoice::Fake => {
             let decoder = FakeVideoDecoder::new(DecoderConfig {
                 dimensions,
-                output_format: PixelFormat::Bgra8,
+                output_format,
                 policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::Fake),
             })?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::Auto => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
+            let decoder_cfg = DecoderConfig {
                 dimensions,
-                output_format: PixelFormat::Bgra8,
+                output_format,
                 policy: DecoderSelectionPolicy::AutoHardwareFirst,
-            })?;
+            };
+            #[cfg(target_os = "macos")]
+            if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
+                return Ok(Box::new(native));
+            }
+            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::VideoToolbox => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
+            let decoder_cfg = DecoderConfig {
                 dimensions,
-                output_format: PixelFormat::Bgra8,
+                output_format,
                 policy: DecoderSelectionPolicy::Manual(DecoderBackendKind::VideoToolbox),
-            })?;
+            };
+            #[cfg(target_os = "macos")]
+            if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
+                return Ok(Box::new(native));
+            }
+            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::Software => {
             let decoder = FfmpegH264Decoder::new(DecoderConfig {
                 dimensions,
-                output_format: PixelFormat::Bgra8,
+                output_format,
                 policy: DecoderSelectionPolicy::SoftwareOnly,
             })?;
             Ok(Box::new(decoder))
@@ -2288,11 +2386,15 @@ fn build_viewer_telemetry(
 /// Returns [`M2Error`] if capture, encoder/decoder setup, QUIC handshake, or streaming fails.
 pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2SessionReport, M2Error> {
     let dimensions = VideoDimensions::new(config.width, config.height)?;
+    // Use NV12 (1.5 bytes/pixel) on even dimensions to cut raw pixel bandwidth by 2.67x on
+    // large ultrawide frames (e.g. 5120x1440: 11.06 MiB NV12 vs 29.49 MiB BGRA) and avoid
+    // BGRA -> NV12 colorspace conversion inside hardware encoders/decoders.
+    let capture_format = preferred_wayland_capture_format(config.width, config.height);
     let source = SyntheticFrameSource::new(SyntheticSourceConfig {
         width: config.width,
         height: config.height,
         fps: config.fps,
-        pixel_format: CapturePixelFormat::Bgra8,
+        pixel_format: capture_format,
         max_frames: Some(config.frames),
         pace_realtime: config.pace_realtime,
     })?;
@@ -2319,7 +2421,7 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
         encoder_backend: negotiated_encoder.backend,
         hardware_accelerated: negotiated_encoder.backend.is_hardware(),
     };
-    let offer = default_negotiation_offer();
+    let offer = negotiation_offer_for_codec(true, true, negotiated_encoder.codec);
 
     let server = QuicVideoServer::bind(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -2352,7 +2454,7 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
         client_session.video_params().width,
         client_session.video_params().height,
     )?;
-    let decoder = build_decoder(config.decoder, decoder_dims)?;
+    let decoder = build_decoder_with_format(config.decoder, decoder_dims, input_format)?;
     let sink = Box::new(HeadlessBenchSink::new());
 
     let (host_report, mut client_report) = tokio::try_join!(
@@ -2484,9 +2586,9 @@ fn try_connect_direct_wayland_encoded(
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
     let gop_size = if max_frames.is_none() {
-        // Long GOP eliminates unnecessary periodic IDR bitrate spikes during live interactive/gaming
-        // sessions; client connects and packet loss trigger immediate on-demand GstForceKeyUnit IDRs.
-        3_600
+        // Bounded 5-second GOP balances steady-state bitrate efficiency with fast client decoder
+        // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
+        config.fps.saturating_mul(5).clamp(120, 300)
     } else {
         config.fps.saturating_mul(2).clamp(60, 180)
     };
@@ -2508,6 +2610,107 @@ fn try_connect_direct_wayland_encoded(
         connector: None,
     };
     Some(WaylandEncodedH264Source::connect(encoded_cfg))
+}
+
+const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
+const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
+const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 1024 * 1024;
+const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 6;
+
+/// Live host-side AIMD bitrate controller for direct hardware H.264 streaming.
+///
+/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and client `KeyframeRequest`
+/// bursts over WAN/Wi-Fi links, then gradually recovers toward the configured maximum bitrate
+/// once consecutive intervals complete with zero loss.
+struct LiveHostAbrState {
+    min_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+    current_bitrate_kbps: u32,
+    prev_sent_packets: u64,
+    prev_lost_packets: u64,
+    prev_congestion_events: u64,
+    prev_keyframe_requests: u64,
+    clean_intervals: u32,
+}
+
+impl LiveHostAbrState {
+    fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
+        let max_bitrate_kbps = initial_bitrate_kbps.max(500);
+        let min_bitrate_kbps = max_bitrate_kbps.min(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        Self {
+            min_bitrate_kbps,
+            max_bitrate_kbps,
+            current_bitrate_kbps: max_bitrate_kbps,
+            prev_sent_packets: initial_stats.sent_packets,
+            prev_lost_packets: initial_stats.lost_packets,
+            prev_congestion_events: initial_stats.congestion_events,
+            prev_keyframe_requests: 0,
+            clean_intervals: 0,
+        }
+    }
+
+    fn update(
+        &mut self,
+        stats: HostTransportStats,
+        total_keyframe_requests: u64,
+    ) -> Option<(u32, u32, f64, u64)> {
+        let delta_sent = stats.sent_packets.saturating_sub(self.prev_sent_packets);
+        let delta_lost = stats.lost_packets.saturating_sub(self.prev_lost_packets);
+        let delta_cong = stats
+            .congestion_events
+            .saturating_sub(self.prev_congestion_events);
+        let delta_kf = total_keyframe_requests.saturating_sub(self.prev_keyframe_requests);
+
+        self.prev_sent_packets = stats.sent_packets;
+        self.prev_lost_packets = stats.lost_packets;
+        self.prev_congestion_events = stats.congestion_events;
+        self.prev_keyframe_requests = total_keyframe_requests;
+
+        let loss_pct = if delta_sent >= 10 {
+            (delta_lost as f64 / delta_sent as f64) * 100.0
+        } else {
+            0.0
+        };
+        let send_backlog_high = stats.datagram_send_buffer_space < HOST_ABR_BACKLOG_LOW_WATER_BYTES;
+        let severe_congestion = delta_kf >= 2 || loss_pct >= 5.0 || send_backlog_high;
+        let mild_congestion =
+            delta_kf >= 1 || loss_pct >= 1.5 || (delta_cong >= 2 && delta_sent >= 20);
+
+        let prev = self.current_bitrate_kbps;
+        let mut next = prev;
+
+        if severe_congestion || mild_congestion {
+            self.clean_intervals = 0;
+            let scale_num = if severe_congestion { 65u64 } else { 80u64 };
+            next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
+
+            let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+            if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
+                let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
+                if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
+                    let cap = bbr_kbps.round() as u32;
+                    next = next.min(cap);
+                }
+            }
+            next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+        } else if delta_sent >= 10 && delta_lost == 0 && delta_kf == 0 && !send_backlog_high {
+            self.clean_intervals = self.clean_intervals.saturating_add(1);
+            if self.clean_intervals >= HOST_ABR_CLEAN_INTERVALS_FOR_RAMP
+                && prev < self.max_bitrate_kbps
+            {
+                self.clean_intervals = 0;
+                let step = ((self.max_bitrate_kbps - prev) / 6).clamp(500, 2_000);
+                next = prev.saturating_add(step).min(self.max_bitrate_kbps);
+            }
+        }
+
+        if next != prev {
+            self.current_bitrate_kbps = next;
+            Some((prev, next, loss_pct, delta_kf))
+        } else {
+            None
+        }
+    }
 }
 
 /// Runs a live host streaming session backed directly by an [`EncodedFrameSource`] (such as
@@ -2567,9 +2770,12 @@ pub async fn run_host_encoded_stream_with_input(
     let worker_keyframe = Arc::clone(&keyframe_requested);
     let encoder_backend = video.encoder_backend;
     let direct_keyframe_trigger = source.keyframe_trigger();
+    let direct_bitrate_trigger = source.bitrate_trigger();
+    let initial_bitrate_kbps = source.initial_bitrate_kbps();
     let direct_stop_trigger = source.stop_trigger();
     let mut source = source;
 
+    let negotiated_codec = session.negotiated().codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
         let mut last_forced_keyframe: Option<Instant> = None;
@@ -2593,7 +2799,7 @@ pub async fn run_host_encoded_stream_with_input(
                     emitted_count = emitted_count.saturating_add(1);
                     let packet = EncodedPacket {
                         sequence: frame.sequence,
-                        codec: Codec::H264,
+                        codec: negotiated_codec,
                         backend: encoder_backend,
                         is_keyframe: frame.is_keyframe,
                         capture_start_us: frame.capture_start_us,
@@ -2623,6 +2829,18 @@ pub async fn run_host_encoded_stream_with_input(
     let mut last_direct_keyframe: Option<Instant> = None;
     let mut client_ended = false;
     let mut worker_error: Option<M2Error> = None;
+    let mut live_abr = if max_frames == 0 {
+        initial_bitrate_kbps.and_then(|kbps| {
+            direct_bitrate_trigger
+                .as_ref()
+                .map(|_| LiveHostAbrState::new(kbps, session.transport_stats()))
+        })
+    } else {
+        None
+    };
+    let mut abr_tick = tokio::time::interval(HOST_ABR_INTERVAL);
+    abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    abr_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -2727,6 +2945,23 @@ pub async fn run_host_encoded_stream_with_input(
                         client_ended = true;
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
+                    }
+                }
+            }
+            _ = abr_tick.tick(), if live_abr.is_some() => {
+                if let (Some(abr), Some(trigger)) = (live_abr.as_mut(), direct_bitrate_trigger.as_ref()) {
+                    let stats = session.transport_stats();
+                    if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
+                        abr.update(stats, keyframe_requests_handled)
+                    {
+                        let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
+                        );
+                        let trigger_fn = Arc::clone(trigger);
+                        drop(tokio::task::spawn_blocking(move || {
+                            let _ = trigger_fn(next_kbps);
+                        }));
                     }
                 }
             }
@@ -2959,11 +3194,18 @@ pub async fn run_host_cli(
     let offer_input = config.input != InputInjectorChoice::None;
     let offer_touchpad = offer_input && injector.supports_touchpad_multitouch();
 
+    let active_codec = match &pipeline {
+        HostPipelineChoice::DirectEncoded(src) => match src.codec() {
+            quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
+            quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
+        },
+        HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
+    };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
     let server = QuicVideoServer::bind_with_timeouts(
         config.bind,
         HostStreamConfig {
-            offer: negotiation_offer_with_touchpad(offer_input, offer_touchpad),
+            offer: negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec),
             video: video_params.clone(),
             network_policy,
         },
@@ -3151,16 +3393,21 @@ pub struct ReactiveClickFrameSource {
 }
 
 impl ReactiveClickFrameSource {
-    /// Creates a new [`ReactiveClickFrameSource`] rendering `width x height` BGRA8 frames at `fps`.
+    /// Creates a new [`ReactiveClickFrameSource`] rendering `width x height` frames in the
+    /// requested `pixel_format` (`Bgra8` or `Nv12`) at `fps`.
+    ///
+    /// Using `Nv12` on even dimensions reduces per-frame template copy and encoder upload
+    /// bandwidth by 2.67x (11.06 MiB vs 29.49 MiB at `5120x1440`).
     ///
     /// # Errors
     ///
-    /// Returns [`CaptureError::InvalidConfig`] if dimensions or `fps` are zero or overflow buffer
-    /// size calculations.
-    pub fn new(
+    /// Returns [`CaptureError::InvalidConfig`] if dimensions or `fps` are zero, unsupported for
+    /// `pixel_format`, or overflow buffer size calculations.
+    pub fn with_pixel_format(
         width: u32,
         height: u32,
         fps: u32,
+        pixel_format: CapturePixelFormat,
         pace_realtime: bool,
         toggle_counter: Arc<AtomicU64>,
     ) -> Result<Self, CaptureError> {
@@ -3174,31 +3421,56 @@ impl ReactiveClickFrameSource {
                 "reactive click frame rate must be greater than zero".to_string(),
             ));
         }
-        let frame_len = CapturePixelFormat::Bgra8
-            .bytes_per_frame(width, height)
-            .ok_or_else(|| {
-                CaptureError::InvalidConfig("reactive click frame byte size overflow".to_string())
-            })?;
+        let frame_len = pixel_format.bytes_per_frame(width, height).ok_or_else(|| {
+            CaptureError::InvalidConfig(format!(
+                "reactive click dimensions {width}x{height} incompatible with {pixel_format}"
+            ))
+        })?;
 
         let box_w = CLICK_TARGET_BOX_SIZE.min(width);
         let box_h = CLICK_TARGET_BOX_SIZE.min(height);
         let box_x = ((width - box_w) / 2) as usize;
         let box_y = ((height - box_h) / 2) as usize;
 
-        let dark_template = build_click_template(
-            frame_len,
-            width as usize,
-            height as usize,
-            (box_x, box_y, box_w as usize, box_h as usize),
-            CLICK_DARK_BGRA,
-        );
-        let green_template = build_click_template(
-            frame_len,
-            width as usize,
-            height as usize,
-            (box_x, box_y, box_w as usize, box_h as usize),
-            CLICK_GREEN_BGRA,
-        );
+        let (dark_template, green_template) = match pixel_format {
+            CapturePixelFormat::Bgra8 => (
+                build_click_template(
+                    frame_len,
+                    width as usize,
+                    height as usize,
+                    (box_x, box_y, box_w as usize, box_h as usize),
+                    CLICK_DARK_BGRA,
+                ),
+                build_click_template(
+                    frame_len,
+                    width as usize,
+                    height as usize,
+                    (box_x, box_y, box_w as usize, box_h as usize),
+                    CLICK_GREEN_BGRA,
+                ),
+            ),
+            CapturePixelFormat::Nv12 => (
+                build_click_template_nv12(
+                    frame_len,
+                    width as usize,
+                    height as usize,
+                    (box_x, box_y, box_w as usize, box_h as usize),
+                    (28, 128, 128),
+                ),
+                build_click_template_nv12(
+                    frame_len,
+                    width as usize,
+                    height as usize,
+                    (box_x, box_y, box_w as usize, box_h as usize),
+                    (173, 42, 26),
+                ),
+            ),
+            CapturePixelFormat::Rgb24 => {
+                return Err(CaptureError::InvalidConfig(
+                    "reactive click source supports Bgra8 and Nv12 pixel formats only".to_string(),
+                ));
+            }
+        };
 
         let bar_max_x = box_x.saturating_sub(8).min(96);
         let info = CaptureSourceInfo {
@@ -3206,7 +3478,7 @@ impl ReactiveClickFrameSource {
             width,
             height,
             fps,
-            pixel_format: CapturePixelFormat::Bgra8,
+            pixel_format,
             display_id: "reactive-click-0".to_string(),
             used_restore_token: false,
             display_picker_shown: false,
@@ -3227,6 +3499,29 @@ impl ReactiveClickFrameSource {
             started_at: Instant::now(),
             pacing_origin: None,
         })
+    }
+
+    /// Creates a new [`ReactiveClickFrameSource`] rendering `width x height` BGRA8 frames at `fps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::InvalidConfig`] if dimensions or `fps` are zero or overflow buffer
+    /// size calculations.
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        pace_realtime: bool,
+        toggle_counter: Arc<AtomicU64>,
+    ) -> Result<Self, CaptureError> {
+        Self::with_pixel_format(
+            width,
+            height,
+            fps,
+            CapturePixelFormat::Bgra8,
+            pace_realtime,
+            toggle_counter,
+        )
     }
 
     fn elapsed_us(&self) -> u64 {
@@ -3264,6 +3559,44 @@ fn build_click_template(
             dst.copy_from_slice(&bg_row);
         }
     }
+    frame
+}
+
+fn build_click_template_nv12(
+    frame_len: usize,
+    width: usize,
+    height: usize,
+    box_rect: (usize, usize, usize, usize),
+    box_yuv: (u8, u8, u8),
+) -> Vec<u8> {
+    let (box_x, box_y, box_w, box_h) = box_rect;
+    let (box_y_val, box_u_val, box_v_val) = box_yuv;
+    let y_plane_len = width * height;
+    let mut frame = vec![0u8; frame_len];
+    let (y_plane, uv_plane) = frame.split_at_mut(y_plane_len);
+
+    // Dark slate background in BT.709/BT.601 studio range: Y=42, U=128, V=128.
+    y_plane.fill(42);
+    uv_plane.fill(128);
+
+    let y_end = (box_y + box_h).min(height);
+    let x_end = (box_x + box_w).min(width);
+    for y in box_y..y_end {
+        y_plane[y * width + box_x..y * width + x_end].fill(box_y_val);
+    }
+
+    let uv_x_start = box_x & !1;
+    let uv_x_end = x_end & !1;
+    for uv_y in (box_y / 2)..(y_end / 2) {
+        let row = &mut uv_plane[uv_y * width..uv_y * width + width];
+        let mut x = uv_x_start;
+        while x + 1 < uv_x_end {
+            row[x] = box_u_val;
+            row[x + 1] = box_v_val;
+            x += 2;
+        }
+    }
+
     frame
 }
 
@@ -3308,13 +3641,25 @@ impl FrameSource for ReactiveClickFrameSource {
             let bar_w = 4usize;
             let span = self.bar_max_x - bar_w + 1;
             let bar_x = (self.sequence as usize * 3) % span;
-            let row_bytes = self.width as usize * 4;
             let bar_h = (self.height as usize).min(64);
-            for y in 0..bar_h {
-                let start = y * row_bytes + bar_x * 4;
-                for px in data[start..start + bar_w * 4].as_chunks_mut::<4>().0 {
-                    *px = CLICK_BAR_BGRA;
+            match self.info.pixel_format {
+                CapturePixelFormat::Bgra8 => {
+                    let row_bytes = self.width as usize * 4;
+                    for y in 0..bar_h {
+                        let start = y * row_bytes + bar_x * 4;
+                        for px in data[start..start + bar_w * 4].as_chunks_mut::<4>().0 {
+                            *px = CLICK_BAR_BGRA;
+                        }
+                    }
                 }
+                CapturePixelFormat::Nv12 => {
+                    let w = self.width as usize;
+                    for y in 0..bar_h {
+                        let start = y * w + bar_x;
+                        data[start..start + bar_w].fill(210);
+                    }
+                }
+                CapturePixelFormat::Rgb24 => {}
             }
         }
 
@@ -3323,7 +3668,7 @@ impl FrameSource for ReactiveClickFrameSource {
             sequence: self.sequence,
             width: self.width,
             height: self.height,
-            pixel_format: CapturePixelFormat::Bgra8,
+            pixel_format: self.info.pixel_format,
             capture_start_us,
             capture_done_us,
             data,
@@ -3553,8 +3898,8 @@ impl LiveClickClientPipeline {
     fn start(mut session: ClientVideoSession, mut decoder: Box<dyn VideoDecoder>) -> Self {
         let codec = session.negotiated().codec;
         let encoder_backend = session.video_params().encoder_backend;
-        let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(8);
-        let (frame_tx, frame_rx) = mpsc::channel::<(DecodedFrame, Instant)>(8);
+        let (pkt_tx, mut pkt_rx) = mpsc::channel::<EncodedPacket>(2);
+        let (frame_tx, frame_rx) = mpsc::channel::<(DecodedFrame, Instant)>(2);
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         let decode_task = tokio::task::spawn_blocking(move || -> Result<(), M2Error> {
@@ -3666,10 +4011,16 @@ async fn run_click_latency_bench_loopback(
     };
 
     let toggle_counter = Arc::new(AtomicU64::new(0));
-    let source = ReactiveClickFrameSource::new(
+    let capture_format = if use_fake_media {
+        CapturePixelFormat::Bgra8
+    } else {
+        preferred_wayland_capture_format(config.width, config.height)
+    };
+    let source = ReactiveClickFrameSource::with_pixel_format(
         config.width,
         config.height,
         config.fps,
+        capture_format,
         config.pace_realtime,
         Arc::clone(&toggle_counter),
     )?;
@@ -3679,20 +4030,22 @@ async fn run_click_latency_bench_loopback(
         fps: config.fps,
         bitrate_kbps: config.bitrate_kbps,
         keyframe_interval: host_keyframe_interval(config.fps),
-        input_format: PixelFormat::Bgra8,
+        input_format: convert_pixel_format(capture_format),
         vaapi_device: None,
     };
 
-    let (encoder, encoder_backend, encoder_hw, mut warnings): (
+    let (encoder, encoder_backend, encoder_hw, preferred_codec, mut warnings): (
         Box<dyn VideoEncoder + Send>,
         EncoderBackendKind,
         bool,
+        Codec,
         Vec<String>,
     ) = if use_fake_media {
         (
             Box::new(ClickBenchFakeEncoder::new(enc_config)?),
             EncoderBackendKind::Fake,
             false,
+            Codec::H264,
             Vec::new(),
         )
     } else {
@@ -3701,6 +4054,7 @@ async fn run_click_latency_bench_loopback(
             built.encoder,
             built.negotiated.backend,
             built.negotiated.backend.is_hardware(),
+            built.negotiated.codec,
             built.warnings,
         )
     };
@@ -3712,7 +4066,7 @@ async fn run_click_latency_bench_loopback(
         encoder_backend,
         hardware_accelerated: encoder_hw,
     };
-    let offer = negotiation_offer(true);
+    let offer = negotiation_offer_for_codec(true, true, preferred_codec);
 
     let server = QuicVideoServer::bind(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -3756,7 +4110,11 @@ async fn run_click_latency_bench_loopback(
     let decoder: Box<dyn VideoDecoder> = if use_fake_media {
         Box::new(ClickBenchFakeDecoder::new(decoder_dims)?)
     } else {
-        build_decoder(config.decoder, decoder_dims)?
+        build_decoder_with_format(
+            config.decoder,
+            decoder_dims,
+            convert_pixel_format(capture_format),
+        )?
     };
     let decoder_backend = decoder.backend().as_str().to_string();
     let decoder_hw = decoder.is_hardware();
@@ -3923,7 +4281,11 @@ async fn run_click_latency_bench_remote(
     let network_path = detect_network_path_label(client_session.remote_addr()).await;
 
     let decoder_dims = VideoDimensions::new(video_params.width, video_params.height)?;
-    let decoder = build_decoder(config.decoder, decoder_dims)?;
+    let decode_format = convert_pixel_format(preferred_wayland_capture_format(
+        video_params.width,
+        video_params.height,
+    ));
+    let decoder = build_decoder_with_format(config.decoder, decoder_dims, decode_format)?;
     let decoder_backend = decoder.backend().as_str().to_string();
     let decoder_hw = decoder.is_hardware();
 
@@ -4002,6 +4364,94 @@ async fn run_click_latency_bench_remote(
     })
 }
 
+fn sample_decoded_frame_region(
+    frame: &DecodedFrame,
+    roi: PixelRegion,
+) -> Result<RgbColor, M2Error> {
+    match frame.pixel_format {
+        PixelFormat::Bgra8 => Ok(sample_bgra_region(
+            &frame.data,
+            frame.dimensions.width,
+            frame.dimensions.height,
+            roi,
+        )?),
+        PixelFormat::Nv12 => {
+            let w = frame.dimensions.width as usize;
+            let h = frame.dimensions.height as usize;
+            let y_plane_len = w * h;
+            let x0 = roi.x as usize;
+            let y0 = roi.y as usize;
+            let x1 = x0 + roi.width as usize;
+            let y1 = y0 + roi.height as usize;
+            if x1 > w || y1 > h || frame.data.len() < y_plane_len + (w * (h / 2)) {
+                return Err(M2Error::Input(InputError::InvalidArgument(
+                    "NV12 ROI exceeds decoded frame bounds".to_string(),
+                )));
+            }
+            let mut sum_y = 0u64;
+            let mut sum_u = 0u64;
+            let mut sum_v = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let y_row = y * w;
+                let uv_row = y_plane_len + (y / 2) * w;
+                for x in x0..x1 {
+                    let uv_off = uv_row + (x & !1);
+                    sum_y += u64::from(frame.data[y_row + x]);
+                    sum_u += u64::from(frame.data[uv_off]);
+                    sum_v += u64::from(frame.data[uv_off + 1]);
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return Err(M2Error::Input(InputError::InvalidArgument(
+                    "NV12 ROI has zero pixels".to_string(),
+                )));
+            }
+            let yf = (sum_y as f64) / (count as f64);
+            let cb = (sum_u as f64) / (count as f64) - 128.0;
+            let cr = (sum_v as f64) / (count as f64) - 128.0;
+            let r = (yf + 1.5748 * cr).clamp(0.0, 255.0);
+            let g = (yf - 0.1873 * cb - 0.4681 * cr).clamp(0.0, 255.0);
+            let b = (yf + 1.8556 * cb).clamp(0.0, 255.0);
+            Ok(RgbColor { r, g, b })
+        }
+        PixelFormat::Rgb24 => {
+            let w = frame.dimensions.width as usize;
+            let h = frame.dimensions.height as usize;
+            let x0 = roi.x as usize;
+            let y0 = roi.y as usize;
+            let x1 = x0 + roi.width as usize;
+            let y1 = y0 + roi.height as usize;
+            if x1 > w || y1 > h || frame.data.len() < w * h * 3 {
+                return Err(M2Error::Input(InputError::InvalidArgument(
+                    "RGB24 ROI exceeds decoded frame bounds".to_string(),
+                )));
+            }
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = y * w * 3;
+                for x in x0..x1 {
+                    let off = row + x * 3;
+                    sum_r += u64::from(frame.data[off]);
+                    sum_g += u64::from(frame.data[off + 1]);
+                    sum_b += u64::from(frame.data[off + 2]);
+                    count += 1;
+                }
+            }
+            let denom = count.max(1) as f64;
+            Ok(RgbColor {
+                r: (sum_r as f64) / denom,
+                g: (sum_g as f64) / denom,
+                b: (sum_b as f64) / denom,
+            })
+        }
+    }
+}
+
 async fn wait_for_initial_frame(
     frame_rx: &mut mpsc::Receiver<(DecodedFrame, Instant)>,
     detector: &mut RegionColorDetector,
@@ -4028,11 +4478,8 @@ async fn wait_for_initial_frame(
         collector.record_frame_gap(decoded_at.saturating_duration_since(prev));
     }
     *last_frame_at = Some(decoded_at);
-    let _ = detector.observe_bgra_frame(
-        &frame.data,
-        frame.dimensions.width,
-        frame.dimensions.height,
-    )?;
+    let color = sample_decoded_frame_region(&frame, detector.roi())?;
+    let _ = detector.observe_color(color);
     Ok(())
 }
 
@@ -4053,12 +4500,7 @@ fn drain_pending_frames_and_refresh_baseline(
         latest_frame = Some(frame);
     }
     if let Some(frame) = latest_frame {
-        let color = sample_bgra_region(
-            &frame.data,
-            frame.dimensions.width,
-            frame.dimensions.height,
-            detector.roi(),
-        )?;
+        let color = sample_decoded_frame_region(&frame, detector.roi())?;
         detector.set_baseline(color);
     }
     Ok(())
@@ -4256,12 +4698,7 @@ async fn run_click_trials(
                                 .record_frame_gap(decoded_at.saturating_duration_since(prev));
                         }
                         *tracker.last_frame_at = Some(decoded_at);
-                        let color = sample_bgra_region(
-                            &frame.data,
-                            frame.dimensions.width,
-                            frame.dimensions.height,
-                            tracker.detector.roi(),
-                        )?;
+                        let color = sample_decoded_frame_region(&frame, tracker.detector.roi())?;
                         tracker.detector.set_baseline(color);
                     }
                     Ok(None) => {
@@ -4324,15 +4761,8 @@ async fn run_click_trials(
                             .record_frame_gap(decoded_at.saturating_duration_since(prev));
                     }
                     *tracker.last_frame_at = Some(decoded_at);
-                    if tracker
-                        .detector
-                        .observe_bgra_frame(
-                            &frame.data,
-                            frame.dimensions.width,
-                            frame.dimensions.height,
-                        )?
-                        .is_some()
-                    {
+                    let color = sample_decoded_frame_region(&frame, tracker.detector.roi())?;
+                    if tracker.detector.observe_color(color).is_some() {
                         tracker
                             .collector
                             .record_click_latency(decoded_at.saturating_duration_since(sent_at));
@@ -4384,5 +4814,63 @@ mod tests {
         let (fps_5s, kbps_5s) = window.rates(t0 + Duration::from_secs(5));
         assert!((fps_5s - 5.0).abs() < 1e-6);
         assert!((kbps_5s - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn live_host_abr_backs_off_on_loss_and_recovers_after_clean_intervals() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(31),
+            cwnd_bytes: 120_000,
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(30_000, base_stats);
+
+        // Severe keyframe request burst + 10% packet loss triggers immediate steep backoff.
+        let congested = HostTransportStats {
+            sent_packets: 200,
+            lost_packets: 20,
+            congestion_events: 3,
+            ..base_stats
+        };
+        let (prev, next, loss_pct, delta_kf) = abr
+            .update(congested, 2)
+            .expect("congestion must trigger bitrate backoff");
+        assert_eq!(prev, 30_000);
+        assert!(next <= 19_500);
+        assert!(loss_pct >= 9.9);
+        assert_eq!(delta_kf, 2);
+
+        // Clean intervals below ramp threshold keep bitrate steady.
+        let mut sent = 200u64;
+        for _ in 0..(HOST_ABR_CLEAN_INTERVALS_FOR_RAMP - 1) {
+            sent += 100;
+            let clean = HostTransportStats {
+                sent_packets: sent,
+                lost_packets: 20,
+                congestion_events: 3,
+                ..base_stats
+            };
+            assert!(abr.update(clean, 2).is_none());
+        }
+
+        // Next clean interval triggers a gentle upward ramp.
+        sent += 100;
+        let clean_ramp = HostTransportStats {
+            sent_packets: sent,
+            lost_packets: 20,
+            congestion_events: 3,
+            ..base_stats
+        };
+        let (prev_up, next_up, loss_up, kf_up) = abr
+            .update(clean_ramp, 2)
+            .expect("sustained clean link must ramp bitrate up");
+        assert_eq!(prev_up, next);
+        assert!(next_up > prev_up);
+        assert!(next_up <= 30_000);
+        assert!((loss_up - 0.0).abs() < 1e-6);
+        assert_eq!(kf_up, 0);
     }
 }

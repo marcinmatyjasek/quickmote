@@ -2,6 +2,7 @@
 //! remote input channels, and host/client video session streaming for Quickmote.
 
 pub mod error;
+pub mod impairment;
 pub mod input;
 pub mod quic;
 pub mod session;
@@ -9,6 +10,10 @@ pub mod tailscale;
 pub mod tls;
 
 pub use error::TransportError;
+pub use impairment::{
+    stream_throttled_bulk_payload, BulkThrottleConfig, BulkTransferThrottle, DatagramDecision,
+    ImpairedDatagramShaper, ImpairmentStats, NetworkImpairmentConfig, ResponsivenessSample,
+};
 pub use input::{
     write_input_event, ClientInputSender, ClientPointerSender, HostInputEvent, HostInputReceiver,
     InputStreamReader,
@@ -19,8 +24,9 @@ pub use quic::{
     DEFAULT_MAX_IDLE_TIMEOUT, TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 pub use session::{
-    ClientConnectConfig, ClientRecvEvent, ClientVideoSession, HostControlEvent, HostStreamConfig,
-    HostVideoSession, QuicVideoServer, VideoStreamParams,
+    effective_reassembly_age_us, wan_pacing_burst_fragments, ClientConnectConfig, ClientRecvEvent,
+    ClientVideoSession, HostControlEvent, HostStreamConfig, HostTransportStats, HostVideoSession,
+    QuicVideoServer, VideoStreamParams,
 };
 pub use tailscale::{
     classify_network_path, is_tailscale_ip, validate_socket_addr, NetworkPathKind, NetworkPolicy,

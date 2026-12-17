@@ -1,6 +1,8 @@
 import CoreGraphics
+import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 import XCTest
 @testable import QuickmoteViewerCore
 
@@ -369,6 +371,187 @@ final class VideoToolboxDecoderTests: XCTestCase {
             annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x01, 0x06, 0x00, 0x80])
         )
         XCTAssertNil(try decoder.decodeSurface(nonVclOnly))
+    }
+
+    func testHardwareHevc5120x1440DecodeSurfaceProducesIOSurface() throws {
+        let width: Int32 = 5120
+        let height: Int32 = 1440
+        let annexBPackets = try encodeHevcTestFrames(width: width, height: height, count: 2)
+        XCTAssertEqual(annexBPackets.count, 2)
+
+        let decoder = VideoToolboxH264Decoder()
+        for (idx, payload) in annexBPackets.enumerated() {
+            let packet = H264FramePacket(
+                sequence: UInt64(idx),
+                width: UInt32(width),
+                height: UInt32(height),
+                isKeyframe: idx == 0,
+                captureUs: 200,
+                encodeUs: 4_000,
+                annexBData: payload,
+                isHevc: true
+            )
+            let surface = try XCTUnwrap(try decoder.decodeSurface(packet))
+            XCTAssertEqual(surface.width, UInt32(width))
+            XCTAssertEqual(surface.height, UInt32(height))
+            XCTAssertNotNil(surface.ioSurfaceObject)
+        }
+        XCTAssertTrue(
+            decoder.isHardwareAccelerated,
+            "5120x1440 HEVC decode should run on Apple Silicon VideoToolbox hardware"
+        )
+
+        // Simulate mid-stream recovery: invalidate session while keeping cached VPS/SPS/PPS,
+        // verify P-frames are skipped until the next IRAP keyframe, then decode recovers cleanly.
+        decoder.resetSessionForRecovery()
+        let skippedDelta = H264FramePacket(
+            sequence: 10,
+            width: UInt32(width),
+            height: UInt32(height),
+            isKeyframe: false,
+            captureUs: 200,
+            encodeUs: 4_000,
+            annexBData: annexBPackets[1],
+            isHevc: true
+        )
+        XCTAssertNil(try decoder.decodeSurface(skippedDelta))
+        let recoveryKey = H264FramePacket(
+            sequence: 11,
+            width: UInt32(width),
+            height: UInt32(height),
+            isKeyframe: true,
+            captureUs: 200,
+            encodeUs: 4_000,
+            annexBData: annexBPackets[0],
+            isHevc: true
+        )
+        let recoveredSurface = try XCTUnwrap(try decoder.decodeSurface(recoveryKey))
+        XCTAssertEqual(recoveredSurface.width, UInt32(width))
+        XCTAssertEqual(recoveredSurface.height, UInt32(height))
+        XCTAssertNotNil(recoveredSurface.ioSurfaceObject)
+        XCTAssertTrue(decoder.isHardwareAccelerated)
+    }
+
+    private func encodeHevcTestFrames(width: Int32, height: Int32, count: Int) throws -> [Data] {
+        final class OutputBox: @unchecked Sendable {
+            var packets: [Data] = []
+        }
+
+        let box = OutputBox()
+        var sessionOut: VTCompressionSession?
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+        ]
+        let srcAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey: Int(width),
+            kCVPixelBufferHeightKey: Int(height),
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+        ]
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: width,
+            height: height,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: srcAttrs as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        XCTAssertEqual(createStatus, noErr)
+        let session = try XCTUnwrap(sessionOut)
+        defer { VTCompressionSessionInvalidate(session) }
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ConstantBitRate, value: 16_000_000 as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        let pool = try XCTUnwrap(VTCompressionSessionGetPixelBufferPool(session))
+
+        for i in 0..<count {
+            var pbOut: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOut), kCVReturnSuccess)
+            let pb = try XCTUnwrap(pbOut)
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let yBase = CVPixelBufferGetBaseAddressOfPlane(pb, 0) {
+                memset(yBase, Int32(32 + i * 24), CVPixelBufferGetBytesPerRowOfPlane(pb, 0) * Int(height))
+            }
+            if let uvBase = CVPixelBufferGetBaseAddressOfPlane(pb, 1) {
+                memset(uvBase, 128, CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * Int(height / 2))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+
+            var flags = VTEncodeInfoFlags()
+            let frameProps: CFDictionary? = i == 0
+                ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
+                : nil
+            let encodeStatus = VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: pb,
+                presentationTimeStamp: CMTime(value: Int64(i), timescale: 60),
+                duration: CMTime(value: 1, timescale: 60),
+                frameProperties: frameProps,
+                infoFlagsOut: &flags
+            ) { status, _, sampleBuffer in
+                guard status == noErr, let sb = sampleBuffer else { return }
+                var annexB = Data()
+                let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+                if i == 0, let fmt = CMSampleBufferGetFormatDescription(sb) {
+                    for paramIdx in 0..<3 {
+                        var ptr: UnsafePointer<UInt8>?
+                        var size = 0
+                        if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            fmt,
+                            parameterSetIndex: paramIdx,
+                            parameterSetPointerOut: &ptr,
+                            parameterSetSizeOut: &size,
+                            parameterSetCountOut: nil,
+                            nalUnitHeaderLengthOut: nil
+                        ) == noErr, let p = ptr {
+                            annexB.append(contentsOf: startCode)
+                            annexB.append(p, count: size)
+                        }
+                    }
+                }
+                if let bb = CMSampleBufferGetDataBuffer(sb) {
+                    var totalLen = 0
+                    var dataPtr: UnsafeMutablePointer<CChar>?
+                    if CMBlockBufferGetDataPointer(
+                        bb,
+                        atOffset: 0,
+                        lengthAtOffsetOut: nil,
+                        totalLengthOut: &totalLen,
+                        dataPointerOut: &dataPtr
+                    ) == kCMBlockBufferNoErr, let raw = dataPtr {
+                        raw.withMemoryRebound(to: UInt8.self, capacity: totalLen) { bytes in
+                            var off = 0
+                            while off + 4 <= totalLen {
+                                let len = (Int(bytes[off]) << 24)
+                                    | (Int(bytes[off + 1]) << 16)
+                                    | (Int(bytes[off + 2]) << 8)
+                                    | Int(bytes[off + 3])
+                                off += 4
+                                guard len > 0, off + len <= totalLen else { break }
+                                annexB.append(contentsOf: startCode)
+                                annexB.append(bytes.advanced(by: off), count: len)
+                                off += len
+                            }
+                        }
+                    }
+                }
+                if !annexB.isEmpty {
+                    box.packets.append(annexB)
+                }
+            }
+            XCTAssertEqual(encodeStatus, noErr)
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: CMTime(value: Int64(i), timescale: 60))
+        }
+        return box.packets
     }
 
     private func sampleCenterPixelRGBA(from image: CGImage) throws -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {

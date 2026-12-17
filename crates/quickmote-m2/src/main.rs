@@ -8,6 +8,7 @@ use quickmote_m2::format::{
     format_click_latency_report, render_host_report_json, render_host_report_text,
     render_m2_report_json, render_m2_report_text,
 };
+use quickmote_m2::m4_bench::{format_m4_matrix_report, run_compare_rustdesk, run_m4_matrix_bench};
 use quickmote_m2::runner::{
     run_click_latency_bench, run_client_cli, run_host_cli, run_loopback_bench,
 };
@@ -95,6 +96,27 @@ async fn main() -> ExitCode {
         CliAction::ClickLatencyBench(config) => match run_click_latency_bench(&config).await {
             Ok(report) => {
                 let rendered = format_click_latency_report(&report, config.output_format);
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::M4MatrixBench(config) => match run_m4_matrix_bench(&config).await {
+            Ok(report) => {
+                let rendered = format_m4_matrix_report(&report, config.output_format);
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::CompareRustDesk(config) => match run_compare_rustdesk(&config) {
+            Ok(rendered) => {
                 print!("{rendered}");
                 ExitCode::SUCCESS
             }

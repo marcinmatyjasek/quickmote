@@ -510,4 +510,38 @@ final class PipeProtocolTests: XCTestCase {
         XCTAssertEqual(chunkMessages, expectedMessages)
         XCTAssertEqual(rawChunkDecoder.bufferedByteCount, 0)
     }
+
+    func testQM2HHevcFlagRoundTripAt5120x1440() throws {
+        let hevcKey = H264FramePacket(
+            sequence: 7,
+            width: 5120,
+            height: 1440,
+            isKeyframe: true,
+            captureUs: 320,
+            encodeUs: 4_100,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01]),
+            isHevc: true
+        )
+        let hevcDelta = H264FramePacket(
+            sequence: 8,
+            width: 5120,
+            height: 1440,
+            isKeyframe: false,
+            captureUs: 290,
+            encodeUs: 3_400,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xAA]),
+            isHevc: true
+        )
+
+        let encodedKey = try PipeMessageEncoder.encode(.h264Frame(hevcKey))
+        let encodedDelta = try PipeMessageEncoder.encode(.h264Frame(hevcDelta))
+
+        // Verify big-endian flags word at offset 24..28 carries 0x03 (keyframe | hevc) and 0x02 (hevc).
+        XCTAssertEqual(encodedKey[27], 0x03)
+        XCTAssertEqual(encodedDelta[27], 0x02)
+
+        var decoder = PipeFrameDecoder()
+        let decoded = try decoder.append(encodedKey + encodedDelta)
+        XCTAssertEqual(decoded, [.h264Frame(hevcKey), .h264Frame(hevcDelta)])
+    }
 }

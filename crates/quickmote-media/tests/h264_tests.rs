@@ -1,6 +1,7 @@
 use quickmote_media::{
-    contains_keyframe, contains_parameter_sets, parse_annex_b_nals, AnnexBAccessUnitSplitter,
-    NalUnit, NalUnitType,
+    contains_hevc_keyframe, contains_hevc_parameter_sets, contains_keyframe,
+    contains_parameter_sets, parse_annex_b_hevc_nals, parse_annex_b_nals, AnnexBAccessUnitSplitter,
+    HevcNalUnit, HevcNalUnitType, NalUnit, NalUnitType,
 };
 
 #[test]
@@ -183,4 +184,52 @@ fn access_unit_splitter_keeps_multi_slice_frame_together_using_first_mb_in_slice
     }
 
     assert_eq!(aus, vec![frame1, frame2]);
+}
+
+#[test]
+fn hevc_annex_b_parsing_and_parameter_set_keyframe_detection() {
+    // HEVC NAL header byte 0 = (nal_type << 1):
+    // VPS(32) = 0x40, SPS(33) = 0x42, PPS(34) = 0x44, IDR_W_RADL(19) = 0x26, TRAIL_R(1) = 0x02
+    let keyframe = [
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0xAA, // VPS
+        0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, 0xCC, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xDD, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xEE, 0xFF, // IDR_W_RADL
+    ];
+    let nals = parse_annex_b_hevc_nals(&keyframe);
+    assert_eq!(
+        nals,
+        vec![
+            HevcNalUnit {
+                nal_type: HevcNalUnitType::Vps,
+                payload: &[0x40, 0x01, 0xAA],
+            },
+            HevcNalUnit {
+                nal_type: HevcNalUnitType::Sps,
+                payload: &[0x42, 0x01, 0xBB, 0xCC],
+            },
+            HevcNalUnit {
+                nal_type: HevcNalUnitType::Pps,
+                payload: &[0x44, 0x01, 0xDD],
+            },
+            HevcNalUnit {
+                nal_type: HevcNalUnitType::IrapSlice(19),
+                payload: &[0x26, 0x01, 0xEE, 0xFF],
+            },
+        ]
+    );
+    assert!(contains_hevc_keyframe(&keyframe));
+    assert!(contains_hevc_parameter_sets(&keyframe));
+
+    let p_frame = [0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x11, 0x22];
+    assert!(!contains_hevc_keyframe(&p_frame));
+    assert!(!contains_hevc_parameter_sets(&p_frame));
+
+    let missing_vps = [
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0xBB, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xDD, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xEE, // IDR
+    ];
+    assert!(contains_hevc_keyframe(&missing_vps));
+    assert!(!contains_hevc_parameter_sets(&missing_vps));
 }

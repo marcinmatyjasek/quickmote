@@ -51,6 +51,25 @@ pub trait VideoEncoder {
     fn request_keyframe(&mut self) -> Result<(), MediaError> {
         Ok(())
     }
+
+    /// Updates the encoder's target average bitrate in kilobits per second at runtime when
+    /// supported by the active backend.
+    ///
+    /// Backends that do not support live bitrate reconfiguration without restarting treat this as
+    /// a no-op after validating non-zero input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidConfig`] when `bitrate_kbps == 0`, or backend-specific
+    /// [`MediaError`] if reconfiguration fails.
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), MediaError> {
+        if bitrate_kbps == 0 {
+            return Err(MediaError::InvalidConfig {
+                reason: "bitrate_kbps must be greater than zero".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Validates that an incoming [`RawFrame`] matches the configured dimensions and pixel format.
@@ -183,6 +202,16 @@ impl VideoEncoder for FakeVideoEncoder {
 
     fn request_keyframe(&mut self) -> Result<(), MediaError> {
         self.force_next_keyframe = true;
+        Ok(())
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), MediaError> {
+        if bitrate_kbps == 0 {
+            return Err(MediaError::InvalidConfig {
+                reason: "bitrate_kbps must be greater than zero".to_string(),
+            });
+        }
+        self.config.bitrate_kbps = bitrate_kbps;
         Ok(())
     }
 }

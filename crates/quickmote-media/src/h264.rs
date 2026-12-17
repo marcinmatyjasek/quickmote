@@ -66,15 +66,30 @@ pub struct NalUnit<'a> {
 
 /// Finds the first Annex-B start code (`0x00 0x00 0x01` or `0x00 0x00 0x00 0x01`) at or after
 /// `from`, returning `(start_index, start_code_len)`.
+///
+/// Uses zero-byte scanning via `slice::iter().position(...)` so LLVM lowers the hot search across
+/// entropy-coded bitstream payloads to SIMD/memchr scans instead of checking every byte scalarly.
 fn find_start_code(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let len = bytes.len();
+    if from + 2 >= len {
+        return None;
+    }
+
     let mut i = from;
-    while i + 2 < bytes.len() {
-        if bytes[i] == 0x00 && bytes[i + 1] == 0x00 {
+    while i + 2 < len {
+        let rel = bytes[i..len - 2].iter().position(|&b| b == 0x00)?;
+        i += rel;
+        if bytes[i + 1] == 0x00 {
             if bytes[i + 2] == 0x01 {
                 return Some((i, 3));
             }
-            if i + 3 < bytes.len() && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
+            if i + 3 < len && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
                 return Some((i, 4));
+            }
+            // Skip overlapping zero runs efficiently without re-checking non-start-code zeros.
+            if bytes[i + 2] != 0x00 {
+                i += 3;
+                continue;
             }
         }
         i += 1;
@@ -135,27 +150,205 @@ pub fn parse_annex_b_nals(bytes: &[u8]) -> Vec<NalUnit<'_>> {
 /// Returns `true` if `bytes` contains at least one H.264 IDR slice (NAL unit type 5).
 #[must_use]
 pub fn contains_keyframe(bytes: &[u8]) -> bool {
-    parse_annex_b_nals(bytes)
-        .iter()
-        .any(|nal| nal.nal_type == NalUnitType::IdrSlice)
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return false;
+    };
+    loop {
+        let payload_start = sc_start + sc_len;
+        if payload_start < bytes.len() {
+            let nal_type = NalUnitType::from_nal_header(bytes[payload_start]);
+            if nal_type == NalUnitType::IdrSlice {
+                return true;
+            }
+        }
+        match find_start_code(bytes, payload_start) {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => return false,
+        }
+    }
 }
 
 /// Returns `true` if `bytes` contains both an SPS (type 7) and a PPS (type 8) NAL unit.
 #[must_use]
 pub fn contains_parameter_sets(bytes: &[u8]) -> bool {
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return false;
+    };
     let mut has_sps = false;
     let mut has_pps = false;
-    for nal in parse_annex_b_nals(bytes) {
-        match nal.nal_type {
-            NalUnitType::Sps => has_sps = true,
-            NalUnitType::Pps => has_pps = true,
-            _ => {}
+    loop {
+        let payload_start = sc_start + sc_len;
+        if payload_start < bytes.len() {
+            match NalUnitType::from_nal_header(bytes[payload_start]) {
+                NalUnitType::Sps => has_sps = true,
+                NalUnitType::Pps => has_pps = true,
+                _ => {}
+            }
+            if has_sps && has_pps {
+                return true;
+            }
         }
-        if has_sps && has_pps {
-            return true;
+        match find_start_code(bytes, payload_start) {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => return false,
         }
     }
-    false
+}
+
+/// HEVC (H.265) NAL unit type extracted from bits 1..=6 (`(header >> 1) & 0x3F`) of the first
+/// NAL header byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HevcNalUnitType {
+    /// Video Parameter Set (type 32).
+    Vps,
+    /// Sequence Parameter Set (type 33).
+    Sps,
+    /// Picture Parameter Set (type 34).
+    Pps,
+    /// Access Unit Delimiter (type 35).
+    Aud,
+    /// Prefix/Suffix Supplemental Enhancement Information (types 39, 40).
+    Sei,
+    /// Intra Random Access Point (IRAP) keyframe slice (BLA/IDR/CRA, types 16..=21).
+    IrapSlice(u8),
+    /// Non-IRAP VCL slice (types 0..=15).
+    NonIrapSlice(u8),
+    /// Any other HEVC NAL unit type (`0..=63`).
+    Other(u8),
+}
+
+impl HevcNalUnitType {
+    /// Parses an [`HevcNalUnitType`] from the first byte of a 2-byte HEVC NAL header.
+    #[must_use]
+    pub const fn from_nal_header(first_byte: u8) -> Self {
+        match (first_byte >> 1) & 0x3F {
+            t @ 0..=15 => Self::NonIrapSlice(t),
+            t @ 16..=21 => Self::IrapSlice(t),
+            32 => Self::Vps,
+            33 => Self::Sps,
+            34 => Self::Pps,
+            35 => Self::Aud,
+            39 | 40 => Self::Sei,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns `true` for IRAP keyframe slices (IDR/BLA/CRA, types `16..=21`).
+    #[must_use]
+    pub const fn is_irap(self) -> bool {
+        matches!(self, Self::IrapSlice(_))
+    }
+
+    /// Returns `true` for Video Coding Layer (VCL) slices (`0..=31`).
+    #[must_use]
+    pub const fn is_vcl(self) -> bool {
+        matches!(self, Self::NonIrapSlice(_) | Self::IrapSlice(_))
+    }
+}
+
+/// Borrowed view of a single HEVC (H.265) NAL unit parsed from an Annex-B byte stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HevcNalUnit<'a> {
+    /// Parsed HEVC NAL unit type.
+    pub nal_type: HevcNalUnitType,
+    /// NAL unit bytes starting at the 2-byte HEVC NAL header (excluding the Annex-B start code).
+    pub payload: &'a [u8],
+}
+
+/// Parses all HEVC (H.265) NAL units from an Annex-B byte stream.
+///
+/// Supports both 3-byte (`0x00 0x00 0x01`) and 4-byte (`0x00 0x00 0x00 0x01`) start codes and
+/// ignores any leading bytes preceding the first start code.
+#[must_use]
+pub fn parse_annex_b_hevc_nals(bytes: &[u8]) -> Vec<HevcNalUnit<'_>> {
+    let mut nals = Vec::new();
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return nals;
+    };
+
+    loop {
+        let payload_start = sc_start + sc_len;
+        let next = find_start_code(bytes, payload_start);
+        let payload_end = next.map_or(bytes.len(), |(next_pos, _)| next_pos);
+
+        if payload_start < payload_end {
+            let payload = &bytes[payload_start..payload_end];
+            let nal_type = HevcNalUnitType::from_nal_header(payload[0]);
+            nals.push(HevcNalUnit { nal_type, payload });
+        }
+
+        match next {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => break,
+        }
+    }
+
+    nals
+}
+
+/// Returns `true` if `bytes` contains at least one HEVC IRAP keyframe slice (types `16..=21`).
+#[must_use]
+pub fn contains_hevc_keyframe(bytes: &[u8]) -> bool {
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return false;
+    };
+    loop {
+        let payload_start = sc_start + sc_len;
+        if payload_start < bytes.len()
+            && HevcNalUnitType::from_nal_header(bytes[payload_start]).is_irap()
+        {
+            return true;
+        }
+        match find_start_code(bytes, payload_start) {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => return false,
+        }
+    }
+}
+
+/// Returns `true` if `bytes` contains HEVC VPS (type 32), SPS (type 33), and PPS (type 34) NAL
+/// units.
+#[must_use]
+pub fn contains_hevc_parameter_sets(bytes: &[u8]) -> bool {
+    let Some((mut sc_start, mut sc_len)) = find_start_code(bytes, 0) else {
+        return false;
+    };
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    loop {
+        let payload_start = sc_start + sc_len;
+        if payload_start < bytes.len() {
+            match HevcNalUnitType::from_nal_header(bytes[payload_start]) {
+                HevcNalUnitType::Vps => has_vps = true,
+                HevcNalUnitType::Sps => has_sps = true,
+                HevcNalUnitType::Pps => has_pps = true,
+                _ => {}
+            }
+            if has_vps && has_sps && has_pps {
+                return true;
+            }
+        }
+        match find_start_code(bytes, payload_start) {
+            Some((next_pos, next_len)) => {
+                sc_start = next_pos;
+                sc_len = next_len;
+            }
+            None => return false,
+        }
+    }
 }
 
 /// Returns `true` if `nal_type` begins a new Access Unit given whether the in-progress Access Unit

@@ -16,6 +16,7 @@ use quickmote_protocol::{
 };
 
 use crate::error::TransportError;
+use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
@@ -29,8 +30,53 @@ use crate::tls::{
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
-const PACED_BURST_FRAGMENTS: usize = 16;
-const LARGE_FRAME_PACING_INTERVAL: Duration = Duration::from_micros(500);
+const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
+const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(2);
+const WAN_PACING_BURST_FRAGMENTS: usize = 32;
+const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
+const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
+const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
+
+/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on WAN
+/// paths (`rtt >= 2 ms`), or `None` on sub-2 ms loopback/LAN paths where user-space sleeps would
+/// waste throughput without preventing router queue overflow.
+#[must_use]
+pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
+    if rtt.as_micros() >= WAN_PACING_RTT_THRESHOLD.as_micros() {
+        Some(WAN_PACING_BURST_FRAGMENTS)
+    } else {
+        None
+    }
+}
+
+/// Snapshot of live QUIC path and congestion metrics for host adaptive bitrate control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTransportStats {
+    /// Current smoothed QUIC round-trip time estimate.
+    pub rtt: Duration,
+    /// Current QUIC congestion window in bytes (`cwnd`).
+    pub cwnd_bytes: u64,
+    /// Cumulative QUIC packets transmitted on this connection.
+    pub sent_packets: u64,
+    /// Cumulative QUIC packets declared lost on this connection.
+    pub lost_packets: u64,
+    /// Cumulative QUIC congestion events recorded on this connection.
+    pub congestion_events: u64,
+    /// Current free space remaining in Quinn's outbound datagram queue in bytes.
+    pub datagram_send_buffer_space: usize,
+}
+
+/// Computes the effective in-flight frame reassembly timeout in microseconds by scaling
+/// `base_age_us` upward when observed QUIC `rtt` is high (e.g., over WAN Tailscale links).
+#[must_use]
+pub fn effective_reassembly_age_us(base_age_us: u64, rtt: Duration) -> u64 {
+    let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
+    let rtt_budget = rtt_us
+        .saturating_mul(3)
+        .saturating_add(RTT_REASSEMBLY_JITTER_MARGIN_US)
+        .min(RTT_REASSEMBLY_AGE_CAP_US);
+    base_age_us.max(rtt_budget)
+}
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,6 +350,7 @@ impl QuicVideoServer {
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
             negotiated,
+            started_at: Instant::now(),
             input_receiver_taken: false,
         })
     }
@@ -320,6 +367,7 @@ pub struct HostVideoSession {
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
     negotiated: NegotiatedSession,
+    started_at: Instant,
     input_receiver_taken: bool,
 }
 
@@ -381,6 +429,35 @@ impl HostVideoSession {
         self.connection.rtt()
     }
 
+    /// Returns a snapshot of live QUIC path, packet-loss, congestion-window, and send-buffer
+    /// metrics for adaptive bitrate control.
+    #[must_use]
+    pub fn transport_stats(&self) -> HostTransportStats {
+        let stats = self.connection.stats();
+        HostTransportStats {
+            rtt: stats.path.rtt,
+            cwnd_bytes: stats.path.cwnd,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            congestion_events: stats.path.congestion_events,
+            datagram_send_buffer_space: self.connection.datagram_send_buffer_space(),
+        }
+    }
+
+    /// Accepts the next client-initiated unidirectional QUIC bulk file-transfer stream on this
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] when the client closes the connection cleanly, or
+    /// [`TransportError::QuicConnection`] on unexpected transport errors.
+    pub async fn accept_bulk_transfer_stream(&self) -> Result<quinn::RecvStream, TransportError> {
+        self.connection
+            .accept_uni()
+            .await
+            .map_err(map_connection_error)
+    }
+
     /// Returns the maximum QUIC datagram payload size currently permitted by the peer, or `0` if
     /// datagrams are unavailable.
     #[must_use]
@@ -412,10 +489,11 @@ impl HostVideoSession {
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
     /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Small frames (`<= 16` fragments — the common P-frame case) transmit immediately with zero
-    /// added delay. Large multi-fragment bursts (such as IDR keyframes or scene cuts) micro-pace
-    /// every 16 fragments by 500 microseconds so WireGuard/Wi-Fi TX queues do not drop tail
-    /// datagrams on instantaneous multi-gigabit bursts.
+    /// Uses Quinn's backpressure-aware `send_datagram_wait` paired with Quinn's built-in BBR
+    /// packet pacer so saturated WAN links never silently evict mid-frame fragments and large
+    /// ultrawide frames (`5120x1440` keyframes / motion bursts) never suffer Tokio 1 ms
+    /// timer-wheel sleep stalls. On multi-hundred-fragment frames, cooperatively yields every
+    /// 64 fragments so concurrent control and input tasks remain immediately responsive.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -430,16 +508,86 @@ impl HostVideoSession {
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
         let count = fragments.len();
+        let wan_burst = wan_pacing_burst_fragments(self.connection.rtt());
         for (idx, fragment) in fragments.into_iter().enumerate() {
             self.connection
-                .send_datagram(fragment.into())
+                .send_datagram_wait(fragment.into())
+                .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < count && sent % PACED_BURST_FRAGMENTS == 0 {
-                tokio::time::sleep(LARGE_FRAME_PACING_INTERVAL).await;
+            if sent < count {
+                if let Some(burst) = wan_burst {
+                    if sent.is_multiple_of(burst) {
+                        tokio::time::sleep(WAN_PACING_INTERVAL).await;
+                    }
+                } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         Ok(count)
+    }
+
+    /// Fragments `packet` identically to [`Self::send_video_packet_paced`] (including XOR FEC
+    /// parity datagrams when [`FeatureFlags::VIDEO_FEC`] was negotiated) and applies `shaper` to
+    /// each fragment before sending.
+    ///
+    /// Fragments decided as [`DatagramDecision::Drop`] are discarded without transmission;
+    /// fragments decided as [`DatagramDecision::Send`] wait for the returned pacing/delay duration
+    /// (when non-zero) before calling [`quinn::Connection::send_datagram`].
+    ///
+    /// Returns the number of datagram fragments actually transmitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::QuicConnection`] / [`TransportError::SessionEnded`] if the QUIC
+    /// connection was lost, [`TransportError::Datagram`] if datagrams are unavailable or sending
+    /// fails, or [`TransportError::Protocol`] if the packet cannot be fragmented.
+    pub async fn send_video_packet_impaired(
+        &self,
+        packet: &EncodedPacket,
+        shaper: &mut ImpairedDatagramShaper,
+    ) -> Result<usize, TransportError> {
+        let fragments = self.fragment_video_packet(packet)?;
+        let mut sent_count = 0usize;
+        for (frag_idx, fragment) in fragments.into_iter().enumerate() {
+            match shaper.decide(frag_idx, fragment.len(), self.elapsed_us()) {
+                DatagramDecision::Drop => {}
+                DatagramDecision::Send { wait } => {
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    self.connection
+                        .send_datagram(fragment.into())
+                        .map_err(map_send_datagram_error)?;
+                    sent_count += 1;
+                }
+            }
+        }
+        Ok(sent_count)
+    }
+
+    /// Opens a host-initiated unidirectional QUIC stream for low-priority bulk file transfers and
+    /// sets its Quinn stream priority to [`TrafficClass::FileTransfer`]'s priority (strictly lower
+    /// than `SessionControl` and `InputEvents`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] or [`TransportError::QuicConnection`] if opening
+    /// the unidirectional stream fails, or [`TransportError::Io`] if setting stream priority
+    /// fails.
+    pub async fn open_bulk_transfer_stream(&self) -> Result<quinn::SendStream, TransportError> {
+        let send = self
+            .connection
+            .open_uni()
+            .await
+            .map_err(map_connection_error)?;
+        apply_bulk_stream_priority(&send)?;
+        Ok(send)
+    }
+
+    fn elapsed_us(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     fn fragment_video_packet(
@@ -556,6 +704,7 @@ pub struct ClientVideoSession {
     negotiated: NegotiatedSession,
     video_params: VideoStreamParams,
     reassembler: FrameReassembler,
+    base_max_frame_age_us: u64,
     ready_frames: VecDeque<ReassembledFrame>,
     started_at: Instant,
     pending_end_reason: Option<String>,
@@ -668,6 +817,7 @@ impl ClientVideoSession {
                     hardware_accelerated,
                 },
                 reassembler: FrameReassembler::new(config.reassembler),
+                base_max_frame_age_us: config.reassembler.max_frame_age_us,
                 ready_frames: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
@@ -755,6 +905,35 @@ impl ClientVideoSession {
     #[must_use]
     pub fn rtt(&self) -> Duration {
         self.connection.rtt()
+    }
+
+    /// Returns a snapshot of live QUIC path, packet-loss, congestion-window, and send-buffer
+    /// metrics for adaptive bitrate control.
+    #[must_use]
+    pub fn transport_stats(&self) -> HostTransportStats {
+        let stats = self.connection.stats();
+        HostTransportStats {
+            rtt: stats.path.rtt,
+            cwnd_bytes: stats.path.cwnd,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            congestion_events: stats.path.congestion_events,
+            datagram_send_buffer_space: self.connection.datagram_send_buffer_space(),
+        }
+    }
+
+    /// Accepts the next host-initiated unidirectional QUIC bulk file-transfer stream on this
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] when the host closes the connection cleanly, or
+    /// [`TransportError::QuicConnection`] on unexpected transport errors.
+    pub async fn accept_bulk_transfer_stream(&self) -> Result<quinn::RecvStream, TransportError> {
+        self.connection
+            .accept_uni()
+            .await
+            .map_err(map_connection_error)
     }
 
     /// Sends an out-of-band [`ControlMessage::KeyframeRequest`] to the host over `SessionControl`.
@@ -849,11 +1028,39 @@ impl ClientVideoSession {
         let mut dropped: Vec<(u64, DropReason)> = Vec::new();
         let mut keyframe_requested = false;
 
+        let effective_age =
+            effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
+        self.reassembler.set_max_frame_age_us(effective_age);
+
+        // Reuse a single pinned expiry timer across all datagrams of a frame so multi-hundred-
+        // fragment ultrawide frames do not allocate and cancel a Tokio timer on every fragment.
+        let expiry_timer = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(expiry_timer);
+        let mut expiry_armed = false;
+        let mut armed_deadline_us = 0u64;
+
         loop {
-            let expiry_sleep = self
-                .reassembler
-                .next_expiry_delay_us(self.elapsed_us())
-                .map(|delay_us| tokio::time::sleep(Duration::from_micros(delay_us.max(1_000))));
+            let now_us = self.elapsed_us();
+            match self.reassembler.next_expiry_delay_us(now_us) {
+                Some(delay_us) => {
+                    let target_us = now_us.saturating_add(delay_us.max(1_000));
+                    // Re-arm only when unarmed or when a substantially earlier/later deadline is needed.
+                    if !expiry_armed
+                        || target_us < armed_deadline_us
+                        || target_us.saturating_sub(armed_deadline_us) >= 10_000
+                    {
+                        expiry_timer.as_mut().reset(
+                            tokio::time::Instant::now()
+                                + Duration::from_micros(delay_us.max(1_000)),
+                        );
+                        expiry_armed = true;
+                        armed_deadline_us = target_us;
+                    }
+                }
+                None => {
+                    expiry_armed = false;
+                }
+            }
 
             tokio::select! {
                 biased;
@@ -869,8 +1076,8 @@ impl ClientVideoSession {
                             }
                             datagrams_received += 1;
                             bytes_received += bytes.len();
-                            let now_us = self.elapsed_us();
-                            let output = self.reassembler.push_datagram(&bytes, now_us)?;
+                            let recv_now_us = self.elapsed_us();
+                            let output = self.reassembler.push_datagram(&bytes, recv_now_us)?;
                             dropped.extend(output.dropped);
 
                             if output.request_keyframe {
@@ -966,13 +1173,13 @@ impl ClientVideoSession {
                     }
                 }
 
-                () = async {
-                    if let Some(sleep) = expiry_sleep {
-                        sleep.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {
+                () = &mut expiry_timer, if expiry_armed => {
+                    expiry_armed = false;
+                    let refreshed_age = effective_reassembly_age_us(
+                        self.base_max_frame_age_us,
+                        self.connection.rtt(),
+                    );
+                    self.reassembler.set_max_frame_age_us(refreshed_age);
                     let output = self.reassembler.expire_stale(self.elapsed_us());
                     dropped.extend(output.dropped);
                     if output.request_keyframe {
@@ -1050,6 +1257,32 @@ fn apply_control_stream_priority(send: &quinn::SendStream) -> Result<(), Transpo
         })?;
     }
     Ok(())
+}
+
+fn apply_bulk_stream_priority(send: &quinn::SendStream) -> Result<(), TransportError> {
+    if let Some(priority) = TrafficClass::FileTransfer.quic_stream_priority() {
+        send.set_priority(priority).map_err(|err| {
+            TransportError::Io(format!("failed to set FileTransfer stream priority: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn map_connection_error(err: quinn::ConnectionError) -> TransportError {
+    match err {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            let text = String::from_utf8_lossy(&close.reason);
+            if text.is_empty() {
+                TransportError::SessionEnded("connection closed by peer".to_string())
+            } else {
+                TransportError::SessionEnded(text.into_owned())
+            }
+        }
+        quinn::ConnectionError::LocallyClosed => {
+            TransportError::SessionEnded("connection closed locally".to_string())
+        }
+        other => TransportError::QuicConnection(other.to_string()),
+    }
 }
 
 const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {

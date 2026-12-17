@@ -25,8 +25,10 @@ pub const PIPE_MAGIC_END_OF_STREAM: &[u8; 4] = b"QM2E";
 pub const PIPE_FRAME_SUBHEADER_BYTES: usize = 24;
 /// Fixed byte length of the `QM2H` subheader (`sequence` + `width` + `height` + `flags` + `capture_us` + `encode_us`).
 pub const PIPE_H264_SUBHEADER_BYTES: usize = 36;
-/// Flag bit in `QM2H` subheader `flags` indicating an IDR keyframe Access Unit.
+/// Flag bit in `QM2H` subheader `flags` indicating an IDR/IRAP keyframe Access Unit.
 pub const PIPE_H264_FLAG_KEYFRAME: u32 = 0x01;
+/// Flag bit in `QM2H` subheader `flags` indicating an HEVC (H.265) Annex-B Access Unit instead of H.264.
+pub const PIPE_H264_FLAG_HEVC: u32 = 0x02;
 /// Maximum permitted `QM2F` payload size (64 MiB), matching `PipeProtocol.swift`.
 pub const PIPE_MAX_FRAME_PAYLOAD_BYTES: u32 = 64 * 1024 * 1024;
 /// Maximum permitted `QM2H` payload size (16 MiB), matching `PipeProtocol.swift`.
@@ -268,9 +270,17 @@ impl FrameSink for HeadlessBenchSink {
         let start = Instant::now();
         frame.validate()?;
 
-        let mut acc = 0u8;
-        let mut any_non_zero = false;
-        for &byte in &frame.data {
+        let mut xor_word = 0u64;
+        let mut or_word = 0u64;
+        let (chunks, remainder) = frame.data.as_chunks::<8>();
+        for &chunk in chunks {
+            let w = u64::from_ne_bytes(chunk);
+            xor_word ^= w;
+            or_word |= w;
+        }
+        let mut acc = xor_word.to_ne_bytes().iter().fold(0u8, |a, &b| a ^ b);
+        let mut any_non_zero = or_word != 0;
+        for &byte in remainder {
             acc ^= byte;
             if byte != 0 {
                 any_non_zero = true;
@@ -343,8 +353,8 @@ impl<W: Write + Send> PipeViewerSink<W> {
         self.telemetry_written
     }
 
-    /// Writes a compressed H.264 Annex-B Access Unit (`QM2H`) packet to the pipe and returns the
-    /// measured write/flush duration.
+    /// Writes a compressed H.264 or HEVC Annex-B Access Unit (`QM2H`) packet to the pipe and
+    /// returns the measured write/flush duration.
     ///
     /// # Errors
     ///
@@ -357,12 +367,16 @@ impl<W: Write + Send> PipeViewerSink<W> {
         let start = Instant::now();
         VideoDimensions::new(dimensions.width, dimensions.height)?;
 
-        if packet.codec != Codec::H264 {
-            return Err(M2Error::Sink(format!(
-                "QM2H pipe protocol requires h264 codec, got `{}`",
-                packet.codec.as_str()
-            )));
-        }
+        let codec_flag = match packet.codec {
+            Codec::H264 => 0u32,
+            Codec::Hevc => PIPE_H264_FLAG_HEVC,
+            other => {
+                return Err(M2Error::Sink(format!(
+                    "QM2H pipe protocol requires h264 or hevc codec, got `{}`",
+                    other.as_str()
+                )));
+            }
+        };
 
         if packet.payload.is_empty() {
             return Err(M2Error::Sink(
@@ -381,11 +395,12 @@ impl<W: Write + Send> PipeViewerSink<W> {
             )));
         }
 
-        let flags = if packet.is_keyframe {
-            PIPE_H264_FLAG_KEYFRAME
-        } else {
-            0u32
-        };
+        let flags = codec_flag
+            | if packet.is_keyframe {
+                PIPE_H264_FLAG_KEYFRAME
+            } else {
+                0u32
+            };
 
         let total_len = 8 + PIPE_H264_SUBHEADER_BYTES + packet.payload.len();
         self.scratch.clear();

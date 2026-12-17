@@ -276,15 +276,17 @@ public enum VideoToolboxDecoderError: Error, Equatable, CustomStringConvertible,
     }
 }
 
-/// Low-latency, in-process Apple `VideoToolbox` H.264 Annex-B hardware decoder.
+/// Low-latency, in-process Apple `VideoToolbox` H.264 / HEVC Annex-B hardware decoder.
 ///
 /// Designed for single-threaded use on the background stdin reader queue. Decodes
 /// baseline/zero-reorder Access Units synchronously (`decode order == display order`)
 /// directly into an `IOSurface`-backed `CVPixelBuffer` for zero-copy GPU presentation
 /// (with optional `CGImage` conversion via `decode(_:)`).
 public final class VideoToolboxH264Decoder {
+    private var vps: Data?
     private var sps: Data?
     private var pps: Data?
+    private var activeCodecIsHevc: Bool?
     private var formatDescription: CMVideoFormatDescription?
     private var session: VTDecompressionSession?
     private var seenKeyframe = false
@@ -296,6 +298,29 @@ public final class VideoToolboxH264Decoder {
         invalidate()
     }
 
+    /// Returns `true` when the active `VTDecompressionSession` is running on Apple Silicon /
+    /// GPU hardware decode acceleration.
+    public var isHardwareAccelerated: Bool {
+        guard let activeSession = session else {
+            return false
+        }
+        var rawPtr: UnsafeMutableRawPointer?
+        let status = VTSessionCopyProperty(
+            activeSession,
+            key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+            allocator: kCFAllocatorDefault,
+            valueOut: &rawPtr
+        )
+        guard status == noErr, let ptr = rawPtr else {
+            return false
+        }
+        let cfValue = Unmanaged<CFTypeRef>.fromOpaque(ptr).takeRetainedValue()
+        guard CFGetTypeID(cfValue) == CFBooleanGetTypeID() else {
+            return false
+        }
+        return CFBooleanGetValue((cfValue as! CFBoolean))
+    }
+
     /// Invalidates and releases any active `VTDecompressionSession` and resets decoder state.
     public func invalidate() {
         if let activeSession = session {
@@ -303,14 +328,28 @@ public final class VideoToolboxH264Decoder {
             session = nil
         }
         formatDescription = nil
+        vps = nil
         sps = nil
         pps = nil
+        activeCodecIsHevc = nil
         seenKeyframe = false
         vclSlices.removeAll(keepingCapacity: false)
     }
 
     /// Resets keyframe synchronization so non-IDR slices are skipped until the next IDR.
     public func resetKeyframeState() {
+        seenKeyframe = false
+    }
+
+    /// Invalidates any poisoned `VTDecompressionSession` and resets keyframe synchronization
+    /// while preserving cached parameter sets (`vps`/`sps`/`pps`) so the next IDR/IRAP frame
+    /// immediately creates a clean hardware decode session even if headers are not repeated.
+    public func resetSessionForRecovery() {
+        if let activeSession = session {
+            VTDecompressionSessionInvalidate(activeSession)
+            session = nil
+        }
+        formatDescription = nil
         seenKeyframe = false
     }
 
@@ -326,9 +365,14 @@ public final class VideoToolboxH264Decoder {
             return nil
         }
 
+        if let currentCodec = activeCodecIsHevc, currentCodec != packet.isHevc {
+            invalidate()
+        }
+
         // Scan Annex-B NAL slices in one pass without allocating per-NAL Data arrays,
-        // update cached SPS/PPS only on byte mismatch, and copy VCL slices directly
-        // into a single AVCC CMBlockBuffer.
+        // update cached parameter sets only on byte mismatch, and copy VCL slices directly
+        // into a single AVCC/HVCC CMBlockBuffer.
+        let isHevc = packet.isHevc
         let prepared: (
             blockBuffer: CMBlockBuffer,
             sampleSize: Int,
@@ -348,29 +392,62 @@ public final class VideoToolboxH264Decoder {
 
             AnnexBNalParser.forEachNalSlice(base: base, count: rawBuffer.count) { slice in
                 sawAnyNal = true
-                switch slice.nalType {
-                case 7: // SPS
-                    let slicePtr = base.advanced(by: slice.offset)
-                    if !Self.dataMatchesBytes(sps, base: slicePtr, length: slice.length) {
-                        sps = Data(bytes: slicePtr, count: slice.length)
-                        parameterSetsChanged = true
+                if isHevc {
+                    let hevcNalType = (base[slice.offset] >> 1) & 0x3F
+                    switch hevcNalType {
+                    case 32: // VPS
+                        let slicePtr = base.advanced(by: slice.offset)
+                        if !Self.dataMatchesBytes(vps, base: slicePtr, length: slice.length) {
+                            vps = Data(bytes: slicePtr, count: slice.length)
+                            parameterSetsChanged = true
+                        }
+                    case 33: // SPS
+                        let slicePtr = base.advanced(by: slice.offset)
+                        if !Self.dataMatchesBytes(sps, base: slicePtr, length: slice.length) {
+                            sps = Data(bytes: slicePtr, count: slice.length)
+                            parameterSetsChanged = true
+                        }
+                    case 34: // PPS
+                        let slicePtr = base.advanced(by: slice.offset)
+                        if !Self.dataMatchesBytes(pps, base: slicePtr, length: slice.length) {
+                            pps = Data(bytes: slicePtr, count: slice.length)
+                            parameterSetsChanged = true
+                        }
+                    case 16...21: // IRAP keyframe VCL (BLA/IDR/CRA)
+                        hasIdr = true
+                        vclSlices.append(slice)
+                        totalAvccBytes += 4 + slice.length
+                    case 0...15: // Non-IRAP VCL slice
+                        vclSlices.append(slice)
+                        totalAvccBytes += 4 + slice.length
+                    default:
+                        break
                     }
-                case 8: // PPS
-                    let slicePtr = base.advanced(by: slice.offset)
-                    if !Self.dataMatchesBytes(pps, base: slicePtr, length: slice.length) {
-                        pps = Data(bytes: slicePtr, count: slice.length)
-                        parameterSetsChanged = true
+                } else {
+                    switch slice.nalType {
+                    case 7: // SPS
+                        let slicePtr = base.advanced(by: slice.offset)
+                        if !Self.dataMatchesBytes(sps, base: slicePtr, length: slice.length) {
+                            sps = Data(bytes: slicePtr, count: slice.length)
+                            parameterSetsChanged = true
+                        }
+                    case 8: // PPS
+                        let slicePtr = base.advanced(by: slice.offset)
+                        if !Self.dataMatchesBytes(pps, base: slicePtr, length: slice.length) {
+                            pps = Data(bytes: slicePtr, count: slice.length)
+                            parameterSetsChanged = true
+                        }
+                    case 5: // IDR slice
+                        hasIdr = true
+                        vclSlices.append(slice)
+                        totalAvccBytes += 4 + slice.length
+                    case 1...4: // Non-IDR VCL slice
+                        vclSlices.append(slice)
+                        totalAvccBytes += 4 + slice.length
+                    default:
+                        // Skip non-VCL NAL units (SEI=6, AUD=9, filler=12, etc.)
+                        break
                     }
-                case 5: // IDR slice
-                    hasIdr = true
-                    vclSlices.append(slice)
-                    totalAvccBytes += 4 + slice.length
-                case 1...4: // Non-IDR VCL slice
-                    vclSlices.append(slice)
-                    totalAvccBytes += 4 + slice.length
-                default:
-                    // Skip non-VCL NAL units (SEI=6, AUD=9, filler=12, etc.)
-                    break
                 }
             }
 
@@ -378,7 +455,15 @@ public final class VideoToolboxH264Decoder {
                 return nil
             }
 
-            if let currentSps = sps, let currentPps = pps, parameterSetsChanged || session == nil {
+            if isHevc {
+                if let currentVps = vps,
+                   let currentSps = sps,
+                   let currentPps = pps,
+                   parameterSetsChanged || session == nil
+                {
+                    try rebuildHevcSession(vps: currentVps, sps: currentSps, pps: currentPps)
+                }
+            } else if let currentSps = sps, let currentPps = pps, parameterSetsChanged || session == nil {
                 try rebuildSession(sps: currentSps, pps: currentPps)
             }
 
@@ -449,6 +534,8 @@ public final class VideoToolboxH264Decoder {
             seenKeyframe = true
         }
 
+        Self.ensureBt709ColorAttachmentsIfMissing(on: pixelBuffer)
+
         let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startNs
         let decodeDurationUs = max(1, elapsedNs / 1_000)
 
@@ -459,6 +546,33 @@ public final class VideoToolboxH264Decoder {
             pixelBuffer: pixelBuffer,
             decodeDurationUs: decodeDurationUs
         )
+    }
+
+    private static func ensureBt709ColorAttachmentsIfMissing(on pixelBuffer: CVPixelBuffer) {
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
+        if CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) == nil {
+            CVBufferSetAttachment(
+                pixelBuffer,
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+                .shouldPropagate
+            )
+        }
     }
 
     /// Decodes a single H.264 Annex-B Access Unit packet into a `DecodedVideoImage`.
@@ -529,6 +643,56 @@ public final class VideoToolboxH264Decoder {
             throw VideoToolboxDecoderError.formatDescriptionFailed(formatStatus)
         }
 
+        try createDecompressionSession(for: createdFormatDescription, isHevc: false)
+    }
+
+    private func rebuildHevcSession(vps: Data, sps: Data, pps: Data) throws {
+        if let activeSession = session {
+            VTDecompressionSessionInvalidate(activeSession)
+            session = nil
+        }
+        formatDescription = nil
+
+        var newFormatDescription: CMVideoFormatDescription?
+        let formatStatus: OSStatus = vps.withUnsafeBytes { vpsRaw in
+            sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw in
+                    guard let vpsPtr = vpsRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let spsPtr = spsRaw.bindMemory(to: UInt8.self).baseAddress,
+                          let ppsPtr = ppsRaw.bindMemory(to: UInt8.self).baseAddress
+                    else {
+                        return kCMFormatDescriptionError_InvalidParameter
+                    }
+                    let pointers: [UnsafePointer<UInt8>] = [vpsPtr, spsPtr, ppsPtr]
+                    let sizes: [Int] = [vps.count, sps.count, pps.count]
+                    return pointers.withUnsafeBufferPointer { ptrBuf in
+                        sizes.withUnsafeBufferPointer { sizeBuf in
+                            CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                                allocator: kCFAllocatorDefault,
+                                parameterSetCount: 3,
+                                parameterSetPointers: ptrBuf.baseAddress!,
+                                parameterSetSizes: sizeBuf.baseAddress!,
+                                nalUnitHeaderLength: 4,
+                                extensions: nil,
+                                formatDescriptionOut: &newFormatDescription
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        guard formatStatus == noErr, let createdFormatDescription = newFormatDescription else {
+            throw VideoToolboxDecoderError.formatDescriptionFailed(formatStatus)
+        }
+
+        try createDecompressionSession(for: createdFormatDescription, isHevc: true)
+    }
+
+    private func createDecompressionSession(
+        for createdFormatDescription: CMVideoFormatDescription,
+        isHevc: Bool
+    ) throws {
         let decoderSpecification: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any,
         ]
@@ -559,6 +723,7 @@ public final class VideoToolboxH264Decoder {
 
         self.formatDescription = createdFormatDescription
         self.session = createdSession
+        self.activeCodecIsHevc = isHevc
     }
 
     private static func dataMatchesBytes(

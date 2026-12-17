@@ -5,9 +5,16 @@ use std::collections::BTreeMap;
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 
 use crate::error::ProtocolError;
-use crate::video_datagram::{parse_video_datagram, VideoDatagramHeader, FLAG_FEC_PARITY};
+use crate::video_datagram::{
+    fec_parity_count, fec_parity_group, fec_parity_index_for_data, parse_video_datagram,
+    xor_slice_in_place, FecParityGroup, VideoDatagramHeader, FEC_BLOCK_DATA_FRAGMENTS,
+    FLAG_FEC_PARITY,
+};
 
 const FRAME_FLAGS_MASK: u8 = !FLAG_FEC_PARITY;
+const LARGE_FRAME_MIN_FRAGMENTS: usize = FEC_BLOCK_DATA_FRAGMENTS;
+const LARGE_FRAME_MAX_ABSOLUTE_AGE_FLOOR_US: u64 = 250_000;
+const MIN_FRAME_AGE_US: u64 = 1_000;
 
 /// Reason a video frame or datagram was dropped by [`FrameReassembler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,17 +119,18 @@ struct InflightFrame {
     last_seen_us: u64,
     fragments: Vec<Option<Vec<u8>>>,
     received_count: usize,
-    fec_parity: [Option<Vec<u8>>; 2],
+    fec_parity: Vec<Option<Vec<u8>>>,
 }
 
 impl InflightFrame {
     fn new(mut header: VideoDatagramHeader, payload: &[u8], now_us: u64) -> Self {
         let is_parity = header.is_fec_parity();
         let idx = usize::from(header.frag_idx);
+        let frag_count = usize::from(header.frag_count);
         header.flags &= FRAME_FLAGS_MASK;
 
-        let mut fragments = vec![None; usize::from(header.frag_count)];
-        let mut fec_parity: [Option<Vec<u8>>; 2] = [None, None];
+        let mut fragments = vec![None; frag_count];
+        let mut fec_parity = vec![None; fec_parity_count(frag_count)];
         let received_count = if is_parity {
             if idx < fec_parity.len() {
                 fec_parity[idx] = Some(payload.to_vec());
@@ -133,22 +141,18 @@ impl InflightFrame {
             1
         };
 
-        Self {
+        let mut frame = Self {
             header,
             first_seen_us: now_us,
             last_seen_us: now_us,
             fragments,
             received_count,
             fec_parity,
+        };
+        if is_parity {
+            frame.try_recover_fec_group(idx);
         }
-    }
-
-    const fn fec_stride(frag_count: usize) -> usize {
-        if frag_count >= 6 {
-            2
-        } else {
-            1
-        }
+        frame
     }
 
     const fn is_complete(&self) -> bool {
@@ -157,19 +161,17 @@ impl InflightFrame {
 
     fn group_can_recover_with_parity(
         &self,
-        group: usize,
+        group: FecParityGroup,
         parity: &[u8],
         pending_data: Option<(usize, usize)>,
     ) -> bool {
         if parity.len() < 3 {
             return false;
         }
-        let frag_count = self.fragments.len();
-        let stride = Self::fec_stride(frag_count);
         let mut missing_count = 0usize;
         let mut recovered_len = u16::from_be_bytes([parity[0], parity[1]]);
 
-        for idx in (group..frag_count).step_by(stride) {
+        for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
             if let Some(frag) = self.fragments[idx].as_deref() {
                 let Ok(len) = u16::try_from(frag.len()) else {
                     return false;
@@ -213,9 +215,11 @@ impl InflightFrame {
             if frag_count < 2 || self.received_count + 1 != frag_count || payload.len() < 3 {
                 return false;
             }
-            let stride = Self::fec_stride(frag_count);
-            let group = usize::from(header.frag_idx);
-            if group >= stride || self.fec_parity[group].is_some() {
+            let parity_idx = usize::from(header.frag_idx);
+            let Some(group) = fec_parity_group(frag_count, parity_idx) else {
+                return false;
+            };
+            if self.fec_parity.get(parity_idx).is_none_or(Option::is_some) {
                 return false;
             }
             return self.group_can_recover_with_parity(group, payload, None);
@@ -229,89 +233,82 @@ impl InflightFrame {
             return true;
         }
         if self.received_count + 2 == frag_count && frag_count >= 2 {
-            let stride = Self::fec_stride(frag_count);
-            let group = idx % stride;
-            if let Some(parity) = self.fec_parity[group].as_deref() {
-                return self.group_can_recover_with_parity(
-                    group,
-                    parity,
-                    Some((idx, payload.len())),
-                );
+            if let Some(parity_idx) = fec_parity_index_for_data(frag_count, idx) {
+                if let (Some(group), Some(parity)) = (
+                    fec_parity_group(frag_count, parity_idx),
+                    self.fec_parity.get(parity_idx).and_then(Option::as_deref),
+                ) {
+                    return self.group_can_recover_with_parity(
+                        group,
+                        parity,
+                        Some((idx, payload.len())),
+                    );
+                }
             }
         }
         false
     }
 
-    fn try_recover_fec(&mut self) {
+    fn try_recover_fec_group(&mut self, parity_idx: usize) {
         let frag_count = self.fragments.len();
         if frag_count < 2 || self.is_complete() {
             return;
         }
-
-        let stride = Self::fec_stride(frag_count);
-        for group in 0..stride {
-            let Some(parity) = self.fec_parity[group].as_deref() else {
-                continue;
-            };
-            if parity.len() < 3 {
-                continue;
-            }
-
-            let mut missing_idx = None;
-            let mut missing_count = 0usize;
-            for idx in (group..frag_count).step_by(stride) {
-                if self.fragments[idx].is_none() {
-                    missing_idx = Some(idx);
-                    missing_count += 1;
-                    if missing_count > 1 {
-                        break;
-                    }
-                }
-            }
-
-            if missing_count != 1 {
-                continue;
-            }
-            let Some(missing_idx) = missing_idx else {
-                continue;
-            };
-
-            let mut recovered_len = u16::from_be_bytes([parity[0], parity[1]]);
-            let parity_data = &parity[2..];
-
-            let mut valid_lengths = true;
-            for idx in (group..frag_count).step_by(stride) {
-                if let Some(frag) = self.fragments[idx].as_deref() {
-                    if let Ok(len) = u16::try_from(frag.len()) {
-                        recovered_len ^= len;
-                    } else {
-                        valid_lengths = false;
-                        break;
-                    }
-                }
-            }
-            if !valid_lengths {
-                continue;
-            }
-
-            let recovered_len = usize::from(recovered_len);
-            if recovered_len == 0 || recovered_len > parity_data.len() {
-                continue;
-            }
-
-            let mut recovered = parity_data[..recovered_len].to_vec();
-            for idx in (group..frag_count).step_by(stride) {
-                if let Some(frag) = self.fragments[idx].as_deref() {
-                    let limit = frag.len().min(recovered_len);
-                    for (dst, &src) in recovered[..limit].iter_mut().zip(frag[..limit].iter()) {
-                        *dst ^= src;
-                    }
-                }
-            }
-
-            self.fragments[missing_idx] = Some(recovered);
-            self.received_count += 1;
+        let Some(group) = fec_parity_group(frag_count, parity_idx) else {
+            return;
+        };
+        let Some(parity) = self.fec_parity.get(parity_idx).and_then(Option::as_deref) else {
+            return;
+        };
+        if parity.len() < 3 {
+            return;
         }
+
+        let mut missing_idx = None;
+        let mut missing_count = 0usize;
+        for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
+            if self.fragments[idx].is_none() {
+                missing_idx = Some(idx);
+                missing_count += 1;
+                if missing_count > 1 {
+                    return;
+                }
+            }
+        }
+
+        if missing_count != 1 {
+            return;
+        }
+        let Some(missing_idx) = missing_idx else {
+            return;
+        };
+
+        let mut recovered_len = u16::from_be_bytes([parity[0], parity[1]]);
+        let parity_data = &parity[2..];
+
+        for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
+            if let Some(frag) = self.fragments[idx].as_deref() {
+                let Ok(len) = u16::try_from(frag.len()) else {
+                    return;
+                };
+                recovered_len ^= len;
+            }
+        }
+
+        let recovered_len = usize::from(recovered_len);
+        if recovered_len == 0 || recovered_len > parity_data.len() {
+            return;
+        }
+
+        let mut recovered = parity_data[..recovered_len].to_vec();
+        for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
+            if let Some(frag) = self.fragments[idx].as_deref() {
+                xor_slice_in_place(&mut recovered, frag);
+            }
+        }
+
+        self.fragments[missing_idx] = Some(recovered);
+        self.received_count += 1;
     }
 
     fn insert_fragment(
@@ -350,14 +347,16 @@ impl InflightFrame {
                 && self.fec_parity[slot].is_none()
             {
                 self.fec_parity[slot] = Some(payload.to_vec());
-                self.try_recover_fec();
+                self.try_recover_fec_group(slot);
             }
         } else {
             let idx = usize::from(header.frag_idx);
             if self.fragments[idx].is_none() {
                 self.fragments[idx] = Some(payload.to_vec());
                 self.received_count += 1;
-                self.try_recover_fec();
+                if let Some(parity_idx) = fec_parity_index_for_data(self.fragments.len(), idx) {
+                    self.try_recover_fec_group(parity_idx);
+                }
             }
         }
         self.last_seen_us = now_us;
@@ -405,6 +404,7 @@ pub struct FrameReassembler {
     last_keyframe_request_us: Option<u64>,
     last_delivered_seq: Option<u64>,
     discarded_up_to: Option<u64>,
+    earliest_expiry_us: Option<u64>,
 }
 
 impl FrameReassembler {
@@ -421,6 +421,7 @@ impl FrameReassembler {
             last_keyframe_request_us: None,
             last_delivered_seq: None,
             discarded_up_to: None,
+            earliest_expiry_us: None,
         }
     }
 
@@ -443,18 +444,35 @@ impl FrameReassembler {
         !self.inflight.is_empty()
     }
 
+    /// Returns the currently configured maximum frame age in microseconds.
+    #[must_use]
+    pub const fn max_frame_age_us(&self) -> u64 {
+        self.config.max_frame_age_us
+    }
+
+    /// Dynamically updates the maximum in-flight frame age (e.g., scaled to observed QUIC RTT).
+    pub fn set_max_frame_age_us(&mut self, max_frame_age_us: u64) {
+        let clamped = max_frame_age_us.max(MIN_FRAME_AGE_US);
+        if self.config.max_frame_age_us != clamped {
+            self.config.max_frame_age_us = clamped;
+            self.refresh_earliest_expiry();
+        }
+    }
+
+    fn refresh_earliest_expiry(&mut self) {
+        self.earliest_expiry_us = self
+            .inflight
+            .values()
+            .map(|frame| self.frame_expiry_at_us(frame))
+            .min();
+    }
+
     /// Returns the remaining delay in microseconds until the earliest in-flight frame expires at
     /// `now_us`, `Some(0)` if at least one frame is already overdue, or `None` when no frames are
     /// in flight.
     #[must_use]
     pub fn next_expiry_delay_us(&self, now_us: u64) -> Option<u64> {
-        let earliest_first_seen = self
-            .inflight
-            .values()
-            .map(|frame| frame.first_seen_us)
-            .min()?;
-        let expiry_at = earliest_first_seen.saturating_add(self.config.max_frame_age_us);
-        Some(expiry_at.saturating_sub(now_us))
+        Some(self.earliest_expiry_us?.saturating_sub(now_us))
     }
 
     /// Feeds one raw video datagram received at monotonic timestamp `now_us`.
@@ -489,7 +507,11 @@ impl FrameReassembler {
                     frame.would_complete_with(&header, slice) && !self.is_expired(frame, now_us)
                 }));
 
-        if !completes_fresh_keyframe {
+        if !completes_fresh_keyframe
+            && self
+                .earliest_expiry_us
+                .is_some_and(|earliest| now_us >= earliest)
+        {
             self.expire_stale_into(now_us, &mut output);
             if self.is_late_or_discarded(header.frame_seq) {
                 if !header.is_fec_parity() {
@@ -501,8 +523,13 @@ impl FrameReassembler {
             }
         }
 
+        let mut expiry_dirty = false;
         if let Some(existing) = self.inflight.get_mut(&header.frame_seq) {
+            let was_large = existing.fragments.len() >= LARGE_FRAME_MIN_FRAGMENTS;
             existing.insert_fragment(&header, slice, now_us)?;
+            if was_large {
+                expiry_dirty = true;
+            }
         } else {
             if self.awaiting_keyframe
                 && !header.is_keyframe()
@@ -522,8 +549,13 @@ impl FrameReassembler {
                 return Ok(output);
             }
 
-            self.inflight
-                .insert(header.frame_seq, InflightFrame::new(header, slice, now_us));
+            let frame = InflightFrame::new(header, slice, now_us);
+            let frame_expiry = self.frame_expiry_at_us(&frame);
+            self.inflight.insert(header.frame_seq, frame);
+            self.earliest_expiry_us = Some(
+                self.earliest_expiry_us
+                    .map_or(frame_expiry, |prev| prev.min(frame_expiry)),
+            );
         }
 
         let is_complete = self
@@ -534,14 +566,19 @@ impl FrameReassembler {
         if is_complete && header.is_keyframe() {
             self.deliver_keyframe_jump(header.frame_seq, now_us, &mut output);
             self.drain_consecutive_ready(now_us, &mut output);
+            self.refresh_earliest_expiry();
             return Ok(output);
         }
 
+        let prev_len = self.inflight.len();
         if !self.awaiting_keyframe {
             self.drain_consecutive_ready(now_us, &mut output);
         }
 
         self.enforce_inflight_limit(now_us, &mut output);
+        if expiry_dirty || self.inflight.len() != prev_len {
+            self.refresh_earliest_expiry();
+        }
         Ok(output)
     }
 
@@ -553,8 +590,22 @@ impl FrameReassembler {
         output
     }
 
-    const fn is_expired(&self, frame: &InflightFrame, now_us: u64) -> bool {
-        now_us.saturating_sub(frame.first_seen_us) >= self.config.max_frame_age_us
+    fn frame_expiry_at_us(&self, frame: &InflightFrame) -> u64 {
+        let base_age = self.config.max_frame_age_us;
+        if frame.fragments.len() < LARGE_FRAME_MIN_FRAGMENTS {
+            frame.first_seen_us.saturating_add(base_age)
+        } else {
+            let idle_deadline = frame.last_seen_us.saturating_add(base_age);
+            let max_abs_age = base_age
+                .saturating_mul(3)
+                .max(LARGE_FRAME_MAX_ABSOLUTE_AGE_FLOOR_US);
+            let abs_deadline = frame.first_seen_us.saturating_add(max_abs_age);
+            idle_deadline.min(abs_deadline)
+        }
+    }
+
+    fn is_expired(&self, frame: &InflightFrame, now_us: u64) -> bool {
+        now_us >= self.frame_expiry_at_us(frame)
     }
 
     fn is_late_or_discarded(&self, seq: u64) -> bool {
@@ -704,5 +755,6 @@ impl FrameReassembler {
         self.awaiting_keyframe = true;
         self.last_keyframe_request_us = Some(now_us);
         output.request_keyframe = true;
+        self.refresh_earliest_expiry();
     }
 }

@@ -16,7 +16,32 @@
 //! | 46..48 | 2    | `payload_len` (`u16`) |
 //! | 48..   | `payload_len` | Fragment payload slice |
 
-use quickmote_media::{contains_parameter_sets, Codec, EncodedPacket};
+use quickmote_media::{
+    contains_hevc_parameter_sets, contains_parameter_sets, Codec, EncodedPacket,
+};
+
+fn packet_has_inline_param_sets(packet: &EncodedPacket) -> bool {
+    match packet.codec {
+        Codec::H264 => contains_parameter_sets(&packet.payload),
+        Codec::Hevc => contains_hevc_parameter_sets(&packet.payload),
+        Codec::Av1 => false,
+    }
+}
+
+/// XORs `src` into `dst` (up to `dst.len().min(src.len())`) using 8-byte word chunks so
+/// multi-hundred-fragment large-screen FEC parity runs at memory bandwidth speed.
+pub(crate) fn xor_slice_in_place(dst: &mut [u8], src: &[u8]) {
+    let limit = dst.len().min(src.len());
+    let (dst_chunks, dst_rem) = dst[..limit].as_chunks_mut::<8>();
+    let (src_chunks, src_rem) = src[..limit].as_chunks::<8>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        let word = u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s);
+        *d = word.to_ne_bytes();
+    }
+    for (d, &s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= s;
+    }
+}
 
 use crate::error::ProtocolError;
 
@@ -34,6 +59,124 @@ pub const FLAG_HAS_PARAM_SETS: u8 = 0x02;
 
 /// Header flag indicating the datagram carries an XOR FEC parity payload for this frame.
 pub const FLAG_FEC_PARITY: u8 = 0x04;
+
+/// Maximum number of data fragments protected by a single interleaved XOR FEC block on large
+/// frames.
+///
+/// Frames with `<= 16` fragments use one block (0, 1, or 2 parity datagrams total). Larger frames
+/// partition their data fragments into contiguous 16-fragment blocks, each carrying 2 interleaved
+/// XOR parity datagrams (or 1 for a single-fragment trailing block), maintaining ~12.5% FEC
+/// overhead while tolerating multi-packet WAN loss across large keyframes.
+pub const FEC_BLOCK_DATA_FRAGMENTS: usize = 16;
+
+/// Descriptor of the data-fragment group protected by one XOR FEC parity datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecParityGroup {
+    /// First data fragment index (inclusive) in this FEC block.
+    pub block_start: usize,
+    /// End data fragment index (exclusive) in this FEC block.
+    pub block_end: usize,
+    /// Interleaving stride inside this block (`1` for single-parity blocks, `2` for even/odd pairs).
+    pub stride: usize,
+    /// Interleaving lane offset inside this block (`0..stride`).
+    pub lane: usize,
+}
+
+/// Returns the total number of XOR FEC parity datagrams generated for a frame with `frag_count`
+/// data fragments.
+#[must_use]
+pub const fn fec_parity_count(frag_count: usize) -> usize {
+    if frag_count < 2 {
+        0
+    } else if frag_count < 6 {
+        1
+    } else {
+        let full_blocks = frag_count / FEC_BLOCK_DATA_FRAGMENTS;
+        let rem = frag_count % FEC_BLOCK_DATA_FRAGMENTS;
+        let rem_parity = match rem {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        full_blocks * 2 + rem_parity
+    }
+}
+
+/// Returns the [`FecParityGroup`] protected by `parity_idx` for a frame with `frag_count` data
+/// fragments, or `None` if `parity_idx` is out of range for `frag_count`.
+#[must_use]
+pub const fn fec_parity_group(frag_count: usize, parity_idx: usize) -> Option<FecParityGroup> {
+    if frag_count < 2 {
+        return None;
+    }
+    if frag_count < 6 {
+        if parity_idx == 0 {
+            return Some(FecParityGroup {
+                block_start: 0,
+                block_end: frag_count,
+                stride: 1,
+                lane: 0,
+            });
+        }
+        return None;
+    }
+
+    let block_idx = parity_idx / 2;
+    let lane = parity_idx % 2;
+    let Some(block_start) = block_idx.checked_mul(FEC_BLOCK_DATA_FRAGMENTS) else {
+        return None;
+    };
+    if block_start >= frag_count {
+        return None;
+    }
+    let block_end = if frag_count - block_start < FEC_BLOCK_DATA_FRAGMENTS {
+        frag_count
+    } else {
+        block_start + FEC_BLOCK_DATA_FRAGMENTS
+    };
+    let block_len = block_end - block_start;
+    if block_len == 1 {
+        if lane == 0 {
+            Some(FecParityGroup {
+                block_start,
+                block_end,
+                stride: 1,
+                lane: 0,
+            })
+        } else {
+            None
+        }
+    } else {
+        Some(FecParityGroup {
+            block_start,
+            block_end,
+            stride: 2,
+            lane,
+        })
+    }
+}
+
+/// Returns the FEC parity group index covering data fragment `data_idx` in a frame with
+/// `frag_count` data fragments, or `None` when FEC is not used or `data_idx >= frag_count`.
+#[must_use]
+pub const fn fec_parity_index_for_data(frag_count: usize, data_idx: usize) -> Option<usize> {
+    if frag_count < 2 || data_idx >= frag_count {
+        return None;
+    }
+    if frag_count < 6 {
+        return Some(0);
+    }
+    let block_idx = data_idx / FEC_BLOCK_DATA_FRAGMENTS;
+    let local_idx = data_idx % FEC_BLOCK_DATA_FRAGMENTS;
+    let block_start = block_idx * FEC_BLOCK_DATA_FRAGMENTS;
+    let block_len = if frag_count - block_start < FEC_BLOCK_DATA_FRAGMENTS {
+        frag_count - block_start
+    } else {
+        FEC_BLOCK_DATA_FRAGMENTS
+    };
+    let lane = if block_len == 1 { 0 } else { local_idx % 2 };
+    Some(block_idx * 2 + lane)
+}
 
 /// Parsed fixed-size header of a single Quickmote video datagram fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +260,7 @@ pub fn fragment_encoded_packet(
     if packet.is_keyframe {
         flags |= FLAG_KEYFRAME;
     }
-    if packet.codec == Codec::H264 && contains_parameter_sets(&packet.payload) {
+    if packet_has_inline_param_sets(packet) {
         flags |= FLAG_HAS_PARAM_SETS;
     }
 
@@ -151,16 +294,20 @@ pub fn fragment_encoded_packet(
     Ok(datagrams)
 }
 
-/// Splits an [`EncodedPacket`] into MTU-bounded QUIC video datagrams with single or 2-way
-/// interleaved XOR Forward Error Correction (FEC) parity datagrams for multi-fragment frames.
+/// Splits an [`EncodedPacket`] into MTU-bounded QUIC video datagrams with block-wise interleaved
+/// XOR Forward Error Correction (FEC) parity datagrams for multi-fragment frames.
 ///
 /// Every returned datagram (data and parity) is `<= max_datagram_bytes` bytes:
 /// - Single-fragment frames (`frag_count == 1`) emit only the single data datagram with no parity.
 /// - Frames with `2..=5` data fragments append 1 XOR parity datagram (`frag_idx = 0`) covering all
 ///   data fragments.
-/// - Frames with `>= 6` data fragments append 2 interleaved XOR parity datagrams covering even
-///   (`frag_idx = 0`, `idx % 2 == 0`) and odd (`frag_idx = 1`, `idx % 2 == 1`) data fragments,
-///   recovering any single lost datagram or any two consecutive lost datagrams.
+/// - Frames with `6..=16` data fragments append 2 interleaved XOR parity datagrams covering even
+///   (`frag_idx = 0`) and odd (`frag_idx = 1`) data fragments, recovering any single lost datagram
+///   or any two consecutive lost datagrams.
+/// - Large frames (`> 16` data fragments) partition data fragments into contiguous blocks of
+///   [`FEC_BLOCK_DATA_FRAGMENTS`] (`16`) fragments and interleave each block's parity datagrams
+///   immediately after its data fragments so packet loss across multi-hundred-fragment keyframes
+///   can be recovered locally per block (~12.5% overhead).
 ///
 /// Parity datagrams set [`FLAG_FEC_PARITY`] in `flags` and encode their payload as
 /// `[xor_len_be_u16 || xor_bytes]`.
@@ -198,49 +345,60 @@ pub fn fragment_encoded_packet_with_fec(
     if packet.is_keyframe {
         flags |= FLAG_KEYFRAME;
     }
-    if packet.codec == Codec::H264 && contains_parameter_sets(&packet.payload) {
+    if packet_has_inline_param_sets(packet) {
         flags |= FLAG_HAS_PARAM_SETS;
     }
 
-    let parity_count = if fragment_count < 2 {
-        0
-    } else if fragment_count < 6 {
-        1
+    let total_parity = fec_parity_count(fragment_count);
+    let parity_flags = flags | FLAG_FEC_PARITY;
+    let mut datagrams = Vec::with_capacity(fragment_count + total_parity);
+
+    let block_size = if fragment_count < 6 {
+        fragment_count.max(1)
     } else {
-        2
+        FEC_BLOCK_DATA_FRAGMENTS
     };
+    let mut next_parity_idx = 0usize;
 
-    let mut datagrams = Vec::with_capacity(fragment_count + parity_count);
-    for (idx, chunk) in packet.payload.chunks(max_chunk_bytes).enumerate() {
-        let frag_idx = u16::try_from(idx).map_err(|_| ProtocolError::TooManyFragments {
-            fragment_count,
-            max_fragments: u16::MAX,
-        })?;
-        let payload_len =
-            u16::try_from(chunk.len()).map_err(|_| ProtocolError::PayloadLengthMismatch {
-                declared: usize::from(u16::MAX),
-                actual: chunk.len(),
+    let mut xor_scratch = Vec::with_capacity(max_chunk_bytes);
+
+    for block_start in (0..fragment_count).step_by(block_size) {
+        let block_end = (block_start + block_size).min(fragment_count);
+        for idx in block_start..block_end {
+            let start = idx * max_chunk_bytes;
+            let end = (start + max_chunk_bytes).min(packet.payload.len());
+            let chunk = &packet.payload[start..end];
+            let frag_idx = u16::try_from(idx).map_err(|_| ProtocolError::TooManyFragments {
+                fragment_count,
+                max_fragments: u16::MAX,
             })?;
+            let payload_len =
+                u16::try_from(chunk.len()).map_err(|_| ProtocolError::PayloadLengthMismatch {
+                    declared: usize::from(u16::MAX),
+                    actual: chunk.len(),
+                })?;
 
-        let mut buf = Vec::with_capacity(VIDEO_DATAGRAM_HEADER_LEN + chunk.len());
-        write_datagram_header(&mut buf, packet, frag_idx, frag_count, flags, payload_len);
-        buf.extend_from_slice(chunk);
-        datagrams.push(buf);
-    }
+            let mut buf = Vec::with_capacity(VIDEO_DATAGRAM_HEADER_LEN + chunk.len());
+            write_datagram_header(&mut buf, packet, frag_idx, frag_count, flags, payload_len);
+            buf.extend_from_slice(chunk);
+            datagrams.push(buf);
+        }
 
-    if parity_count > 0 {
-        let parity_flags = flags | FLAG_FEC_PARITY;
-        for group in 0..parity_count {
+        while let Some(group) = fec_parity_group(fragment_count, next_parity_idx) {
+            if group.block_start != block_start {
+                break;
+            }
             let mut max_len = 0usize;
-            for idx in (group..fragment_count).step_by(parity_count) {
+            for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
                 let start = idx * max_chunk_bytes;
                 let end = (start + max_chunk_bytes).min(packet.payload.len());
                 max_len = max_len.max(end - start);
             }
 
             let mut xor_len = 0u16;
-            let mut xor_bytes = vec![0u8; max_len];
-            for idx in (group..fragment_count).step_by(parity_count) {
+            xor_scratch.clear();
+            xor_scratch.resize(max_len, 0u8);
+            for idx in (group.block_start + group.lane..group.block_end).step_by(group.stride) {
                 let start = idx * max_chunk_bytes;
                 let end = (start + max_chunk_bytes).min(packet.payload.len());
                 let chunk = &packet.payload[start..end];
@@ -251,9 +409,7 @@ pub fn fragment_encoded_packet_with_fec(
                     }
                 })?;
                 xor_len ^= chunk_len;
-                for (dst, &src) in xor_bytes.iter_mut().zip(chunk.iter()) {
-                    *dst ^= src;
-                }
+                xor_slice_in_place(&mut xor_scratch, chunk);
             }
 
             let parity_payload_len = 2 + max_len;
@@ -263,10 +419,11 @@ pub fn fragment_encoded_packet_with_fec(
                     actual: parity_payload_len,
                 }
             })?;
-            let parity_idx = u16::try_from(group).map_err(|_| ProtocolError::TooManyFragments {
-                fragment_count,
-                max_fragments: u16::MAX,
-            })?;
+            let parity_idx =
+                u16::try_from(next_parity_idx).map_err(|_| ProtocolError::TooManyFragments {
+                    fragment_count,
+                    max_fragments: u16::MAX,
+                })?;
 
             let mut buf = Vec::with_capacity(VIDEO_DATAGRAM_HEADER_LEN + parity_payload_len);
             write_datagram_header(
@@ -278,8 +435,9 @@ pub fn fragment_encoded_packet_with_fec(
                 payload_len,
             );
             buf.extend_from_slice(&xor_len.to_be_bytes());
-            buf.extend_from_slice(&xor_bytes);
+            buf.extend_from_slice(&xor_scratch);
             datagrams.push(buf);
+            next_parity_idx += 1;
         }
     }
 
@@ -330,8 +488,7 @@ pub fn parse_video_datagram(bytes: &[u8]) -> Result<(VideoDatagramHeader, &[u8])
 
     let is_fec_parity = (flags & FLAG_FEC_PARITY) != 0;
     if is_fec_parity {
-        let expected_parity_count = if frag_count >= 6 { 2 } else { 1 };
-        if frag_count < 2 || frag_idx >= expected_parity_count {
+        if fec_parity_group(usize::from(frag_count), usize::from(frag_idx)).is_none() {
             return Err(ProtocolError::InvalidFragmentIndex {
                 frag_idx,
                 frag_count,
