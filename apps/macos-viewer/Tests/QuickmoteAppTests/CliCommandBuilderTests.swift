@@ -353,4 +353,32 @@ final class CliCommandBuilderTests: XCTestCase {
             "/opt/homebrew/bin/quickmote-m2"
         )
     }
+
+    func testBundledAppViewerBinaryPrefersAppBundleExecutableForTccPermissions() {
+        let appExe = "/Applications/Quickmote.app/Contents/MacOS/Quickmote"
+        let siblingViewer = "/Applications/Quickmote.app/Contents/MacOS/QuickmoteViewer"
+        let existing: Set<String> = [appExe, siblingViewer]
+
+        let bundleResolver = BinaryPathResolver(
+            bundleExecutableDir: "/Applications/Quickmote.app/Contents/MacOS",
+            workingDirectory: "/",
+            pathEnvironment: "/usr/bin",
+            isExecutableFile: { existing.contains($0) }
+        )
+        XCTAssertEqual(
+            bundleResolver.resolveBundledAppViewerBinary(bundleExecutablePath: appExe),
+            appExe
+        )
+
+        // Outside an .app bundle (e.g. swift run Quickmote), return nil so caller uses QuickmoteViewer.
+        let devExe = "/workspace/quickmote/apps/macos-viewer/.build/debug/Quickmote"
+        let devResolver = BinaryPathResolver(
+            bundleExecutableDir: "/workspace/quickmote/apps/macos-viewer/.build/debug",
+            workingDirectory: "/workspace/quickmote",
+            pathEnvironment: "/usr/bin",
+            isExecutableFile: { $0 == devExe }
+        )
+        XCTAssertNil(devResolver.resolveBundledAppViewerBinary(bundleExecutablePath: devExe))
+        XCTAssertNil(bundleResolver.resolveBundledAppViewerBinary(bundleExecutablePath: nil))
+    }
 }

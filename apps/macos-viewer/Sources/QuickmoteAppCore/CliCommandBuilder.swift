@@ -409,6 +409,22 @@ public struct BinaryPathResolver: Sendable {
         )
     }
 
+    /// When running from a packaged `.app` bundle (`.../Quickmote.app/Contents/MacOS/Quickmote`),
+    /// returns the bundle's main executable so spawned viewer windows inherit `io.quickmote.app`'s
+    /// exact macOS Accessibility & Input Monitoring TCC identity instead of an unbound helper binary.
+    public func resolveBundledAppViewerBinary(bundleExecutablePath: String?) -> String? {
+        guard let rawPath = bundleExecutablePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty
+        else {
+            return nil
+        }
+        let standardized = (rawPath as NSString).standardizingPath
+        guard standardized.contains(".app/Contents/MacOS/"), isExecutableFile(standardized) else {
+            return nil
+        }
+        return standardized
+    }
+
     private func resolveBinary(named name: String, repoRelativeCandidates: [String]) -> String? {
         // 1. Sibling inside the .app bundle Contents/MacOS/ (or .build/<cfg>/ directory)
         if let dir = bundleExecutableDir, !dir.isEmpty {

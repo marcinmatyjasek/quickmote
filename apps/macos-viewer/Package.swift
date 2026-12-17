@@ -38,9 +38,14 @@ let package = Package(
             name: "QuickmoteViewerCore",
             path: "Sources/QuickmoteViewerCore"
         ),
+        .target(
+            name: "QuickmoteViewerUI",
+            dependencies: ["QuickmoteViewerCore"],
+            path: "Sources/QuickmoteViewerUI"
+        ),
         .executableTarget(
             name: "QuickmoteViewer",
-            dependencies: ["QuickmoteViewerCore"],
+            dependencies: ["QuickmoteViewerCore", "QuickmoteViewerUI"],
             path: "Sources/QuickmoteViewer"
         ),
         .testTarget(
@@ -68,7 +73,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "Quickmote",
-            dependencies: ["QuickmoteAppCore"],
+            dependencies: ["QuickmoteAppCore", "QuickmoteViewerCore", "QuickmoteViewerUI"],
             path: "Sources/QuickmoteApp"
         ),
         .testTarget(

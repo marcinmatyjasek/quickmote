@@ -303,7 +303,10 @@ final class ViewerAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             state.gestureInterception = .unavailable
             if !loggedTapUnavailable {
                 loggedTapUnavailable = true
-                let note = "touchpad: CGEventTap unavailable (grant Accessibility / Input Monitoring to Quickmote to block macOS 3/4-finger system gestures)\n"
+                let axTrusted = AXIsProcessTrusted()
+                let listenAccess = CGPreflightListenEventAccess()
+                let bundleId = Bundle.main.bundleIdentifier ?? "unbound"
+                let note = "touchpad: CGEventTap unavailable (axTrusted=\(axTrusted), inputMonitoring=\(listenAccess), bundleId=\(bundleId); grant Accessibility / Input Monitoring to Quickmote to block macOS 3/4-finger system gestures)\n"
                 FileHandle.standardError.write(Data(note.utf8))
             }
             return

@@ -343,4 +343,28 @@ final class AppModelsTests: XCTestCase {
         XCTAssertTrue(MacPermissionSettingsURL.inputMonitoring.hasPrefix("x-apple.systempreferences:"))
         XCTAssertTrue(MacPermissionSettingsURL.screenRecording.hasPrefix("x-apple.systempreferences:"))
     }
+
+    func testAppLaunchModeDetectsViewerInvocationsCleanly() {
+        XCTAssertFalse(AppLaunchMode.isViewerInvocation([]))
+        XCTAssertFalse(AppLaunchMode.isViewerInvocation(["--lang", "pl"]))
+        XCTAssertFalse(AppLaunchMode.isViewerInvocation(["--self-test"]))
+        XCTAssertFalse(AppLaunchMode.isViewerInvocation(["-psn_0_12345"]))
+
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--viewer"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--lang", "pl", "--title", "marcin-linux", "--enable-input"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--lang", "en", "--title=Work Linux"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--touchpad-passthrough"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--show-local-cursor"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--hud", "off"]))
+        XCTAssertTrue(AppLaunchMode.isViewerInvocation(["--input-mode=physical"]))
+
+        XCTAssertEqual(
+            AppLaunchMode.viewerArguments(from: ["--viewer", "--lang", "pl", "--enable-input"]),
+            ["--lang", "pl", "--enable-input"]
+        )
+        XCTAssertEqual(
+            AppLaunchMode.viewerArguments(from: ["--lang", "pl", "--title", "Linux"]),
+            ["--lang", "pl", "--title", "Linux"]
+        )
+    }
 }

@@ -79,8 +79,13 @@ final class QuickmoteStore: ObservableObject {
         }
         self.settings = loaded
         self.cliBinaryPath = resolver.resolveQuickmoteCli()
-        self.viewerBinaryPath = resolver.resolveViewerBinary()
+        self.viewerBinaryPath = resolveEffectiveViewerBinary()
         refreshPermissions()
+    }
+
+    private func resolveEffectiveViewerBinary() -> String? {
+        resolver.resolveBundledAppViewerBinary(bundleExecutablePath: Bundle.main.executablePath)
+            ?? resolver.resolveViewerBinary()
     }
 
     func refreshPermissions() {
@@ -165,7 +170,7 @@ final class QuickmoteStore: ObservableObject {
 
     func refreshAll(silent: Bool = false) {
         cliBinaryPath = resolver.resolveQuickmoteCli()
-        viewerBinaryPath = resolver.resolveViewerBinary()
+        viewerBinaryPath = resolveEffectiveViewerBinary()
         refreshPermissions()
 
         if !silent {
@@ -379,7 +384,7 @@ final class QuickmoteStore: ObservableObject {
             return
         }
 
-        let viewerPath = resolver.resolveViewerBinary()
+        let viewerPath = resolveEffectiveViewerBinary()
         let deviceIsLoopback = device.address?.hasPrefix("127.0.0.1:") == true
             || device.address?.hasPrefix("[::1]:") == true
 

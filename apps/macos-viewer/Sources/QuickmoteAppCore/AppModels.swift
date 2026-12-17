@@ -675,3 +675,38 @@ public struct MacPermissionsSnapshot: Equatable, Sendable {
         !accessibilityGranted
     }
 }
+
+/// Pure classifier deciding whether a `Quickmote` invocation should run the embedded native viewer
+/// (sharing `Quickmote.app`'s `io.quickmote.app` macOS TCC permissions) or the desktop dashboard.
+public enum AppLaunchMode {
+    private static let viewerOnlyFlags: Set<String> = [
+        "--viewer",
+        "--title",
+        "--hud",
+        "--enable-input",
+        "--input-mode",
+        "--touchpad-passthrough",
+        "--show-local-cursor",
+    ]
+
+    /// Returns `true` when `arguments` (excluding `argv[0]`) contain any viewer-specific CLI flag.
+    public static func isViewerInvocation(_ arguments: [String]) -> Bool {
+        for arg in arguments {
+            let flag: String
+            if arg.hasPrefix("--"), let eqIdx = arg.firstIndex(of: "=") {
+                flag = String(arg[..<eqIdx])
+            } else {
+                flag = arg
+            }
+            if viewerOnlyFlags.contains(flag) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Strips the optional `--viewer` selector so the remaining arguments parse directly with `ViewerCliOptions`.
+    public static func viewerArguments(from arguments: [String]) -> [String] {
+        arguments.filter { $0 != "--viewer" }
+    }
+}
