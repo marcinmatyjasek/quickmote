@@ -234,6 +234,10 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._pressed_evdev_keys: set[int] = set()
             self._last_pointer_norm: Optional[tuple[int, int]] = None
             self._last_pointer_ts_us = 0
+            self._pending_pointer_norm: Optional[tuple[int, int]] = None
+            self._pointer_flush_source_id: Optional[int] = None
+            self._local_cursor_hidden = False
+            self._shortcuts_inhibited = False
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
             self._reader_started = False
@@ -634,6 +638,91 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                     )
             return True
 
+        def _update_local_cursor(self) -> None:
+            if self._picture is None:
+                return
+            toolbar_visible = bool(
+                self._toolbar_revealer is not None
+                and self._toolbar_revealer.get_reveal_child()
+            )
+            window_active = bool(self._window is not None and self._window.is_active())
+            should_hide = (
+                config.enable_input
+                and self._keyboard_captured
+                and window_active
+                and self._pointer_widget_pos is not None
+                and not toolbar_visible
+                and self._video_width > 0
+            )
+            if should_hide != self._local_cursor_hidden:
+                self._local_cursor_hidden = should_hide
+                self._picture.set_cursor_from_name("none" if should_hide else "default")
+
+        def _sync_system_shortcuts_inhibit(self) -> None:
+            if self._window is None:
+                return
+            surface = self._window.get_surface()
+            if surface is None:
+                return
+            want_inhibit = (
+                config.enable_input
+                and self._keyboard_captured
+                and bool(self._window.is_active())
+            )
+            if want_inhibit == self._shortcuts_inhibited:
+                return
+            try:
+                if want_inhibit:
+                    inhibit = getattr(surface, "inhibit_system_shortcuts", None)
+                    if callable(inhibit):
+                        inhibit(None)
+                        self._shortcuts_inhibited = True
+                else:
+                    restore = getattr(surface, "restore_system_shortcuts", None)
+                    if callable(restore):
+                        restore()
+                    self._shortcuts_inhibited = False
+            except Exception:
+                self._shortcuts_inhibited = False
+
+        def _stop_pointer_flush_timer(self) -> None:
+            self._pending_pointer_norm = None
+            if self._pointer_flush_source_id is not None:
+                GLib.source_remove(self._pointer_flush_source_id)
+                self._pointer_flush_source_id = None
+
+        def _flush_pending_pointer(self) -> bool:
+            self._pointer_flush_source_id = None
+            pending = self._pending_pointer_norm
+            self._pending_pointer_norm = None
+            if input_writer is None or pending is None or pending == self._last_pointer_norm:
+                return False
+            now_us = monotonic_us()
+            self._last_pointer_norm = pending
+            self._last_pointer_ts_us = now_us
+            input_writer.write_packet(
+                InputPipeEncoder.encode_pointer(pending[0], pending[1], now_us)
+            )
+            return False
+
+        def _send_pointer_norm(self, mapped: tuple[int, int]) -> None:
+            if input_writer is None or mapped == self._last_pointer_norm:
+                return
+            now_us = monotonic_us()
+            if (now_us - self._last_pointer_ts_us) < POINTER_MIN_INTERVAL_US:
+                self._pending_pointer_norm = mapped
+                if self._pointer_flush_source_id is None:
+                    self._pointer_flush_source_id = GLib.timeout_add(
+                        5, self._flush_pending_pointer
+                    )
+                return
+            self._pending_pointer_norm = None
+            self._last_pointer_norm = mapped
+            self._last_pointer_ts_us = now_us
+            input_writer.write_packet(
+                InputPipeEncoder.encode_pointer(mapped[0], mapped[1], now_us)
+            )
+
         def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
             self._pointer_widget_pos = (float(x), float(y))
             if self._toolbar_revealer is not None:
@@ -641,6 +730,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                     self._toolbar_revealer.set_reveal_child(True)
                 elif y > TOOLBAR_HIDE_Y_PX:
                     self._toolbar_revealer.set_reveal_child(False)
+            self._update_local_cursor()
 
             if self._picture is not None:
                 view_w = float(self._picture.get_width())
@@ -659,23 +749,14 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             mapped = self._map_picture_coords(x, y)
             if mapped is None:
                 return
-            now_us = monotonic_us()
-            if (
-                mapped == self._last_pointer_norm
-                or (now_us - self._last_pointer_ts_us) < POINTER_MIN_INTERVAL_US
-            ):
-                return
-            self._last_pointer_norm = mapped
-            self._last_pointer_ts_us = now_us
-            input_writer.write_packet(
-                InputPipeEncoder.encode_pointer(mapped[0], mapped[1], now_us)
-            )
+            self._send_pointer_norm(mapped)
 
         def _on_pointer_leave(self, _ctrl: Any) -> None:
             self._pointer_widget_pos = None
             self._stop_edge_pan_timer()
             if self._toolbar_revealer is not None:
                 self._toolbar_revealer.set_reveal_child(False)
+            self._update_local_cursor()
 
         def _emit_mouse_button(
             self, gesture: Any, state: str, x: float, y: float
@@ -866,6 +947,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
         def _emit_release_all(self) -> None:
             self._stop_edge_pan_timer()
+            self._stop_pointer_flush_timer()
             touchpad_synth.reset()
             self._pressed_evdev_keys.clear()
             if input_writer is not None:
@@ -880,6 +962,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_window_active_changed(self, window: Any, _pspec: Any) -> None:
             if not window.is_active():
                 self._emit_release_all()
+            self._update_local_cursor()
+            self._sync_system_shortcuts_inhibit()
 
         def _on_close_request(self, _window: Any) -> bool:
             self._emit_release_all()
@@ -930,6 +1014,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._keyboard_captured = not self._keyboard_captured
             if not self._keyboard_captured:
                 self._emit_release_all()
+            self._update_local_cursor()
+            self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
                 self._capture_btn.set_label(
                     loc.release_keyboard
