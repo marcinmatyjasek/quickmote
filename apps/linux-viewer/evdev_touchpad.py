@@ -398,7 +398,9 @@ class UinputTouchpadProxy:
         self._fd: Optional[int] = fd
 
     @classmethod
-    def clone_from_evdev(cls, phys_fd: int) -> Optional[UinputTouchpadProxy]:
+    def clone_from_evdev(
+        cls, phys_fd: int, err_stream: TextIO = sys.stderr
+    ) -> Optional[UinputTouchpadProxy]:
         """Creates a uinput clone matching ``phys_fd``'s capabilities and axis ranges."""
         try:
             uinput_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
@@ -461,7 +463,11 @@ class UinputTouchpadProxy:
             # Brief settle so udev/libinput attaches to the proxy before grabbing.
             time.sleep(0.05)
             return cls(uinput_fd)
-        except OSError:
+        except OSError as exc:
+            err_stream.write(
+                f"Warning: failed creating /dev/uinput touchpad proxy ({exc}); falling back to grab-only mode.\n"
+            )
+            err_stream.flush()
             try:
                 os.close(uinput_fd)
             except OSError:
@@ -602,7 +608,7 @@ class EvdevTouchpadReader:
         except OSError:
             return False
 
-        proxy = UinputTouchpadProxy.clone_from_evdev(fd)
+        proxy = UinputTouchpadProxy.clone_from_evdev(fd, err_stream=self._err_stream)
         self._fd = fd
         self._proxy = proxy
         self._device_name = name

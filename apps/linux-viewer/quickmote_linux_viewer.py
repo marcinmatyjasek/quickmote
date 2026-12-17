@@ -407,9 +407,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 )
                 if evdev_reader.start():
                     self._evdev_touchpad = evdev_reader
-                    evdev_reader.set_window_active(
-                        bool(window.is_active()) and self._keyboard_captured
-                    )
+                    self._sync_evdev_touchpad()
             if not self._reader_started:
                 self._reader_started = True
                 reader = threading.Thread(
@@ -420,8 +418,9 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 reader.start()
 
         def _attach_controllers(self, picture: Any, window: Any) -> None:
-            # Pointer motion controller (also controls top toolbar reveal)
+            # Pointer motion controller (also controls top toolbar reveal and gesture routing)
             motion = Gtk.EventControllerMotion()
+            motion.connect("enter", self._on_pointer_enter)
             motion.connect("motion", self._on_pointer_motion)
             motion.connect("leave", self._on_pointer_leave)
             picture.add_controller(motion)
@@ -760,7 +759,22 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 InputPipeEncoder.encode_pointer(mapped[0], mapped[1], now_us)
             )
 
+        def _sync_evdev_touchpad(self) -> None:
+            if self._evdev_touchpad is None:
+                return
+            window_active = bool(self._window is not None and self._window.is_active())
+            pointer_inside = self._pointer_widget_pos is not None
+            self._evdev_touchpad.set_window_active(
+                window_active and self._keyboard_captured and pointer_inside
+            )
+
+        def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
+            self._pointer_widget_pos = (float(x), float(y))
+            self._update_local_cursor()
+            self._sync_evdev_touchpad()
+
         def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
+            was_outside = self._pointer_widget_pos is None
             self._pointer_widget_pos = (float(x), float(y))
             if self._toolbar_revealer is not None:
                 if y <= TOOLBAR_SHOW_Y_PX:
@@ -768,6 +782,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 elif y > TOOLBAR_HIDE_Y_PX:
                     self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
+            if was_outside:
+                self._sync_evdev_touchpad()
 
             if self._picture is not None:
                 view_w = float(self._picture.get_width())
@@ -794,6 +810,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             if self._toolbar_revealer is not None:
                 self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
+            self._sync_evdev_touchpad()
 
         def _emit_mouse_button(
             self, gesture: Any, state: str, x: float, y: float
@@ -998,12 +1015,9 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
         def _on_window_active_changed(self, window: Any, _pspec: Any) -> None:
             is_active = bool(window.is_active())
-            if self._evdev_touchpad is not None:
-                self._evdev_touchpad.set_window_active(
-                    is_active and self._keyboard_captured
-                )
             if not is_active:
                 self._emit_release_all()
+            self._sync_evdev_touchpad()
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
 
@@ -1059,11 +1073,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._keyboard_captured = not self._keyboard_captured
             if not self._keyboard_captured:
                 self._emit_release_all()
-            if self._evdev_touchpad is not None:
-                self._evdev_touchpad.set_window_active(
-                    bool(self._window is not None and self._window.is_active())
-                    and self._keyboard_captured
-                )
+            self._sync_evdev_touchpad()
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
