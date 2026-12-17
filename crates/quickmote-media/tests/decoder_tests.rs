@@ -1,9 +1,10 @@
 use quickmote_media::{
-    build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_encoders,
-    probe_ffmpeg_hwaccels, select_decoder_backend, Codec, DecodedFrame, DecoderBackendKind,
-    DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
-    FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder, FrameTimestamps,
-    MediaError, PixelFormat, RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
+    build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_decoder_usable,
+    probe_ffmpeg_encoders, probe_ffmpeg_hwaccels, select_decoder_backend, Codec, DecodedFrame,
+    DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind,
+    EncoderConfig, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder,
+    FrameTimestamps, MediaError, PixelFormat, RawFrame, VideoDecoder, VideoDimensions,
+    VideoEncoder,
 };
 
 fn base_decoder_config(policy: DecoderSelectionPolicy) -> DecoderConfig {
@@ -390,6 +391,20 @@ fn ffmpeg_decoder_rejects_fake_backend() {
     let err2 = FfmpegH264Decoder::with_backend(DecoderBackendKind::Fake, cfg)
         .expect_err("FfmpegH264Decoder::with_backend must reject Fake");
     assert!(matches!(err2, MediaError::NoSuitableBackend { .. }));
+
+    let err3 = probe_ffmpeg_decoder_usable(DecoderBackendKind::Fake)
+        .expect_err("probe_ffmpeg_decoder_usable must reject Fake");
+    assert!(matches!(err3, MediaError::NoSuitableBackend { .. }));
+}
+
+#[test]
+fn probe_ffmpeg_decoder_usable_accepts_software_when_ffmpeg_is_installed() {
+    let caps = probe_ffmpeg_encoders();
+    if caps.available_backends.is_empty() {
+        return;
+    }
+    probe_ffmpeg_decoder_usable(DecoderBackendKind::SoftwareH264)
+        .expect("software H.264 probe should succeed when ffmpeg is available");
 }
 
 #[test]

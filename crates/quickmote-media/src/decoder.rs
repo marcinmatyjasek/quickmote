@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crate::h264::{contains_keyframe, parse_annex_b_nals};
-use crate::types::{Codec, EncodedPacket, MediaError, PixelFormat, VideoDimensions};
+use crate::types::{
+    Codec, EncodedPacket, EncoderBackendKind, MediaError, PixelFormat, VideoDimensions,
+};
 
 /// Video decoder backend implementation category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -219,6 +221,22 @@ pub fn parse_ffmpeg_hwaccels_output(output: &str) -> Vec<DecoderBackendKind> {
     backends
 }
 
+const fn preferred_hw_decoder_backends() -> [DecoderBackendKind; 3] {
+    if cfg!(target_os = "macos") {
+        [
+            DecoderBackendKind::VideoToolbox,
+            DecoderBackendKind::VaApi,
+            DecoderBackendKind::Nvenc,
+        ]
+    } else {
+        [
+            DecoderBackendKind::VaApi,
+            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::VideoToolbox,
+        ]
+    }
+}
+
 /// Selects a [`DecoderBackendKind`] according to `policy` and the list of available hardware
 /// accelerators.
 ///
@@ -250,21 +268,7 @@ pub fn select_decoder_backend(
             Ok(backend)
         }
         DecoderSelectionPolicy::AutoHardwareFirst => {
-            let preference: [DecoderBackendKind; 3] = if cfg!(target_os = "macos") {
-                [
-                    DecoderBackendKind::VideoToolbox,
-                    DecoderBackendKind::VaApi,
-                    DecoderBackendKind::Nvenc,
-                ]
-            } else {
-                [
-                    DecoderBackendKind::VaApi,
-                    DecoderBackendKind::Nvenc,
-                    DecoderBackendKind::VideoToolbox,
-                ]
-            };
-
-            for candidate in preference {
+            for candidate in preferred_hw_decoder_backends() {
                 if available_hw.contains(&candidate) {
                     return Ok(candidate);
                 }
@@ -486,6 +490,79 @@ impl VideoDecoder for FakeVideoDecoder {
     }
 }
 
+/// Minimal 320x180 yuv420p Baseline Annex-B H.264 IDR keyframe (SPS + PPS + IDR slice)
+/// used for runtime FFmpeg hardware decoder probing without requiring an H.264 encoder.
+const PROBE_H264_IDR_320X180: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x0D, 0xDC, 0x14, 0x19, 0xF9, 0xF0, 0x11, 0x00, 0x00,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x8F, 0x14, 0x2B, 0x80, 0x00, 0x00, 0x00, 0x01,
+    0x68, 0xCE, 0x01, 0x94, 0xB2, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3B, 0xC9, 0x8A, 0x00, 0x05,
+    0x64, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4, 0xE4,
+    0xE4, 0xE4, 0xE4, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+    0xF0, 0x00, 0x00, 0x01, 0x65, 0x02, 0x88, 0x88, 0x43, 0xBC, 0x98, 0xA0, 0x00, 0x56, 0x4E, 0x4E,
+    0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E, 0x4E,
+    0x4E, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA,
+    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAF, 0x00, 0x00,
+    0x01, 0x65, 0x01, 0x42, 0x22, 0x10, 0xEF, 0x26, 0x28, 0x00, 0x15, 0x93, 0x93, 0x93, 0x93, 0x93,
+    0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0x93, 0xAE, 0xBA,
+    0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB,
+    0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xAE,
+    0xBA, 0xEB, 0xAE, 0xBA, 0xEB, 0xC0,
+];
+
+/// Runs a lightweight single-frame H.264 decode probe through `ffmpeg` to verify that `backend`
+/// can initialize its hardware device and emit a decoded frame at runtime on the current host.
+///
+/// This distinguishes accelerators merely compiled into `ffmpeg` (such as `vaapi` on stock Linux
+/// packages running on NVIDIA-only hosts) from backends whose GPU drivers and render devices
+/// actually initialize cleanly.
+///
+/// # Errors
+///
+/// Returns [`MediaError::NoSuitableBackend`] if `backend` is [`DecoderBackendKind::Fake`], or
+/// [`MediaError::EncoderProcess`] / [`MediaError::Io`] if `ffmpeg` fails to initialize or decode
+/// the probe keyframe.
+pub fn probe_ffmpeg_decoder_usable(backend: DecoderBackendKind) -> Result<(), MediaError> {
+    if backend == DecoderBackendKind::Fake {
+        return Err(MediaError::NoSuitableBackend {
+            policy: "ffmpeg-decoder-probe".to_string(),
+            reason: "fake decoder does not use ffmpeg".to_string(),
+        });
+    }
+
+    let dimensions = VideoDimensions::new(320, 180)?;
+    let probe_config = DecoderConfig {
+        dimensions,
+        output_format: PixelFormat::Bgra8,
+        policy: DecoderSelectionPolicy::Manual(backend),
+    };
+    let probe_packet = EncodedPacket {
+        sequence: 0,
+        codec: Codec::H264,
+        backend: EncoderBackendKind::SoftwareX264,
+        is_keyframe: true,
+        capture_start_us: 0,
+        capture_done_us: 0,
+        encode_start_us: 0,
+        encode_done_us: 0,
+        payload: PROBE_H264_IDR_320X180.to_vec(),
+    };
+
+    let mut decoder = FfmpegH264Decoder::with_backend(backend, probe_config)?;
+    let mut frames = decoder.decode(&probe_packet)?;
+    frames.extend(decoder.flush()?);
+
+    if frames.is_empty() {
+        return Err(MediaError::EncoderProcess {
+            message: format!("ffmpeg decoder ({backend}) probe produced no decoded frames"),
+        });
+    }
+
+    Ok(())
+}
+
 /// Probes the local `ffmpeg` binary (`ffmpeg -hide_banner -hwaccels`) to discover available
 /// hardware decoder accelerators.
 ///
@@ -554,39 +631,53 @@ impl fmt::Debug for FfmpegH264Decoder {
 }
 
 impl FfmpegH264Decoder {
-    /// Creates an [`FfmpegH264Decoder`] by probing hardware accelerators and selecting a backend
-    /// according to `config.policy`.
+    /// Creates an [`FfmpegH264Decoder`] by probing hardware accelerators at runtime and selecting a
+    /// backend according to `config.policy`.
     ///
-    /// Under [`DecoderSelectionPolicy::AutoHardwareFirst`], if spawning a selected hardware
-    /// backend fails cleanly, this method falls back to [`DecoderBackendKind::SoftwareH264`].
+    /// Under [`DecoderSelectionPolicy::AutoHardwareFirst`], each compiled-in hardware accelerator
+    /// is verified in platform preference order via [`probe_ffmpeg_decoder_usable`] so broken
+    /// drivers (for example, `vaapi` on an NVIDIA-only Linux host) are skipped in favor of the
+    /// next working hardware accelerator (such as `cuda`), falling back to
+    /// [`DecoderBackendKind::SoftwareH264`] if no hardware accelerator is usable at runtime.
     ///
     /// # Errors
     ///
     /// Returns [`MediaError::InvalidDimensions`] if `config` is invalid,
     /// [`MediaError::NoSuitableBackend`] if the policy selects an unavailable or unsupported
-    /// backend, or [`MediaError::EncoderProcess`] if spawning `ffmpeg` fails.
+    /// backend, or [`MediaError::EncoderProcess`] if spawning or probing `ffmpeg` fails.
     pub fn new(config: DecoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
 
-        let available_hw = match config.policy {
-            DecoderSelectionPolicy::SoftwareOnly => Vec::new(),
-            DecoderSelectionPolicy::Manual(b) if !b.is_hardware() => Vec::new(),
-            DecoderSelectionPolicy::AutoHardwareFirst | DecoderSelectionPolicy::Manual(_) => {
-                probe_ffmpeg_hwaccels()
-            }
-        };
-
-        let backend = select_decoder_backend(config.policy, &available_hw)?;
-
-        match Self::with_backend(backend, config.clone()) {
-            Ok(decoder) => Ok(decoder),
-            Err(_)
-                if config.policy == DecoderSelectionPolicy::AutoHardwareFirst
-                    && backend.is_hardware() =>
-            {
+        match config.policy {
+            DecoderSelectionPolicy::SoftwareOnly => {
                 Self::with_backend(DecoderBackendKind::SoftwareH264, config)
             }
-            Err(err) => Err(err),
+            DecoderSelectionPolicy::Manual(backend) => {
+                let available_hw = if backend.is_hardware() {
+                    probe_ffmpeg_hwaccels()
+                } else {
+                    Vec::new()
+                };
+                let selected = select_decoder_backend(config.policy, &available_hw)?;
+                if selected.is_hardware() {
+                    probe_ffmpeg_decoder_usable(selected)?;
+                }
+                Self::with_backend(selected, config)
+            }
+            DecoderSelectionPolicy::AutoHardwareFirst => {
+                let available_hw = probe_ffmpeg_hwaccels();
+                for candidate in preferred_hw_decoder_backends() {
+                    if !available_hw.contains(&candidate) {
+                        continue;
+                    }
+                    if probe_ffmpeg_decoder_usable(candidate).is_ok() {
+                        if let Ok(decoder) = Self::with_backend(candidate, config.clone()) {
+                            return Ok(decoder);
+                        }
+                    }
+                }
+                Self::with_backend(DecoderBackendKind::SoftwareH264, config)
+            }
         }
     }
 

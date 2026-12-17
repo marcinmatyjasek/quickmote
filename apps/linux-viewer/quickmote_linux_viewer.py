@@ -164,8 +164,13 @@ def load_gtk_or_report(
         gi = importer("gi")
         gi.require_version("Gtk", "4.0")
         gi.require_version("Gdk", "4.0")
-        repo = importer("gi.repository")
-        return (repo.Gtk, repo.Gdk, repo.GLib, repo.Gio)
+        # PyGObject exposes typelibs via DynamicImporter on `gi.repository.<Namespace>`;
+        # importing `gi.repository` alone does not populate `repo.Gtk` attributes.
+        gtk = importer("gi.repository.Gtk")
+        gdk = importer("gi.repository.Gdk")
+        glib = importer("gi.repository.GLib")
+        gio = importer("gi.repository.Gio")
+        return (gtk, gdk, glib, gio)
     except (ImportError, ValueError, AttributeError) as exc:
         err_stream.write(f"Error: {exc}\n{GTK_INSTALL_HINT}")
         err_stream.flush()

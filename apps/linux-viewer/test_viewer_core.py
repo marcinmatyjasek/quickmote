@@ -660,6 +660,56 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("sudo apt install python3-gi gir1.2-gtk-4.0", stderr.getvalue())
 
+    def test_load_gtk_imports_dynamic_repository_namespaces(self) -> None:
+        import quickmote_linux_viewer
+
+        required: list[tuple[str, str]] = []
+        imported: list[str] = []
+
+        class _FakeGi:
+            @staticmethod
+            def require_version(ns: str, ver: str) -> None:
+                required.append((ns, ver))
+
+        sentinels = {
+            "gi": _FakeGi,
+            "gi.repository.Gtk": object(),
+            "gi.repository.Gdk": object(),
+            "gi.repository.GLib": object(),
+            "gi.repository.Gio": object(),
+        }
+
+        def fake_importer(name: str) -> object:
+            imported.append(name)
+            return sentinels[name]
+
+        stderr = io.StringIO()
+        result = quickmote_linux_viewer.load_gtk_or_report(
+            importer=fake_importer,
+            err_stream=stderr,
+        )
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(required, [("Gtk", "4.0"), ("Gdk", "4.0")])
+        self.assertEqual(
+            imported,
+            [
+                "gi",
+                "gi.repository.Gtk",
+                "gi.repository.Gdk",
+                "gi.repository.GLib",
+                "gi.repository.Gio",
+            ],
+        )
+        self.assertEqual(
+            result,
+            (
+                sentinels["gi.repository.Gtk"],
+                sentinels["gi.repository.Gdk"],
+                sentinels["gi.repository.GLib"],
+                sentinels["gi.repository.Gio"],
+            ),
+        )
+
     def test_unicode_codepoint_filter_keeps_polish_and_drops_controls(self) -> None:
         import quickmote_linux_viewer
 
