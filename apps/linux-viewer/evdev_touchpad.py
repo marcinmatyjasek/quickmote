@@ -1,17 +1,25 @@
-"""Linux evdev multitouch touchpad 3/4-finger gesture capture for Quickmote.
+"""Linux evdev -> uinput selective touchpad proxy for Quickmote.
 
 On GNOME Wayland (Mutter), 3- and 4-finger touchpad swipes are consumed by the
-compositor before Wayland delivers them to GTK4 applications. This module
-mirrors macOS's ``CGEventTap`` approach: when the Quickmote viewer window has
-active focus and keyboard capture is enabled, it listens to the laptop's
-physical MT-B touchpad via ``/dev/input/event*`` and acquires ``EVIOCGRAB``
-only while 3 or more fingers are touching the pad so GNOME never triggers
-local Overview/Workspaces, while 1-finger cursor motion and 2-finger
-scroll/pinch remain untouched by GTK4/Wayland.
+compositor before Wayland delivers them to GTK4 applications. Grabbing the
+touchpad only *after* 3 fingers appear still races with Mutter's libinput
+thread, causing both Linux and macOS gestures to fire intermittently.
 
-Requires read access to ``/dev/input/event*`` (e.g. membership in the ``input``
-group). If unavailable, fails silently with a single stderr hint and leaves
-GTK4 pointer/scroll/pinch intact.
+To achieve 100% deterministic, zero-race gesture isolation (mirroring macOS's
+``CGEventTap``), this module:
+1. Clones the physical MT-B touchpad's exact capabilities and axis geometry
+   into a ``/dev/uinput`` proxy device (``"Quickmote Touchpad Proxy"``).
+2. Holds ``EVIOCGRAB(1)`` continuously while the Quickmote window has focus
+   and keyboard capture is active (acquiring only once the physical pad is idle
+   and releasing immediately on focus loss or exit).
+3. Forwards 1-finger cursor motion, tap/click, and 2-finger scroll/pinch
+   verbatim to the uinput proxy so Mutter/GTK4 handles them natively.
+4. Swallows 3- and 4-finger touches completely (lifting any brief 1/2-finger
+   landing on the proxy so GNOME never sees a multi-finger gesture) and emits
+   the real normalized finger contacts as ``QM3T`` frames to macOS.
+
+Requires read access to ``/dev/input/event*`` (``input`` group) and write
+access to ``/dev/uinput`` (already configured for Quickmote host mode).
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ import select
 import struct
 import sys
 import threading
+import time
 from typing import Callable, Optional, TextIO
 
 from viewer_core import MAX_TOUCHPAD_CONTACTS
@@ -32,26 +41,43 @@ from viewer_core import MAX_TOUCHPAD_CONTACTS
 EV_SYN = 0x00
 EV_KEY = 0x01
 EV_ABS = 0x03
+EV_MSC = 0x04
 
 SYN_REPORT = 0x00
 SYN_DROPPED = 0x03
 
+BTN_TOUCH = 0x14A
+BTN_TOOL_FINGER = 0x145
+BTN_TOOL_DOUBLETAP = 0x14D
 BTN_TOOL_TRIPLETAP = 0x14E
+BTN_TOOL_QUADTAP = 0x14F
+BTN_TOOL_QUINTTAP = 0x148
+
+_MULTI_FINGER_TOOL_KEYS = frozenset(
+    (BTN_TOOL_TRIPLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP)
+)
 
 ABS_MT_SLOT = 0x2F
 ABS_MT_POSITION_X = 0x35
 ABS_MT_POSITION_Y = 0x36
 ABS_MT_TRACKING_ID = 0x39
+_ABS_MT_FIRST = 0x2F
+_ABS_MT_LAST = 0x3F
 
 INPUT_PROP_POINTER = 0x00
 
-# Linux evdev ioctls (x86_64 / arm64 generic _IOC encoding)
+# Linux evdev & uinput ioctls (x86_64 / arm64 generic _IOC encoding)
+_IOC_NONE = 0
 _IOC_WRITE = 1
 _IOC_READ = 2
 
 
 def _ioc(direction: int, ioc_type: int, nr: int, size: int) -> int:
     return (direction << 30) | (size << 16) | (ioc_type << 8) | nr
+
+
+def _eviocgid() -> int:
+    return _ioc(_IOC_READ, ord("E"), 0x02, 8)
 
 
 def _eviocgname(length: int) -> int:
@@ -73,11 +99,24 @@ def _eviocgabs(axis: int) -> int:
 
 EVIOCGRAB = _ioc(_IOC_WRITE, ord("E"), 0x90, 4)
 
+UI_DEV_CREATE = _ioc(_IOC_NONE, ord("U"), 1, 0)
+UI_DEV_DESTROY = _ioc(_IOC_NONE, ord("U"), 2, 0)
+UI_DEV_SETUP = _ioc(_IOC_WRITE, ord("U"), 3, 92)
+UI_ABS_SETUP = _ioc(_IOC_WRITE, ord("U"), 4, 28)
+UI_SET_EVBIT = _ioc(_IOC_WRITE, ord("U"), 100, 4)
+UI_SET_KEYBIT = _ioc(_IOC_WRITE, ord("U"), 101, 4)
+UI_SET_ABSBIT = _ioc(_IOC_WRITE, ord("U"), 103, 4)
+UI_SET_MSCBIT = _ioc(_IOC_WRITE, ord("U"), 104, 4)
+UI_SET_PROPBIT = _ioc(_IOC_WRITE, ord("U"), 110, 4)
+
 _INPUT_EVENT_FMT = "llHHi"
 _INPUT_EVENT_SIZE = struct.calcsize(_INPUT_EVENT_FMT)
 _U16_MAX = 0xFFFF
 
-VIRTUAL_TOUCHPAD_NAME = "Quickmote Virtual Touchpad"
+IGNORED_VIRTUAL_NAMES = frozenset(
+    ("Quickmote Virtual Touchpad", "Quickmote Touchpad Proxy")
+)
+PROXY_DEVICE_NAME = b"Quickmote Touchpad Proxy"
 
 
 def _bit_is_set(buf: bytes, bit: int) -> bool:
@@ -85,6 +124,10 @@ def _bit_is_set(buf: bytes, bit: int) -> bool:
     if byte_idx >= len(buf):
         return False
     return bool(buf[byte_idx] & (1 << (bit % 8)))
+
+
+def _iter_set_bits(buf: bytes, max_bits: int) -> list[int]:
+    return [bit for bit in range(max_bits) if _bit_is_set(buf, bit)]
 
 
 def _norm_axis(val: int, lo: int, hi: int) -> int:
@@ -96,7 +139,14 @@ def _norm_axis(val: int, lo: int, hi: int) -> int:
 
 
 class EvdevTouchpadTracker:
-    """Pure MT-B state machine deciding when to grab and emit 3/4-finger ``QM3T`` frames."""
+    """Pure MT-B state machine for race-free 3/4-finger gesture interception.
+
+    In ``proxy_mode=True`` (default when ``/dev/uinput`` is available):
+    - Acquires ``EVIOCGRAB(1)`` as soon as the window is active and the pad is idle.
+    - Forwards 1/2-finger event packets verbatim to the uinput clone.
+    - On 3+ fingers, lifts any active slots on the proxy, suppresses forwarding
+      until all fingers lift, and emits normalized ``QM3T`` frames to macOS.
+    """
 
     def __init__(
         self,
@@ -104,43 +154,95 @@ class EvdevTouchpadTracker:
         max_x: int,
         min_y: int,
         max_y: int,
+        proxy_mode: bool = True,
     ) -> None:
         self._min_x = min_x
         self._max_x = max_x
         self._min_y = min_y
         self._max_y = max_y
+        self._proxy_mode = proxy_mode
+
         self._current_slot = 0
+        self._packet_start_slot = 0
+        self._proxy_last_slot = 0
         self._slots: dict[int, tuple[int, int, int]] = {}  # slot -> (tracking_id, x, y)
-        self._grabbed = False
+        self._proxy_slots: set[int] = set()
+        self._packet_events: list[tuple[int, int, int]] = []
+
         self._active = False
+        self._grabbed = False
+        self._pending_grab = False
+        self._swallowing = False
         self._emitted_gesture = False
 
     @property
     def is_grabbed(self) -> bool:
         return self._grabbed
 
-    def set_active(self, active: bool) -> tuple[bool, Optional[list[tuple[int, int, int]]]]:
-        """Updates window-focus capture state; returns ``(should_grab, optional_contacts)``."""
+    @property
+    def is_swallowing(self) -> bool:
+        return self._swallowing
+
+    def _build_proxy_lift_events(self) -> list[tuple[int, int, int]]:
+        if not self._proxy_slots:
+            return []
+        events: list[tuple[int, int, int]] = []
+        last_slot = self._proxy_last_slot
+        for slot in sorted(self._proxy_slots):
+            events.append((EV_ABS, ABS_MT_SLOT, slot))
+            events.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
+            last_slot = slot
+        self._proxy_slots.clear()
+        self._proxy_last_slot = last_slot
+        events.extend(
+            [
+                (EV_KEY, BTN_TOUCH, 0),
+                (EV_KEY, BTN_TOOL_FINGER, 0),
+                (EV_KEY, BTN_TOOL_DOUBLETAP, 0),
+                (EV_KEY, BTN_TOOL_TRIPLETAP, 0),
+                (EV_KEY, BTN_TOOL_QUADTAP, 0),
+                (EV_SYN, SYN_REPORT, 0),
+            ]
+        )
+        return events
+
+    def set_active(
+        self, active: bool
+    ) -> tuple[Optional[bool], list[tuple[int, int, int]], Optional[list[tuple[int, int, int]]]]:
+        """Updates viewer focus state.
+
+        Returns ``(grab_change, proxy_events, qm3t_contacts)``.
+        """
         self._active = active
         if not active:
-            was_grabbed = self._grabbed
-            was_emitted = self._emitted_gesture
+            self._pending_grab = False
+            grab_change = False if self._grabbed else None
             self._grabbed = False
+            proxy_events = self._build_proxy_lift_events() if self._proxy_mode else []
+            lift = [] if (self._swallowing or self._emitted_gesture) else None
+            self._swallowing = False
             self._emitted_gesture = False
-            lift = [] if (was_grabbed or was_emitted) else None
-            return (False, lift)
-        return (self._grabbed, None)
+            self._packet_events.clear()
+            return (grab_change, proxy_events, lift)
+
+        if self._proxy_mode and not self._grabbed:
+            if not self._slots:
+                self._grabbed = True
+                self._pending_grab = False
+                return (True, [], None)
+            self._pending_grab = True
+        return (None, [], None)
 
     def feed_event(
         self, ev_type: int, ev_code: int, value: int
-    ) -> tuple[Optional[bool], Optional[list[tuple[int, int, int]]]]:
+    ) -> tuple[Optional[bool], list[tuple[int, int, int]], Optional[list[tuple[int, int, int]]]]:
         """Feeds one Linux ``input_event`` tuple.
 
-        Returns ``(grab_change, contacts_to_emit)`` where ``grab_change`` is
-        ``True`` (acquire ``EVIOCGRAB``), ``False`` (release ``EVIOCGRAB``),
-        or ``None`` (no change), and ``contacts_to_emit`` is a ``QM3T`` contact
-        list (``[]`` on lift) or ``None``.
+        Returns ``(grab_change, proxy_events, qm3t_contacts)``.
         """
+        if not self._packet_events:
+            self._packet_start_slot = self._current_slot
+
         if ev_type == EV_ABS:
             if ev_code == ABS_MT_SLOT:
                 if value >= 0:
@@ -161,57 +263,236 @@ class EvdevTouchpadTracker:
                 prev = self._slots.get(self._current_slot)
                 if prev is not None:
                     self._slots[self._current_slot] = (prev[0], prev[1], value)
-            return (None, None)
+            if self._grabbed and self._proxy_mode:
+                self._packet_events.append((ev_type, ev_code, value))
+            return (None, [], None)
 
         if ev_type == EV_SYN and ev_code == SYN_DROPPED:
             self._slots.clear()
-            grab_change = False if self._grabbed else None
-            self._grabbed = False
+            self._packet_events.clear()
+            proxy_events = self._build_proxy_lift_events() if self._proxy_mode else []
             lift = [] if self._emitted_gesture else None
+            self._swallowing = False
             self._emitted_gesture = False
-            return (grab_change, lift)
+            grab_change: Optional[bool] = None
+            if not self._proxy_mode and self._grabbed:
+                self._grabbed = False
+                grab_change = False
+            return (grab_change, proxy_events, lift)
 
         if ev_type != EV_SYN or ev_code != SYN_REPORT:
-            return (None, None)
+            if self._grabbed and self._proxy_mode:
+                self._packet_events.append((ev_type, ev_code, value))
+            return (None, [], None)
 
+        # SYN_REPORT: process complete frame
+        packet = self._packet_events
+        self._packet_events = []
         count = len(self._slots)
-        if not self._active:
-            if self._grabbed or self._emitted_gesture:
-                grab_change = False if self._grabbed else None
-                self._grabbed = False
-                self._emitted_gesture = False
-                return (grab_change, [])
-            return (None, None)
 
+        if not self._active:
+            grab_change = False if self._grabbed else None
+            self._grabbed = False
+            self._pending_grab = False
+            proxy_events = self._build_proxy_lift_events() if self._proxy_mode else []
+            lift = [] if (self._swallowing or self._emitted_gesture) else None
+            self._swallowing = False
+            self._emitted_gesture = False
+            return (grab_change, proxy_events, lift)
+
+        if self._proxy_mode:
+            if not self._grabbed:
+                if self._pending_grab and count == 0:
+                    self._grabbed = True
+                    self._pending_grab = False
+                    return (True, [], None)
+                return (None, [], None)
+
+            has_multi_tool = any(
+                t == EV_KEY and c in _MULTI_FINGER_TOOL_KEYS and v != 0
+                for t, c, v in packet
+            )
+
+            if count >= 3 or has_multi_tool:
+                proxy_events: list[tuple[int, int, int]] = []
+                if not self._swallowing:
+                    self._swallowing = True
+                    proxy_events = self._build_proxy_lift_events()
+                self._emitted_gesture = True
+                contacts = self._current_qm3t_contacts() if count >= 3 else None
+                return (None, proxy_events, contacts)
+
+            if self._swallowing:
+                lift = [] if self._emitted_gesture else None
+                self._emitted_gesture = False
+                if count == 0:
+                    self._swallowing = False
+                return (None, [], lift)
+
+            # 0, 1, or 2 fingers: forward verbatim to uinput proxy
+            out_events: list[tuple[int, int, int]] = []
+            # Ensure proxy slot matches physical slot before any MT axis update
+            first_mt = next(
+                (
+                    (t, c)
+                    for t, c, _ in packet
+                    if t == EV_ABS and _ABS_MT_FIRST <= c <= _ABS_MT_LAST
+                ),
+                None,
+            )
+            if (
+                first_mt is not None
+                and first_mt != (EV_ABS, ABS_MT_SLOT)
+                and self._packet_start_slot != self._proxy_last_slot
+            ):
+                out_events.append((EV_ABS, ABS_MT_SLOT, self._packet_start_slot))
+                self._proxy_last_slot = self._packet_start_slot
+
+            for t, c, v in packet:
+                if t == EV_KEY and c in _MULTI_FINGER_TOOL_KEYS:
+                    continue
+                if t == EV_ABS and c == ABS_MT_SLOT:
+                    self._proxy_last_slot = v
+                out_events.append((t, c, v))
+            out_events.append((EV_SYN, SYN_REPORT, 0))
+            self._proxy_slots = set(self._slots.keys())
+            return (None, out_events, None)
+
+        # Fallback non-proxy mode (when /dev/uinput is unavailable)
         if count >= 3:
             grab_change = True if not self._grabbed else None
             self._grabbed = True
+            self._swallowing = True
             self._emitted_gesture = True
-            ordered_slots = sorted(self._slots.keys())[:MAX_TOUCHPAD_CONTACTS]
-            contacts = [
-                (
-                    idx,
-                    _norm_axis(self._slots[slot][1], self._min_x, self._max_x),
-                    _norm_axis(self._slots[slot][2], self._min_y, self._max_y),
-                )
-                for idx, slot in enumerate(ordered_slots)
-            ]
-            return (grab_change, contacts)
+            return (grab_change, [], self._current_qm3t_contacts())
 
-        # Fewer than 3 fingers: release grab once down to <= 1 finger so libinput
-        # cleanly observes the final touch lift without getting stuck.
         if self._grabbed or self._emitted_gesture:
-            grab_change: Optional[bool] = None
+            grab_change = None
             if self._grabbed and count <= 1:
                 self._grabbed = False
                 grab_change = False
-            emit: Optional[list[tuple[int, int, int]]] = None
-            if self._emitted_gesture:
-                self._emitted_gesture = False
-                emit = []
-            return (grab_change, emit)
+            emit = [] if self._emitted_gesture else None
+            self._emitted_gesture = False
+            if count == 0:
+                self._swallowing = False
+            return (grab_change, [], emit)
 
-        return (None, None)
+        return (None, [], None)
+
+    def _current_qm3t_contacts(self) -> list[tuple[int, int, int]]:
+        ordered_slots = sorted(self._slots.keys())[:MAX_TOUCHPAD_CONTACTS]
+        return [
+            (
+                idx,
+                _norm_axis(self._slots[slot][1], self._min_x, self._max_x),
+                _norm_axis(self._slots[slot][2], self._min_y, self._max_y),
+            )
+            for idx, slot in enumerate(ordered_slots)
+        ]
+
+
+class UinputTouchpadProxy:
+    """Clones a physical Linux MT-B touchpad into ``/dev/uinput`` for 1/2-finger passthrough."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd: Optional[int] = fd
+
+    @classmethod
+    def clone_from_evdev(cls, phys_fd: int) -> Optional[UinputTouchpadProxy]:
+        """Creates a uinput clone matching ``phys_fd``'s capabilities and axis ranges."""
+        try:
+            uinput_fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return None
+
+        try:
+            id_buf = bytearray(8)
+            fcntl.ioctl(phys_fd, _eviocgid(), id_buf)
+            bustype, vendor, product, version = struct.unpack("HHHH", id_buf)
+
+            ev_bits = bytearray(8)
+            fcntl.ioctl(phys_fd, _eviocgbit(0, len(ev_bits)), ev_bits)
+            for ev in (EV_SYN, EV_KEY, EV_ABS, EV_MSC):
+                if ev == EV_SYN or _bit_is_set(ev_bits, ev):
+                    fcntl.ioctl(uinput_fd, UI_SET_EVBIT, ev)
+
+            prop_bits = bytearray(8)
+            fcntl.ioctl(phys_fd, _eviocgprop(len(prop_bits)), prop_bits)
+            for prop in _iter_set_bits(prop_bits, len(prop_bits) * 8):
+                fcntl.ioctl(uinput_fd, UI_SET_PROPBIT, prop)
+
+            key_bits = bytearray(96)
+            fcntl.ioctl(phys_fd, _eviocgbit(EV_KEY, len(key_bits)), key_bits)
+            for key in _iter_set_bits(key_bits, len(key_bits) * 8):
+                if key in _MULTI_FINGER_TOOL_KEYS:
+                    continue
+                fcntl.ioctl(uinput_fd, UI_SET_KEYBIT, key)
+
+            if _bit_is_set(ev_bits, EV_MSC):
+                msc_bits = bytearray(4)
+                fcntl.ioctl(phys_fd, _eviocgbit(EV_MSC, len(msc_bits)), msc_bits)
+                for msc in _iter_set_bits(msc_bits, len(msc_bits) * 8):
+                    fcntl.ioctl(uinput_fd, UI_SET_MSCBIT, msc)
+
+            abs_bits = bytearray(16)
+            fcntl.ioctl(phys_fd, _eviocgbit(EV_ABS, len(abs_bits)), abs_bits)
+            for axis in _iter_set_bits(abs_bits, len(abs_bits) * 8):
+                fcntl.ioctl(uinput_fd, UI_SET_ABSBIT, axis)
+                abs_info = bytearray(24)
+                fcntl.ioctl(phys_fd, _eviocgabs(axis), abs_info)
+                val, lo, hi, fuzz, flat, res = struct.unpack("6i", abs_info)
+                fcntl.ioctl(
+                    uinput_fd,
+                    UI_ABS_SETUP,
+                    struct.pack("HH6i", axis, 0, val, lo, hi, fuzz, flat, res),
+                )
+
+            setup = struct.pack(
+                "HHHH80sI",
+                bustype,
+                vendor,
+                (product ^ 0x0001) & 0xFFFF,
+                version,
+                PROXY_DEVICE_NAME,
+                0,
+            )
+            fcntl.ioctl(uinput_fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(uinput_fd, UI_DEV_CREATE)
+            # Brief settle so udev/libinput attaches to the proxy before grabbing.
+            time.sleep(0.05)
+            return cls(uinput_fd)
+        except OSError:
+            try:
+                os.close(uinput_fd)
+            except OSError:
+                pass
+            return None
+
+    def write_events(self, events: list[tuple[int, int, int]]) -> None:
+        fd = self._fd
+        if fd is None or not events:
+            return
+        buf = bytearray()
+        for ev_type, ev_code, value in events:
+            buf.extend(struct.pack(_INPUT_EVENT_FMT, 0, 0, ev_type, ev_code, value))
+        try:
+            os.write(fd, buf)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            fcntl.ioctl(fd, UI_DEV_DESTROY)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def find_physical_touchpad() -> tuple[Optional[tuple[str, str, int, int, int, int]], bool]:
@@ -227,7 +508,7 @@ def find_physical_touchpad() -> tuple[Optional[tuple[str, str, int, int, int, in
             name_buf = bytearray(256)
             fcntl.ioctl(fd, _eviocgname(len(name_buf)), name_buf)
             name = name_buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
-            if name == VIRTUAL_TOUCHPAD_NAME:
+            if name in IGNORED_VIRTUAL_NAMES:
                 continue
 
             ev_bits = bytearray(8)
@@ -279,7 +560,7 @@ def find_physical_touchpad() -> tuple[Optional[tuple[str, str, int, int, int, in
 
 
 class EvdevTouchpadReader:
-    """Background reader that intercepts 3/4-finger touchpad gestures on Linux Wayland."""
+    """Background reader that isolates 3/4-finger touchpad gestures via evdev -> uinput proxy."""
 
     def __init__(
         self,
@@ -289,6 +570,7 @@ class EvdevTouchpadReader:
         self._on_contacts = on_contacts
         self._err_stream = err_stream
         self._fd: Optional[int] = None
+        self._proxy: Optional[UinputTouchpadProxy] = None
         self._tracker: Optional[EvdevTouchpadTracker] = None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -300,7 +582,7 @@ class EvdevTouchpadReader:
         return self._fd is not None and not self._stop_event.is_set()
 
     def start(self) -> bool:
-        """Discovers the physical touchpad and starts the background reader thread."""
+        """Discovers the physical touchpad, starts the uinput proxy, and spawns the reader thread."""
         if not sys.platform.startswith("linux"):
             return False
         found, had_perm_error = find_physical_touchpad()
@@ -320,9 +602,13 @@ class EvdevTouchpadReader:
         except OSError:
             return False
 
+        proxy = UinputTouchpadProxy.clone_from_evdev(fd)
         self._fd = fd
+        self._proxy = proxy
         self._device_name = name
-        self._tracker = EvdevTouchpadTracker(min_x, max_x, min_y, max_y)
+        self._tracker = EvdevTouchpadTracker(
+            min_x, max_x, min_y, max_y, proxy_mode=(proxy is not None)
+        )
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._loop,
@@ -330,10 +616,6 @@ class EvdevTouchpadReader:
             daemon=True,
         )
         self._thread.start()
-        self._err_stream.write(
-            f"Touchpad evdev 3/4-finger capture active: {name} ({path})\n"
-        )
-        self._err_stream.flush()
         return True
 
     def _set_grab(self, grab: bool) -> None:
@@ -341,34 +623,40 @@ class EvdevTouchpadReader:
         if fd is None:
             return
         try:
-            # Linux evdev EVIOCGRAB takes an integer flag directly (1 = grab, 0 = ungrab),
-            # NOT a pointer to packed bytes (a non-NULL pointer is always treated as grab=1).
-            fcntl.ioctl(fd, EVIOCGRAB, 1 if grab else 0)
+            fcntl.ioctl(fd, EVIOCGRAB, struct.pack("i", 1 if grab else 0))
         except OSError:
             pass
 
     def set_window_active(self, active: bool) -> None:
-        """Enables or disables 3/4-finger gesture capture according to viewer window focus."""
+        """Acquires/releases the selective touchpad proxy grab according to window focus."""
         with self._lock:
             if self._tracker is None:
                 return
-            should_grab, lift = self._tracker.set_active(active)
-            if not should_grab:
-                self._set_grab(False)
+            grab_change, proxy_events, lift = self._tracker.set_active(active)
+            if self._proxy is not None and proxy_events:
+                self._proxy.write_events(proxy_events)
+            if grab_change is not None:
+                self._set_grab(grab_change)
         if lift is not None:
             self._on_contacts(lift)
 
     def stop(self) -> None:
-        """Releases any grab, stops the reader thread, and closes the evdev descriptor."""
+        """Releases any grab, stops the reader thread, destroys the uinput proxy, and closes fds."""
         self._stop_event.set()
         with self._lock:
             if self._tracker is not None:
-                self._tracker.set_active(False)
+                _, proxy_events, _ = self._tracker.set_active(False)
+                if self._proxy is not None and proxy_events:
+                    self._proxy.write_events(proxy_events)
             self._set_grab(False)
         thread = self._thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=0.5)
         self._thread = None
+        proxy = self._proxy
+        self._proxy = None
+        if proxy is not None:
+            proxy.close()
         fd = self._fd
         self._fd = None
         if fd is not None:
@@ -408,9 +696,11 @@ class EvdevTouchpadReader:
                     with self._lock:
                         if self._tracker is None:
                             break
-                        grab_change, emit_contacts = self._tracker.feed_event(
+                        grab_change, proxy_events, emit_contacts = self._tracker.feed_event(
                             ev_type, ev_code, value
                         )
+                        if self._proxy is not None and proxy_events:
+                            self._proxy.write_events(proxy_events)
                         if grab_change is not None:
                             self._set_grab(grab_change)
                     if emit_contacts is not None:

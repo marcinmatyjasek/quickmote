@@ -884,51 +884,63 @@ class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
 
         import evdev_touchpad as ev
 
-        tracker = ev.EvdevTouchpadTracker(min_x=0, max_x=1000, min_y=0, max_y=500)
-        tracker.set_active(True)
+        # 1. Zero-race proxy mode (evdev -> uinput clone)
+        tracker = ev.EvdevTouchpadTracker(
+            min_x=0, max_x=1000, min_y=0, max_y=500, proxy_mode=True
+        )
+        grab, proxy_ev, lift = tracker.set_active(True)
+        self.assertIs(grab, True)
+        self.assertEqual(proxy_ev, [])
+        self.assertIsNone(lift)
+        self.assertTrue(tracker.is_grabbed)
 
-        # 2 fingers should NOT grab (leaves 2-finger scroll/pinch to GTK4)
+        # 2 fingers forward verbatim to uinput proxy and emit no QM3T swipe
         for slot, x in ((0, 300), (1, 700)):
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 10)
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 250)
-        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        grab, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
         self.assertIsNone(grab)
+        self.assertTrue(len(proxy_ev) > 0 and proxy_ev[-1] == (ev.EV_SYN, ev.SYN_REPORT, 0))
         self.assertIsNone(contacts)
-        self.assertFalse(tracker.is_grabbed)
 
-        # 3rd finger touches -> acquires EVIOCGRAB and emits 3 normalized QM3T contacts
+        # 3rd finger touches -> cleanly lifts slots 0 & 1 on proxy, swallows 3-finger frame,
+        # and emits normalized 3-finger QM3T contacts to macOS
         tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 2)
         tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 12)
         tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 500)
         tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 250)
-        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
-        self.assertIs(grab, True)
-        self.assertTrue(tracker.is_grabbed)
+        grab, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIsNone(grab)
+        self.assertTrue(tracker.is_swallowing)
+        # Proxy must receive clean lift of slots 0 & 1 and NEVER slot 2
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), proxy_ev)
+        self.assertNotIn((ev.EV_ABS, ev.ABS_MT_SLOT, 2), proxy_ev)
         assert contacts is not None
         self.assertEqual(len(contacts), 3)
         self.assertEqual(contacts[2][1], 32768)
         self.assertEqual(contacts[2][2], 32768)
 
-        # Lifting down to 1 finger releases grab cleanly and emits empty lift frame
+        # Trailing lift (3 -> 1 -> 0) stays swallowed from proxy (no cursor jump)
         for slot in (1, 2):
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
             tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
-        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
-        self.assertIs(grab, False)
-        self.assertFalse(tracker.is_grabbed)
+        _, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertEqual(proxy_ev, [])
         self.assertEqual(contacts, [])
+        self.assertTrue(tracker.is_swallowing)
 
-        # Focus loss while grabbed releases immediately
-        for slot in (1, 2):
-            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
-            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 20 + slot)
-        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
-        self.assertTrue(tracker.is_grabbed)
-        should_grab, lift = tracker.set_active(False)
-        self.assertFalse(should_grab)
-        self.assertEqual(lift, [])
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+        _, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertEqual(proxy_ev, [])
+        self.assertIsNone(contacts)
+        self.assertFalse(tracker.is_swallowing)
+
+        # Focus loss releases EVIOCGRAB immediately
+        grab, _, _ = tracker.set_active(False)
+        self.assertIs(grab, False)
         self.assertFalse(tracker.is_grabbed)
 
 
