@@ -20,7 +20,8 @@ struct ViewerWindowView: View {
             VideoSurfaceView(
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
                 touchpadPassthrough: state.touchpadPassthroughEnabled,
-                hideLocalCursor: state.inputEnabled
+                hideLocalCursor: !state.showLocalCursor
+                    && state.inputEnabled
                     && state.inputCaptureActive
                     && !hoveringToolbar
                     && state.hasActiveFrame,

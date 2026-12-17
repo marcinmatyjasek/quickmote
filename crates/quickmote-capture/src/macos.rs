@@ -83,6 +83,9 @@ pub struct MacOsCaptureConfig {
     pub capture_bin: Option<PathBuf>,
     /// Handshake startup timeout in seconds (`0` defaults to 15 seconds).
     pub start_timeout_secs: u64,
+    /// Whether to embed the macOS host cursor inside captured video frames (`false` passes
+    /// `--hide-cursor` for 0 ms client-side local cursor rendering).
+    pub show_cursor: bool,
 }
 
 impl Default for MacOsCaptureConfig {
@@ -96,6 +99,7 @@ impl Default for MacOsCaptureConfig {
             max_frames: None,
             capture_bin: None,
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
+            show_cursor: true,
         }
     }
 }
@@ -453,6 +457,9 @@ impl MacOsScreenCaptureSource {
             }
             if let Some(max_frames) = config.max_frames {
                 cmd.args(["--frames", &max_frames.to_string()]);
+            }
+            if !config.show_cursor {
+                cmd.arg("--hide-cursor");
             }
 
             cmd.stdin(Stdio::null())

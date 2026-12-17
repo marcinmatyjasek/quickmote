@@ -181,14 +181,15 @@ func makeStreamConfiguration(
     width: UInt32,
     height: UInt32,
     fps: UInt32,
-    pixelFormat: MacCapturePixelFormat
+    pixelFormat: MacCapturePixelFormat,
+    showsCursor: Bool = true
 ) -> SCStreamConfiguration {
     let config = SCStreamConfiguration()
     config.width = Int(width)
     config.height = Int(height)
     config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
     config.queueDepth = 3
-    config.showsCursor = true
+    config.showsCursor = showsCursor
     config.scalesToFit = true
     switch pixelFormat {
     case .nv12:
@@ -637,7 +638,8 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
         width: plan.outputWidth,
         height: plan.outputHeight,
         fps: options.fps,
-        pixelFormat: plan.pixelFormat
+        pixelFormat: plan.pixelFormat,
+        showsCursor: !options.hideCursor
     )
     let writer = LiveQmmcStreamWriter(pixelFormat: plan.pixelFormat, maxFrames: options.frames)
     let queue = DispatchQueue(label: "quickmote.maccapture.stream", qos: .userInteractive)

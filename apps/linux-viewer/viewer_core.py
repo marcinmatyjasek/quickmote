@@ -1118,6 +1118,7 @@ class ViewerConfig:
     title: Optional[str] = None
     enable_input: bool = False
     input_mode: str = "auto-translate"
+    hide_local_cursor: bool = False
     self_test: bool = False
 
     def resolved_title(self) -> str:
@@ -1157,6 +1158,12 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         help="Remote keyboard translation mode hint.",
     )
     parser.add_argument(
+        "--hide-local-cursor",
+        action="store_true",
+        default=False,
+        help="Hide local cursor over the video surface (used when host embeds its cursor in video).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         default=False,
@@ -1168,6 +1175,7 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         title=args.title,
         enable_input=bool(args.enable_input),
         input_mode=args.input_mode,
+        hide_local_cursor=bool(args.hide_local_cursor),
         self_test=bool(args.self_test),
     )
 

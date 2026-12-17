@@ -48,8 +48,8 @@ use quickmote_transport::{
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    ClickLatencyBenchConfig, ClientCliConfig, DecoderChoice, EncoderChoice, HostCliConfig,
-    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
+    ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice, DecoderChoice, EncoderChoice,
+    HostCliConfig, HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
     LoopbackBenchConfig, PortalSourceChoice, RenderSinkChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
@@ -268,7 +268,9 @@ pub fn negotiation_offer_for_codec(
         .union(FeatureFlags::DIAGNOSTICS)
         .union(FeatureFlags::VIDEO_FEC);
     if enable_input {
-        features = features.union(FeatureFlags::INPUT_CONTROL);
+        features = features
+            .union(FeatureFlags::INPUT_CONTROL)
+            .union(FeatureFlags::CLIENT_CURSOR);
         if enable_touchpad_multitouch {
             features = features.union(FeatureFlags::TOUCHPAD_MULTITOUCH);
         }
@@ -557,6 +559,7 @@ fn build_macos_capture_config(
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
+        show_cursor: config.cursor == CursorModeChoice::Embedded,
     }
 }
 
@@ -718,7 +721,10 @@ fn connect_wayland_source(
         profile: config.profile.clone(),
         token_store_dir,
         source_types,
-        cursor_mode: PortalCursorMode::Embedded,
+        cursor_mode: match config.cursor {
+            CursorModeChoice::Local => PortalCursorMode::Hidden,
+            CursorModeChoice::Embedded => PortalCursorMode::Embedded,
+        },
         allow_interactive,
         start_timeout_secs: if allow_interactive { 120 } else { 5 },
         backend_preference,
@@ -1771,13 +1777,15 @@ fn spawn_macos_window_with_input(
             .negotiated()
             .active_features
             .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
-    let mut mac_sink = MacOsWindowSink::spawn_with_input_options(
+    let hide_local_cursor = !session.client_cursor_enabled();
+    let mut mac_sink = MacOsWindowSink::spawn_with_full_options(
         config.lang.as_str(),
         None,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
         touchpad_passthrough,
+        hide_local_cursor,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
@@ -1802,12 +1810,14 @@ fn spawn_linux_window_with_input(
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
-    let mut linux_sink = LinuxWindowSink::spawn_with_input(
+    let hide_local_cursor = !session.client_cursor_enabled();
+    let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
         config.lang.as_str(),
         None,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
+        hide_local_cursor,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = linux_sink.take_input_stdout() {
@@ -2766,7 +2776,10 @@ fn try_connect_direct_wayland_encoded(
         profile: config.profile.clone(),
         token_store_dir,
         source_types,
-        cursor_mode: PortalCursorMode::Embedded,
+        cursor_mode: match config.cursor {
+            CursorModeChoice::Local => PortalCursorMode::Hidden,
+            CursorModeChoice::Embedded => PortalCursorMode::Embedded,
+        },
         allow_interactive,
         start_timeout_secs: if allow_interactive { 120 } else { 5 },
         backend_preference,
@@ -3379,10 +3392,16 @@ pub async fn run_host_cli(
         HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
     };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
+    let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
+    if config.cursor != CursorModeChoice::Local {
+        host_offer.features = FeatureFlags::from_bits(
+            host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+        );
+    }
     let server = QuicVideoServer::bind_with_timeouts(
         config.bind,
         HostStreamConfig {
-            offer: negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec),
+            offer: host_offer,
             video: video_params.clone(),
             network_policy,
         },
@@ -3400,9 +3419,13 @@ pub async fn run_host_cli(
     } else {
         "fallback-gestures"
     };
+    let cursor_label = match config.cursor {
+        CursorModeChoice::Local => "local-0ms",
+        CursorModeChoice::Embedded => "embedded",
+    };
     let idle_label = format_idle_timeout_label(config.idle_timeout_secs);
     eprintln!(
-        "Quickmote M2 host ready ({pipeline_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
+        "Quickmote M2 host ready ({pipeline_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
     );
     for warning in &warnings {
         eprintln!("warning: {warning}");

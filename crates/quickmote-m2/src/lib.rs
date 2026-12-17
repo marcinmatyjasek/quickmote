@@ -12,10 +12,10 @@ pub mod sink;
 
 pub use cli::{
     help_text, parse_args, version_text, CliAction, ClickLatencyBenchConfig, ClientCliConfig,
-    CompareRustDeskConfig, DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice,
-    InputBackendChoice, InputInjectorChoice, InputModeChoice, LoopbackBenchConfig,
-    M4MatrixBenchConfig, OutputFormat, PortalSourceChoice, RenderSinkChoice, VerifyMacOsConfig,
-    ViewerLang, WaylandBackendChoice,
+    CompareRustDeskConfig, CursorModeChoice, DecoderChoice, EncoderChoice, HostCliConfig,
+    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
+    LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat, PortalSourceChoice, RenderSinkChoice,
+    VerifyMacOsConfig, ViewerLang, WaylandBackendChoice,
 };
 pub use error::M2Error;
 pub use format::{

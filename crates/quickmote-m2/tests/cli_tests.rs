@@ -484,6 +484,21 @@ fn m5_cli_options_parse_macos_host_linux_window_and_verify_macos() {
     assert_eq!(host_explicit.width, 3440);
     assert_eq!(host_explicit.height, 1440);
     assert_eq!(host_explicit.display_id, Some(42));
+    assert_eq!(host_explicit.cursor, quickmote_m2::CursorModeChoice::Local);
+
+    let host_embedded_cursor = parse_args(&s(&[
+        "host",
+        "--bind",
+        "127.0.0.1:4433",
+        "--allow-loopback",
+        "--cursor",
+        "embedded",
+    ]))
+    .unwrap();
+    let CliAction::Host(host_emb) = host_embedded_cursor else {
+        panic!("expected CliAction::Host");
+    };
+    assert_eq!(host_emb.cursor, quickmote_m2::CursorModeChoice::Embedded);
 
     assert_eq!(
         quickmote_m2::parse_macos_source_display_id("macos-display-69733382 (3440x1440@1.0x)"),

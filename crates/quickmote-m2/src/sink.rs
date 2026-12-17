@@ -656,6 +656,38 @@ impl MacOsWindowSink {
         input_mode: &str,
         touchpad_passthrough: bool,
     ) -> Result<Self, M2Error> {
+        Self::spawn_with_full_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            touchpad_passthrough,
+            true,
+        )
+    }
+
+    /// Resolves and spawns `QuickmoteViewer` with explicit remote input, touchpad passthrough, and
+    /// local cursor visibility flags.
+    ///
+    /// When `hide_local_cursor` is `false` (i.e. host negotiated [`quickmote_protocol::FeatureFlags::CLIENT_CURSOR`]
+    /// and omitted its cursor from the video stream), passes `--show-local-cursor` so macOS renders
+    /// a 0 ms native local cursor without double-cursor ghosting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer binary cannot be located, cannot be spawned, or
+    /// does not expose the expected stdin/stdout pipes.
+    #[allow(clippy::too_many_arguments)] // -- explicit viewer spawn options matching MacOsWindowSink API
+    pub fn spawn_with_full_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        touchpad_passthrough: bool,
+        hide_local_cursor: bool,
+    ) -> Result<Self, M2Error> {
         let binary = resolve_viewer_binary(viewer_bin)?;
         let mut cmd = Command::new(&binary);
         cmd.args(["--lang", lang]);
@@ -669,6 +701,9 @@ impl MacOsWindowSink {
             cmd.args(["--input-mode", input_mode]);
             if touchpad_passthrough {
                 cmd.arg("--touchpad-passthrough");
+            }
+            if !hide_local_cursor {
+                cmd.arg("--show-local-cursor");
             }
             cmd.stdout(Stdio::piped());
         } else {
@@ -861,6 +896,34 @@ impl LinuxWindowSink {
         enable_input: bool,
         input_mode: &str,
     ) -> Result<Self, M2Error> {
+        Self::spawn_with_input_options(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            false,
+        )
+    }
+
+    /// Resolves and spawns the Linux GTK4 viewer with explicit remote input and local cursor
+    /// visibility flags.
+    ///
+    /// When `hide_local_cursor` is `true` (host embeds its cursor in the video stream), passes
+    /// `--hide-local-cursor` so GTK4 hides the local Ubuntu cursor over the video surface.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error::Sink`] if the viewer script cannot be located, `python3` cannot be
+    /// spawned, or stdin/stdout pipes are unavailable.
+    pub fn spawn_with_input_options(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        hide_local_cursor: bool,
+    ) -> Result<Self, M2Error> {
         let script = resolve_linux_viewer_script(viewer_bin)?;
         let mut cmd = Command::new("python3");
         cmd.arg(&script).args(["--lang", lang]);
@@ -872,6 +935,9 @@ impl LinuxWindowSink {
         if enable_input {
             cmd.arg("--enable-input");
             cmd.args(["--input-mode", input_mode]);
+            if hide_local_cursor {
+                cmd.arg("--hide-local-cursor");
+            }
             cmd.stdout(Stdio::piped());
         } else {
             cmd.stdout(Stdio::inherit());

@@ -89,6 +89,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var pixelFormat: MacCapturePixelFormat
     public var displayId: UInt32?
     public var frames: UInt64
+    public var hideCursor: Bool
     public var probeJson: Bool
     public var probeFrames: UInt32
     public var selfTest: Bool
@@ -101,6 +102,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         pixelFormat: MacCapturePixelFormat = .nv12,
         displayId: UInt32? = nil,
         frames: UInt64 = 0,
+        hideCursor: Bool = false,
         probeJson: Bool = false,
         probeFrames: UInt32 = 3,
         selfTest: Bool = false,
@@ -112,6 +114,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.pixelFormat = pixelFormat
         self.displayId = displayId
         self.frames = frames
+        self.hideCursor = hideCursor
         self.probeJson = probeJson
         self.probeFrames = probeFrames
         self.selfTest = selfTest
@@ -128,6 +131,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --pixel-format <nv12|bgra8>   Output pixel layout (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
+      --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
       --probe-json                  Inspect macOS permissions/displays and emit sanitized JSON
       --probe-frames <u32>          Frames to capture during --probe-json (default: 3)
       --self-test                   Run deterministic offline self-test and exit
@@ -212,6 +216,12 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
                 }
                 options.probeFrames = parsed
+
+            case "--hide-cursor":
+                guard inlineValue == nil else {
+                    throw MacCaptureCliParseError.unknownOption(token)
+                }
+                options.hideCursor = true
 
             case "--probe-json":
                 guard inlineValue == nil else {

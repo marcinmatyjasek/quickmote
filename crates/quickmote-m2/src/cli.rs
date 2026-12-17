@@ -157,6 +157,27 @@ impl InputModeChoice {
     }
 }
 
+/// Host cursor capture mode for remote desktop sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorModeChoice {
+    /// Hide host cursor in captured video and negotiate [`quickmote_protocol::FeatureFlags::CLIENT_CURSOR`] so the
+    /// viewer renders a 0 ms native local cursor without double-cursor ghosting (default).
+    Local,
+    /// Embed the host OS cursor inside captured video frames; viewers hide their local cursor.
+    Embedded,
+}
+
+impl CursorModeChoice {
+    /// Returns the canonical lowercase CLI identifier (`"local"` or `"embedded"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Embedded => "embedded",
+        }
+    }
+}
+
 /// Parsed options for the `host` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCliConfig {
@@ -196,6 +217,8 @@ pub struct HostCliConfig {
     pub input: InputInjectorChoice,
     /// Wayland RemoteDesktop D-Bus backend preference (default: [`InputBackendChoice::Auto`]).
     pub input_backend: InputBackendChoice,
+    /// Host cursor rendering strategy (default: [`CursorModeChoice::Local`] for 0 ms client cursor).
+    pub cursor: CursorModeChoice,
     /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
     pub idle_timeout_secs: u64,
     /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
@@ -489,6 +512,7 @@ HOST OPTIONS:\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
     --input <auto|wayland|macos|fake|none>           Remote input injector (default: auto)\n\
     --input-backend <auto|mutter|portal>             Wayland RemoteDesktop D-Bus backend (default: auto)\n\
+    --cursor <local|embedded>                        Cursor mode: local (0ms client cursor, default) or embedded (host video cursor)\n\
     --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
@@ -623,6 +647,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut pace_realtime = false;
     let mut input = InputInjectorChoice::Auto;
     let mut input_backend = InputBackendChoice::Auto;
+    let mut cursor = CursorModeChoice::Local;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
     let mut selected_format: Option<OutputFormat> = None;
 
@@ -742,6 +767,18 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                     }
                 };
             }
+            "--cursor" => {
+                let val = next_value(args, &mut idx, "--cursor")?;
+                cursor = match val {
+                    "local" => CursorModeChoice::Local,
+                    "embedded" => CursorModeChoice::Embedded,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--cursor` value `{other}` (expected local|embedded)"
+                        )));
+                    }
+                };
+            }
             "--idle-timeout-secs" => {
                 let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
                 idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
@@ -780,6 +817,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         pace_realtime,
         input,
         input_backend,
+        cursor,
         idle_timeout_secs,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))

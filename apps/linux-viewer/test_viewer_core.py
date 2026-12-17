@@ -876,6 +876,61 @@ class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
         self.assertEqual(pl.fit_height, "Pełna wysokość")
         self.assertEqual(pl.zone_center, "Środek")
 
+    def test_cli_hide_local_cursor_flag_and_evdev_touchpad_tracker(self) -> None:
+        cfg_default = parse_cli_args(["--enable-input"])
+        self.assertFalse(cfg_default.hide_local_cursor)
+        cfg_hidden = parse_cli_args(["--enable-input", "--hide-local-cursor"])
+        self.assertTrue(cfg_hidden.hide_local_cursor)
+
+        import evdev_touchpad as ev
+
+        tracker = ev.EvdevTouchpadTracker(min_x=0, max_x=1000, min_y=0, max_y=500)
+        tracker.set_active(True)
+
+        # 2 fingers should NOT grab (leaves 2-finger scroll/pinch to GTK4)
+        for slot, x in ((0, 300), (1, 700)):
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 10)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 250)
+        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIsNone(grab)
+        self.assertIsNone(contacts)
+        self.assertFalse(tracker.is_grabbed)
+
+        # 3rd finger touches -> acquires EVIOCGRAB and emits 3 normalized QM3T contacts
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 2)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 12)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 500)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 250)
+        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIs(grab, True)
+        self.assertTrue(tracker.is_grabbed)
+        assert contacts is not None
+        self.assertEqual(len(contacts), 3)
+        self.assertEqual(contacts[2][1], 32768)
+        self.assertEqual(contacts[2][2], 32768)
+
+        # Lifting down to 1 finger releases grab cleanly and emits empty lift frame
+        for slot in (1, 2):
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+        grab, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIs(grab, False)
+        self.assertFalse(tracker.is_grabbed)
+        self.assertEqual(contacts, [])
+
+        # Focus loss while grabbed releases immediately
+        for slot in (1, 2):
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 20 + slot)
+        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertTrue(tracker.is_grabbed)
+        should_grab, lift = tracker.set_active(False)
+        self.assertFalse(should_grab)
+        self.assertEqual(lift, [])
+        self.assertFalse(tracker.is_grabbed)
+
 
 if __name__ == "__main__":
     unittest.main()

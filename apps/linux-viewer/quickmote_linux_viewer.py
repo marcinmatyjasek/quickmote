@@ -22,6 +22,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from evdev_touchpad import EvdevTouchpadReader  # noqa: E402
 from viewer_core import (  # noqa: E402
     EndOfStream,
     InputPipeEncoder,
@@ -237,13 +238,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._pending_pointer_norm: Optional[tuple[int, int]] = None
             self._pointer_flush_source_id: Optional[int] = None
             self._local_cursor_hidden = False
+            self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
+            self._evdev_touchpad: Optional[EvdevTouchpadReader] = None
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
             self._reader_started = False
 
         def run(self) -> int:
-            return int(self._app.run([]))
+            try:
+                return int(self._app.run([]))
+            finally:
+                if self._evdev_touchpad is not None:
+                    self._evdev_touchpad.stop()
+                    self._evdev_touchpad = None
 
         def _install_css(self) -> None:
             css = b"""
@@ -393,6 +401,15 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._attach_controllers(picture, window)
 
             window.present()
+            if config.enable_input and self._evdev_touchpad is None:
+                evdev_reader = EvdevTouchpadReader(
+                    on_contacts=self._emit_touchpad_contacts
+                )
+                if evdev_reader.start():
+                    self._evdev_touchpad = evdev_reader
+                    evdev_reader.set_window_active(
+                        bool(window.is_active()) and self._keyboard_captured
+                    )
             if not self._reader_started:
                 self._reader_started = True
                 reader = threading.Thread(
@@ -543,6 +560,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                             self._sync_view_mode_toolbar()
 
                 self._render_current_frame()
+                self._update_local_cursor()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
 
@@ -638,6 +656,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                     )
             return True
 
+        def _get_blank_cursor(self) -> Any:
+            if self._blank_cursor is None:
+                # 1x1 transparent texture cursor is guaranteed invisible on every Wayland/X11
+                # cursor theme (unlike theme-dependent "none" cursor names).
+                tex = Gdk.MemoryTexture.new(
+                    1,
+                    1,
+                    Gdk.MemoryFormat.B8G8R8A8,
+                    GLib.Bytes.new(b"\x00\x00\x00\x00"),
+                    4,
+                )
+                self._blank_cursor = Gdk.Cursor.new_from_texture(tex, 0, 0, None)
+            return self._blank_cursor
+
         def _update_local_cursor(self) -> None:
             if self._picture is None:
                 return
@@ -647,7 +679,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             )
             window_active = bool(self._window is not None and self._window.is_active())
             should_hide = (
-                config.enable_input
+                config.hide_local_cursor
+                and config.enable_input
                 and self._keyboard_captured
                 and window_active
                 and self._pointer_widget_pos is not None
@@ -656,7 +689,10 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             )
             if should_hide != self._local_cursor_hidden:
                 self._local_cursor_hidden = should_hide
-                self._picture.set_cursor_from_name("none" if should_hide else "default")
+                if should_hide:
+                    self._picture.set_cursor(self._get_blank_cursor())
+                else:
+                    self._picture.set_cursor(None)
 
         def _sync_system_shortcuts_inhibit(self) -> None:
             if self._window is None:
@@ -960,12 +996,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 )
 
         def _on_window_active_changed(self, window: Any, _pspec: Any) -> None:
-            if not window.is_active():
+            is_active = bool(window.is_active())
+            if self._evdev_touchpad is not None:
+                self._evdev_touchpad.set_window_active(
+                    is_active and self._keyboard_captured
+                )
+            if not is_active:
                 self._emit_release_all()
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
 
         def _on_close_request(self, _window: Any) -> bool:
+            if self._evdev_touchpad is not None:
+                self._evdev_touchpad.stop()
+                self._evdev_touchpad = None
             self._emit_release_all()
             return False
 
@@ -1014,6 +1058,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._keyboard_captured = not self._keyboard_captured
             if not self._keyboard_captured:
                 self._emit_release_all()
+            if self._evdev_touchpad is not None:
+                self._evdev_touchpad.set_window_active(
+                    bool(self._window is not None and self._window.is_active())
+                    and self._keyboard_captured
+                )
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
