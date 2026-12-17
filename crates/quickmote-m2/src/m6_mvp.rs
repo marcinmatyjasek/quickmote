@@ -949,6 +949,7 @@ pub(crate) fn redeem_pending_pairing_and_trust_client(
     code: &str,
     client_name: &str,
     client_fp: &DeviceFingerprint,
+    peer_ip: Option<IpAddr>,
 ) -> Result<QuicPairApproval, String> {
     let now_secs = unix_now_secs();
     let mut pending = PendingPairingStore::open(config_dir.join(PENDING_PAIRINGS_FILE))
@@ -966,12 +967,18 @@ pub(crate) fn redeem_pending_pairing_and_trust_client(
     let perms = DevicePermissions::mvp_default();
     let mut trust = FileTrustStore::open(config_dir.join(TRUST_STORE_FILE))
         .map_err(|err| format!("failed to open host trust store: {err}"))?;
+    let existing_addr = trust
+        .get_by_id(&peer_device_id)
+        .and_then(|existing| existing.address.clone());
+    let address = peer_ip
+        .map(|ip| SocketAddr::new(ip, DEFAULT_QUICKMOTE_PORT).to_string())
+        .or(existing_addr);
     trust
         .upsert_device(PairedDevice {
             device_id: peer_device_id,
             name: clean_client_name,
             fingerprint: *client_fp,
-            address: None,
+            address,
             favorite: false,
             permissions: perms,
             paired_at_secs: now_secs,
@@ -1090,13 +1097,17 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             format!("paired device `{}` lacks `view` permission", device.name),
         )));
     }
-    let raw_addr = device.address.as_deref().ok_or_else(|| {
-        M2Error::Cli(format!(
-            "paired device `{}` has no stored address; specify ip:port or update the device entry",
-            device.name
-        ))
-    })?;
-    let socket_addr = parse_device_socket_addr(raw_addr)?;
+    let socket_addr = if let Some(raw_addr) = device.address.as_deref() {
+        parse_device_socket_addr(raw_addr)?
+    } else {
+        let discovered = probe_tailscale_peers().unwrap_or_default();
+        resolve_paired_device_socket_addr_from_peers(device, &discovered).ok_or_else(|| {
+            M2Error::Cli(format!(
+                "paired device `{}` has no stored address and was not found on Tailscale; specify ip:port or update the device entry",
+                device.name
+            ))
+        })?
+    };
     let pinned_fingerprint = CertificateFingerprint::parse_hex(&device.fingerprint.to_hex_colon())?;
 
     Ok(ResolvedConnectTarget {
@@ -1105,6 +1116,39 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
         device_id: Some(device.device_id.clone()),
         display_name: device.name.clone(),
     })
+}
+
+/// Resolves a paired device's socket address from discovered Tailscale peers when `device.address`
+/// is not persisted locally (e.g. when the peer initiated one-step pairing as a client).
+#[must_use]
+pub fn resolve_paired_device_socket_addr_from_peers(
+    device: &PairedDevice,
+    peers: &[TailscalePeer],
+) -> Option<SocketAddr> {
+    let target_name = device.name.trim().to_ascii_lowercase();
+    if target_name.is_empty() {
+        return None;
+    }
+    let matched = peers.iter().find(|peer| {
+        let host = peer.hostname.trim().to_ascii_lowercase();
+        let dns_short = peer
+            .dns_name
+            .trim()
+            .trim_end_matches('.')
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        host == target_name
+            || dns_short == target_name
+            || peer
+                .dns_name
+                .trim()
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&target_name)
+    })?;
+    let first_ip = matched.tailscale_ips.first()?;
+    parse_device_socket_addr(first_ip).ok()
 }
 
 /// Executes the `connect <target>` MVP subcommand with automatic reconnection up to

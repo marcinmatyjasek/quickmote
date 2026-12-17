@@ -374,7 +374,7 @@ impl QuicVideoServer {
         ) -> Result<FeatureFlags, String>,
     {
         match self
-            .accept_session_or_pair(authorizer, |_fp, _code, _name| {
+            .accept_session_or_pair(authorizer, |_fp, _remote, _code, _name| {
                 Err("in-band pairing is disabled on this host".to_string())
             })
             .await?
@@ -406,8 +406,12 @@ impl QuicVideoServer {
             Option<CertificateFingerprint>,
             &NegotiationOffer,
         ) -> Result<FeatureFlags, String>,
-        FPair:
-            FnOnce(Option<CertificateFingerprint>, &str, &str) -> Result<QuicPairApproval, String>,
+        FPair: FnOnce(
+            Option<CertificateFingerprint>,
+            SocketAddr,
+            &str,
+            &str,
+        ) -> Result<QuicPairApproval, String>,
     {
         let incoming =
             self.endpoint.accept().await.ok_or_else(|| {
@@ -426,11 +430,12 @@ impl QuicVideoServer {
         apply_control_stream_priority(&control_send)?;
 
         let peer_fp = extract_peer_fingerprint(&connection);
+        let peer_remote_addr = connection.remote_address();
         let first_msg = read_control_message(&mut control_recv).await?;
         let client_offer = match first_msg {
             ControlMessage::Hello { offer, .. } => offer,
             ControlMessage::PairRequest { code, client_name } => {
-                match pair_handler(peer_fp, &code, &client_name) {
+                match pair_handler(peer_fp, peer_remote_addr, &code, &client_name) {
                     Ok(approval) => {
                         let Some(verified_fp) = peer_fp else {
                             let reason = "client did not present a mutual-TLS device certificate"

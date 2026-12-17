@@ -1321,7 +1321,7 @@ async fn one_step_quic_pairing_mutually_trusts_host_and_client_and_allows_immedi
         let incoming = server
             .accept_session_or_pair(
                 |_fp, _offer| Err("expected PairRequest first".to_string()),
-                move |peer_fp, req_code, req_client_name| {
+                move |peer_fp, _peer_remote_addr, req_code, req_client_name| {
                     let fp = peer_fp.ok_or_else(|| "missing client cert".to_string())?;
                     let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
                         .map_err(|e| e.to_string())?;
@@ -1396,4 +1396,36 @@ async fn one_step_quic_pairing_mutually_trusts_host_and_client_and_allows_immedi
 
     let _ = fs::remove_dir_all(&host_dir);
     let _ = fs::remove_dir_all(&client_dir);
+}
+
+#[test]
+fn resolve_paired_device_address_falls_back_to_tailscale_peer_discovery() {
+    let ts_ip = Ipv4Addr::new(100, 64, 42, 7).to_string();
+    let device = PairedDevice {
+        device_id: "qm-linux-1".to_string(),
+        name: "ubuntu-box".to_string(),
+        fingerprint: DeviceFingerprint::parse_hex(&"ab".repeat(32)).unwrap(),
+        address: None,
+        favorite: false,
+        permissions: DevicePermissions::mvp_default(),
+        paired_at_secs: 1000,
+        last_seen_secs: None,
+        revoked: false,
+    };
+    let peers = vec![quickmote_mvp::TailscalePeer {
+        id: "node-1".to_string(),
+        hostname: "ubuntu-box".to_string(),
+        dns_name: "ubuntu-box.example.invalid".to_string(),
+        tailscale_ips: vec![ts_ip.clone()],
+        online: true,
+        direct_path: Some(true),
+        relay: None,
+        os: "linux".to_string(),
+        latency_ms: Some(1.5),
+    }];
+    let resolved =
+        quickmote_m2::m6_mvp::resolve_paired_device_socket_addr_from_peers(&device, &peers)
+            .expect("should resolve paired device address from Tailscale peer hostname");
+    assert_eq!(resolved.ip().to_string(), ts_ip);
+    assert_eq!(resolved.port(), 4433);
 }

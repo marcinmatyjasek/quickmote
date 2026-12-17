@@ -3567,7 +3567,7 @@ pub async fn run_host_cli(
                             .map_err(|err| err.to_string())?;
                         Ok(authorized.effective_features)
                     },
-                    move |peer_fp, code, client_name| {
+                    move |peer_fp, peer_remote_addr, code, client_name| {
                         let Some(fp) = peer_fp else {
                             return Err("client did not present a mutual-TLS device certificate".to_string());
                         };
@@ -3578,6 +3578,7 @@ pub async fn run_host_cli(
                             code,
                             client_name,
                             &dev_fp,
+                            Some(peer_remote_addr.ip()),
                         )
                     },
                 ) => Some(res),
