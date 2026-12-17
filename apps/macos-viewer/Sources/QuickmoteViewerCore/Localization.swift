@@ -47,6 +47,13 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let releaseCaptureHint: String
     public let captureKeyboard: String
     public let releaseKeyboard: String
+    public let trackpadGesturesLabel: String
+    public let gesturesExclusiveHid: String
+    public let gesturesExclusiveSession: String
+    public let gesturesSharedNeedsAccessibility: String
+    public let gesturePermissionBannerText: String
+    public let grantAccessibilityButton: String
+    public let inputMonitoringButton: String
 
     public init(
         windowTitle: String,
@@ -82,7 +89,14 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: String,
         releaseCaptureHint: String,
         captureKeyboard: String,
-        releaseKeyboard: String
+        releaseKeyboard: String,
+        trackpadGesturesLabel: String,
+        gesturesExclusiveHid: String,
+        gesturesExclusiveSession: String,
+        gesturesSharedNeedsAccessibility: String,
+        gesturePermissionBannerText: String,
+        grantAccessibilityButton: String,
+        inputMonitoringButton: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
@@ -118,6 +132,13 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.releaseCaptureHint = releaseCaptureHint
         self.captureKeyboard = captureKeyboard
         self.releaseKeyboard = releaseKeyboard
+        self.trackpadGesturesLabel = trackpadGesturesLabel
+        self.gesturesExclusiveHid = gesturesExclusiveHid
+        self.gesturesExclusiveSession = gesturesExclusiveSession
+        self.gesturesSharedNeedsAccessibility = gesturesSharedNeedsAccessibility
+        self.gesturePermissionBannerText = gesturePermissionBannerText
+        self.grantAccessibilityButton = grantAccessibilityButton
+        self.inputMonitoringButton = inputMonitoringButton
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -167,7 +188,14 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: "Click-to-display (p50)",
         releaseCaptureHint: "Ctrl+Option+D: diagnostics · Ctrl+Option+Esc: release keyboard",
         captureKeyboard: "Capture Keyboard",
-        releaseKeyboard: "Release Keyboard"
+        releaseKeyboard: "Release Keyboard",
+        trackpadGesturesLabel: "Trackpad gestures",
+        gesturesExclusiveHid: "Exclusive (HID tap)",
+        gesturesExclusiveSession: "Exclusive (Session tap)",
+        gesturesSharedNeedsAccessibility: "Shared (grant Accessibility)",
+        gesturePermissionBannerText: "macOS system gestures are not blocked yet. Grant Accessibility (and Input Monitoring) to Quickmote so trackpad gestures only act on the remote computer.",
+        grantAccessibilityButton: "Grant Accessibility",
+        inputMonitoringButton: "Input Monitoring"
     )
 
     public static let polish = LocalizedStrings(
@@ -204,6 +232,13 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: "Opóźnienie klik→obraz (p50)",
         releaseCaptureHint: "Ctrl+Option+D: diagnostyka · Ctrl+Option+Esc: zwolnij klawiaturę",
         captureKeyboard: "Przechwyć klawiaturę",
-        releaseKeyboard: "Zwolnij klawiaturę"
+        releaseKeyboard: "Zwolnij klawiaturę",
+        trackpadGesturesLabel: "Gesty gładzika",
+        gesturesExclusiveHid: "Wyłączne dla zdalnego (HID tap)",
+        gesturesExclusiveSession: "Wyłączne dla zdalnego (Session tap)",
+        gesturesSharedNeedsAccessibility: "Współdzielone (nadaj Dostępność)",
+        gesturePermissionBannerText: "Gesty systemowe macOS nie są jeszcze blokowane. Nadaj Quickmote uprawnienie Dostępność (i Monitorowanie wprowadzania), aby gesty gładzika działały wyłącznie na zdalnym komputerze.",
+        grantAccessibilityButton: "Nadaj Dostępność",
+        inputMonitoringButton: "Monitorowanie wprowadzania"
     )
 }

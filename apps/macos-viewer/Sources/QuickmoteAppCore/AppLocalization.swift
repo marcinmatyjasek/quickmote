@@ -19,6 +19,18 @@ public struct AppStrings: Equatable, Sendable {
     public let hostErrorPrefix: String
     public let hostPairedNotice: String
     public let openPrivacySettings: String
+    public let openAccessibilitySettings: String
+    public let openInputMonitoringSettings: String
+    public let macPermissionsCardTitle: String
+    public let accessibilityPermissionLabel: String
+    public let accessibilityPermissionDesc: String
+    public let inputMonitoringPermissionLabel: String
+    public let inputMonitoringPermissionDesc: String
+    public let screenRecordingPermissionLabel: String
+    public let screenRecordingPermissionDesc: String
+    public let permissionGrantedBadge: String
+    public let permissionMissingBadge: String
+    public let gesturePermissionBanner: String
     public let addressLabel: String
     public let fingerprintLabel: String
     public let notAvailable: String
@@ -180,6 +192,18 @@ public struct AppStrings: Equatable, Sendable {
         hostErrorPrefix: "Host error",
         hostPairedNotice: "Paired new client",
         openPrivacySettings: "Open Screen Recording Settings",
+        openAccessibilitySettings: "Open Accessibility Settings",
+        openInputMonitoringSettings: "Open Input Monitoring Settings",
+        macPermissionsCardTitle: "macOS Privacy Permissions",
+        accessibilityPermissionLabel: "Accessibility",
+        accessibilityPermissionDesc: "Blocks local macOS Mission Control / Spaces gestures during remote sessions and enables macOS host input.",
+        inputMonitoringPermissionLabel: "Input Monitoring",
+        inputMonitoringPermissionDesc: "Enables HID-level trackpad gesture capture before macOS WindowServer.",
+        screenRecordingPermissionLabel: "Screen Recording",
+        screenRecordingPermissionDesc: "Required when accepting incoming remote desktop connections on this Mac.",
+        permissionGrantedBadge: "Granted",
+        permissionMissingBadge: "Required",
+        gesturePermissionBanner: "Grant Accessibility (and Input Monitoring) to Quickmote so 3/4-finger trackpad gestures only act on Linux instead of triggering macOS Mission Control / Spaces simultaneously.",
         addressLabel: "Address",
         fingerprintLabel: "Fingerprint",
         notAvailable: "Not available",
@@ -321,6 +345,18 @@ public struct AppStrings: Equatable, Sendable {
         hostErrorPrefix: "Błąd hosta",
         hostPairedNotice: "Sparowano nowego klienta",
         openPrivacySettings: "Otwórz ustawienia nagrywania ekranu",
+        openAccessibilitySettings: "Otwórz ustawienia Dostępności",
+        openInputMonitoringSettings: "Otwórz Monitorowanie wprowadzania",
+        macPermissionsCardTitle: "Uprawnienia prywatności macOS",
+        accessibilityPermissionLabel: "Dostępność (Accessibility)",
+        accessibilityPermissionDesc: "Blokuje lokalne gesty macOS (Mission Control / Spaces) podczas zdalnej sesji i włącza sterowanie hostem macOS.",
+        inputMonitoringPermissionLabel: "Monitorowanie wprowadzania",
+        inputMonitoringPermissionDesc: "Włącza przechwytywanie gestów gładzika na poziomie HID przed WindowServer macOS.",
+        screenRecordingPermissionLabel: "Nagrywanie ekranu",
+        screenRecordingPermissionDesc: "Wymagane przy akceptowaniu połączeń przychodzących na tym Macu.",
+        permissionGrantedBadge: "Nadane",
+        permissionMissingBadge: "Wymagane",
+        gesturePermissionBanner: "Nadaj Quickmote uprawnienie Dostępność (i Monitorowanie wprowadzania), aby gesty gładzika (3/4 palce) działały wyłącznie na Linuxie, bez jednoczesnego uruchamiania gestów macOS.",
         addressLabel: "Adres",
         fingerprintLabel: "Odcisk klucza",
         notAvailable: "Niedostępne",

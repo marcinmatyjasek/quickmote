@@ -1,5 +1,7 @@
 import AppKit
+import ApplicationServices
 import Combine
+import CoreGraphics
 import Darwin
 import Foundation
 import QuickmoteAppCore
@@ -59,6 +61,8 @@ final class QuickmoteStore: ObservableObject {
     @Published var errorMessage: String?
     @Published var cliBinaryPath: String?
     @Published var viewerBinaryPath: String?
+    @Published var permissions: MacPermissionsSnapshot = .unknown
+    @Published var gesturePermissionBannerDismissed: Bool = false
 
     private let resolver = BinaryPathResolver()
     private var hostProcess: Process?
@@ -76,6 +80,43 @@ final class QuickmoteStore: ObservableObject {
         self.settings = loaded
         self.cliBinaryPath = resolver.resolveQuickmoteCli()
         self.viewerBinaryPath = resolver.resolveViewerBinary()
+        refreshPermissions()
+    }
+
+    func refreshPermissions() {
+        let updated = MacPermissionsSnapshot(
+            accessibilityGranted: AXIsProcessTrusted(),
+            inputMonitoringGranted: CGPreflightListenEventAccess(),
+            screenRecordingGranted: CGPreflightScreenCaptureAccess()
+        )
+        permissions = updated
+        if updated.accessibilityGranted {
+            gesturePermissionBannerDismissed = false
+        }
+    }
+
+    func requestAccessibilityPermission() {
+        let promptOptions = ["AXTrustedCheckOptionPrompt" as CFString: kCFBooleanTrue as Any] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(promptOptions)
+        if let url = URL(string: MacPermissionSettingsURL.accessibility) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    func requestInputMonitoringPermission() {
+        _ = CGRequestListenEventAccess()
+        if let url = URL(string: MacPermissionSettingsURL.inputMonitoring) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: MacPermissionSettingsURL.screenRecording) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
     }
 
     var strings: AppStrings {
@@ -125,6 +166,7 @@ final class QuickmoteStore: ObservableObject {
     func refreshAll(silent: Bool = false) {
         cliBinaryPath = resolver.resolveQuickmoteCli()
         viewerBinaryPath = resolver.resolveViewerBinary()
+        refreshPermissions()
 
         if !silent {
             isRefreshing = true

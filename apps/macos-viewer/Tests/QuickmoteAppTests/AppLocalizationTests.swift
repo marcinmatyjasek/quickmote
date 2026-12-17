@@ -68,6 +68,15 @@ final class AppLocalizationTests: XCTestCase {
         XCTAssertNotEqual(en.pairWithCodeInstructions, pl.pairWithCodeInstructions)
         XCTAssertFalse(en.pairWithCodeInstructions.isEmpty)
         XCTAssertFalse(pl.pairWithCodeInstructions.isEmpty)
+        XCTAssertNotEqual(en.macPermissionsCardTitle, pl.macPermissionsCardTitle)
+        XCTAssertNotEqual(en.accessibilityPermissionLabel, pl.accessibilityPermissionLabel)
+        XCTAssertNotEqual(en.inputMonitoringPermissionLabel, pl.inputMonitoringPermissionLabel)
+        XCTAssertNotEqual(en.screenRecordingPermissionLabel, pl.screenRecordingPermissionLabel)
+        XCTAssertNotEqual(en.gesturePermissionBanner, pl.gesturePermissionBanner)
+        XCTAssertNotEqual(en.permissionGrantedBadge, pl.permissionGrantedBadge)
+        XCTAssertNotEqual(en.permissionMissingBadge, pl.permissionMissingBadge)
+        XCTAssertNotEqual(en.openAccessibilitySettings, pl.openAccessibilitySettings)
+        XCTAssertNotEqual(en.openInputMonitoringSettings, pl.openInputMonitoringSettings)
     }
 
     func testAppLanguageParsing() {

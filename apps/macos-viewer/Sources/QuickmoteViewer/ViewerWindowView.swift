@@ -69,18 +69,19 @@ struct ViewerWindowView: View {
                             inputEnabled: state.inputEnabled,
                             inputCaptureActive: state.inputCaptureActive,
                             inputEventsEmitted: state.inputEventsEmitted,
-                            inputModeLabel: state.inputModeLabel
+                            inputModeLabel: state.inputModeLabel,
+                            gestureInterception: state.gestureInterception
                         )
                         Spacer()
                     }
                     Spacer()
                 }
-                .padding(.top, toolbarVisible ? 56 : 16)
+                .padding(.top, hudTopPadding)
                 .padding(.leading, 16)
-                .animation(.easeInOut(duration: 0.18), value: toolbarVisible)
+                .animation(.easeInOut(duration: 0.18), value: hudTopPadding)
             }
 
-            // Auto-hiding top toolbar
+            // Auto-hiding top toolbar + optional macOS gesture-permission banner
             VStack(spacing: 0) {
                 topToolbar(strings: strings)
                     .opacity(shouldShowToolbar ? 1.0 : 0.0)
@@ -94,6 +95,10 @@ struct ViewerWindowView: View {
                             scheduleToolbarHide()
                         }
                     }
+
+                if shouldShowGestureBanner {
+                    gesturePermissionBanner(strings: strings)
+                }
 
                 // Thin top reveal strip when toolbar is hidden
                 Color.clear
@@ -122,8 +127,19 @@ struct ViewerWindowView: View {
         }
     }
 
+    private var shouldShowGestureBanner: Bool {
+        state.inputEnabled
+            && !state.gestureInterception.isBlockingMacOsGestures
+            && !state.gestureBannerDismissed
+    }
+
+    private var hudTopPadding: CGFloat {
+        let base: CGFloat = shouldShowToolbar ? 56 : 16
+        return shouldShowGestureBanner ? base + 56 : base
+    }
+
     private var shouldShowToolbar: Bool {
-        if hoveringToolbar || !state.hasActiveFrame {
+        if hoveringToolbar || !state.hasActiveFrame || shouldShowGestureBanner {
             return true
         }
         if case .ended = state.streamPhase {
@@ -133,6 +149,52 @@ struct ViewerWindowView: View {
             return true
         }
         return toolbarVisible
+    }
+
+    @ViewBuilder
+    private func gesturePermissionBanner(strings: LocalizedStrings) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.draw.fill")
+                .foregroundColor(.orange)
+            Text(strings.gesturePermissionBannerText)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.white)
+                .lineLimit(2)
+
+            Spacer(minLength: 8)
+
+            Button(strings.grantAccessibilityButton) {
+                state.onRequestAccessibilityPermission?()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+
+            Button(strings.inputMonitoringButton) {
+                state.onOpenInputMonitoringSettings?()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                state.gestureBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.75))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.24))
+        .background(.ultraThinMaterial)
+        .overlay(
+            Rectangle()
+                .frame(height: 1)
+                .foregroundColor(.orange.opacity(0.45)),
+            alignment: .bottom
+        )
     }
 
     @ViewBuilder
@@ -283,6 +345,7 @@ private struct DiagnosticsHudCard: View {
     let inputCaptureActive: Bool
     let inputEventsEmitted: UInt64
     let inputModeLabel: String
+    let gestureInterception: GestureInterceptionState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -293,6 +356,9 @@ private struct DiagnosticsHudCard: View {
 
             metricRow(strings.status, formattedStatus)
             metricRow(strings.inputControl, formattedInputControl)
+            if inputEnabled {
+                metricRow(strings.trackpadGesturesLabel, formattedGestureInterception)
+            }
             if let clickP50 = telemetry?.clickToDisplayP50Ms {
                 metricRow(strings.clickToDisplayLatency, formattedMs(clickP50))
             }
@@ -358,6 +424,17 @@ private struct DiagnosticsHudCard: View {
             return "\(stateLabel) (\(inputModeLabel), \(eventCount))"
         }
         return "\(stateLabel) (\(inputModeLabel))"
+    }
+
+    private var formattedGestureInterception: String {
+        switch gestureInterception {
+        case .hidTap:
+            return strings.gesturesExclusiveHid
+        case .sessionTap:
+            return strings.gesturesExclusiveSession
+        case .unavailable:
+            return strings.gesturesSharedNeedsAccessibility
+        }
     }
 
     private var formattedStatus: String {

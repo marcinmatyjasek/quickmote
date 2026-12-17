@@ -181,7 +181,9 @@ ${ICON_PLIST_ENTRY}
     <key>NSScreenCaptureUsageDescription</key>
     <string>Quickmote needs Screen Recording access to share your macOS display when accepting incoming remote desktop connections.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Quickmote needs Accessibility access to inject remote mouse and keyboard input when hosting incoming sessions.</string>
+    <string>Quickmote needs Accessibility access to block local macOS trackpad gestures during remote Linux sessions and inject input when hosting macOS.</string>
+    <key>NSInputMonitoringUsageDescription</key>
+    <string>Quickmote uses Input Monitoring to intercept multi-finger trackpad gestures at the HID level so they only act on the remote computer.</string>
 </dict>
 </plist>
 PLIST_EOF
@@ -190,7 +192,10 @@ echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
 if command -v codesign >/dev/null 2>&1; then
     echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-    codesign --force --deep --sign - "${APP_BUNDLE}"
+    codesign --force --sign - -i "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-m2"
+    codesign --force --sign - -i "io.quickmote.app.viewer" "${MACOS_DIR}/QuickmoteViewer"
+    codesign --force --sign - -i "io.quickmote.app.capture" "${MACOS_DIR}/QuickmoteMacCapture"
+    codesign --force --sign - -i "io.quickmote.app" "${APP_BUNDLE}"
 fi
 
 echo ""

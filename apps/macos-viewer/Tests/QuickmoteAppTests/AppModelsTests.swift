@@ -313,4 +313,34 @@ final class AppModelsTests: XCTestCase {
         XCTAssertThrowsError(try AppCliOptions.parse(["--lang", "de"]))
         XCTAssertThrowsError(try AppCliOptions.parse(["--unknown-flag"]))
     }
+
+    func testMacPermissionsSnapshotTracksGestureBlockingReadiness() {
+        let none = MacPermissionsSnapshot(
+            accessibilityGranted: false,
+            inputMonitoringGranted: false,
+            screenRecordingGranted: false
+        )
+        XCTAssertFalse(none.gestureBlockingReady)
+        XCTAssertTrue(none.needsGesturePermissionBanner)
+
+        let accessibilityOnly = MacPermissionsSnapshot(
+            accessibilityGranted: true,
+            inputMonitoringGranted: false,
+            screenRecordingGranted: false
+        )
+        XCTAssertTrue(accessibilityOnly.gestureBlockingReady)
+        XCTAssertFalse(accessibilityOnly.needsGesturePermissionBanner)
+
+        let allGranted = MacPermissionsSnapshot(
+            accessibilityGranted: true,
+            inputMonitoringGranted: true,
+            screenRecordingGranted: true
+        )
+        XCTAssertTrue(allGranted.gestureBlockingReady)
+        XCTAssertFalse(allGranted.needsGesturePermissionBanner)
+
+        XCTAssertTrue(MacPermissionSettingsURL.accessibility.hasPrefix("x-apple.systempreferences:"))
+        XCTAssertTrue(MacPermissionSettingsURL.inputMonitoring.hasPrefix("x-apple.systempreferences:"))
+        XCTAssertTrue(MacPermissionSettingsURL.screenRecording.hasPrefix("x-apple.systempreferences:"))
+    }
 }

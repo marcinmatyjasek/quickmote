@@ -629,3 +629,49 @@ public struct AppCliOptions: Equatable, Sendable {
         return AppCliOptions(selfTest: selfTest, language: language, showHelp: showHelp)
     }
 }
+
+/// System Settings deep-link URLs for macOS Privacy & Security panes required by Quickmote.
+public enum MacPermissionSettingsURL {
+    public static let accessibility =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    public static let inputMonitoring =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+    public static let screenRecording =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+}
+
+/// Snapshot of macOS TCC privacy permissions relevant to exclusive trackpad gesture interception
+/// and macOS host sharing.
+public struct MacPermissionsSnapshot: Equatable, Sendable {
+    public let accessibilityGranted: Bool
+    public let inputMonitoringGranted: Bool
+    public let screenRecordingGranted: Bool
+
+    public init(
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool,
+        screenRecordingGranted: Bool
+    ) {
+        self.accessibilityGranted = accessibilityGranted
+        self.inputMonitoringGranted = inputMonitoringGranted
+        self.screenRecordingGranted = screenRecordingGranted
+    }
+
+    public static let unknown = MacPermissionsSnapshot(
+        accessibilityGranted: false,
+        inputMonitoringGranted: false,
+        screenRecordingGranted: false
+    )
+
+    /// Blocking macOS Mission Control / Spaces gestures while controlling a remote desktop requires
+    /// an active `CGEventTap`, which needs Accessibility permission.
+    public var gestureBlockingReady: Bool {
+        accessibilityGranted
+    }
+
+    /// Indicates whether the app should prompt the user to grant Accessibility so macOS and remote
+    /// gestures do not fire simultaneously.
+    public var needsGesturePermissionBanner: Bool {
+        !accessibilityGranted
+    }
+}

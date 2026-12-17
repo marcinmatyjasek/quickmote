@@ -50,6 +50,8 @@ final class ViewerState: ObservableObject {
     @Published private(set) var renderStats: RenderLatencyStats?
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
+    @Published var gestureInterception: GestureInterceptionState = .unavailable
+    @Published var gestureBannerDismissed: Bool = false
 
     /// Latest presented frame kept outside `@Published` so steady-state 60/120 FPS frames
     /// render directly onto `CALayer.contents` without re-evaluating SwiftUI.
@@ -65,6 +67,8 @@ final class ViewerState: ObservableObject {
     var onToggleFullscreen: (() -> Void)?
     var onTrackpadTouches: (([RawTrackpadTouch]) -> Void)?
     var onInputCaptureDeactivated: (() -> Void)?
+    var onRequestAccessibilityPermission: (() -> Void)?
+    var onOpenInputMonitoringSettings: (() -> Void)?
 
     private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()

@@ -34,6 +34,13 @@ final class LocalizationTests: XCTestCase {
         XCTAssertFalse(strings.releaseCaptureHint.isEmpty)
         XCTAssertFalse(strings.captureKeyboard.isEmpty)
         XCTAssertFalse(strings.releaseKeyboard.isEmpty)
+        XCTAssertFalse(strings.trackpadGesturesLabel.isEmpty)
+        XCTAssertFalse(strings.gesturesExclusiveHid.isEmpty)
+        XCTAssertFalse(strings.gesturesExclusiveSession.isEmpty)
+        XCTAssertFalse(strings.gesturesSharedNeedsAccessibility.isEmpty)
+        XCTAssertFalse(strings.gesturePermissionBannerText.isEmpty)
+        XCTAssertFalse(strings.grantAccessibilityButton.isEmpty)
+        XCTAssertFalse(strings.inputMonitoringButton.isEmpty)
     }
 
     func testPolishStringsProvideLocalizedLabelsAndYesNo() {
@@ -55,6 +62,10 @@ final class LocalizationTests: XCTestCase {
         XCTAssertNotEqual(pl.releaseCaptureHint, en.releaseCaptureHint)
         XCTAssertNotEqual(pl.captureKeyboard, en.captureKeyboard)
         XCTAssertNotEqual(pl.releaseKeyboard, en.releaseKeyboard)
+        XCTAssertNotEqual(pl.trackpadGesturesLabel, en.trackpadGesturesLabel)
+        XCTAssertNotEqual(pl.gesturePermissionBannerText, en.gesturePermissionBannerText)
+        XCTAssertNotEqual(pl.grantAccessibilityButton, en.grantAccessibilityButton)
+        XCTAssertNotEqual(pl.inputMonitoringButton, en.inputMonitoringButton)
         XCTAssertTrue(pl.toggleDiagnosticsHint.contains("D"))
     }
 

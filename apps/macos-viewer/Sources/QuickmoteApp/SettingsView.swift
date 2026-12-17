@@ -71,6 +71,30 @@ struct SettingsView: View {
                 }
             }
 
+            Section(s.macPermissionsCardTitle) {
+                permissionRow(
+                    label: s.accessibilityPermissionLabel,
+                    description: s.accessibilityPermissionDesc,
+                    granted: store.permissions.accessibilityGranted,
+                    buttonLabel: s.openAccessibilitySettings,
+                    action: { store.requestAccessibilityPermission() }
+                )
+                permissionRow(
+                    label: s.inputMonitoringPermissionLabel,
+                    description: s.inputMonitoringPermissionDesc,
+                    granted: store.permissions.inputMonitoringGranted,
+                    buttonLabel: s.openInputMonitoringSettings,
+                    action: { store.requestInputMonitoringPermission() }
+                )
+                permissionRow(
+                    label: s.screenRecordingPermissionLabel,
+                    description: s.screenRecordingPermissionDesc,
+                    granted: store.permissions.screenRecordingGranted,
+                    buttonLabel: s.openPrivacySettings,
+                    action: { store.openScreenRecordingSettings() }
+                )
+            }
+
             Section(s.binariesSectionTitle) {
                 binaryRow(label: s.cliBinaryLabel, path: store.cliBinaryPath)
                 binaryRow(label: s.viewerBinaryLabel, path: store.viewerBinaryPath)
@@ -78,6 +102,35 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(.vertical, 6)
+    }
+
+    private func permissionRow(
+        label: String,
+        description: String,
+        granted: Bool,
+        buttonLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundColor(granted ? .green : .orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                Text(description)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            if granted {
+                Text(s.permissionGrantedBadge)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.green)
+            } else {
+                Button(buttonLabel, action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
     }
 
     private func binaryRow(label: String, path: String?) -> some View {

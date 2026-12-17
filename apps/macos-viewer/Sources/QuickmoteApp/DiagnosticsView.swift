@@ -51,6 +51,33 @@ struct DiagnosticsView: View {
                     keyValueRow(s.storageModeLabel, store.status?.storageMode ?? s.notAvailable)
                 }
 
+                // macOS Privacy Permissions card
+                diagCard(title: s.macPermissionsCardTitle, icon: "hand.raised.fill") {
+                    permissionStatusRow(
+                        label: s.accessibilityPermissionLabel,
+                        description: s.accessibilityPermissionDesc,
+                        granted: store.permissions.accessibilityGranted,
+                        buttonLabel: s.openAccessibilitySettings,
+                        action: { store.requestAccessibilityPermission() }
+                    )
+                    Divider()
+                    permissionStatusRow(
+                        label: s.inputMonitoringPermissionLabel,
+                        description: s.inputMonitoringPermissionDesc,
+                        granted: store.permissions.inputMonitoringGranted,
+                        buttonLabel: s.openInputMonitoringSettings,
+                        action: { store.requestInputMonitoringPermission() }
+                    )
+                    Divider()
+                    permissionStatusRow(
+                        label: s.screenRecordingPermissionLabel,
+                        description: s.screenRecordingPermissionDesc,
+                        granted: store.permissions.screenRecordingGranted,
+                        buttonLabel: s.openPrivacySettings,
+                        action: { store.openScreenRecordingSettings() }
+                    )
+                }
+
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
                     // Platform & codecs
                     diagCard(title: s.platformCardTitle, icon: "cpu") {
@@ -133,6 +160,41 @@ struct DiagnosticsView: View {
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.primary.opacity(0.07), lineWidth: 1)
         )
+    }
+
+    private func permissionStatusRow(
+        label: String,
+        description: String,
+        granted: Bool,
+        buttonLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundColor(granted ? .green : .orange)
+                    Text(label)
+                        .font(.callout.weight(.semibold))
+                    Text(granted ? s.permissionGrantedBadge : s.permissionMissingBadge)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((granted ? Color.green : Color.orange).opacity(0.16))
+                        .foregroundColor(granted ? .green : .orange)
+                        .cornerRadius(4)
+                }
+                Text(description)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Spacer(minLength: 8)
+            if !granted {
+                Button(buttonLabel, action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
     }
 
     private func keyValueRow(_ label: String, _ value: String, mono: Bool = false) -> some View {

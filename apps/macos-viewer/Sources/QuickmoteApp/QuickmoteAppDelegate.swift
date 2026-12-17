@@ -29,6 +29,10 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         showMainWindow()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        store.refreshPermissions()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             showMainWindow()

@@ -38,6 +38,8 @@ struct MainWindowView: View {
                 bannerView(text: notice, isWarning: true) {
                     store.hostNotice = nil
                 }
+            } else if store.permissions.needsGesturePermissionBanner && !store.gesturePermissionBannerDismissed {
+                gesturePermissionBannerView
             }
 
             HStack(spacing: 0) {
@@ -229,6 +231,52 @@ struct MainWindowView: View {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    private var gesturePermissionBannerView: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "hand.draw.fill")
+                .foregroundColor(.orange)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(s.gesturePermissionBanner)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        store.requestAccessibilityPermission()
+                    } label: {
+                        Label(s.openAccessibilitySettings, systemImage: "figure.stand")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+
+                    Button {
+                        store.requestInputMonitoringPermission()
+                    } label: {
+                        Label(s.openInputMonitoringSettings, systemImage: "keyboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Spacer(minLength: 8)
+            Button {
+                store.gesturePermissionBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.12))
     }
 
     private func bannerView(text: String, isWarning: Bool, onDismiss: @escaping () -> Void) -> some View {
