@@ -269,13 +269,14 @@ public enum CliCommandBuilder {
         portable: Bool = false,
         rememberPairing: Bool = false,
         allowLoopback: Bool = false,
-        configDir: String? = nil
+        configDir: String? = nil,
+        useStdioPipe: Bool = false
     ) -> [String] {
         var args = [
             "connect", target,
-            "--render", "macos-window",
+            "--render", useStdioPipe ? "stdio-pipe" : "macos-window",
         ]
-        if let viewerBin, !viewerBin.isEmpty {
+        if !useStdioPipe, let viewerBin, !viewerBin.isEmpty {
             args.append(contentsOf: ["--viewer-bin", viewerBin])
         }
         args.append(contentsOf: [
@@ -363,6 +364,64 @@ public enum HostEventParser {
             }
         }
         return nil
+    }
+}
+
+/// Negotiated client session capabilities emitted on stderr by `quickmote-m2 connect --render stdio-pipe`.
+public struct ClientNegotiatedEvent: Equatable, Sendable {
+    public let inputEnabled: Bool
+    public let touchpadPassthrough: Bool
+    public let clientCursorEnabled: Bool
+
+    public init(inputEnabled: Bool, touchpadPassthrough: Bool, clientCursorEnabled: Bool) {
+        self.inputEnabled = inputEnabled
+        self.touchpadPassthrough = touchpadPassthrough
+        self.clientCursorEnabled = clientCursorEnabled
+    }
+}
+
+/// Parser for structured `QUICKMOTE_CLIENT_EVENT` stderr lines emitted by `quickmote-m2 connect`.
+public enum ClientEventParser {
+    private static let prefix = "QUICKMOTE_CLIENT_EVENT "
+
+    public static func parse(line: String) -> ClientNegotiatedEvent? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(prefix) else {
+            return nil
+        }
+        let body = String(trimmed.dropFirst(prefix.count))
+        guard body.hasPrefix("negotiated ") else {
+            return nil
+        }
+        let parts = body.dropFirst("negotiated ".count).split(separator: " ")
+        var inputEnabled: Bool?
+        var touchpadPassthrough: Bool?
+        var clientCursorEnabled: Bool?
+        for token in parts {
+            if token.hasPrefix("input=") {
+                inputEnabled = parseBool(String(token.dropFirst("input=".count)))
+            } else if token.hasPrefix("touchpad=") {
+                touchpadPassthrough = parseBool(String(token.dropFirst("touchpad=".count)))
+            } else if token.hasPrefix("client_cursor=") {
+                clientCursorEnabled = parseBool(String(token.dropFirst("client_cursor=".count)))
+            }
+        }
+        guard let inputEnabled, let touchpadPassthrough, let clientCursorEnabled else {
+            return nil
+        }
+        return ClientNegotiatedEvent(
+            inputEnabled: inputEnabled,
+            touchpadPassthrough: touchpadPassthrough,
+            clientCursorEnabled: clientCursorEnabled
+        )
+    }
+
+    private static func parseBool(_ raw: String) -> Bool? {
+        switch raw.lowercased() {
+        case "true": return true
+        case "false": return false
+        default: return nil
+        }
     }
 }
 

@@ -5,6 +5,8 @@ import CoreGraphics
 import Darwin
 import Foundation
 import QuickmoteAppCore
+import QuickmoteViewerCore
+import QuickmoteViewerUI
 
 /// Errors raised when orchestrating the `quickmote-m2` CLI engine.
 enum QuickmoteEngineError: LocalizedError {
@@ -70,6 +72,8 @@ final class QuickmoteStore: ObservableObject {
     private var hostStoppingIntentionally: Bool = false
     private var hostStderrLines: [String] = []
     private var activeConnections: [String: Process] = [:]
+    private var activeViewers: [String: ViewerSessionWindowController] = [:]
+    private var intentionallyDisconnectedIds: Set<String> = []
     private var refreshTimer: Timer?
 
     init(initialLanguage: AppLanguage? = nil) {
@@ -384,58 +388,98 @@ final class QuickmoteStore: ObservableObject {
             return
         }
 
-        let viewerPath = resolveEffectiveViewerBinary()
         let deviceIsLoopback = device.address?.hasPrefix("127.0.0.1:") == true
             || device.address?.hasPrefix("[::1]:") == true
 
+        // Run the viewer window directly IN-PROCESS inside Quickmote.app via `--render stdio-pipe`
+        // so CGEventTap executes inside the main LaunchServices `io.quickmote.app` process (which
+        // holds Accessibility & Input Monitoring TCC permissions) without spawning a second Dock icon.
         let args = CliCommandBuilder.connect(
             target: device.deviceId,
-            viewerBin: viewerPath,
+            viewerBin: nil,
             language: settings.language,
             inputMode: settings.inputMode,
             reconnectWindowSecs: settings.reconnectWindowSecs,
             portable: settings.portableMode,
             rememberPairing: settings.rememberPairing,
-            allowLoopback: settings.allowLoopback || deviceIsLoopback
+            allowLoopback: settings.allowLoopback || deviceIsLoopback,
+            useStdioPipe: true
         )
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cliPath)
         process.arguments = args
 
+        let videoPipe = Pipe()
+        let inputPipe = Pipe()
         let stderrPipe = Pipe()
-        let stdoutPipe = Pipe()
+        process.standardOutput = videoPipe
+        process.standardInput = inputPipe
         process.standardError = stderrPipe
-        process.standardOutput = stdoutPipe
-
-        let stderrCollector = TextCollector()
-        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            } else {
-                stderrCollector.append(data)
-            }
-        }
-        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-            }
-        }
 
         let deviceId = device.deviceId
+        let viewerLanguage: ViewerLanguage = (settings.language == .pl) ? .pl : .en
+        let viewerOptions = ViewerCliOptions(
+            language: viewerLanguage,
+            windowTitle: device.name,
+            hudVisible: true,
+            enableInput: true,
+            inputModeLabel: settings.inputMode.rawValue,
+            touchpadPassthrough: true,
+            showLocalCursor: settings.cursorMode == .local
+        )
+        let viewerController = ViewerSessionWindowController(
+            options: viewerOptions,
+            videoReadHandle: videoPipe.fileHandleForReading,
+            inputWriteHandle: inputPipe.fileHandleForWriting
+        )
+        viewerController.onWindowClosed = { [weak self] in
+            self?.disconnect(deviceId: deviceId)
+        }
+
+        let lineAccumulator = HostLineBuffer()
+        let stderrCollector = TextCollector()
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = lineAccumulator.append(data)
+            for line in lines {
+                if let negotiated = ClientEventParser.parse(line: line) {
+                    Task { @MainActor [weak self] in
+                        self?.activeViewers[deviceId]?.applyNegotiatedFeatures(
+                            inputEnabled: negotiated.inputEnabled,
+                            touchpadPassthrough: negotiated.touchpadPassthrough,
+                            showLocalCursor: negotiated.clientCursorEnabled
+                        )
+                    }
+                } else {
+                    stderrCollector.append(Data((line + "\n").utf8))
+                }
+            }
+        }
+
         process.terminationHandler = { [weak self] proc in
             stderrPipe.fileHandleForReading.readabilityHandler = nil
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            let remaining = lineAccumulator.flushRemaining()
+            for line in remaining where ClientEventParser.parse(line: line) == nil {
+                stderrCollector.append(Data((line + "\n").utf8))
+            }
             let exitCode = proc.terminationStatus
             let reason = proc.terminationReason
             let errText = stderrCollector.snapshot()
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let wasIntentional = self.intentionallyDisconnectedIds.remove(deviceId) != nil
                 self.activeConnections.removeValue(forKey: deviceId)
                 self.activeSessionIds.remove(deviceId)
-                if reason == .exit && exitCode != 0 && exitCode != 130 {
+                if let viewer = self.activeViewers.removeValue(forKey: deviceId) {
+                    viewer.onWindowClosed = nil
+                    viewer.close()
+                }
+                if !wasIntentional && reason == .exit && exitCode != 0 && exitCode != 130 {
                     let trimmed = errText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         self.errorMessage = trimmed
@@ -446,16 +490,28 @@ final class QuickmoteStore: ObservableObject {
         }
 
         do {
+            intentionallyDisconnectedIds.remove(deviceId)
             try process.run()
+            // Close the child-owned pipe ends in the parent so EOF propagates cleanly on exit.
+            try? videoPipe.fileHandleForWriting.close()
+            try? inputPipe.fileHandleForReading.close()
             activeConnections[deviceId] = process
+            activeViewers[deviceId] = viewerController
             activeSessionIds.insert(deviceId)
             errorMessage = nil
+            viewerController.show()
         } catch {
+            viewerController.cleanup()
             errorMessage = error.localizedDescription
         }
     }
 
     func disconnect(deviceId: String) {
+        intentionallyDisconnectedIds.insert(deviceId)
+        if let viewer = activeViewers.removeValue(forKey: deviceId) {
+            viewer.onWindowClosed = nil
+            viewer.close()
+        }
         if let proc = activeConnections[deviceId] {
             if proc.isRunning {
                 kill(proc.processIdentifier, SIGINT)
@@ -600,8 +656,17 @@ final class QuickmoteStore: ObservableObject {
         hostProcess = nil
         hostState = .stopped
 
-        for (_, proc) in activeConnections where proc.isRunning {
-            kill(proc.processIdentifier, SIGINT)
+        for (_, viewer) in activeViewers {
+            viewer.onWindowClosed = nil
+            viewer.cleanup()
+        }
+        activeViewers.removeAll()
+
+        for (deviceId, proc) in activeConnections {
+            intentionallyDisconnectedIds.insert(deviceId)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGINT)
+            }
         }
         activeConnections.removeAll()
         activeSessionIds.removeAll()

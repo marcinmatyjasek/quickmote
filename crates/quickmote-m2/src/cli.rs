@@ -72,6 +72,9 @@ pub enum RenderSinkChoice {
     MacOsWindow,
     /// Native Linux GTK4 viewer window spawned over `QM2F`/`QM2M`/`QM2E` stdin pipe (`apps/linux-viewer`).
     LinuxWindow,
+    /// Binary `QM2F`/`QM2H`/`QM2M`/`QM2E` video stream on stdout and `QM3P`/`QM3I`/`QM3T` input on stdin
+    /// for in-process desktop app hosting (e.g. `Quickmote.app` on macOS).
+    StdioPipe,
 }
 
 /// UI language for the native macOS viewer window.
@@ -1151,9 +1154,10 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                     "headless" => RenderSinkChoice::Headless,
                     "macos-window" => RenderSinkChoice::MacOsWindow,
                     "linux-window" => RenderSinkChoice::LinuxWindow,
+                    "stdio-pipe" => RenderSinkChoice::StdioPipe,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window)"
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window|stdio-pipe)"
                         )));
                     }
                 };
@@ -1944,9 +1948,10 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
                     "headless" => RenderSinkChoice::Headless,
                     "macos-window" => RenderSinkChoice::MacOsWindow,
                     "linux-window" => RenderSinkChoice::LinuxWindow,
+                    "stdio-pipe" => RenderSinkChoice::StdioPipe,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window)"
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window|stdio-pipe)"
                         )));
                     }
                 };

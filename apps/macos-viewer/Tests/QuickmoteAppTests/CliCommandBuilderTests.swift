@@ -381,4 +381,49 @@ final class CliCommandBuilderTests: XCTestCase {
         XCTAssertNil(devResolver.resolveBundledAppViewerBinary(bundleExecutablePath: devExe))
         XCTAssertNil(bundleResolver.resolveBundledAppViewerBinary(bundleExecutablePath: nil))
     }
+
+    func testConnectStdioPipeModeAndClientEventParser() {
+        let args = CliCommandBuilder.connect(
+            target: "qm-linux-1",
+            viewerBin: "/Applications/Quickmote.app/Contents/MacOS/Quickmote",
+            language: .pl,
+            inputMode: .autoTranslate,
+            allowLoopback: false,
+            useStdioPipe: true
+        )
+        XCTAssertEqual(
+            args,
+            [
+                "connect", "qm-linux-1",
+                "--render", "stdio-pipe",
+                "--lang", "pl",
+                "--input-mode", "auto-translate",
+                "--reconnect-window-secs", "120",
+            ]
+        )
+        XCTAssertFalse(args.contains("--viewer-bin"))
+
+        XCTAssertEqual(
+            ClientEventParser.parse(
+                line: "QUICKMOTE_CLIENT_EVENT negotiated input=true touchpad=true client_cursor=true"
+            ),
+            ClientNegotiatedEvent(
+                inputEnabled: true,
+                touchpadPassthrough: true,
+                clientCursorEnabled: true
+            )
+        )
+        XCTAssertEqual(
+            ClientEventParser.parse(
+                line: "QUICKMOTE_CLIENT_EVENT negotiated input=true touchpad=false client_cursor=false"
+            ),
+            ClientNegotiatedEvent(
+                inputEnabled: true,
+                touchpadPassthrough: false,
+                clientCursorEnabled: false
+            )
+        )
+        XCTAssertNil(ClientEventParser.parse(line: "ordinary warning line"))
+        XCTAssertNil(ClientEventParser.parse(line: "QUICKMOTE_CLIENT_EVENT negotiated input=true"))
+    }
 }

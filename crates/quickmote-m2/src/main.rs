@@ -71,11 +71,13 @@ async fn main() -> ExitCode {
             let shutdown = spawn_ctrl_c_watcher();
             match run_client_cli(&config, Some(shutdown)).await {
                 Ok(report) => {
-                    let rendered = match config.output_format {
-                        OutputFormat::Text => render_m2_report_text(&report),
-                        OutputFormat::Json => render_m2_report_json(&report),
-                    };
-                    print!("{rendered}");
+                    if config.render != quickmote_m2::cli::RenderSinkChoice::StdioPipe {
+                        let rendered = match config.output_format {
+                            OutputFormat::Text => render_m2_report_text(&report),
+                            OutputFormat::Json => render_m2_report_json(&report),
+                        };
+                        print!("{rendered}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -165,11 +167,13 @@ async fn main() -> ExitCode {
             let shutdown = spawn_ctrl_c_watcher();
             match run_connect_cli(&config, Some(shutdown)).await {
                 Ok(report) => {
-                    let rendered = match config.output_format {
-                        OutputFormat::Text => render_m2_report_text(&report),
-                        OutputFormat::Json => render_m2_report_json(&report),
-                    };
-                    print!("{rendered}");
+                    if config.render != quickmote_m2::cli::RenderSinkChoice::StdioPipe {
+                        let rendered = match config.output_format {
+                            OutputFormat::Text => render_m2_report_text(&report),
+                            OutputFormat::Json => render_m2_report_json(&report),
+                        };
+                        print!("{rendered}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

@@ -312,6 +312,21 @@ fn native_h264_passthrough_selection_matrix() {
         DecoderChoice::VideoToolbox,
         true
     ));
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::Auto,
+        true
+    ));
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::VideoToolbox,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::Auto,
+        false
+    ));
 
     // Software, Fake, Headless, or non-macOS must NOT bypass the client decoder.
     assert!(!should_use_native_h264_passthrough(

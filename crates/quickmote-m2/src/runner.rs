@@ -1,8 +1,9 @@
 //! Milestone M2 host streamer, client receiver, and end-to-end QUIC loopback benchmark runners.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -64,7 +65,7 @@ use crate::input_pipe::{
     TranslatedViewerInput,
 };
 use crate::sink::{
-    FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, ViewerTelemetry,
+    FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry,
 };
 
 /// JSON schema version emitted by `quickmote-m2` reports.
@@ -1454,7 +1455,10 @@ pub const fn should_use_native_h264_passthrough(
     is_macos: bool,
 ) -> bool {
     is_macos
-        && matches!(render, RenderSinkChoice::MacOsWindow)
+        && matches!(
+            render,
+            RenderSinkChoice::MacOsWindow | RenderSinkChoice::StdioPipe
+        )
         && matches!(decoder, DecoderChoice::Auto | DecoderChoice::VideoToolbox)
 }
 
@@ -1638,8 +1642,8 @@ enum ClientInputDirection {
 }
 
 impl ClientInputBridge {
-    fn start(
-        mut stdout: ChildStdout,
+    fn start<R: Read + Send + 'static>(
+        mut input_reader: R,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
         direction: ClientInputDirection,
@@ -1666,7 +1670,7 @@ impl ClientInputBridge {
             let mut mac_translator = InputTranslator::new(key_mode);
             let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
             loop {
-                match read_next_viewer_input(&mut stdout) {
+                match read_next_viewer_input(&mut input_reader) {
                     Ok(Some(msg)) => {
                         let translated = match direction {
                             ClientInputDirection::MacToLinux => {
@@ -1811,6 +1815,36 @@ fn spawn_macos_window_with_input(
         None
     };
     Ok((mac_sink, input_bridge))
+}
+
+fn spawn_stdio_pipe_with_input(
+    config: &ClientCliConfig,
+    session: &mut ClientVideoSession,
+    input_active: bool,
+) -> Result<(PipeViewerSink<std::io::Stdout>, Option<ClientInputBridge>), M2Error> {
+    let touchpad_passthrough = input_active
+        && session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
+    let client_cursor = session.client_cursor_enabled();
+    eprintln!(
+        "QUICKMOTE_CLIENT_EVENT negotiated input={} touchpad={} client_cursor={}",
+        input_active, touchpad_passthrough, client_cursor
+    );
+    let sink = PipeViewerSink::new(std::io::stdout());
+    let input_bridge = if input_active {
+        let sender = session.take_input_sender()?;
+        Some(ClientInputBridge::start(
+            std::io::stdin(),
+            sender,
+            config.input_mode,
+            ClientInputDirection::MacToLinux,
+        ))
+    } else {
+        None
+    };
+    Ok((sink, input_bridge))
 }
 
 fn spawn_linux_window_with_input(
@@ -3937,8 +3971,23 @@ pub(crate) async fn run_connected_client_session(
 
     if should_use_native_h264_passthrough(config.render, config.decoder, cfg!(target_os = "macos"))
     {
-        let (mac_sink, input_bridge) =
-            spawn_macos_window_with_input(config, window_title, &mut session, input_active)?;
+        let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) =
+            match config.render {
+                RenderSinkChoice::StdioPipe => {
+                    let (pipe_sink, bridge) =
+                        spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+                    (Box::new(pipe_sink), bridge)
+                }
+                _ => {
+                    let (mac_sink, bridge) = spawn_macos_window_with_input(
+                        config,
+                        window_title,
+                        &mut session,
+                        input_active,
+                    )?;
+                    (Box::new(mac_sink), bridge)
+                }
+            };
         let dimensions =
             VideoDimensions::new(session.video_params().width, session.video_params().height)?;
         return run_client_stream_inner(
@@ -3947,7 +3996,7 @@ pub(crate) async fn run_connected_client_session(
                 backend: DecoderBackendKind::VideoToolbox,
                 dimensions,
             },
-            Box::new(mac_sink),
+            sink,
             ClientStreamOptions {
                 mode,
                 max_frames: config.max_frames,
@@ -3973,6 +4022,11 @@ pub(crate) async fn run_connected_client_session(
             let (linux_sink, bridge) =
                 spawn_linux_window_with_input(config, window_title, &mut session, input_active)?;
             (Box::new(linux_sink), bridge)
+        }
+        RenderSinkChoice::StdioPipe => {
+            let (pipe_sink, bridge) =
+                spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+            (Box::new(pipe_sink), bridge)
         }
     };
 
