@@ -241,6 +241,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
             self._evdev_touchpad: Optional[EvdevTouchpadReader] = None
+            self._last_multi_gesture_ts = 0.0
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
             self._reader_started = False
@@ -820,6 +821,13 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             button_name = gdk_button_to_mouse_button(int(gesture.get_current_button()))
             if button_name is None:
                 return
+            # Suppress spurious libinput tap-to-click (especially 2-finger right-click)
+            # triggered during staggered 3/4-finger gesture landing.
+            if (
+                button_name in ("right", "left")
+                and (time.monotonic() - self._last_multi_gesture_ts) < 0.12
+            ):
+                return
             mapped = self._map_picture_coords(x, y)
             if mapped is None:
                 return
@@ -867,6 +875,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         ) -> bool:
             if input_writer is None or contacts is None:
                 return False
+            if len(contacts) >= 3:
+                self._last_multi_gesture_ts = time.monotonic()
             try:
                 pkt = InputPipeEncoder.encode_touchpad_frame(contacts, monotonic_us())
             except InputPipeError:

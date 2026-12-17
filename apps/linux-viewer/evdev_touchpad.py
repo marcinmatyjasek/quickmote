@@ -60,7 +60,10 @@ _MULTI_FINGER_TOOL_KEYS = frozenset(
 ABS_MT_SLOT = 0x2F
 ABS_MT_POSITION_X = 0x35
 ABS_MT_POSITION_Y = 0x36
+ABS_MT_TOOL_TYPE = 0x37
 ABS_MT_TRACKING_ID = 0x39
+MT_TOOL_FINGER = 0
+MT_TOOL_PALM = 2
 _ABS_MT_FIRST = 0x2F
 _ABS_MT_LAST = 0x3F
 
@@ -187,9 +190,20 @@ class EvdevTouchpadTracker:
         if not self._proxy_slots:
             return []
         events: list[tuple[int, int, int]] = []
+        ordered = sorted(self._proxy_slots)
         last_slot = self._proxy_last_slot
-        for slot in sorted(self._proxy_slots):
+        # First mark active touches as MT_TOOL_PALM and sync so libinput immediately
+        # cancels any in-progress 1- or 2-finger tap-to-click (preventing spurious
+        # right-click context menus when a 3rd finger lands 5-15ms after fingers 1 & 2).
+        for slot in ordered:
             events.append((EV_ABS, ABS_MT_SLOT, slot))
+            events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
+            last_slot = slot
+        events.append((EV_SYN, SYN_REPORT, 0))
+        # Now cleanly lift the palm-cancelled slots.
+        for slot in ordered:
+            events.append((EV_ABS, ABS_MT_SLOT, slot))
+            events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER))
             events.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
             last_slot = slot
         self._proxy_slots.clear()
@@ -438,15 +452,25 @@ class UinputTouchpadProxy:
 
             abs_bits = bytearray(16)
             fcntl.ioctl(phys_fd, _eviocgbit(EV_ABS, len(abs_bits)), abs_bits)
-            for axis in _iter_set_bits(abs_bits, len(abs_bits) * 8):
+            cloned_axes = set(_iter_set_bits(abs_bits, len(abs_bits) * 8))
+            for axis in sorted(cloned_axes):
                 fcntl.ioctl(uinput_fd, UI_SET_ABSBIT, axis)
                 abs_info = bytearray(24)
                 fcntl.ioctl(phys_fd, _eviocgabs(axis), abs_info)
                 val, lo, hi, fuzz, flat, res = struct.unpack("6i", abs_info)
+                if axis == ABS_MT_TOOL_TYPE and hi < MT_TOOL_PALM:
+                    hi = MT_TOOL_PALM
                 fcntl.ioctl(
                     uinput_fd,
                     UI_ABS_SETUP,
                     struct.pack("HH6i", axis, 0, val, lo, hi, fuzz, flat, res),
+                )
+            if ABS_MT_TOOL_TYPE not in cloned_axes:
+                fcntl.ioctl(uinput_fd, UI_SET_ABSBIT, ABS_MT_TOOL_TYPE)
+                fcntl.ioctl(
+                    uinput_fd,
+                    UI_ABS_SETUP,
+                    struct.pack("HH6i", ABS_MT_TOOL_TYPE, 0, 0, 0, MT_TOOL_PALM, 0, 0, 0),
                 )
 
             setup = struct.pack(

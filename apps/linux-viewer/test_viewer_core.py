@@ -914,8 +914,14 @@ class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
         grab, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
         self.assertIsNone(grab)
         self.assertTrue(tracker.is_swallowing)
-        # Proxy must receive clean lift of slots 0 & 1 and NEVER slot 2
+        # Proxy must cancel active slots via MT_TOOL_PALM before lifting (prevents
+        # spurious libinput 2-finger tap right-click) and NEVER forward slot 2.
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TOOL_TYPE, ev.MT_TOOL_PALM), proxy_ev)
         self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), proxy_ev)
+        self.assertLess(
+            proxy_ev.index((ev.EV_ABS, ev.ABS_MT_TOOL_TYPE, ev.MT_TOOL_PALM)),
+            proxy_ev.index((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)),
+        )
         self.assertNotIn((ev.EV_ABS, ev.ABS_MT_SLOT, 2), proxy_ev)
         assert contacts is not None
         self.assertEqual(len(contacts), 3)
