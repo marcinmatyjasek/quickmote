@@ -424,7 +424,17 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 scroll.connect("scroll", self._on_scroll)
                 picture.add_controller(scroll)
 
-                # Native Wayland/X11 touchpad gestures (2-finger pinch + 3/4-finger swipe -> QM3T)
+                # Native GTK4 2-finger pinch-to-zoom -> QM3T
+                zoom = Gtk.GestureZoom()
+                zoom.connect("begin", self._on_zoom_begin)
+                zoom.connect("scale-changed", self._on_zoom_scale_changed)
+                zoom.connect("end", self._on_zoom_end)
+                zoom.connect("cancel", self._on_zoom_end)
+                picture.add_controller(zoom)
+
+                # Native Wayland/X11 3/4-finger touchpad swipe -> QM3T
+                # Note: PyGObject marshals Gtk.EventControllerLegacy::event's GdkEvent arg as
+                # None on some GTK4 builds, so _on_legacy_event reads ctrl.get_current_event().
                 legacy = Gtk.EventControllerLegacy()
                 legacy.connect("event", self._on_legacy_event)
                 picture.add_controller(legacy)
@@ -717,6 +727,27 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             )
             return True
 
+        def _emit_touchpad_contacts(
+            self, contacts: Optional[list[tuple[int, int, int]]]
+        ) -> bool:
+            if input_writer is None or contacts is None:
+                return False
+            try:
+                pkt = InputPipeEncoder.encode_touchpad_frame(contacts, monotonic_us())
+            except InputPipeError:
+                return False
+            input_writer.write_packet(pkt)
+            return True
+
+        def _on_zoom_begin(self, _gesture: Any, _sequence: Any) -> None:
+            self._emit_touchpad_contacts(touchpad_synth.on_pinch("begin", 1.0))
+
+        def _on_zoom_scale_changed(self, _gesture: Any, scale: float) -> None:
+            self._emit_touchpad_contacts(touchpad_synth.on_pinch("update", float(scale)))
+
+        def _on_zoom_end(self, _gesture: Any, _sequence: Any) -> None:
+            self._emit_touchpad_contacts(touchpad_synth.on_pinch("end", 1.0))
+
         def _touchpad_phase_name(self, phase: Any) -> str:
             if phase == Gdk.TouchpadGesturePhase.BEGIN:
                 return "begin"
@@ -728,31 +759,20 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 return "cancel"
             return ""
 
-        def _on_legacy_event(self, _ctrl: Any, event: Any) -> bool:
+        def _on_legacy_event(self, ctrl: Any, event: Any) -> bool:
             if input_writer is None:
                 return False
-            ev_type = event.get_event_type()
-            contacts: Optional[list[tuple[int, int, int]]] = None
-            if ev_type == Gdk.EventType.TOUCHPAD_PINCH:
-                phase = self._touchpad_phase_name(event.get_gesture_phase())
-                scale = float(event.get_pinch_scale())
-                contacts = touchpad_synth.on_pinch(phase, scale)
-            elif ev_type == Gdk.EventType.TOUCHPAD_SWIPE:
-                phase = self._touchpad_phase_name(event.get_gesture_phase())
-                n_fingers = int(event.get_n_fingers())
-                dx, dy = event.get_deltas()
-                contacts = touchpad_synth.on_swipe(phase, n_fingers, float(dx), float(dy))
-            else:
+            ev = event if event is not None else ctrl.get_current_event()
+            if ev is None:
                 return False
-
-            if contacts is None:
+            ev_type = ev.get_event_type()
+            if ev_type != Gdk.EventType.TOUCHPAD_SWIPE:
                 return False
-            try:
-                pkt = InputPipeEncoder.encode_touchpad_frame(contacts, monotonic_us())
-            except InputPipeError:
-                return False
-            input_writer.write_packet(pkt)
-            return True
+            phase = self._touchpad_phase_name(ev.get_gesture_phase())
+            n_fingers = int(ev.get_n_fingers())
+            dx, dy = ev.get_deltas()
+            contacts = touchpad_synth.on_swipe(phase, n_fingers, float(dx), float(dy))
+            return self._emit_touchpad_contacts(contacts)
 
         def _gdk_modifiers(self, state: Any) -> int:
             mod5 = getattr(Gdk.ModifierType, "MOD5_MASK", 0)
