@@ -2586,9 +2586,9 @@ fn try_connect_direct_wayland_encoded(
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
     let gop_size = if max_frames.is_none() {
-        // Long GOP eliminates unnecessary periodic IDR bitrate spikes during live interactive/gaming
-        // sessions; client connects and packet loss trigger immediate on-demand GstForceKeyUnit IDRs.
-        3_600
+        // Bounded 5-second GOP balances steady-state bitrate efficiency with fast client decoder
+        // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
+        config.fps.saturating_mul(5).clamp(120, 300)
     } else {
         config.fps.saturating_mul(2).clamp(60, 180)
     };
@@ -2614,7 +2614,7 @@ fn try_connect_direct_wayland_encoded(
 
 const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
-const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 512 * 1024;
+const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 1024 * 1024;
 const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 6;
 
 /// Live host-side AIMD bitrate controller for direct hardware H.264 streaming.

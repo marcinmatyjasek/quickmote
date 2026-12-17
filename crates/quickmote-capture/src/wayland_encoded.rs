@@ -792,14 +792,14 @@ def main():
                                 continue
                             ev = make_force_key_unit_event()
                             pushed = False
-                            if cur_enc is not None:
-                                enc_src_pad = cur_enc.get_static_pad("src")
-                                if enc_src_pad is not None:
-                                    pushed = bool(enc_src_pad.send_event(ev))
-                            if not pushed and cur_sink is not None:
+                            if cur_sink is not None:
                                 sink_pad = cur_sink.get_static_pad("sink")
                                 if sink_pad is not None:
-                                    sink_pad.push_event(make_force_key_unit_event())
+                                    pushed = bool(sink_pad.push_event(ev))
+                            if not pushed and cur_enc is not None:
+                                enc_src_pad = cur_enc.get_static_pad("src")
+                                if enc_src_pad is not None:
+                                    enc_src_pad.send_event(make_force_key_unit_event())
                         except Exception as exc:
                             sys.stderr.write(f"WARN keyframe_request_failed: {exc}\n")
                             sys.stderr.flush()

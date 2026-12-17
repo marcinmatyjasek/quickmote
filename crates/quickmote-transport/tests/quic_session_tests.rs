@@ -1519,5 +1519,13 @@ async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec
         assert_eq!(got.sequence, want.sequence);
         assert_eq!(got.payload, want.payload);
     }
+    assert_eq!(
+        quickmote_transport::wan_pacing_burst_fragments(Duration::from_micros(500)),
+        None
+    );
+    assert_eq!(
+        quickmote_transport::wan_pacing_burst_fragments(Duration::from_millis(22)),
+        Some(32)
+    );
     client.close();
 }

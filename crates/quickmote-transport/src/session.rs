@@ -31,8 +31,23 @@ use crate::tls::{
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
+const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(2);
+const WAN_PACING_BURST_FRAGMENTS: usize = 32;
+const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
+
+/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on WAN
+/// paths (`rtt >= 2 ms`), or `None` on sub-2 ms loopback/LAN paths where user-space sleeps would
+/// waste throughput without preventing router queue overflow.
+#[must_use]
+pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
+    if rtt.as_micros() >= WAN_PACING_RTT_THRESHOLD.as_micros() {
+        Some(WAN_PACING_BURST_FRAGMENTS)
+    } else {
+        None
+    }
+}
 
 /// Snapshot of live QUIC path and congestion metrics for host adaptive bitrate control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,14 +508,21 @@ impl HostVideoSession {
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
         let count = fragments.len();
+        let wan_burst = wan_pacing_burst_fragments(self.connection.rtt());
         for (idx, fragment) in fragments.into_iter().enumerate() {
             self.connection
                 .send_datagram_wait(fragment.into())
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < count && sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
-                tokio::task::yield_now().await;
+            if sent < count {
+                if let Some(burst) = wan_burst {
+                    if sent.is_multiple_of(burst) {
+                        tokio::time::sleep(WAN_PACING_INTERVAL).await;
+                    }
+                } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         Ok(count)

@@ -305,12 +305,15 @@ final class ViewerState: ObservableObject {
                                 let decoded: DecodedVideoSurface?
                                 do {
                                     decoded = try vtDecoder.decodeSurface(packet)
-                                } catch VideoToolboxDecoderError.decodeFailed {
-                                    // Recover cleanly on the next IDR if an upstream frame was lost.
-                                    vtDecoder.resetKeyframeState()
+                                } catch VideoToolboxDecoderError.decodeFailed(let status) {
+                                    // Invalidate any poisoned hardware session while keeping cached
+                                    // VPS/SPS/PPS so the next IDR/IRAP recovers cleanly.
+                                    fputs("WARN videotoolbox decodeFailed (OSStatus \(status)); waiting for next keyframe\n", stderr)
+                                    vtDecoder.resetSessionForRecovery()
                                     continue
-                                } catch is VideoToolboxDecoderError {
+                                } catch let err as VideoToolboxDecoderError {
                                     // Recover cleanly if encoder restarted or SPS/PPS changed mid-stream.
+                                    fputs("WARN videotoolbox error (\(err)); resetting decoder\n", stderr)
                                     vtDecoder.invalidate()
                                     continue
                                 }

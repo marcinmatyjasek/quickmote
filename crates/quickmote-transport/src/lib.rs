@@ -24,9 +24,9 @@ pub use quic::{
     DEFAULT_MAX_IDLE_TIMEOUT, TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 pub use session::{
-    effective_reassembly_age_us, ClientConnectConfig, ClientRecvEvent, ClientVideoSession,
-    HostControlEvent, HostStreamConfig, HostTransportStats, HostVideoSession, QuicVideoServer,
-    VideoStreamParams,
+    effective_reassembly_age_us, wan_pacing_burst_fragments, ClientConnectConfig, ClientRecvEvent,
+    ClientVideoSession, HostControlEvent, HostStreamConfig, HostTransportStats, HostVideoSession,
+    QuicVideoServer, VideoStreamParams,
 };
 pub use tailscale::{
     classify_network_path, is_tailscale_ip, validate_socket_addr, NetworkPathKind, NetworkPolicy,

@@ -400,6 +400,36 @@ final class VideoToolboxDecoderTests: XCTestCase {
             decoder.isHardwareAccelerated,
             "5120x1440 HEVC decode should run on Apple Silicon VideoToolbox hardware"
         )
+
+        // Simulate mid-stream recovery: invalidate session while keeping cached VPS/SPS/PPS,
+        // verify P-frames are skipped until the next IRAP keyframe, then decode recovers cleanly.
+        decoder.resetSessionForRecovery()
+        let skippedDelta = H264FramePacket(
+            sequence: 10,
+            width: UInt32(width),
+            height: UInt32(height),
+            isKeyframe: false,
+            captureUs: 200,
+            encodeUs: 4_000,
+            annexBData: annexBPackets[1],
+            isHevc: true
+        )
+        XCTAssertNil(try decoder.decodeSurface(skippedDelta))
+        let recoveryKey = H264FramePacket(
+            sequence: 11,
+            width: UInt32(width),
+            height: UInt32(height),
+            isKeyframe: true,
+            captureUs: 200,
+            encodeUs: 4_000,
+            annexBData: annexBPackets[0],
+            isHevc: true
+        )
+        let recoveredSurface = try XCTUnwrap(try decoder.decodeSurface(recoveryKey))
+        XCTAssertEqual(recoveredSurface.width, UInt32(width))
+        XCTAssertEqual(recoveredSurface.height, UInt32(height))
+        XCTAssertNotNil(recoveredSurface.ioSurfaceObject)
+        XCTAssertTrue(decoder.isHardwareAccelerated)
     }
 
     private func encodeHevcTestFrames(width: Int32, height: Int32, count: Int) throws -> [Data] {

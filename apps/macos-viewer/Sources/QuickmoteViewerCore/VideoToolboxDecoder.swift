@@ -341,6 +341,18 @@ public final class VideoToolboxH264Decoder {
         seenKeyframe = false
     }
 
+    /// Invalidates any poisoned `VTDecompressionSession` and resets keyframe synchronization
+    /// while preserving cached parameter sets (`vps`/`sps`/`pps`) so the next IDR/IRAP frame
+    /// immediately creates a clean hardware decode session even if headers are not repeated.
+    public func resetSessionForRecovery() {
+        if let activeSession = session {
+            VTDecompressionSessionInvalidate(activeSession)
+            session = nil
+        }
+        formatDescription = nil
+        seenKeyframe = false
+    }
+
     /// Decodes a single H.264 Annex-B Access Unit packet directly into an `IOSurface`-backed
     /// `CVPixelBuffer` (`DecodedVideoSurface`) without CPU `CGImage` conversion.
     ///
