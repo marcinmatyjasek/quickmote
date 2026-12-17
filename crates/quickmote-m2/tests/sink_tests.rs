@@ -437,3 +437,22 @@ fn pipe_viewer_sink_rejects_empty_oversized_and_non_h264_qm2h_packets() {
         .expect_err("headless sink must reject present_encoded");
     assert!(matches!(err, M2Error::Sink(_)));
 }
+
+#[test]
+fn linux_window_sink_resolves_script_and_rejects_missing_path() {
+    use quickmote_m2::{resolve_linux_viewer_script, LinuxWindowSink};
+
+    // Workspace auto-discovery resolves apps/linux-viewer/quickmote_linux_viewer.py
+    let resolved = resolve_linux_viewer_script(None).expect("workspace linux viewer script");
+    assert!(resolved.is_file());
+    assert!(resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "quickmote_linux_viewer.py"));
+
+    // Missing explicit script path fails cleanly
+    let missing = PathBuf::from("definitely-missing-linux-viewer.py");
+    let err = LinuxWindowSink::spawn_with_input("en", None, Some(&missing), true, "auto-translate")
+        .expect_err("missing linux viewer script must fail");
+    assert!(matches!(err, M2Error::Sink(_)));
+}

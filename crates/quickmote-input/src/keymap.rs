@@ -435,6 +435,100 @@ pub const fn mac_keycode_to_evdev(mac_keycode: u16) -> Option<u16> {
     }
 }
 
+/// Maps a Linux evdev keyboard keycode (`KEY_*`) to its corresponding macOS virtual keycode
+/// (`kVK_*`).
+///
+/// This is the exact bijective inverse of [`mac_keycode_to_evdev`]. Returns `None` for unmapped
+/// evdev keycodes (such as `0` or [`evdev::KEY_INSERT`]).
+#[must_use]
+pub const fn evdev_to_mac_keycode(evdev_code: u16) -> Option<u16> {
+    match evdev_code {
+        evdev::KEY_A => Some(mac::VK_ANSI_A),
+        evdev::KEY_S => Some(mac::VK_ANSI_S),
+        evdev::KEY_D => Some(mac::VK_ANSI_D),
+        evdev::KEY_F => Some(mac::VK_ANSI_F),
+        evdev::KEY_H => Some(mac::VK_ANSI_H),
+        evdev::KEY_G => Some(mac::VK_ANSI_G),
+        evdev::KEY_Z => Some(mac::VK_ANSI_Z),
+        evdev::KEY_X => Some(mac::VK_ANSI_X),
+        evdev::KEY_C => Some(mac::VK_ANSI_C),
+        evdev::KEY_V => Some(mac::VK_ANSI_V),
+        evdev::KEY_B => Some(mac::VK_ANSI_B),
+        evdev::KEY_Q => Some(mac::VK_ANSI_Q),
+        evdev::KEY_W => Some(mac::VK_ANSI_W),
+        evdev::KEY_E => Some(mac::VK_ANSI_E),
+        evdev::KEY_R => Some(mac::VK_ANSI_R),
+        evdev::KEY_Y => Some(mac::VK_ANSI_Y),
+        evdev::KEY_T => Some(mac::VK_ANSI_T),
+        evdev::KEY_1 => Some(mac::VK_ANSI_1),
+        evdev::KEY_2 => Some(mac::VK_ANSI_2),
+        evdev::KEY_3 => Some(mac::VK_ANSI_3),
+        evdev::KEY_4 => Some(mac::VK_ANSI_4),
+        evdev::KEY_6 => Some(mac::VK_ANSI_6),
+        evdev::KEY_5 => Some(mac::VK_ANSI_5),
+        evdev::KEY_EQUAL => Some(mac::VK_ANSI_EQUAL),
+        evdev::KEY_9 => Some(mac::VK_ANSI_9),
+        evdev::KEY_7 => Some(mac::VK_ANSI_7),
+        evdev::KEY_MINUS => Some(mac::VK_ANSI_MINUS),
+        evdev::KEY_8 => Some(mac::VK_ANSI_8),
+        evdev::KEY_0 => Some(mac::VK_ANSI_0),
+        evdev::KEY_RIGHTBRACE => Some(mac::VK_ANSI_RIGHT_BRACKET),
+        evdev::KEY_O => Some(mac::VK_ANSI_O),
+        evdev::KEY_U => Some(mac::VK_ANSI_U),
+        evdev::KEY_LEFTBRACE => Some(mac::VK_ANSI_LEFT_BRACKET),
+        evdev::KEY_I => Some(mac::VK_ANSI_I),
+        evdev::KEY_P => Some(mac::VK_ANSI_P),
+        evdev::KEY_ENTER => Some(mac::VK_RETURN),
+        evdev::KEY_L => Some(mac::VK_ANSI_L),
+        evdev::KEY_J => Some(mac::VK_ANSI_J),
+        evdev::KEY_APOSTROPHE => Some(mac::VK_ANSI_QUOTE),
+        evdev::KEY_K => Some(mac::VK_ANSI_K),
+        evdev::KEY_SEMICOLON => Some(mac::VK_ANSI_SEMICOLON),
+        evdev::KEY_BACKSLASH => Some(mac::VK_ANSI_BACKSLASH),
+        evdev::KEY_COMMA => Some(mac::VK_ANSI_COMMA),
+        evdev::KEY_SLASH => Some(mac::VK_ANSI_SLASH),
+        evdev::KEY_N => Some(mac::VK_ANSI_N),
+        evdev::KEY_M => Some(mac::VK_ANSI_M),
+        evdev::KEY_DOT => Some(mac::VK_ANSI_PERIOD),
+        evdev::KEY_TAB => Some(mac::VK_TAB),
+        evdev::KEY_SPACE => Some(mac::VK_SPACE),
+        evdev::KEY_GRAVE => Some(mac::VK_ANSI_GRAVE),
+        evdev::KEY_BACKSPACE => Some(mac::VK_DELETE),
+        evdev::KEY_ESC => Some(mac::VK_ESCAPE),
+        evdev::KEY_RIGHTMETA => Some(mac::VK_RIGHT_COMMAND),
+        evdev::KEY_LEFTMETA => Some(mac::VK_COMMAND),
+        evdev::KEY_LEFTSHIFT => Some(mac::VK_SHIFT),
+        evdev::KEY_CAPSLOCK => Some(mac::VK_CAPS_LOCK),
+        evdev::KEY_LEFTALT => Some(mac::VK_OPTION),
+        evdev::KEY_LEFTCTRL => Some(mac::VK_CONTROL),
+        evdev::KEY_RIGHTSHIFT => Some(mac::VK_RIGHT_SHIFT),
+        evdev::KEY_RIGHTALT => Some(mac::VK_RIGHT_OPTION),
+        evdev::KEY_RIGHTCTRL => Some(mac::VK_RIGHT_CONTROL),
+        evdev::KEY_F1 => Some(mac::VK_F1),
+        evdev::KEY_F2 => Some(mac::VK_F2),
+        evdev::KEY_F3 => Some(mac::VK_F3),
+        evdev::KEY_F4 => Some(mac::VK_F4),
+        evdev::KEY_F5 => Some(mac::VK_F5),
+        evdev::KEY_F6 => Some(mac::VK_F6),
+        evdev::KEY_F7 => Some(mac::VK_F7),
+        evdev::KEY_F8 => Some(mac::VK_F8),
+        evdev::KEY_F9 => Some(mac::VK_F9),
+        evdev::KEY_F10 => Some(mac::VK_F10),
+        evdev::KEY_F11 => Some(mac::VK_F11),
+        evdev::KEY_F12 => Some(mac::VK_F12),
+        evdev::KEY_HOME => Some(mac::VK_HOME),
+        evdev::KEY_PAGEUP => Some(mac::VK_PAGE_UP),
+        evdev::KEY_DELETE => Some(mac::VK_FORWARD_DELETE),
+        evdev::KEY_END => Some(mac::VK_END),
+        evdev::KEY_PAGEDOWN => Some(mac::VK_PAGE_DOWN),
+        evdev::KEY_LEFT => Some(mac::VK_LEFT_ARROW),
+        evdev::KEY_RIGHT => Some(mac::VK_RIGHT_ARROW),
+        evdev::KEY_DOWN => Some(mac::VK_DOWN_ARROW),
+        evdev::KEY_UP => Some(mac::VK_UP_ARROW),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `ch` is one of the 18 Polish diacritic letters
 /// (`ą ć ę ł ń ó ś ź ż Ą Ć Ę Ł Ń Ó Ś Ź Ż`).
 #[must_use]
@@ -522,6 +616,21 @@ const fn mac_keycode_polish_base_ascii(mac_keycode: u16) -> Option<char> {
     }
 }
 
+const fn evdev_polish_base_ascii(evdev_code: u16) -> Option<char> {
+    match evdev_code {
+        evdev::KEY_A => Some('a'),
+        evdev::KEY_C => Some('c'),
+        evdev::KEY_E => Some('e'),
+        evdev::KEY_L => Some('l'),
+        evdev::KEY_N => Some('n'),
+        evdev::KEY_O => Some('o'),
+        evdev::KEY_S => Some('s'),
+        evdev::KEY_X => Some('x'),
+        evdev::KEY_Z => Some('z'),
+        _ => None,
+    }
+}
+
 const fn is_standard_mac_cmd_shortcut_key(mac_keycode: u16) -> bool {
     matches!(
         mac_keycode,
@@ -539,6 +648,26 @@ const fn is_standard_mac_cmd_shortcut_key(mac_keycode: u16) -> bool {
             | mac::VK_ANSI_P
             | mac::VK_ANSI_R
             | mac::VK_ANSI_Q
+    )
+}
+
+const fn is_standard_linux_ctrl_shortcut_key(evdev_code: u16) -> bool {
+    matches!(
+        evdev_code,
+        evdev::KEY_C
+            | evdev::KEY_V
+            | evdev::KEY_X
+            | evdev::KEY_Z
+            | evdev::KEY_A
+            | evdev::KEY_S
+            | evdev::KEY_F
+            | evdev::KEY_W
+            | evdev::KEY_T
+            | evdev::KEY_L
+            | evdev::KEY_N
+            | evdev::KEY_P
+            | evdev::KEY_R
+            | evdev::KEY_Q
     )
 }
 
@@ -985,6 +1114,383 @@ impl InputTranslator {
 
     fn release_held_super_modifiers(&mut self) -> Vec<InputEventPayload> {
         self.release_specific_held_modifiers(&[evdev::KEY_LEFTMETA, evdev::KEY_RIGHTMETA])
+    }
+
+    fn release_held_alt_and_super_modifiers(&mut self) -> Vec<InputEventPayload> {
+        self.release_specific_held_modifiers(&[
+            evdev::KEY_LEFTALT,
+            evdev::KEY_RIGHTALT,
+            evdev::KEY_LEFTMETA,
+            evdev::KEY_RIGHTMETA,
+        ])
+    }
+
+    fn release_held_modifiers_not_in(
+        &mut self,
+        keep_flags: ModifierFlags,
+    ) -> Vec<InputEventPayload> {
+        let keep_keys = modifier_flag_evdev_keys(keep_flags);
+        let to_release: Vec<u16> = self
+            .held_remote_modifiers
+            .iter()
+            .copied()
+            .filter(|code| !keep_keys.contains(code))
+            .collect();
+        self.release_specific_held_modifiers(&to_release)
+    }
+
+    fn release_specific_held_modifiers(&mut self, codes: &[u16]) -> Vec<InputEventPayload> {
+        let mut out = Vec::new();
+        for &code in codes {
+            if self.held_remote_modifiers.remove(&code) {
+                out.push(InputEventPayload::KeyEvent {
+                    evdev_code: code,
+                    state: KeyState::Released,
+                    modifiers: ModifierFlags::empty(),
+                });
+            }
+        }
+        out
+    }
+
+    fn finish_translated_chord(&mut self, chord: ActiveTranslatedChord) -> Vec<InputEventPayload> {
+        let mut out = Vec::with_capacity(1 + chord.synthetic_modifier_keys.len());
+        out.push(InputEventPayload::KeyEvent {
+            evdev_code: chord.target_evdev_code,
+            state: KeyState::Released,
+            modifiers: chord.target_modifiers,
+        });
+        for mod_key in chord.synthetic_modifier_keys.into_iter().rev() {
+            self.held_remote_modifiers.remove(&mod_key);
+            out.push(InputEventPayload::KeyEvent {
+                evdev_code: mod_key,
+                state: KeyState::Released,
+                modifiers: ModifierFlags::empty(),
+            });
+        }
+        out
+    }
+}
+
+/// Raw Linux keyboard event captured by a Linux/Ubuntu viewer before translation to a macOS host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxKeyInput {
+    /// Linux `input-event-codes.h` evdev keycode (`KEY_*`), or `0` for pure composed Unicode text.
+    pub evdev_code: u16,
+    /// Key press, release, or auto-repeat transition.
+    pub state: KeyState,
+    /// Active modifier flags reported by Linux for this event.
+    pub modifiers: ModifierFlags,
+    /// Optional composed UTF-8 text produced by the active Linux keyboard layout / IME.
+    pub characters: Option<String>,
+}
+
+/// A user-defined remapping from a Linux modifier+evdev chord to a target wire evdev chord.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxCustomShortcutRule {
+    /// Required Linux modifier flags for the rule to match.
+    pub source_modifiers: ModifierFlags,
+    /// Source Linux evdev keycode (`KEY_*`).
+    pub source_evdev_code: u16,
+    /// Target wire modifier flags emitted with the remapped key (`SUPER` maps to macOS Command).
+    pub target_modifiers: ModifierFlags,
+    /// Target wire Linux evdev keycode emitted for the macOS host.
+    pub target_evdev_code: u16,
+}
+
+/// Strategy used by [`LinuxToMacInputTranslator`] when converting Linux keyboard events for a
+/// macOS host.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LinuxKeyMappingMode {
+    /// Forward every Linux evdev key event 1:1 (emitting [`InputEventPayload::UnicodeText`] only
+    /// when `evdev_code == 0` with non-empty composed characters).
+    Physical,
+    /// Automatically translate Polish diacritics to [`InputEventPayload::UnicodeText`] and
+    /// standard Linux desktop `Ctrl+<key>` shortcuts to macOS `Command+<key>` (`SUPER`) while
+    /// preserving terminal `Ctrl+D/E/U/K/B/G/H/J/O`, `Ctrl+Alt+<key>`, and `Super+<key>` chords.
+    #[default]
+    AutoTranslate,
+    /// Apply custom user-defined [`LinuxCustomShortcutRule`] overrides first, falling back to
+    /// [`Self::AutoTranslate`] for unmatched keys.
+    Custom(Vec<LinuxCustomShortcutRule>),
+}
+
+/// Stateful Linux-to-macOS keyboard translator supporting physical 1:1 mode, smart desktop
+/// shortcut (`Ctrl` -> `Command`) and Polish diacritic auto-translation, and custom shortcut
+/// overrides.
+#[derive(Debug, Clone)]
+pub struct LinuxToMacInputTranslator {
+    mode: LinuxKeyMappingMode,
+    held_remote_modifiers: BTreeSet<u16>,
+    suppressed_releases: BTreeSet<u16>,
+    active_ctrl_chords: BTreeMap<u16, ActiveTranslatedChord>,
+    active_custom_chords: BTreeMap<u16, ActiveTranslatedChord>,
+}
+
+impl LinuxToMacInputTranslator {
+    /// Creates a new [`LinuxToMacInputTranslator`] operating in `mode`.
+    #[must_use]
+    pub fn new(mode: LinuxKeyMappingMode) -> Self {
+        Self {
+            mode,
+            held_remote_modifiers: BTreeSet::new(),
+            suppressed_releases: BTreeSet::new(),
+            active_ctrl_chords: BTreeMap::new(),
+            active_custom_chords: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the active [`LinuxKeyMappingMode`].
+    #[must_use]
+    pub fn mode(&self) -> &LinuxKeyMappingMode {
+        &self.mode
+    }
+
+    /// Clears all tracked held modifiers, suppressed releases, and active translated chords.
+    pub fn reset(&mut self) {
+        self.held_remote_modifiers.clear();
+        self.suppressed_releases.clear();
+        self.active_ctrl_chords.clear();
+        self.active_custom_chords.clear();
+    }
+
+    /// Translates a single [`LinuxKeyInput`] into zero or more remote [`InputEventPayload`] events.
+    pub fn translate_key(&mut self, input: &LinuxKeyInput) -> Vec<InputEventPayload> {
+        match &self.mode {
+            LinuxKeyMappingMode::Physical => self.translate_physical(input),
+            LinuxKeyMappingMode::AutoTranslate => self.translate_auto(input),
+            LinuxKeyMappingMode::Custom(_) => self.translate_custom(input),
+        }
+    }
+
+    fn translate_physical(&mut self, input: &LinuxKeyInput) -> Vec<InputEventPayload> {
+        if input.evdev_code != 0 {
+            self.record_remote_modifier(input.evdev_code, input.state);
+            return vec![InputEventPayload::KeyEvent {
+                evdev_code: input.evdev_code,
+                state: input.state,
+                modifiers: input.modifiers,
+            }];
+        }
+
+        if input.state != KeyState::Released {
+            if let Some(text) = &input.characters {
+                if !text.is_empty() {
+                    return vec![InputEventPayload::UnicodeText { text: text.clone() }];
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn translate_custom(&mut self, input: &LinuxKeyInput) -> Vec<InputEventPayload> {
+        if input.state == KeyState::Released {
+            if let Some(chord) = self.active_custom_chords.remove(&input.evdev_code) {
+                return self.finish_translated_chord(chord);
+            }
+        }
+
+        let matched_rule = if let LinuxKeyMappingMode::Custom(rules) = &self.mode {
+            rules
+                .iter()
+                .find(|rule| {
+                    rule.source_evdev_code == input.evdev_code
+                        && rule.source_modifiers == input.modifiers
+                })
+                .cloned()
+        } else {
+            None
+        };
+
+        if let Some(rule) = matched_rule {
+            return match input.state {
+                KeyState::Pressed => {
+                    let mut out = self.release_held_modifiers_not_in(rule.target_modifiers);
+                    let mut synthetic = Vec::new();
+                    for mod_key in modifier_flag_evdev_keys(rule.target_modifiers) {
+                        if !self.held_remote_modifiers.contains(&mod_key) {
+                            self.held_remote_modifiers.insert(mod_key);
+                            synthetic.push(mod_key);
+                            out.push(InputEventPayload::KeyEvent {
+                                evdev_code: mod_key,
+                                state: KeyState::Pressed,
+                                modifiers: rule.target_modifiers,
+                            });
+                        }
+                    }
+                    out.push(InputEventPayload::KeyEvent {
+                        evdev_code: rule.target_evdev_code,
+                        state: KeyState::Pressed,
+                        modifiers: rule.target_modifiers,
+                    });
+                    self.active_custom_chords.insert(
+                        input.evdev_code,
+                        ActiveTranslatedChord {
+                            target_evdev_code: rule.target_evdev_code,
+                            target_modifiers: rule.target_modifiers,
+                            synthetic_modifier_keys: synthetic,
+                        },
+                    );
+                    out
+                }
+                KeyState::Repeat => vec![InputEventPayload::KeyEvent {
+                    evdev_code: rule.target_evdev_code,
+                    state: KeyState::Repeat,
+                    modifiers: rule.target_modifiers,
+                }],
+                KeyState::Released => self.finish_translated_chord(ActiveTranslatedChord {
+                    target_evdev_code: rule.target_evdev_code,
+                    target_modifiers: rule.target_modifiers,
+                    synthetic_modifier_keys: Vec::new(),
+                }),
+            };
+        }
+
+        self.translate_auto(input)
+    }
+
+    fn translate_auto(&mut self, input: &LinuxKeyInput) -> Vec<InputEventPayload> {
+        if input.state == KeyState::Released {
+            if self.suppressed_releases.remove(&input.evdev_code) {
+                return Vec::new();
+            }
+            if let Some(chord) = self.active_ctrl_chords.remove(&input.evdev_code) {
+                return self.finish_translated_chord(chord);
+            }
+        }
+
+        // 1. Polish diacritics (from composed characters or AltGr + base key).
+        if let Some(polish_text) = self.detect_polish_text(input) {
+            if input.state == KeyState::Released {
+                return Vec::new();
+            }
+            if input.evdev_code != 0 {
+                self.suppressed_releases.insert(input.evdev_code);
+            }
+            let mut out = self.release_held_alt_and_super_modifiers();
+            out.push(InputEventPayload::UnicodeText { text: polish_text });
+            return out;
+        }
+
+        // 2. Standard Linux desktop Ctrl shortcuts -> macOS Command (SUPER), preserving Shift and
+        // leaving terminal Ctrl+D/E/U/K/B/G/H/J/O, Ctrl+Alt+<key>, and Super+<key> untouched.
+        let is_ctrl_only_shortcut = input.modifiers.contains(ModifierFlags::CTRL)
+            && !input.modifiers.contains(ModifierFlags::ALT)
+            && !input.modifiers.contains(ModifierFlags::ALT_GR)
+            && !input.modifiers.contains(ModifierFlags::SUPER)
+            && is_standard_linux_ctrl_shortcut_key(input.evdev_code);
+
+        if is_ctrl_only_shortcut {
+            let target_modifiers =
+                remove_modifier(input.modifiers, ModifierFlags::CTRL).union(ModifierFlags::SUPER);
+            return match input.state {
+                KeyState::Pressed => {
+                    let mut out = self.release_held_ctrl_modifiers();
+                    let mut synthetic = Vec::new();
+                    if !self.held_remote_modifiers.contains(&evdev::KEY_LEFTMETA) {
+                        self.held_remote_modifiers.insert(evdev::KEY_LEFTMETA);
+                        synthetic.push(evdev::KEY_LEFTMETA);
+                        out.push(InputEventPayload::KeyEvent {
+                            evdev_code: evdev::KEY_LEFTMETA,
+                            state: KeyState::Pressed,
+                            modifiers: ModifierFlags::SUPER,
+                        });
+                    }
+                    out.push(InputEventPayload::KeyEvent {
+                        evdev_code: input.evdev_code,
+                        state: KeyState::Pressed,
+                        modifiers: target_modifiers,
+                    });
+                    self.active_ctrl_chords.insert(
+                        input.evdev_code,
+                        ActiveTranslatedChord {
+                            target_evdev_code: input.evdev_code,
+                            target_modifiers,
+                            synthetic_modifier_keys: synthetic,
+                        },
+                    );
+                    out
+                }
+                KeyState::Repeat => vec![InputEventPayload::KeyEvent {
+                    evdev_code: input.evdev_code,
+                    state: KeyState::Repeat,
+                    modifiers: target_modifiers,
+                }],
+                KeyState::Released => self.finish_translated_chord(ActiveTranslatedChord {
+                    target_evdev_code: input.evdev_code,
+                    target_modifiers,
+                    synthetic_modifier_keys: Vec::new(),
+                }),
+            };
+        }
+
+        // 3. Regular physical forwarding (including terminal Ctrl chords and Super chords).
+        if input.evdev_code != 0 {
+            if input.state == KeyState::Released
+                && is_modifier_evdev(input.evdev_code)
+                && !self.held_remote_modifiers.contains(&input.evdev_code)
+            {
+                return Vec::new();
+            }
+            self.record_remote_modifier(input.evdev_code, input.state);
+            return vec![InputEventPayload::KeyEvent {
+                evdev_code: input.evdev_code,
+                state: input.state,
+                modifiers: input.modifiers,
+            }];
+        }
+
+        if input.state != KeyState::Released {
+            if let Some(text) = &input.characters {
+                if !text.is_empty() {
+                    return vec![InputEventPayload::UnicodeText { text: text.clone() }];
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn detect_polish_text(&self, input: &LinuxKeyInput) -> Option<String> {
+        if input.modifiers.contains(ModifierFlags::CTRL)
+            || input.modifiers.contains(ModifierFlags::SUPER)
+        {
+            return None;
+        }
+
+        if let Some(text) = &input.characters {
+            if text.chars().any(is_polish_diacritic) {
+                return Some(text.clone());
+            }
+        }
+
+        if input.modifiers.contains(ModifierFlags::ALT_GR) {
+            if let Some(base) = evdev_polish_base_ascii(input.evdev_code) {
+                let shift = input.modifiers.contains(ModifierFlags::SHIFT);
+                if let Some(ch) = polish_char_from_option(base, shift) {
+                    return Some(ch.to_string());
+                }
+            }
+        }
+
+        None
+    }
+
+    fn record_remote_modifier(&mut self, evdev_code: u16, state: KeyState) {
+        if !is_modifier_evdev(evdev_code) {
+            return;
+        }
+        match state {
+            KeyState::Pressed | KeyState::Repeat => {
+                self.held_remote_modifiers.insert(evdev_code);
+            }
+            KeyState::Released => {
+                self.held_remote_modifiers.remove(&evdev_code);
+            }
+        }
+    }
+
+    fn release_held_ctrl_modifiers(&mut self) -> Vec<InputEventPayload> {
+        self.release_specific_held_modifiers(&[evdev::KEY_LEFTCTRL, evdev::KEY_RIGHTCTRL])
     }
 
     fn release_held_alt_and_super_modifiers(&mut self) -> Vec<InputEventPayload> {

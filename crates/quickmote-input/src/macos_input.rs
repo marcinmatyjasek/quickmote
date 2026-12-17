@@ -1,0 +1,1072 @@
+//! Native macOS CoreGraphics (`CGEvent`) host input planning and injection.
+//!
+//! The coordinate mapping, modifier-flag translation, click-state tracking, and UTF-16 chunking
+//! live in [`MacOsEventPlanner`] so they can be compiled and exhaustively tested on any platform
+//! without posting live OS input events.
+
+use std::collections::{BTreeSet, HashSet};
+#[cfg(target_os = "macos")]
+use std::ffi::c_void;
+#[cfg(target_os = "macos")]
+use std::ptr;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
+
+use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton};
+
+use crate::error::InputError;
+use crate::injector::{InputBackendKind, InputInjector};
+use crate::keymap::evdev_to_mac_keycode;
+
+/// Maximum number of UTF-16 code units (`UniChar`) accepted by Apple's
+/// `CGEventKeyboardSetUnicodeString` in a single keyboard event.
+pub const MAX_CG_UNICODE_UTF16_UNITS: usize = 20;
+
+const MULTI_CLICK_MAX_INTERVAL_MS: u64 = 500;
+const MULTI_CLICK_MAX_RADIUS_PX: f64 = 5.0;
+const MULTI_CLICK_MAX_COUNT: i64 = 3;
+
+/// Pixel scroll distance corresponding to one standard 120-unit wheel detent.
+const SCROLL_PIXELS_PER_DETENT: i64 = 36;
+const SCROLL_DETENT_UNITS: i64 = 120;
+
+/// CoreGraphics display rectangle in global display point coordinates (`CGRect`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CgDisplayBounds {
+    /// Horizontal origin of the display in macOS global display space (may be negative on
+    /// secondary displays placed to the left of the main display).
+    pub origin_x: f64,
+    /// Vertical origin of the display in macOS global display space.
+    pub origin_y: f64,
+    /// Display width in points (must be strictly positive and finite).
+    pub width: f64,
+    /// Display height in points (must be strictly positive and finite).
+    pub height: f64,
+}
+
+impl CgDisplayBounds {
+    /// Creates and validates a [`CgDisplayBounds`] rectangle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::InvalidArgument`] if any component is non-finite or if `width` or
+    /// `height` is not strictly positive.
+    pub fn new(origin_x: f64, origin_y: f64, width: f64, height: f64) -> Result<Self, InputError> {
+        let bounds = Self {
+            origin_x,
+            origin_y,
+            width,
+            height,
+        };
+        bounds.validate()?;
+        Ok(bounds)
+    }
+
+    /// Validates that all components are finite and `width > 0.0 && height > 0.0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::InvalidArgument`] when the bounds are invalid.
+    pub fn validate(&self) -> Result<(), InputError> {
+        if !self.origin_x.is_finite()
+            || !self.origin_y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+        {
+            return Err(InputError::InvalidArgument(
+                "CoreGraphics display bounds must contain finite values".to_owned(),
+            ));
+        }
+        if self.width <= 0.0 || self.height <= 0.0 {
+            return Err(InputError::InvalidArgument(format!(
+                "CoreGraphics display bounds must have positive dimensions, got {}x{}",
+                self.width, self.height
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Maps normalized remote pointer coordinates (`0..=65535`) onto a CoreGraphics global display
+/// point `(x, y)` inside `bounds`.
+///
+/// Maps `(0, 0)` to `(bounds.origin_x, bounds.origin_y)` and `(65535, 65535)` to
+/// `(bounds.origin_x + (bounds.width - 1.0).max(0.0), bounds.origin_y + (bounds.height - 1.0).max(0.0))`,
+/// clamping safely within display bounds.
+#[must_use]
+pub fn normalized_to_cg_point(x_norm: u16, y_norm: u16, bounds: CgDisplayBounds) -> (f64, f64) {
+    let max_x_offset = (bounds.width - 1.0).max(0.0);
+    let max_y_offset = (bounds.height - 1.0).max(0.0);
+    let x = bounds.origin_x + (f64::from(x_norm) / f64::from(u16::MAX)) * max_x_offset;
+    let y = bounds.origin_y + (f64::from(y_norm) / f64::from(u16::MAX)) * max_y_offset;
+    (
+        x.clamp(bounds.origin_x, bounds.origin_x + max_x_offset),
+        y.clamp(bounds.origin_y, bounds.origin_y + max_y_offset),
+    )
+}
+
+/// Wrapper around Apple CoreGraphics `CGEventFlags` modifier mask bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MacOsModifierMask(pub u64);
+
+impl MacOsModifierMask {
+    /// Empty modifier mask (`0`).
+    pub const EMPTY: Self = Self(0);
+    /// Shift modifier mask (`kCGEventFlagMaskShift = 0x0002_0000`).
+    pub const SHIFT: Self = Self(0x0002_0000);
+    /// Control modifier mask (`kCGEventFlagMaskControl = 0x0004_0000`).
+    pub const CONTROL: Self = Self(0x0004_0000);
+    /// Option / Alternate modifier mask (`kCGEventFlagMaskAlternate = 0x0008_0000`).
+    pub const ALTERNATE: Self = Self(0x0008_0000);
+    /// Command modifier mask (`kCGEventFlagMaskCommand = 0x0010_0000`).
+    pub const COMMAND: Self = Self(0x0010_0000);
+}
+
+/// Converts Quickmote wire [`ModifierFlags`] into Apple CoreGraphics `CGEventFlags` bits.
+///
+/// Both [`ModifierFlags::ALT`] and [`ModifierFlags::ALT_GR`] map to `kCGEventFlagMaskAlternate`,
+/// and [`ModifierFlags::SUPER`] maps to `kCGEventFlagMaskCommand`.
+#[must_use]
+pub const fn modifier_flags_to_cg_flags(flags: ModifierFlags) -> u64 {
+    let mut out = 0u64;
+    if flags.contains(ModifierFlags::SHIFT) {
+        out |= MacOsModifierMask::SHIFT.0;
+    }
+    if flags.contains(ModifierFlags::CTRL) {
+        out |= MacOsModifierMask::CONTROL.0;
+    }
+    if flags.contains(ModifierFlags::ALT) || flags.contains(ModifierFlags::ALT_GR) {
+        out |= MacOsModifierMask::ALTERNATE.0;
+    }
+    if flags.contains(ModifierFlags::SUPER) {
+        out |= MacOsModifierMask::COMMAND.0;
+    }
+    out
+}
+
+/// CoreGraphics mouse event kind derived from pointer motion and button transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MacOsMouseEventKind {
+    /// Pointer motion with no buttons held (`kCGEventMouseMoved`).
+    Moved,
+    /// Left mouse button pressed (`kCGEventLeftMouseDown`).
+    LeftDown,
+    /// Left mouse button released (`kCGEventLeftMouseUp`).
+    LeftUp,
+    /// Pointer moved while left mouse button is held (`kCGEventLeftMouseDragged`).
+    LeftDragged,
+    /// Right mouse button pressed (`kCGEventRightMouseDown`).
+    RightDown,
+    /// Right mouse button released (`kCGEventRightMouseUp`).
+    RightUp,
+    /// Pointer moved while right mouse button is held (`kCGEventRightMouseDragged`).
+    RightDragged,
+    /// Non-primary mouse button pressed (`kCGEventOtherMouseDown`, `2 = Middle`, `3 = Back`, `4 = Forward`).
+    OtherDown(i64),
+    /// Non-primary mouse button released (`kCGEventOtherMouseUp`, `2 = Middle`, `3 = Back`, `4 = Forward`).
+    OtherUp(i64),
+    /// Pointer moved while a non-primary mouse button is held (`kCGEventOtherMouseDragged`).
+    OtherDragged(i64),
+}
+
+/// Deterministic CoreGraphics event planned by [`MacOsEventPlanner`] before live OS posting.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MacOsPlannedEvent {
+    /// Mouse move, drag, press, or release at global display point `(x, y)`.
+    Mouse {
+        /// CoreGraphics mouse event kind.
+        kind: MacOsMouseEventKind,
+        /// Target horizontal coordinate in CoreGraphics display space.
+        x: f64,
+        /// Target vertical coordinate in CoreGraphics display space.
+        y: f64,
+        /// Multi-click count (`1..=3` for click press/release, `0` for motion/drag/release-all).
+        click_state: i64,
+    },
+    /// Pixel-unit scroll wheel event (`kCGScrollEventUnitPixel`).
+    Scroll {
+        /// Horizontal scroll delta in pixels.
+        delta_x_px: i32,
+        /// Vertical scroll delta in pixels.
+        delta_y_px: i32,
+    },
+    /// Virtual-keycode keyboard press or release with accompanying `CGEventFlags`.
+    Key {
+        /// macOS Carbon virtual keycode (`kVK_*`).
+        mac_keycode: u16,
+        /// `true` for key-down, `false` for key-up.
+        key_down: bool,
+        /// Active CoreGraphics modifier flag mask (`CGEventFlags`).
+        flags: u64,
+    },
+    /// Direct Unicode text chunk (`<= 20` UTF-16 code units, never splitting surrogate pairs).
+    UnicodeText {
+        /// Valid UTF-16 code units to attach via `CGEventKeyboardSetUnicodeString`.
+        utf16_units: Vec<u16>,
+    },
+}
+
+/// Cross-platform stateful planner converting Quickmote remote input calls into deterministic
+/// [`MacOsPlannedEvent`] sequences for CoreGraphics injection.
+#[derive(Debug, Clone)]
+pub struct MacOsEventPlanner {
+    bounds: CgDisplayBounds,
+    cursor_pos: (f64, f64),
+    pressed_buttons: HashSet<MouseButton>,
+    pressed_keys: BTreeSet<u16>,
+    active_modifiers: ModifierFlags,
+    last_click: Option<(MouseButton, (f64, f64), u64)>,
+    click_count: i64,
+}
+
+impl MacOsEventPlanner {
+    /// Creates a new [`MacOsEventPlanner`] targeting `bounds`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::InvalidArgument`] if `bounds` fails validation.
+    pub fn new(bounds: CgDisplayBounds) -> Result<Self, InputError> {
+        bounds.validate()?;
+        Ok(Self {
+            bounds,
+            cursor_pos: (bounds.origin_x, bounds.origin_y),
+            pressed_buttons: HashSet::new(),
+            pressed_keys: BTreeSet::new(),
+            active_modifiers: ModifierFlags::empty(),
+            last_click: None,
+            click_count: 0,
+        })
+    }
+
+    /// Returns the target display bounds.
+    #[must_use]
+    pub const fn bounds(&self) -> CgDisplayBounds {
+        self.bounds
+    }
+
+    /// Returns the most recently planned cursor coordinates `(x, y)` in display point space.
+    #[must_use]
+    pub const fn cursor_pos(&self) -> (f64, f64) {
+        self.cursor_pos
+    }
+
+    /// Returns the set of currently pressed mouse buttons.
+    #[must_use]
+    pub fn pressed_buttons(&self) -> &HashSet<MouseButton> {
+        &self.pressed_buttons
+    }
+
+    /// Returns the set of currently pressed macOS virtual keycodes (`kVK_*`).
+    #[must_use]
+    pub fn pressed_keys(&self) -> &BTreeSet<u16> {
+        &self.pressed_keys
+    }
+
+    /// Returns the most recently observed wire [`ModifierFlags`].
+    #[must_use]
+    pub const fn active_modifiers(&self) -> ModifierFlags {
+        self.active_modifiers
+    }
+
+    /// Plans an absolute pointer movement to `(x_norm, y_norm)`, automatically selecting
+    /// `LeftDragged`, `RightDragged`, `OtherDragged`, or `Moved` based on held mouse buttons.
+    pub fn plan_move_pointer(&mut self, x_norm: u16, y_norm: u16) -> MacOsPlannedEvent {
+        let (x, y) = normalized_to_cg_point(x_norm, y_norm, self.bounds);
+        self.cursor_pos = (x, y);
+
+        let kind = if self.pressed_buttons.contains(&MouseButton::Left) {
+            MacOsMouseEventKind::LeftDragged
+        } else if self.pressed_buttons.contains(&MouseButton::Right) {
+            MacOsMouseEventKind::RightDragged
+        } else if self.pressed_buttons.contains(&MouseButton::Middle) {
+            MacOsMouseEventKind::OtherDragged(2)
+        } else if self.pressed_buttons.contains(&MouseButton::Back) {
+            MacOsMouseEventKind::OtherDragged(3)
+        } else if self.pressed_buttons.contains(&MouseButton::Forward) {
+            MacOsMouseEventKind::OtherDragged(4)
+        } else {
+            MacOsMouseEventKind::Moved
+        };
+
+        MacOsPlannedEvent::Mouse {
+            kind,
+            x,
+            y,
+            click_state: 0,
+        }
+    }
+
+    /// Plans a mouse button press or release at `(x_norm, y_norm)` with multi-click (`1..=3`)
+    /// detection within 500 ms and a 5 px radius.
+    pub fn plan_mouse_button(
+        &mut self,
+        button: MouseButton,
+        state: ButtonState,
+        x_norm: u16,
+        y_norm: u16,
+        now_ms: u64,
+    ) -> MacOsPlannedEvent {
+        let (x, y) = normalized_to_cg_point(x_norm, y_norm, self.bounds);
+        self.cursor_pos = (x, y);
+
+        let click_state = match state {
+            ButtonState::Pressed => {
+                self.pressed_buttons.insert(button);
+                let next_count = match self.last_click {
+                    Some((prev_btn, (px, py), prev_ms))
+                        if prev_btn == button
+                            && now_ms >= prev_ms
+                            && now_ms - prev_ms <= MULTI_CLICK_MAX_INTERVAL_MS
+                            && (x - px).hypot(y - py) <= MULTI_CLICK_MAX_RADIUS_PX =>
+                    {
+                        (self.click_count + 1).min(MULTI_CLICK_MAX_COUNT)
+                    }
+                    _ => 1,
+                };
+                self.last_click = Some((button, (x, y), now_ms));
+                self.click_count = next_count;
+                next_count
+            }
+            ButtonState::Released => {
+                self.pressed_buttons.remove(&button);
+                match self.last_click {
+                    Some((prev_btn, _, _)) if prev_btn == button && self.click_count > 0 => {
+                        self.click_count
+                    }
+                    _ => 1,
+                }
+            }
+        };
+
+        let kind = match (button, state) {
+            (MouseButton::Left, ButtonState::Pressed) => MacOsMouseEventKind::LeftDown,
+            (MouseButton::Left, ButtonState::Released) => MacOsMouseEventKind::LeftUp,
+            (MouseButton::Right, ButtonState::Pressed) => MacOsMouseEventKind::RightDown,
+            (MouseButton::Right, ButtonState::Released) => MacOsMouseEventKind::RightUp,
+            (MouseButton::Middle, ButtonState::Pressed) => MacOsMouseEventKind::OtherDown(2),
+            (MouseButton::Middle, ButtonState::Released) => MacOsMouseEventKind::OtherUp(2),
+            (MouseButton::Back, ButtonState::Pressed) => MacOsMouseEventKind::OtherDown(3),
+            (MouseButton::Back, ButtonState::Released) => MacOsMouseEventKind::OtherUp(3),
+            (MouseButton::Forward, ButtonState::Pressed) => MacOsMouseEventKind::OtherDown(4),
+            (MouseButton::Forward, ButtonState::Released) => MacOsMouseEventKind::OtherUp(4),
+        };
+
+        MacOsPlannedEvent::Mouse {
+            kind,
+            x,
+            y,
+            click_state,
+        }
+    }
+
+    /// Plans a pixel-unit scroll event from 1/120th detent deltas, returning `None` when both
+    /// deltas are zero. Small non-zero deltas clamp to `±1` pixel so smooth scrolling never drops.
+    #[must_use]
+    pub fn plan_scroll(&mut self, dx_120: i32, dy_120: i32) -> Option<MacOsPlannedEvent> {
+        if dx_120 == 0 && dy_120 == 0 {
+            return None;
+        }
+        Some(MacOsPlannedEvent::Scroll {
+            delta_x_px: scale_scroll_120_to_px(dx_120),
+            delta_y_px: scale_scroll_120_to_px(dy_120),
+        })
+    }
+
+    /// Plans a keyboard transition from a Linux evdev keycode into a macOS virtual keycode event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::InvalidArgument`] if `evdev_code` has no macOS virtual keycode
+    /// mapping in [`evdev_to_mac_keycode`].
+    pub fn plan_key_event(
+        &mut self,
+        evdev_code: u16,
+        state: KeyState,
+        modifiers: ModifierFlags,
+    ) -> Result<MacOsPlannedEvent, InputError> {
+        let mac_keycode = evdev_to_mac_keycode(evdev_code).ok_or_else(|| {
+            InputError::InvalidArgument(format!(
+                "unsupported Linux evdev keycode for macOS CoreGraphics: {evdev_code}"
+            ))
+        })?;
+
+        let key_down = match state {
+            KeyState::Pressed | KeyState::Repeat => {
+                self.pressed_keys.insert(mac_keycode);
+                true
+            }
+            KeyState::Released => {
+                self.pressed_keys.remove(&mac_keycode);
+                false
+            }
+        };
+        self.active_modifiers = modifiers;
+
+        Ok(MacOsPlannedEvent::Key {
+            mac_keycode,
+            key_down,
+            flags: modifier_flags_to_cg_flags(modifiers),
+        })
+    }
+
+    /// Plans one or more [`MacOsPlannedEvent::UnicodeText`] events for `text`, splitting into
+    /// chunks of at most [`MAX_CG_UNICODE_UTF16_UNITS`] (20) UTF-16 code units without ever
+    /// splitting a surrogate pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputError::InvalidArgument`] if `text` is empty.
+    pub fn plan_unicode_text(&mut self, text: &str) -> Result<Vec<MacOsPlannedEvent>, InputError> {
+        if text.is_empty() {
+            return Err(InputError::InvalidArgument(
+                "unicode text payload must not be empty".to_owned(),
+            ));
+        }
+
+        let mut events = Vec::new();
+        let mut chunk = Vec::with_capacity(MAX_CG_UNICODE_UTF16_UNITS);
+        let mut buf = [0u16; 2];
+
+        for ch in text.chars() {
+            let encoded = ch.encode_utf16(&mut buf);
+            if chunk.len() + encoded.len() > MAX_CG_UNICODE_UTF16_UNITS && !chunk.is_empty() {
+                events.push(MacOsPlannedEvent::UnicodeText {
+                    utf16_units: std::mem::take(&mut chunk),
+                });
+            }
+            chunk.extend_from_slice(encoded);
+        }
+
+        if !chunk.is_empty() {
+            events.push(MacOsPlannedEvent::UnicodeText { utf16_units: chunk });
+        }
+
+        Ok(events)
+    }
+
+    /// Plans key-up and mouse-up events for every currently held key and button, then resets all
+    /// tracked pressed state.
+    pub fn plan_release_all(&mut self) -> Vec<MacOsPlannedEvent> {
+        let mut events = Vec::with_capacity(self.pressed_keys.len() + self.pressed_buttons.len());
+
+        let held_keys: Vec<u16> = self.pressed_keys.iter().copied().collect();
+        self.pressed_keys.clear();
+        for mac_keycode in held_keys {
+            events.push(MacOsPlannedEvent::Key {
+                mac_keycode,
+                key_down: false,
+                flags: 0,
+            });
+        }
+
+        let ordered_buttons = [
+            (MouseButton::Left, MacOsMouseEventKind::LeftUp),
+            (MouseButton::Right, MacOsMouseEventKind::RightUp),
+            (MouseButton::Middle, MacOsMouseEventKind::OtherUp(2)),
+            (MouseButton::Back, MacOsMouseEventKind::OtherUp(3)),
+            (MouseButton::Forward, MacOsMouseEventKind::OtherUp(4)),
+        ];
+        let (x, y) = self.cursor_pos;
+        for (button, kind) in ordered_buttons {
+            if self.pressed_buttons.remove(&button) {
+                events.push(MacOsPlannedEvent::Mouse {
+                    kind,
+                    x,
+                    y,
+                    click_state: 0,
+                });
+            }
+        }
+        self.pressed_buttons.clear();
+        self.active_modifiers = ModifierFlags::empty();
+        self.last_click = None;
+        self.click_count = 0;
+
+        events
+    }
+}
+
+fn scale_scroll_120_to_px(delta_120: i32) -> i32 {
+    if delta_120 == 0 {
+        return 0;
+    }
+    let scaled = (i64::from(delta_120) * SCROLL_PIXELS_PER_DETENT) / SCROLL_DETENT_UNITS;
+    let clamped = if delta_120 > 0 {
+        scaled.max(1)
+    } else {
+        scaled.min(-1)
+    };
+    clamped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+/// Configuration for establishing a live [`MacOsCgEventInjector`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MacOsInputConfig {
+    /// Optional CoreGraphics display identifier (`CGDirectDisplayID`). When `None`, the main
+    /// display (`CGMainDisplayID()`) is targeted.
+    pub display_id: Option<u32>,
+    /// Optional explicit display bounds overriding `CGDisplayBounds(display_id)`.
+    pub bounds_override: Option<CgDisplayBounds>,
+}
+
+impl MacOsInputConfig {
+    /// Creates a [`MacOsInputConfig`] targeting the primary macOS display without bounds override.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            display_id: None,
+            bounds_override: None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod ffi {
+    use std::ffi::c_void;
+
+    pub type CGEventRef = *mut c_void;
+    pub type CGEventSourceRef = *mut c_void;
+    pub type CFTypeRef = *const c_void;
+
+    pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+    pub const K_CG_HID_EVENT_TAP: u32 = 0;
+    pub const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+    pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    pub const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+
+    pub const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    pub const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    pub const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    pub const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    pub const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    pub const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    pub const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    pub const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    pub const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    pub const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct CGPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct CGSize {
+        pub width: f64,
+        pub height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct CGRect {
+        pub origin: CGPoint,
+        pub size: CGSize,
+    }
+
+    extern "C" {
+        pub fn AXIsProcessTrusted() -> u8;
+        pub fn CGMainDisplayID() -> u32;
+        pub fn CGDisplayBounds(display: u32) -> CGRect;
+        pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+        pub fn CGEventCreateMouseEvent(
+            source: CGEventSourceRef,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> CGEventRef;
+        pub fn CGEventCreateScrollWheelEvent2(
+            source: CGEventSourceRef,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> CGEventRef;
+        pub fn CGEventCreateKeyboardEvent(
+            source: CGEventSourceRef,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> CGEventRef;
+        pub fn CGEventKeyboardSetUnicodeString(
+            event: CGEventRef,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        pub fn CGEventPost(tap: u32, event: CGEventRef);
+        pub fn CFRelease(cf: CFTypeRef);
+    }
+}
+
+/// Live macOS host [`InputInjector`] backed by Apple CoreGraphics (`CGEvent`) APIs.
+///
+/// On non-macOS platforms, [`MacOsCgEventInjector::connect`] immediately returns
+/// [`InputError::UnsupportedPlatform`].
+#[derive(Debug)]
+pub struct MacOsCgEventInjector {
+    #[cfg(target_os = "macos")]
+    planner: MacOsEventPlanner,
+    #[cfg(target_os = "macos")]
+    event_source: *mut c_void,
+    #[cfg(target_os = "macos")]
+    started_at: Instant,
+    #[cfg(target_os = "macos")]
+    stopped: bool,
+    #[cfg(not(target_os = "macos"))]
+    bounds: CgDisplayBounds,
+}
+
+// SAFETY: `MacOsCgEventInjector` has exclusive ownership of its CoreFoundation `CGEventSourceRef`
+// handle (`event_source`), which is only accessed via `&mut self` methods and released once in
+// `stop()` / `Drop`.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacOsCgEventInjector {}
+
+impl MacOsCgEventInjector {
+    /// Returns `true` if the current process holds macOS Accessibility permission
+    /// (`AXIsProcessTrusted()`). Always returns `false` on non-macOS platforms.
+    #[must_use]
+    pub fn is_accessibility_trusted() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `AXIsProcessTrusted` is a read-only ApplicationServices query with no
+            // pointer arguments or aliasing requirements.
+            unsafe { ffi::AXIsProcessTrusted() != 0 }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Initializes a live macOS CoreGraphics (`CGEvent`) host input injector.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`InputError::UnsupportedPlatform`] on non-macOS operating systems.
+    /// - Returns [`InputError::InvalidArgument`] if `config.bounds_override` or the queried display
+    ///   bounds are invalid.
+    /// - Returns [`InputError::PermissionDenied`] when macOS Accessibility permission is not
+    ///   granted in System Settings -> Privacy & Security -> Accessibility.
+    /// - Returns [`InputError::BackendUnavailable`] if CoreGraphics fails to create a
+    ///   `CGEventSource`.
+    pub fn connect(config: MacOsInputConfig) -> Result<Self, InputError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(bounds) = config.bounds_override {
+                bounds.validate()?;
+            }
+
+            if !Self::is_accessibility_trusted() {
+                return Err(InputError::PermissionDenied(
+                    "macOS Accessibility permission is required for remote input injection; \
+                     enable this binary in System Settings -> Privacy & Security -> Accessibility"
+                        .to_owned(),
+                ));
+            }
+
+            let bounds = match config.bounds_override {
+                Some(override_bounds) => override_bounds,
+                None => {
+                    // SAFETY: `CGMainDisplayID` and `CGDisplayBounds` are read-only CoreGraphics
+                    // display queries taking value types.
+                    let rect = unsafe {
+                        let display_id =
+                            config.display_id.unwrap_or_else(|| ffi::CGMainDisplayID());
+                        ffi::CGDisplayBounds(display_id)
+                    };
+                    CgDisplayBounds::new(
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                    )?
+                }
+            };
+
+            let planner = MacOsEventPlanner::new(bounds)?;
+
+            // SAFETY: `CGEventSourceCreate` returns a newly owned `CGEventSourceRef` or NULL.
+            let event_source =
+                unsafe { ffi::CGEventSourceCreate(ffi::K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            if event_source.is_null() {
+                return Err(InputError::BackendUnavailable(
+                    "CoreGraphics CGEventSourceCreate returned null".to_owned(),
+                ));
+            }
+
+            Ok(Self {
+                planner,
+                event_source,
+                started_at: Instant::now(),
+                stopped: false,
+            })
+        }
+    }
+
+    /// Returns the active display bounds used for normalized-to-CoreGraphics coordinate mapping.
+    #[must_use]
+    pub const fn bounds(&self) -> CgDisplayBounds {
+        #[cfg(target_os = "macos")]
+        {
+            self.planner.bounds()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.bounds
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_active(&self) -> Result<*mut c_void, InputError> {
+        if self.stopped || self.event_source.is_null() {
+            return Err(InputError::BackendUnavailable(
+                "macOS CGEvent injector has been stopped".to_owned(),
+            ));
+        }
+        Ok(self.event_source)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn post_planned_event(&self, event: &MacOsPlannedEvent) -> Result<(), InputError> {
+        let source = self.ensure_active()?;
+        match event {
+            MacOsPlannedEvent::Mouse {
+                kind,
+                x,
+                y,
+                click_state,
+            } => {
+                let (event_type, button, other_button_number) = match *kind {
+                    MacOsMouseEventKind::Moved => (
+                        ffi::K_CG_EVENT_MOUSE_MOVED,
+                        ffi::K_CG_MOUSE_BUTTON_LEFT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::LeftDown => (
+                        ffi::K_CG_EVENT_LEFT_MOUSE_DOWN,
+                        ffi::K_CG_MOUSE_BUTTON_LEFT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::LeftUp => (
+                        ffi::K_CG_EVENT_LEFT_MOUSE_UP,
+                        ffi::K_CG_MOUSE_BUTTON_LEFT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::LeftDragged => (
+                        ffi::K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                        ffi::K_CG_MOUSE_BUTTON_LEFT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::RightDown => (
+                        ffi::K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                        ffi::K_CG_MOUSE_BUTTON_RIGHT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::RightUp => (
+                        ffi::K_CG_EVENT_RIGHT_MOUSE_UP,
+                        ffi::K_CG_MOUSE_BUTTON_RIGHT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::RightDragged => (
+                        ffi::K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                        ffi::K_CG_MOUSE_BUTTON_RIGHT,
+                        None,
+                    ),
+                    MacOsMouseEventKind::OtherDown(num) => (
+                        ffi::K_CG_EVENT_OTHER_MOUSE_DOWN,
+                        num.max(0) as u32,
+                        Some(num),
+                    ),
+                    MacOsMouseEventKind::OtherUp(num) => {
+                        (ffi::K_CG_EVENT_OTHER_MOUSE_UP, num.max(0) as u32, Some(num))
+                    }
+                    MacOsMouseEventKind::OtherDragged(num) => (
+                        ffi::K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        num.max(0) as u32,
+                        Some(num),
+                    ),
+                };
+
+                let point = ffi::CGPoint { x: *x, y: *y };
+                // SAFETY: `source` is a valid non-null `CGEventSourceRef`; the returned event is
+                // checked for null and released via `CFRelease` immediately after posting.
+                unsafe {
+                    let cg_event = ffi::CGEventCreateMouseEvent(source, event_type, point, button);
+                    if cg_event.is_null() {
+                        return Err(InputError::InjectionFailed(
+                            "CGEventCreateMouseEvent returned null".to_owned(),
+                        ));
+                    }
+                    if *click_state > 0 {
+                        ffi::CGEventSetIntegerValueField(
+                            cg_event,
+                            ffi::K_CG_MOUSE_EVENT_CLICK_STATE,
+                            *click_state,
+                        );
+                    }
+                    if let Some(button_number) = other_button_number {
+                        ffi::CGEventSetIntegerValueField(
+                            cg_event,
+                            ffi::K_CG_MOUSE_EVENT_BUTTON_NUMBER,
+                            button_number,
+                        );
+                    }
+                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    ffi::CFRelease(cg_event.cast());
+                }
+                Ok(())
+            }
+            MacOsPlannedEvent::Scroll {
+                delta_x_px,
+                delta_y_px,
+            } => {
+                // SAFETY: `CGEventCreateScrollWheelEvent2` is non-variadic, `source` is valid, and
+                // the returned event is checked for null and released via `CFRelease`.
+                unsafe {
+                    let cg_event = ffi::CGEventCreateScrollWheelEvent2(
+                        source,
+                        ffi::K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                        2,
+                        *delta_y_px,
+                        *delta_x_px,
+                        0,
+                    );
+                    if cg_event.is_null() {
+                        return Err(InputError::InjectionFailed(
+                            "CGEventCreateScrollWheelEvent2 returned null".to_owned(),
+                        ));
+                    }
+                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    ffi::CFRelease(cg_event.cast());
+                }
+                Ok(())
+            }
+            MacOsPlannedEvent::Key {
+                mac_keycode,
+                key_down,
+                flags,
+            } => {
+                // SAFETY: `source` is a valid `CGEventSourceRef`; the created event is verified
+                // non-null, configured, posted, and released via `CFRelease`.
+                unsafe {
+                    let cg_event = ffi::CGEventCreateKeyboardEvent(source, *mac_keycode, *key_down);
+                    if cg_event.is_null() {
+                        return Err(InputError::InjectionFailed(
+                            "CGEventCreateKeyboardEvent returned null".to_owned(),
+                        ));
+                    }
+                    ffi::CGEventSetFlags(cg_event, *flags);
+                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    ffi::CFRelease(cg_event.cast());
+                }
+                Ok(())
+            }
+            MacOsPlannedEvent::UnicodeText { utf16_units } => {
+                // SAFETY: `utf16_units` is a valid contiguous UTF-16 slice whose pointer and
+                // length are passed to `CGEventKeyboardSetUnicodeString` while the slice is live;
+                // both key-down and key-up events are checked for null and released via `CFRelease`.
+                unsafe {
+                    let down = ffi::CGEventCreateKeyboardEvent(source, 0, true);
+                    if down.is_null() {
+                        return Err(InputError::InjectionFailed(
+                            "CGEventCreateKeyboardEvent (unicode down) returned null".to_owned(),
+                        ));
+                    }
+                    ffi::CGEventSetFlags(down, 0);
+                    ffi::CGEventKeyboardSetUnicodeString(
+                        down,
+                        utf16_units.len(),
+                        utf16_units.as_ptr(),
+                    );
+                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, down);
+                    ffi::CFRelease(down.cast());
+
+                    let up = ffi::CGEventCreateKeyboardEvent(source, 0, false);
+                    if up.is_null() {
+                        return Err(InputError::InjectionFailed(
+                            "CGEventCreateKeyboardEvent (unicode up) returned null".to_owned(),
+                        ));
+                    }
+                    ffi::CGEventSetFlags(up, 0);
+                    ffi::CGEventKeyboardSetUnicodeString(
+                        up,
+                        utf16_units.len(),
+                        utf16_units.as_ptr(),
+                    );
+                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, up);
+                    ffi::CFRelease(up.cast());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacOsCgEventInjector {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl InputInjector for MacOsCgEventInjector {
+    fn backend_kind(&self) -> InputBackendKind {
+        InputBackendKind::MacOsCgEvent
+    }
+
+    fn move_pointer_absolute(&mut self, x_norm: u16, y_norm: u16) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let planned = self.planner.plan_move_pointer(x_norm, y_norm);
+            self.post_planned_event(&planned)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (x_norm, y_norm);
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn mouse_button(
+        &mut self,
+        button: MouseButton,
+        state: ButtonState,
+        x_norm: u16,
+        y_norm: u16,
+    ) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let now_ms = self
+                .started_at
+                .elapsed()
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            let planned = self
+                .planner
+                .plan_mouse_button(button, state, x_norm, y_norm, now_ms);
+            self.post_planned_event(&planned)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (button, state, x_norm, y_norm);
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn scroll(&mut self, dx_120: i32, dy_120: i32) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            if let Some(planned) = self.planner.plan_scroll(dx_120, dy_120) {
+                self.post_planned_event(&planned)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (dx_120, dy_120);
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn key_event(
+        &mut self,
+        evdev_code: u16,
+        state: KeyState,
+        modifiers: ModifierFlags,
+    ) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let planned = self.planner.plan_key_event(evdev_code, state, modifiers)?;
+            self.post_planned_event(&planned)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (evdev_code, state, modifiers);
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn unicode_text(&mut self, text: &str) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let events = self.planner.plan_unicode_text(text)?;
+            for event in &events {
+                self.post_planned_event(event)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = text;
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn release_all(&mut self) -> Result<(), InputError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = self.ensure_active()?;
+            let events = self.planner.plan_release_all();
+            for event in &events {
+                self.post_planned_event(event)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(InputError::UnsupportedPlatform(
+                "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn stop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.stopped {
+                let _ = self.release_all();
+                self.stopped = true;
+            }
+            if !self.event_source.is_null() {
+                // SAFETY: `event_source` is owned exclusively by `self` and nulled immediately
+                // after `CFRelease` so it is never double-freed.
+                unsafe {
+                    ffi::CFRelease(self.event_source.cast());
+                }
+                self.event_source = ptr::null_mut();
+            }
+        }
+    }
+}

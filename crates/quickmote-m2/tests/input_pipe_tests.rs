@@ -467,3 +467,71 @@ fn qm3t_touchpad_frames_round_trip_validate_and_translate() {
     let mut bad_cursor = std::io::Cursor::new(bad_slot);
     assert!(read_next_viewer_input(&mut bad_cursor).is_err());
 }
+
+#[test]
+fn qm3i_linux_key_round_trips_and_translates_linux_to_macos() {
+    use quickmote_input::{LinuxKeyMappingMode, LinuxToMacInputTranslator};
+    use quickmote_m2::translate_linux_viewer_input;
+
+    let polish = ViewerInputMessage::LinuxKey {
+        evdev_code: evdev::KEY_A,
+        state: KeyState::Pressed,
+        modifiers: ModifierFlags::ALT_GR.union(ModifierFlags::SHIFT),
+        characters: Some("Ą".to_string()),
+        client_ts_us: 555,
+    };
+    let wire = encode_viewer_input(&polish).expect("encode linux_key QM3I");
+    let mut cursor = std::io::Cursor::new(wire);
+    let decoded = read_next_viewer_input(&mut cursor)
+        .expect("decode linux_key")
+        .expect("expected message");
+    assert_eq!(decoded, polish);
+
+    let mut auto = LinuxToMacInputTranslator::new(LinuxKeyMappingMode::AutoTranslate);
+    let translated_polish = translate_linux_viewer_input(decoded, &mut auto);
+    assert_eq!(
+        translated_polish,
+        TranslatedViewerInput::Events {
+            client_ts_us: 555,
+            payloads: vec![InputEventPayload::UnicodeText {
+                text: "Ą".to_string(),
+            }],
+        }
+    );
+
+    // Standard Linux Ctrl+C translates to macOS Cmd+C (SUPER modifier)
+    let ctrl_c = ViewerInputMessage::LinuxKey {
+        evdev_code: evdev::KEY_C,
+        state: KeyState::Pressed,
+        modifiers: ModifierFlags::CTRL,
+        characters: Some("c".to_string()),
+        client_ts_us: 600,
+    };
+    let translated_ctrl_c = translate_linux_viewer_input(ctrl_c, &mut auto);
+    let TranslatedViewerInput::Events { payloads, .. } = translated_ctrl_c else {
+        panic!("expected Events for Ctrl+C");
+    };
+    assert!(payloads.iter().any(|p| {
+        matches!(
+            p,
+            InputEventPayload::KeyEvent {
+                evdev_code: evdev::KEY_C,
+                state: KeyState::Pressed,
+                modifiers,
+            } if modifiers.contains(ModifierFlags::SUPER)
+        )
+    }));
+
+    // ReleaseAll resets translator cleanly
+    let rel = translate_linux_viewer_input(
+        ViewerInputMessage::ReleaseAll { client_ts_us: 700 },
+        &mut auto,
+    );
+    assert_eq!(
+        rel,
+        TranslatedViewerInput::Events {
+            client_ts_us: 700,
+            payloads: vec![InputEventPayload::ReleaseAll],
+        }
+    );
+}

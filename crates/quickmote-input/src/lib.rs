@@ -7,6 +7,7 @@ pub mod error;
 pub mod injector;
 pub mod keymap;
 pub mod latency;
+pub mod macos_input;
 pub mod uinput_touchpad;
 pub mod wayland_input;
 
@@ -15,14 +16,21 @@ pub use injector::{
     FakeInputInjector, InputBackendKind, InputInjector, NoopInputInjector, RecordedInputAction,
 };
 pub use keymap::{
-    char_to_xkb_keysym, evdev, is_polish_diacritic, mac, mac_keycode_to_evdev,
-    polish_char_from_option, CustomShortcutRule, InputTranslator, KeyMappingMode,
-    LocalShortcutAction, LocalShortcutBinding, LocalShortcutConfig, MacKeyInput,
+    char_to_xkb_keysym, evdev, evdev_to_mac_keycode, is_polish_diacritic, mac,
+    mac_keycode_to_evdev, polish_char_from_option, CustomShortcutRule, InputTranslator,
+    KeyMappingMode, LinuxCustomShortcutRule, LinuxKeyInput, LinuxKeyMappingMode,
+    LinuxToMacInputTranslator, LocalShortcutAction, LocalShortcutBinding, LocalShortcutConfig,
+    MacKeyInput,
 };
 pub use latency::{
     sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, LatencyPercentilesMs,
     MvpLatencyTargetCheck, PixelRegion, RegionColorDetector, RgbColor, MVP_P50_TARGET_MS,
     MVP_P95_TARGET_MS, MVP_P99_TARGET_MS,
+};
+pub use macos_input::{
+    modifier_flags_to_cg_flags, normalized_to_cg_point, CgDisplayBounds, MacOsCgEventInjector,
+    MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
+    MAX_CG_UNICODE_UTF16_UNITS,
 };
 pub use uinput_touchpad::{
     RawInputEvent, TouchpadSlotState, UinputTouchpad, TOUCHPAD_HEIGHT_UNITS,

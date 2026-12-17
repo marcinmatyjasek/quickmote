@@ -16,6 +16,8 @@ pub enum InputBackendKind {
     MutterRemoteDesktop,
     /// Cross-compositor XDG Desktop Portal RemoteDesktop backend (`org.freedesktop.portal.RemoteDesktop`).
     XdgRemoteDesktopPortal,
+    /// Native macOS CoreGraphics (`CGEvent`) host input backend.
+    MacOsCgEvent,
     /// Deterministic in-memory recording injector used for benchmarks and automated tests.
     Fake,
     /// Disabled no-op injector (`--input none`).
@@ -29,6 +31,7 @@ impl InputBackendKind {
         match self {
             Self::MutterRemoteDesktop => "mutter-remote-desktop",
             Self::XdgRemoteDesktopPortal => "xdg-remote-desktop-portal",
+            Self::MacOsCgEvent => "macos-cgevent",
             Self::Fake => "fake",
             Self::Disabled => "disabled",
         }

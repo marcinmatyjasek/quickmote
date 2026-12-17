@@ -437,3 +437,90 @@ fn host_and_client_parse_idle_timeout_secs_defaults_zero_and_custom() {
         Err(M2Error::Cli(_))
     ));
 }
+
+#[test]
+fn m5_cli_options_parse_macos_host_linux_window_and_verify_macos() {
+    let host_action = parse_args(&s(&[
+        "host",
+        "--bind",
+        "127.0.0.1:4433",
+        "--allow-loopback",
+        "--source",
+        "macos",
+        "--input",
+        "macos",
+        "--encoder",
+        "videotoolbox",
+    ]))
+    .unwrap();
+    let CliAction::Host(host_cfg) = host_action else {
+        panic!("expected CliAction::Host");
+    };
+    assert_eq!(host_cfg.source, HostSourceChoice::MacOs);
+    assert_eq!(host_cfg.input, InputInjectorChoice::MacOs);
+    assert_eq!(host_cfg.encoder, EncoderChoice::VideoToolbox);
+
+    let client_action = parse_args(&s(&[
+        "client",
+        "--connect",
+        "127.0.0.1:4433",
+        "--allow-loopback",
+        "--render",
+        "linux-window",
+        "--lang",
+        "pl",
+        "--input-mode",
+        "auto-translate",
+    ]))
+    .unwrap();
+    let CliAction::Client(client_cfg) = client_action else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(client_cfg.render, RenderSinkChoice::LinuxWindow);
+    assert_eq!(client_cfg.lang, ViewerLang::Pl);
+
+    let verify_default = parse_args(&s(&["verify-macos"])).unwrap();
+    let CliAction::VerifyMacOs(vcfg) = verify_default else {
+        panic!("expected CliAction::VerifyMacOs");
+    };
+    assert_eq!(vcfg.width, 1280);
+    assert_eq!(vcfg.height, 720);
+    assert_eq!(vcfg.fps, 60);
+    assert_eq!(vcfg.frames, 30);
+    assert_eq!(vcfg.clicks, 10);
+    assert_eq!(vcfg.output_format, OutputFormat::Text);
+
+    let verify_custom = parse_args(&s(&[
+        "verify-macos",
+        "--width",
+        "640",
+        "--height",
+        "360",
+        "--fps",
+        "30",
+        "--frames",
+        "10",
+        "--clicks",
+        "5",
+        "--bitrate-kbps",
+        "4000",
+        "--pace-realtime",
+        "--json",
+    ]))
+    .unwrap();
+    let CliAction::VerifyMacOs(vcustom) = verify_custom else {
+        panic!("expected CliAction::VerifyMacOs");
+    };
+    assert_eq!(vcustom.width, 640);
+    assert_eq!(vcustom.height, 360);
+    assert_eq!(vcustom.fps, 30);
+    assert_eq!(vcustom.frames, 10);
+    assert_eq!(vcustom.clicks, 5);
+    assert_eq!(vcustom.bitrate_kbps, 4000);
+    assert!(vcustom.pace_realtime);
+    assert_eq!(vcustom.output_format, OutputFormat::Json);
+
+    let help = help_text();
+    assert!(help.contains("verify-macos"));
+    assert!(help.contains("linux-window"));
+}
