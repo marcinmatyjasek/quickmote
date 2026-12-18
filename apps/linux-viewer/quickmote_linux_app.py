@@ -38,6 +38,8 @@ from app_core import (  # noqa: E402
     PairChallengeView,
     PairRemoteResult,
     StatusSnapshot,
+    VALID_QUALITY_PROFILES,
+    VALID_RESOLUTION_SCALES,
     default_host_name,
     detect_local_tailscale_ipv4,
     load_settings,
@@ -1060,6 +1062,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                     cursor_mode=self._settings.cursor_mode,
                     fps=self._settings.host_fps,
                     allow_loopback=self._settings.allow_loopback,
+                    bitrate_kbps=self._settings.max_bitrate_kbps,
+                    quality_profile=self._settings.quality_profile,
+                    resolution_scale=self._settings.resolution_scale,
                 )
                 try:
                     proc = subprocess.Popen(
@@ -1293,14 +1298,68 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             grid.attach(input_lbl, 0, 3, 1, 1)
             grid.attach(input_dd, 1, 3, 1, 1)
 
+            # Quality profile
+            quality_lbl = Gtk.Label(label=self._t("settings_quality_profile"))
+            quality_lbl.set_xalign(0.0)
+            quality_keys = (
+                "settings_quality_auto",
+                "settings_quality_coding",
+                "settings_quality_balanced",
+                "settings_quality_ultra_low_latency",
+                "settings_quality_max_quality",
+            )
+            quality_dd = Gtk.DropDown.new_from_strings([self._t(k) for k in quality_keys])
+            quality_idx = (
+                VALID_QUALITY_PROFILES.index(self._settings.quality_profile)
+                if self._settings.quality_profile in VALID_QUALITY_PROFILES
+                else 0
+            )
+            quality_dd.set_selected(quality_idx)
+            grid.attach(quality_lbl, 0, 4, 1, 1)
+            grid.attach(quality_dd, 1, 4, 1, 1)
+
+            # Resolution scale
+            scale_lbl = Gtk.Label(label=self._t("settings_resolution_scale"))
+            scale_lbl.set_xalign(0.0)
+            scale_keys = (
+                "settings_scale_auto",
+                "settings_scale_native",
+                "settings_scale_75",
+                "settings_scale_50",
+            )
+            scale_dd = Gtk.DropDown.new_from_strings([self._t(k) for k in scale_keys])
+            scale_idx = (
+                VALID_RESOLUTION_SCALES.index(self._settings.resolution_scale)
+                if self._settings.resolution_scale in VALID_RESOLUTION_SCALES
+                else 0
+            )
+            scale_dd.set_selected(scale_idx)
+            grid.attach(scale_lbl, 0, 5, 1, 1)
+            grid.attach(scale_dd, 1, 5, 1, 1)
+
+            # Max bitrate (kbps, 0 = Auto)
+            bitrate_lbl = Gtk.Label(label=self._t("settings_max_bitrate"))
+            bitrate_lbl.set_xalign(0.0)
+            bitrate_adj = Gtk.Adjustment(
+                value=float(self._settings.max_bitrate_kbps or 0),
+                lower=0.0,
+                upper=500000.0,
+                step_increment=1000.0,
+                page_increment=5000.0,
+                page_size=0.0,
+            )
+            bitrate_spin = Gtk.SpinButton(adjustment=bitrate_adj, climb_rate=1.0, digits=0)
+            grid.attach(bitrate_lbl, 0, 6, 1, 1)
+            grid.attach(bitrate_spin, 1, 6, 1, 1)
+
             # Portable mode
             portable_lbl = Gtk.Label(label=self._t("settings_portable_mode"))
             portable_lbl.set_xalign(0.0)
             portable_sw = Gtk.Switch()
             portable_sw.set_active(self._settings.portable)
             portable_sw.set_halign(Gtk.Align.START)
-            grid.attach(portable_lbl, 0, 4, 1, 1)
-            grid.attach(portable_sw, 1, 4, 1, 1)
+            grid.attach(portable_lbl, 0, 7, 1, 1)
+            grid.attach(portable_sw, 1, 7, 1, 1)
 
             # Loopback toggle
             loop_lbl = Gtk.Label(label=self._t("settings_allow_loopback"))
@@ -1308,8 +1367,8 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             loop_sw = Gtk.Switch()
             loop_sw.set_active(self._settings.allow_loopback)
             loop_sw.set_halign(Gtk.Align.START)
-            grid.attach(loop_lbl, 0, 5, 1, 1)
-            grid.attach(loop_sw, 1, 5, 1, 1)
+            grid.attach(loop_lbl, 0, 8, 1, 1)
+            grid.attach(loop_sw, 1, 8, 1, 1)
 
             self._settings_container.append(grid)
 
@@ -1327,6 +1386,20 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 self._settings.input_mode = (
                     "physical" if input_dd.get_selected() == 1 else "auto-translate"
                 )
+                q_sel = int(quality_dd.get_selected())
+                self._settings.quality_profile = (
+                    VALID_QUALITY_PROFILES[q_sel]
+                    if 0 <= q_sel < len(VALID_QUALITY_PROFILES)
+                    else "auto"
+                )
+                s_sel = int(scale_dd.get_selected())
+                self._settings.resolution_scale = (
+                    VALID_RESOLUTION_SCALES[s_sel]
+                    if 0 <= s_sel < len(VALID_RESOLUTION_SCALES)
+                    else "auto"
+                )
+                bitrate_val = int(bitrate_spin.get_value_as_int())
+                self._settings.max_bitrate_kbps = bitrate_val if bitrate_val > 0 else None
                 self._settings.portable = bool(portable_sw.get_active())
                 self._settings.allow_loopback = bool(loop_sw.get_active())
                 self._apply_language(chosen_lang, persist=False)

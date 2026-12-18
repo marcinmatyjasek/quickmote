@@ -12,13 +12,14 @@ pub mod runner;
 pub mod sink;
 
 pub use cli::{
-    help_text, parse_args, version_text, CliAction, ClickLatencyBenchConfig, ClientCliConfig,
-    CompareRustDeskConfig, ConnectCliConfig, CursorModeChoice, DecoderChoice, DevicesAction,
-    DevicesCliConfig, DiagnosticsCliConfig, DisconnectCliConfig, EncoderChoice, HostCliConfig,
-    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
-    LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat, PairAction, PairCliConfig,
-    PortalSourceChoice, RenderSinkChoice, StatusCliConfig, VerifyMacOsConfig, VerifyMvpConfig,
-    ViewerLang, WakeCliConfig, WaylandBackendChoice,
+    help_text, parse_args, recommended_bitrate_kbps, version_text, CliAction,
+    ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
+    CursorModeChoice, DecoderChoice, DevicesAction, DevicesCliConfig, DiagnosticsCliConfig,
+    DisconnectCliConfig, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
+    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat,
+    PairAction, PairCliConfig, PortalSourceChoice, RenderSinkChoice, ResolutionScaleChoice,
+    StatusCliConfig, VerifyMacOsConfig, VerifyMvpConfig, ViewerLang, WakeCliConfig,
+    WaylandBackendChoice,
 };
 pub use error::M2Error;
 pub use format::{
@@ -59,8 +60,8 @@ pub use m6_mvp::{
     TailscaleReachability,
 };
 pub use runner::{
-    build_decoder, build_decoder_with_format, build_encoder, current_platform_id,
-    default_negotiation_offer, host_keyframe_interval, negotiation_offer,
+    build_decoder, build_decoder_with_format, build_decoder_with_format_and_codec, build_encoder,
+    current_platform_id, default_negotiation_offer, host_keyframe_interval, negotiation_offer,
     negotiation_offer_for_codec, negotiation_offer_with_touchpad, parse_macos_source_display_id,
     parse_tailscale_peer_direct, preferred_wayland_capture_format, resolve_network_path_label,
     run_click_latency_bench, run_client_cli, run_client_passthrough_stream, run_client_stream,

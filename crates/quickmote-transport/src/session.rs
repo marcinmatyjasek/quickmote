@@ -153,6 +153,27 @@ pub enum IncomingPeerConnection {
     },
 }
 
+/// Outcome of an incoming connection handled by
+/// [`QuicVideoServer::accept_session_or_pair_with_stream_resolver`], carrying host-prepared
+/// session state resolved after authorization and before `Welcome` negotiation.
+#[derive(Debug)]
+pub enum IncomingPeerConnectionWithState<T> {
+    /// Normal authorized streaming session paired with its post-auth resolved capture/encoder state.
+    Session {
+        /// Negotiated QUIC video session whose `Welcome` reflects the actual capture/encoder params.
+        session: HostVideoSession,
+        /// Host-defined session state created by the stream resolver.
+        state: T,
+    },
+    /// One-step mutual-TLS pairing completed and persisted; host should stay listening.
+    Paired {
+        /// Cryptographically verified SHA-256 certificate fingerprint of the newly paired client.
+        peer_fingerprint: CertificateFingerprint,
+        /// Human-readable name advertised by the client.
+        client_name: String,
+    },
+}
+
 /// Result returned to the client by [`pair_over_quic`] after redeeming a single-use code with a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuicPairResult {
@@ -413,6 +434,64 @@ impl QuicVideoServer {
             &str,
         ) -> Result<QuicPairApproval, String>,
     {
+        let offer = self.config.offer.clone();
+        let video = self.config.video.clone();
+        match self
+            .accept_session_or_pair_with_stream_resolver(
+                authorizer,
+                pair_handler,
+                |_peer_fp, _client_offer| async move { Ok((offer, video, ())) },
+            )
+            .await?
+        {
+            IncomingPeerConnectionWithState::Session { session, .. } => {
+                Ok(IncomingPeerConnection::Session(session))
+            }
+            IncomingPeerConnectionWithState::Paired {
+                peer_fingerprint,
+                client_name,
+            } => Ok(IncomingPeerConnection::Paired {
+                peer_fingerprint,
+                client_name,
+            }),
+        }
+    }
+
+    /// Accepts the next incoming QUIC connection, running `authorizer` first and then invoking
+    /// `stream_resolver` to start capture/encoding and resolve the **actual** host
+    /// [`NegotiationOffer`] and [`VideoStreamParams`] before completing `Hello`/`Welcome`
+    /// negotiation.
+    ///
+    /// This prevents lazy `--serve` hosts from advertising pre-capture guessed dimensions,
+    /// codecs, or software encoder fallbacks in `Welcome` while keeping idle GPU usage at zero
+    /// until an authorized client connects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::AccessDenied`] when authorization or pairing is rejected,
+    /// [`TransportError::SessionEnded`] if the server endpoint is closed or `stream_resolver`
+    /// fails, [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on
+    /// transport failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session_or_pair_with_stream_resolver<FAuth, FPair, FResolve, Fut, T>(
+        &self,
+        authorizer: FAuth,
+        pair_handler: FPair,
+        stream_resolver: FResolve,
+    ) -> Result<IncomingPeerConnectionWithState<T>, TransportError>
+    where
+        FAuth: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+        ) -> Result<FeatureFlags, String>,
+        FPair: FnOnce(
+            Option<CertificateFingerprint>,
+            SocketAddr,
+            &str,
+            &str,
+        ) -> Result<QuicPairApproval, String>,
+        FResolve: FnOnce(Option<CertificateFingerprint>, &NegotiationOffer) -> Fut,
+        Fut: std::future::Future<Output = Result<(NegotiationOffer, VideoStreamParams, T), String>>,
+    {
         let incoming =
             self.endpoint.accept().await.ok_or_else(|| {
                 TransportError::SessionEnded("server endpoint closed".to_string())
@@ -471,7 +550,7 @@ impl QuicVideoServer {
                         let _ = control_send.finish();
                         let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
                             .await;
-                        return Ok(IncomingPeerConnection::Paired {
+                        return Ok(IncomingPeerConnectionWithState::Paired {
                             peer_fingerprint: verified_fp,
                             client_name,
                         });
@@ -528,7 +607,25 @@ impl QuicVideoServer {
             }
         };
 
-        let mut effective_host_offer = self.config.offer.clone();
+        let (resolved_host_offer, resolved_video, resolved_state) =
+            match stream_resolver(peer_fp, &client_offer).await {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    let _ = write_control_message(
+                        &mut control_send,
+                        &ControlMessage::SessionEnd {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    let _ = control_send.finish();
+                    let _ =
+                        tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed()).await;
+                    return Err(TransportError::SessionEnded(reason));
+                }
+            };
+
+        let mut effective_host_offer = resolved_host_offer;
         effective_host_offer.features =
             effective_host_offer.features.intersection(allowed_features);
 
@@ -569,22 +666,25 @@ impl QuicVideoServer {
 
         let welcome = ControlMessage::Welcome {
             negotiated: negotiated.clone(),
-            width: self.config.video.width,
-            height: self.config.video.height,
-            fps: self.config.video.fps,
-            encoder_backend: self.config.video.encoder_backend,
-            hardware_accelerated: self.config.video.hardware_accelerated,
+            width: resolved_video.width,
+            height: resolved_video.height,
+            fps: resolved_video.fps,
+            encoder_backend: resolved_video.encoder_backend,
+            hardware_accelerated: resolved_video.hardware_accelerated,
         };
         write_control_message(&mut control_send, &welcome).await?;
 
-        Ok(IncomingPeerConnection::Session(HostVideoSession {
-            connection,
-            control_send,
-            control_reader: ControlStreamReader::new(control_recv),
-            negotiated,
-            started_at: Instant::now(),
-            input_receiver_taken: false,
-        }))
+        Ok(IncomingPeerConnectionWithState::Session {
+            session: HostVideoSession {
+                connection,
+                control_send,
+                control_reader: ControlStreamReader::new(control_recv),
+                negotiated,
+                started_at: Instant::now(),
+                input_receiver_taken: false,
+            },
+            state: resolved_state,
+        })
     }
 
     /// Closes the server endpoint immediately.

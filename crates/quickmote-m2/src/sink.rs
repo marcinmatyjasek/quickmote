@@ -87,6 +87,22 @@ pub struct ViewerTelemetry {
     pub input_events_sent: Option<u64>,
     /// Optional median click-to-display latency in milliseconds.
     pub click_to_display_p50_ms: Option<f64>,
+    /// Optional host encoder backend identifier (e.g. `"videotoolbox"`, `"nvenc"`, `"vaapi"`).
+    pub encoder_backend: Option<String>,
+    /// Optional flag indicating whether the host encoder is hardware-accelerated.
+    pub encoder_hardware_accelerated: Option<bool>,
+    /// Optional median client receive-to-consumer queue wait latency in milliseconds.
+    pub queue_wait_p50_ms: Option<f64>,
+    /// Optional cumulative frames dropped due to incomplete network reassembly.
+    pub network_dropped_frames: Option<u64>,
+    /// Optional cumulative frames skipped on the client before rendering due to backpressure.
+    pub render_skipped_frames: Option<u64>,
+    /// Optional cumulative keyframe (IDR/PLI) requests sent to the host.
+    pub keyframe_requests: Option<u64>,
+    /// Optional active streaming quality mode/profile label (e.g. `"auto"`, `"coding"`).
+    pub quality_mode: Option<String>,
+    /// Optional flag indicating compressed `QM2H` passthrough handoff rather than in-client decode+render.
+    pub passthrough_handoff: Option<bool>,
 }
 
 impl ViewerTelemetry {
@@ -151,6 +167,34 @@ impl ViewerTelemetry {
                 ",\"click_to_display_p50_ms\":{}",
                 format_json_f64(click_p50)
             );
+        }
+        if let Some(ref encoder_backend) = self.encoder_backend {
+            let _ = write!(out, ",\"encoder_backend\":{}", json_quote(encoder_backend));
+        }
+        if let Some(encoder_hw) = self.encoder_hardware_accelerated {
+            let _ = write!(out, ",\"encoder_hardware_accelerated\":{encoder_hw}");
+        }
+        if let Some(queue_wait_p50) = self.queue_wait_p50_ms {
+            let _ = write!(
+                out,
+                ",\"queue_wait_p50_ms\":{}",
+                format_json_f64(queue_wait_p50)
+            );
+        }
+        if let Some(network_dropped) = self.network_dropped_frames {
+            let _ = write!(out, ",\"network_dropped_frames\":{network_dropped}");
+        }
+        if let Some(render_skipped) = self.render_skipped_frames {
+            let _ = write!(out, ",\"render_skipped_frames\":{render_skipped}");
+        }
+        if let Some(keyframe_requests) = self.keyframe_requests {
+            let _ = write!(out, ",\"keyframe_requests\":{keyframe_requests}");
+        }
+        if let Some(ref quality_mode) = self.quality_mode {
+            let _ = write!(out, ",\"quality_mode\":{}", json_quote(quality_mode));
+        }
+        if let Some(passthrough_handoff) = self.passthrough_handoff {
+            let _ = write!(out, ",\"passthrough_handoff\":{passthrough_handoff}");
         }
         out.push('}');
         out

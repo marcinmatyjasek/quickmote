@@ -742,3 +742,105 @@ fn active_large_keyframe_does_not_expire_while_fragments_arrive_steadily_but_exp
     assert_eq!(expired.dropped, vec![(2, DropReason::IncompleteFrame)]);
     assert!(expired.request_keyframe);
 }
+
+#[test]
+fn adaptive_reassembly_config_scales_deadlines_across_lan_wifi_wan_and_derp() {
+    // LAN (< 10 ms RTT, direct): tight 25-40 ms deadline and strict in-flight bound.
+    for rtt_ms in [0.0, 0.5, 2.0, 5.0, 9.9] {
+        let cfg = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, false);
+        assert!(
+            (25_000..=40_000).contains(&cfg.max_frame_age_us),
+            "LAN rtt={rtt_ms}ms produced unexpected deadline {}us",
+            cfg.max_frame_age_us
+        );
+        assert_eq!(cfg.max_inflight_frames, 6);
+    }
+
+    // Wi-Fi (10-35 ms RTT, direct): 60-90 ms deadline.
+    for rtt_ms in [10.0, 15.0, 22.5, 34.9] {
+        let cfg = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, false);
+        assert!(
+            (60_000..=90_000).contains(&cfg.max_frame_age_us),
+            "Wi-Fi rtt={rtt_ms}ms produced unexpected deadline {}us",
+            cfg.max_frame_age_us
+        );
+        assert_eq!(cfg.max_inflight_frames, 8);
+    }
+
+    // WAN (>= 35 ms RTT, direct): bounded 120-200 ms deadline.
+    for rtt_ms in [35.0, 50.0, 80.0, 120.0, 400.0] {
+        let cfg = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, false);
+        assert!(
+            (120_000..=200_000).contains(&cfg.max_frame_age_us),
+            "WAN rtt={rtt_ms}ms produced unexpected deadline {}us",
+            cfg.max_frame_age_us
+        );
+        assert_eq!(cfg.max_inflight_frames, 10);
+    }
+
+    // DERP relay (is_relayed = true): always bounded 120-200 ms regardless of low RTT.
+    for rtt_ms in [2.0, 15.0, 40.0, 90.0, 300.0] {
+        let relayed = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, true);
+        let direct = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, false);
+        assert!(
+            (120_000..=200_000).contains(&relayed.max_frame_age_us),
+            "DERP rtt={rtt_ms}ms produced unexpected deadline {}us",
+            relayed.max_frame_age_us
+        );
+        assert!(
+            relayed.max_frame_age_us >= direct.max_frame_age_us,
+            "DERP deadline ({}) must be >= direct deadline ({}) at rtt={rtt_ms}ms",
+            relayed.max_frame_age_us,
+            direct.max_frame_age_us
+        );
+        assert_eq!(relayed.max_inflight_frames, 10);
+    }
+}
+
+#[test]
+fn adaptive_reassembly_config_is_monotonic_and_handles_edge_rtts() {
+    let samples = [
+        0.0, 1.0, 5.0, 9.9, 10.0, 20.0, 34.9, 35.0, 60.0, 150.0, 500.0,
+    ];
+    for is_relayed in [false, true] {
+        let mut prev_age = 0u64;
+        for &rtt_ms in &samples {
+            let cfg = FrameReassemblerConfig::adaptive_for_rtt_ms(rtt_ms, is_relayed);
+            assert!(
+                cfg.max_frame_age_us >= prev_age,
+                "expected monotonic deadlines for is_relayed={is_relayed} at rtt={rtt_ms}ms"
+            );
+            prev_age = cfg.max_frame_age_us;
+        }
+    }
+
+    // Edge inputs: NaN, negative, and +inf must never panic or escape bounds.
+    let nan_direct = FrameReassemblerConfig::adaptive_for_rtt_ms(f64::NAN, false);
+    assert_eq!(nan_direct.max_frame_age_us, 25_000);
+    let neg_direct = FrameReassemblerConfig::adaptive_for_rtt_ms(-12.5, false);
+    assert_eq!(neg_direct.max_frame_age_us, 25_000);
+    let inf_direct = FrameReassemblerConfig::adaptive_for_rtt_ms(f64::INFINITY, false);
+    assert_eq!(inf_direct.max_frame_age_us, 200_000);
+    let inf_relayed = FrameReassemblerConfig::adaptive_for_rtt_ms(f64::INFINITY, true);
+    assert_eq!(inf_relayed.max_frame_age_us, 200_000);
+}
+
+#[test]
+fn adaptive_lan_config_strictly_evicts_stale_incomplete_frame() {
+    let cfg = FrameReassemblerConfig::adaptive_for_rtt_ms(2.0, false);
+    assert_eq!(cfg.max_frame_age_us, 28_000);
+
+    let mut reassembler = FrameReassembler::new(cfg);
+    let idr = make_idr(1, 2000);
+    let dgrams = fragment_encoded_packet(&idr, 600).unwrap();
+    assert!(dgrams.len() >= 3);
+
+    // Deliver only the first fragment at t = 1_000 us.
+    reassembler.push_datagram(&dgrams[0], 1_000).unwrap();
+    // Not expired at t = 28_999 us.
+    assert!(reassembler.expire_stale(28_999).dropped.is_empty());
+    // Strictly expired at t = 29_000 us (1_000 + 28_000).
+    let expired = reassembler.expire_stale(29_000);
+    assert_eq!(expired.dropped, vec![(1, DropReason::IncompleteFrame)]);
+    assert!(expired.request_keyframe);
+}

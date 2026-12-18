@@ -31,6 +31,23 @@ public enum InputMode: String, Codable, CaseIterable, Equatable, Sendable {
     case physical
 }
 
+/// Host encoding quality profile passed to `quickmote-m2 host --quality-profile`.
+public enum QualityProfileChoice: String, Codable, CaseIterable, Equatable, Sendable {
+    case auto
+    case coding
+    case balanced
+    case ultraLowLatency = "ultra-low-latency"
+    case maxQuality = "max-quality"
+}
+
+/// Host resolution scaling mode passed to `quickmote-m2 host --resolution-scale`.
+public enum ResolutionScaleChoice: String, Codable, CaseIterable, Equatable, Sendable {
+    case auto
+    case native
+    case scale75 = "75"
+    case scale50 = "50"
+}
+
 /// Per-device MVP permission flags (`view`, `control`, `clipboard`).
 public struct PermissionSet: Codable, Equatable, Hashable, Sendable {
     public var view: Bool
@@ -507,6 +524,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var allowLoopback: Bool
     public var hostFps: UInt32
     public var reconnectWindowSecs: UInt64
+    public var qualityProfile: QualityProfileChoice
+    public var resolutionScale: ResolutionScaleChoice
+    public var maxBitrateKbps: UInt32?
 
     public init(
         language: AppLanguage = .en,
@@ -517,7 +537,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         rememberPairing: Bool = false,
         allowLoopback: Bool = false,
         hostFps: UInt32 = 60,
-        reconnectWindowSecs: UInt64 = 120
+        reconnectWindowSecs: UInt64 = 120,
+        qualityProfile: QualityProfileChoice = .auto,
+        resolutionScale: ResolutionScaleChoice = .auto,
+        maxBitrateKbps: UInt32? = nil
     ) {
         self.language = language
         self.hostPort = hostPort
@@ -528,6 +551,40 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.allowLoopback = allowLoopback
         self.hostFps = hostFps
         self.reconnectWindowSecs = reconnectWindowSecs
+        self.qualityProfile = qualityProfile
+        self.resolutionScale = resolutionScale
+        self.maxBitrateKbps = maxBitrateKbps
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case language
+        case hostPort
+        case cursorMode
+        case inputMode
+        case portableMode
+        case rememberPairing
+        case allowLoopback
+        case hostFps
+        case reconnectWindowSecs
+        case qualityProfile
+        case resolutionScale
+        case maxBitrateKbps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .en
+        hostPort = try container.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 4433
+        cursorMode = try container.decodeIfPresent(CursorMode.self, forKey: .cursorMode) ?? .local
+        inputMode = try container.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .autoTranslate
+        portableMode = try container.decodeIfPresent(Bool.self, forKey: .portableMode) ?? false
+        rememberPairing = try container.decodeIfPresent(Bool.self, forKey: .rememberPairing) ?? false
+        allowLoopback = try container.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
+        hostFps = try container.decodeIfPresent(UInt32.self, forKey: .hostFps) ?? 60
+        reconnectWindowSecs = try container.decodeIfPresent(UInt64.self, forKey: .reconnectWindowSecs) ?? 120
+        qualityProfile = try container.decodeIfPresent(QualityProfileChoice.self, forKey: .qualityProfile) ?? .auto
+        resolutionScale = try container.decodeIfPresent(ResolutionScaleChoice.self, forKey: .resolutionScale) ?? .auto
+        maxBitrateKbps = try container.decodeIfPresent(UInt32.self, forKey: .maxBitrateKbps)
     }
 
     private static let defaultsKey = "io.quickmote.app.settings.v1"

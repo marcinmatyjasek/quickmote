@@ -16,6 +16,21 @@ const LARGE_FRAME_MIN_FRAGMENTS: usize = FEC_BLOCK_DATA_FRAGMENTS;
 const LARGE_FRAME_MAX_ABSOLUTE_AGE_FLOOR_US: u64 = 250_000;
 const MIN_FRAME_AGE_US: u64 = 1_000;
 
+const ADAPTIVE_LAN_RTT_THRESHOLD_MS: f64 = 10.0;
+const ADAPTIVE_WIFI_RTT_THRESHOLD_MS: f64 = 35.0;
+const ADAPTIVE_RTT_INPUT_CAP_MS: f64 = 500.0;
+
+const ADAPTIVE_LAN_MIN_DEADLINE_MS: f64 = 25.0;
+const ADAPTIVE_LAN_MAX_DEADLINE_MS: f64 = 40.0;
+const ADAPTIVE_WIFI_MIN_DEADLINE_MS: f64 = 60.0;
+const ADAPTIVE_WIFI_MAX_DEADLINE_MS: f64 = 90.0;
+const ADAPTIVE_WAN_MIN_DEADLINE_MS: f64 = 120.0;
+const ADAPTIVE_WAN_MAX_DEADLINE_MS: f64 = 200.0;
+
+const ADAPTIVE_LAN_MAX_INFLIGHT_FRAMES: usize = 6;
+const ADAPTIVE_WIFI_MAX_INFLIGHT_FRAMES: usize = 8;
+const ADAPTIVE_WAN_MAX_INFLIGHT_FRAMES: usize = 10;
+
 /// Reason a video frame or datagram was dropped by [`FrameReassembler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropReason {
@@ -99,6 +114,48 @@ impl FrameReassemblerConfig {
         Self {
             max_inflight_frames: 8,
             max_frame_age_us: 60_000,
+        }
+    }
+
+    /// Computes a bounded, RTT-adaptive reassembly configuration for the active network path while
+    /// keeping stale-frame eviction strict.
+    ///
+    /// - Direct LAN (`< 10 ms` RTT): tight `25–40 ms` deadline and `6` max in-flight frames.
+    /// - Direct Wi-Fi (`10–35 ms` RTT): `60–90 ms` deadline and `8` max in-flight frames.
+    /// - Direct WAN (`>= 35 ms` RTT) or DERP relay (`is_relayed = true`): `120–200 ms` deadline
+    ///   and `10` max in-flight frames.
+    #[must_use]
+    pub fn adaptive_for_rtt_ms(rtt_ms: f64, is_relayed: bool) -> Self {
+        let clamped_rtt_ms = if rtt_ms.is_nan() || rtt_ms <= 0.0 {
+            0.0
+        } else {
+            rtt_ms.min(ADAPTIVE_RTT_INPUT_CAP_MS)
+        };
+
+        let (deadline_ms, max_inflight_frames) = if is_relayed {
+            let ms = (clamped_rtt_ms * 2.0 + 100.0)
+                .clamp(ADAPTIVE_WAN_MIN_DEADLINE_MS, ADAPTIVE_WAN_MAX_DEADLINE_MS);
+            (ms, ADAPTIVE_WAN_MAX_INFLIGHT_FRAMES)
+        } else if clamped_rtt_ms < ADAPTIVE_LAN_RTT_THRESHOLD_MS {
+            let ms = (ADAPTIVE_LAN_MIN_DEADLINE_MS + clamped_rtt_ms * 1.5)
+                .clamp(ADAPTIVE_LAN_MIN_DEADLINE_MS, ADAPTIVE_LAN_MAX_DEADLINE_MS);
+            (ms, ADAPTIVE_LAN_MAX_INFLIGHT_FRAMES)
+        } else if clamped_rtt_ms < ADAPTIVE_WIFI_RTT_THRESHOLD_MS {
+            let ms = (ADAPTIVE_WIFI_MIN_DEADLINE_MS
+                + (clamped_rtt_ms - ADAPTIVE_LAN_RTT_THRESHOLD_MS) * 1.2)
+                .clamp(ADAPTIVE_WIFI_MIN_DEADLINE_MS, ADAPTIVE_WIFI_MAX_DEADLINE_MS);
+            (ms, ADAPTIVE_WIFI_MAX_INFLIGHT_FRAMES)
+        } else {
+            let ms = (ADAPTIVE_WAN_MIN_DEADLINE_MS
+                + (clamped_rtt_ms - ADAPTIVE_WIFI_RTT_THRESHOLD_MS) * 1.25)
+                .clamp(ADAPTIVE_WAN_MIN_DEADLINE_MS, ADAPTIVE_WAN_MAX_DEADLINE_MS);
+            (ms, ADAPTIVE_WAN_MAX_INFLIGHT_FRAMES)
+        };
+
+        let max_frame_age_us = (deadline_ms * 1_000.0).round() as u64;
+        Self {
+            max_inflight_frames,
+            max_frame_age_us,
         }
     }
 }

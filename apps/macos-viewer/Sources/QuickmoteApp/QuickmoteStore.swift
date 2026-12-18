@@ -260,7 +260,10 @@ final class QuickmoteStore: ObservableObject {
             bindAddress: bindAddress,
             cursorMode: settings.cursorMode,
             fps: settings.hostFps,
-            allowLoopback: settings.allowLoopback
+            allowLoopback: settings.allowLoopback,
+            bitrateKbps: settings.maxBitrateKbps,
+            qualityProfile: settings.qualityProfile,
+            resolutionScale: settings.resolutionScale
         )
 
         let process = Process()

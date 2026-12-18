@@ -297,6 +297,9 @@ final class AppModelsTests: XCTestCase {
         XCTAssertFalse(defaults.portableMode)
         XCTAssertFalse(defaults.rememberPairing)
         XCTAssertFalse(defaults.allowLoopback)
+        XCTAssertEqual(defaults.qualityProfile, .auto)
+        XCTAssertEqual(defaults.resolutionScale, .auto)
+        XCTAssertNil(defaults.maxBitrateKbps)
 
         let parsedSelfTest = try AppCliOptions.parse(["--self-test"])
         XCTAssertTrue(parsedSelfTest.selfTest)
@@ -312,6 +315,59 @@ final class AppModelsTests: XCTestCase {
 
         XCTAssertThrowsError(try AppCliOptions.parse(["--lang", "de"]))
         XCTAssertThrowsError(try AppCliOptions.parse(["--unknown-flag"]))
+    }
+
+    func testAppSettingsBackwardCompatibleDecodingAndRoundTripPersistence() throws {
+        // Legacy JSON saved before qualityProfile/resolutionScale/maxBitrateKbps existed.
+        let legacyJson = """
+        {
+          "language": "pl",
+          "hostPort": 5443,
+          "cursorMode": "embedded",
+          "inputMode": "physical",
+          "portableMode": true,
+          "rememberPairing": true,
+          "allowLoopback": true,
+          "hostFps": 30,
+          "reconnectWindowSecs": 90
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(decodedLegacy.language, .pl)
+        XCTAssertEqual(decodedLegacy.hostPort, 5443)
+        XCTAssertEqual(decodedLegacy.cursorMode, .embedded)
+        XCTAssertEqual(decodedLegacy.inputMode, .physical)
+        XCTAssertTrue(decodedLegacy.portableMode)
+        XCTAssertTrue(decodedLegacy.rememberPairing)
+        XCTAssertTrue(decodedLegacy.allowLoopback)
+        XCTAssertEqual(decodedLegacy.hostFps, 30)
+        XCTAssertEqual(decodedLegacy.reconnectWindowSecs, 90)
+        XCTAssertEqual(decodedLegacy.qualityProfile, .auto)
+        XCTAssertEqual(decodedLegacy.resolutionScale, .auto)
+        XCTAssertNil(decodedLegacy.maxBitrateKbps)
+
+        // Full settings with new quality/resolution/bitrate fields round-trip via UserDefaults.
+        let suiteName = "io.quickmote.tests.settings.\(UUID().uuidString)"
+        let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { userDefaults.removePersistentDomain(forName: suiteName) }
+
+        let custom = AppSettings(
+            language: .pl,
+            hostPort: 4555,
+            cursorMode: .local,
+            inputMode: .autoTranslate,
+            portableMode: false,
+            rememberPairing: false,
+            allowLoopback: true,
+            hostFps: 60,
+            reconnectWindowSecs: 120,
+            qualityProfile: .coding,
+            resolutionScale: .scale75,
+            maxBitrateKbps: 28_000
+        )
+        custom.save(to: userDefaults)
+        let loaded = AppSettings.load(from: userDefaults)
+        XCTAssertEqual(loaded, custom)
     }
 
     func testMacPermissionsSnapshotTracksGestureBlockingReadiness() {

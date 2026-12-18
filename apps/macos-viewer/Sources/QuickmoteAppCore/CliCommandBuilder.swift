@@ -235,7 +235,12 @@ public enum CliCommandBuilder {
         cursorMode: CursorMode,
         fps: UInt32 = 60,
         allowLoopback: Bool = false,
-        configDir: String? = nil
+        configDir: String? = nil,
+        width: UInt32? = nil,
+        height: UInt32? = nil,
+        bitrateKbps: UInt32? = nil,
+        qualityProfile: QualityProfileChoice = .auto,
+        resolutionScale: ResolutionScaleChoice = .auto
     ) -> [String] {
         var args = [
             "host",
@@ -245,11 +250,21 @@ public enum CliCommandBuilder {
             "--source", "macos",
             "--input", "macos",
             "--encoder", "videotoolbox",
-            "--width", "2560",
-            "--height", "1440",
             "--cursor", cursorMode.rawValue,
             "--fps", String(fps),
         ]
+        if let width, let height, width > 0, height > 0 {
+            args.append(contentsOf: ["--width", String(width), "--height", String(height)])
+        }
+        if qualityProfile != .auto {
+            args.append(contentsOf: ["--quality-profile", qualityProfile.rawValue])
+        }
+        if resolutionScale != .auto {
+            args.append(contentsOf: ["--resolution-scale", resolutionScale.rawValue])
+        }
+        if let bitrateKbps, bitrateKbps > 0 {
+            args.append(contentsOf: ["--bitrate-kbps", String(bitrateKbps)])
+        }
         let isLoopbackAddr = bindAddress.hasPrefix("127.0.0.1:") || bindAddress.hasPrefix("[::1]:")
         if allowLoopback || isLoopbackAddr {
             args.append("--allow-loopback")
@@ -322,7 +337,7 @@ public enum HostEventParser {
             return nil
         }
         let body = String(trimmed.dropFirst(prefix.count))
-        if body == "connected" {
+        if body == "connected" || body.hasPrefix("connected ") {
             return .connected
         }
         if body == "disconnected" {

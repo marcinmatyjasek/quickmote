@@ -72,7 +72,8 @@ public enum DisplaySelection {
         requestedDisplayId: UInt32?,
         requestedWidth: UInt32,
         requestedHeight: UInt32,
-        pixelFormat: MacCapturePixelFormat
+        pixelFormat: MacCapturePixelFormat,
+        scalePercent: UInt32 = 100
     ) throws -> SelectedDisplayPlan {
         guard !displays.isEmpty else {
             throw DisplaySelectionError.noDisplay
@@ -88,36 +89,37 @@ public enum DisplaySelection {
             target = displays.first(where: { $0.isPrimary }) ?? displays[0]
         }
 
+        let clampedPercent = max(50, min(100, scalePercent))
+        let scaleFactorFromPercent = Double(clampedPercent) / 100.0
+
         let rawWidthDouble: Double
         let rawHeightDouble: Double
         if requestedWidth == 0 && requestedHeight == 0 {
-            rawWidthDouble = Double(target.width)
-            rawHeightDouble = Double(target.height)
+            rawWidthDouble = Double(target.width) * scaleFactorFromPercent
+            rawHeightDouble = Double(target.height) * scaleFactorFromPercent
         } else if requestedWidth > 0 && requestedHeight > 0 && target.width > 0 && target.height > 0 {
             // Preserve the display's native aspect ratio inside the requested bounds (without
-            // upscaling above native) so ScreenCaptureKit (`scalesToFit = true`) never bakes
-            // black letterbox/pillarbox bars into the frame and normalized mouse coordinates
-            // remain 1:1 aligned across ultrawide and Retina displays.
-            let scale = min(
-                1.0,
-                min(
-                    Double(requestedWidth) / Double(target.width),
-                    Double(requestedHeight) / Double(target.height)
-                )
+            // upscaling above native) and apply `scalePercent` to the display's actual native
+            // resolution so ScreenCaptureKit (`scalesToFit = true`) never bakes black bars into
+            // the frame and normalized mouse coordinates remain 1:1 aligned.
+            let boundScale = min(
+                Double(requestedWidth) / Double(target.width),
+                Double(requestedHeight) / Double(target.height)
             )
+            let scale = min(scaleFactorFromPercent, min(1.0, boundScale))
             rawWidthDouble = Double(target.width) * scale
             rawHeightDouble = Double(target.height) * scale
         } else if requestedWidth > 0 && target.width > 0 && target.height > 0 {
-            let scale = min(1.0, Double(requestedWidth) / Double(target.width))
+            let scale = min(scaleFactorFromPercent, min(1.0, Double(requestedWidth) / Double(target.width)))
             rawWidthDouble = Double(target.width) * scale
             rawHeightDouble = Double(target.height) * scale
         } else if requestedHeight > 0 && target.width > 0 && target.height > 0 {
-            let scale = min(1.0, Double(requestedHeight) / Double(target.height))
+            let scale = min(scaleFactorFromPercent, min(1.0, Double(requestedHeight) / Double(target.height)))
             rawWidthDouble = Double(target.width) * scale
             rawHeightDouble = Double(target.height) * scale
         } else {
-            rawWidthDouble = Double(requestedWidth == 0 ? target.width : Int(requestedWidth))
-            rawHeightDouble = Double(requestedHeight == 0 ? target.height : Int(requestedHeight))
+            rawWidthDouble = Double(requestedWidth == 0 ? target.width : Int(requestedWidth)) * scaleFactorFromPercent
+            rawHeightDouble = Double(requestedHeight == 0 ? target.height : Int(requestedHeight)) * scaleFactorFromPercent
         }
 
         var rawWidth = Int(rawWidthDouble.rounded())

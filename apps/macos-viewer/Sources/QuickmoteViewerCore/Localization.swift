@@ -54,6 +54,19 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let gesturePermissionBannerText: String
     public let grantAccessibilityButton: String
     public let inputMonitoringButton: String
+    public let encoderBackend: String
+    public let queueWaitLatency: String
+    public let passthroughHandoffNote: String
+    public let connectionLabel: String
+    public let connectionDirect: String
+    public let connectionRelayed: String
+    public let qualityModeLabel: String
+    public let droppedNetworkShort: String
+    public let droppedRenderSkipShort: String
+    public let keyframeRequestsLabel: String
+    public let sectionStream: String
+    public let sectionPipeline: String
+    public let sectionTransport: String
 
     public init(
         windowTitle: String,
@@ -96,7 +109,20 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesSharedNeedsAccessibility: String,
         gesturePermissionBannerText: String,
         grantAccessibilityButton: String,
-        inputMonitoringButton: String
+        inputMonitoringButton: String,
+        encoderBackend: String,
+        queueWaitLatency: String,
+        passthroughHandoffNote: String,
+        connectionLabel: String,
+        connectionDirect: String,
+        connectionRelayed: String,
+        qualityModeLabel: String,
+        droppedNetworkShort: String,
+        droppedRenderSkipShort: String,
+        keyframeRequestsLabel: String,
+        sectionStream: String,
+        sectionPipeline: String,
+        sectionTransport: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
@@ -139,6 +165,19 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.gesturePermissionBannerText = gesturePermissionBannerText
         self.grantAccessibilityButton = grantAccessibilityButton
         self.inputMonitoringButton = inputMonitoringButton
+        self.encoderBackend = encoderBackend
+        self.queueWaitLatency = queueWaitLatency
+        self.passthroughHandoffNote = passthroughHandoffNote
+        self.connectionLabel = connectionLabel
+        self.connectionDirect = connectionDirect
+        self.connectionRelayed = connectionRelayed
+        self.qualityModeLabel = qualityModeLabel
+        self.droppedNetworkShort = droppedNetworkShort
+        self.droppedRenderSkipShort = droppedRenderSkipShort
+        self.keyframeRequestsLabel = keyframeRequestsLabel
+        self.sectionStream = sectionStream
+        self.sectionPipeline = sectionPipeline
+        self.sectionTransport = sectionTransport
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -195,7 +234,20 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesSharedNeedsAccessibility: "Shared (grant Accessibility)",
         gesturePermissionBannerText: "macOS system gestures are not blocked yet. Grant Accessibility (and Input Monitoring) to Quickmote so trackpad gestures only act on the remote computer.",
         grantAccessibilityButton: "Grant Accessibility",
-        inputMonitoringButton: "Input Monitoring"
+        inputMonitoringButton: "Input Monitoring",
+        encoderBackend: "Encoder",
+        queueWaitLatency: "Queue wait (p50)",
+        passthroughHandoffNote: "pipe handoff",
+        connectionLabel: "Connection",
+        connectionDirect: "Direct",
+        connectionRelayed: "DERP (Relayed)",
+        qualityModeLabel: "Quality mode",
+        droppedNetworkShort: "net",
+        droppedRenderSkipShort: "skip",
+        keyframeRequestsLabel: "Keyframe requests",
+        sectionStream: "Stream",
+        sectionPipeline: "Pipeline & Latency",
+        sectionTransport: "Transport & Input"
     )
 
     public static let polish = LocalizedStrings(
@@ -239,6 +291,19 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesSharedNeedsAccessibility: "Współdzielone (nadaj Dostępność)",
         gesturePermissionBannerText: "Gesty systemowe macOS nie są jeszcze blokowane. Nadaj Quickmote uprawnienie Dostępność (i Monitorowanie wprowadzania), aby gesty gładzika działały wyłącznie na zdalnym komputerze.",
         grantAccessibilityButton: "Nadaj Dostępność",
-        inputMonitoringButton: "Monitorowanie wprowadzania"
+        inputMonitoringButton: "Monitorowanie wprowadzania",
+        encoderBackend: "Enkoder",
+        queueWaitLatency: "Kolejka (p50)",
+        passthroughHandoffNote: "przekazanie potokiem",
+        connectionLabel: "Połączenie",
+        connectionDirect: "Bezpośrednie",
+        connectionRelayed: "DERP (Przekaźnik)",
+        qualityModeLabel: "Tryb jakości",
+        droppedNetworkShort: "sieć",
+        droppedRenderSkipShort: "pominięte",
+        keyframeRequestsLabel: "Żądania klatek kluczowych",
+        sectionStream: "Strumień",
+        sectionPipeline: "Potok i opóźnienia",
+        sectionTransport: "Transport i wejście"
     )
 }

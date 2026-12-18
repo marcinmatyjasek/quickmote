@@ -71,6 +71,8 @@ pub struct MacOsCaptureConfig {
     pub width: u32,
     /// Requested output height (`0` selects the target display's native height).
     pub height: u32,
+    /// Percentage scale applied to the display's native resolution (`0` defaults to `100`, valid `50..=100`).
+    pub scale_percent: u32,
     /// Target frame rate in frames per second (must be non-zero).
     pub fps: u32,
     /// Desired raw pixel format (`Bgra8` or `Nv12`).
@@ -93,6 +95,7 @@ impl Default for MacOsCaptureConfig {
         Self {
             width: 0,
             height: 0,
+            scale_percent: 100,
             fps: 60,
             pixel_format: CapturePixelFormat::Nv12,
             display_id: None,
@@ -466,6 +469,14 @@ impl MacOsScreenCaptureSource {
             if let Some(display_id) = config.display_id {
                 cmd.args(["--display-id", &display_id.to_string()]);
             }
+            let effective_scale_percent = if config.scale_percent == 0 {
+                100
+            } else {
+                config.scale_percent
+            };
+            if effective_scale_percent < 100 {
+                cmd.args(["--scale-percent", &effective_scale_percent.to_string()]);
+            }
             if let Some(max_frames) = config.max_frames {
                 cmd.args(["--frames", &max_frames.to_string()]);
             }
@@ -640,6 +651,16 @@ fn validate_macos_capture_config(config: &MacOsCaptureConfig) -> Result<(), Capt
         return Err(CaptureError::InvalidConfig(
             "macOS capture fps must be greater than zero".into(),
         ));
+    }
+    let effective_scale_percent = if config.scale_percent == 0 {
+        100
+    } else {
+        config.scale_percent
+    };
+    if !(50..=100).contains(&effective_scale_percent) {
+        return Err(CaptureError::InvalidConfig(format!(
+            "macOS capture scale_percent {effective_scale_percent} must be between 50 and 100"
+        )));
     }
     if config.pixel_format == CapturePixelFormat::Rgb24 {
         return Err(CaptureError::InvalidConfig(

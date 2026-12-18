@@ -6,6 +6,23 @@ struct SettingsView: View {
     @ObservedObject var store: QuickmoteStore
     private var s: AppStrings { store.strings }
 
+    private var maxBitrateBinding: Binding<String> {
+        Binding(
+            get: {
+                guard let kbps = store.settings.maxBitrateKbps, kbps > 0 else { return "" }
+                return String(kbps)
+            },
+            set: { newValue in
+                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    store.settings.maxBitrateKbps = nil
+                } else if let parsed = UInt32(trimmed), parsed > 0 {
+                    store.settings.maxBitrateKbps = parsed
+                }
+            }
+        )
+    }
+
     var body: some View {
         Form {
             Section(s.settingsTitle) {
@@ -39,6 +56,38 @@ struct SettingsView: View {
                 Picker(s.cursorModeLabel, selection: $store.settings.cursorMode) {
                     Text(s.cursorLocal).tag(CursorMode.local)
                     Text(s.cursorEmbedded).tag(CursorMode.embedded)
+                }
+
+                Picker(s.qualityProfileLabel, selection: $store.settings.qualityProfile) {
+                    Text(s.qualityProfileAuto).tag(QualityProfileChoice.auto)
+                    Text(s.qualityProfileCoding).tag(QualityProfileChoice.coding)
+                    Text(s.qualityProfileBalanced).tag(QualityProfileChoice.balanced)
+                    Text(s.qualityProfileUltraLowLatency).tag(QualityProfileChoice.ultraLowLatency)
+                    Text(s.qualityProfileMaxQuality).tag(QualityProfileChoice.maxQuality)
+                }
+
+                Picker(s.resolutionScaleLabel, selection: $store.settings.resolutionScale) {
+                    Text(s.resolutionScaleAuto).tag(ResolutionScaleChoice.auto)
+                    Text(s.resolutionScaleNative).tag(ResolutionScaleChoice.native)
+                    Text(s.resolutionScale75).tag(ResolutionScaleChoice.scale75)
+                    Text(s.resolutionScale50).tag(ResolutionScaleChoice.scale50)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(s.maxBitrateLabel)
+                        Spacer()
+                        TextField(
+                            s.maxBitrateAutoPlaceholder,
+                            text: maxBitrateBinding
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 110)
+                        .multilineTextAlignment(.trailing)
+                    }
+                    Text(s.maxBitrateHelp)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
 

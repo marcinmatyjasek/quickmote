@@ -32,6 +32,9 @@ pub enum KeyframeRequestReason {
     DecoderError,
     /// Operator or diagnostic tool manually triggered a keyframe refresh.
     Manual,
+    /// Client decode/render queue fell behind and skipped stale frames; needs a fresh IDR
+    /// sync point without signalling network packet loss to the host ABR controller.
+    ClientBackpressure,
 }
 
 /// Messages exchanged over the reliable `SessionControl` QUIC stream.
@@ -566,6 +569,7 @@ const fn encode_keyframe_reason(reason: KeyframeRequestReason) -> u8 {
         KeyframeRequestReason::PacketLoss => 2,
         KeyframeRequestReason::DecoderError => 3,
         KeyframeRequestReason::Manual => 4,
+        KeyframeRequestReason::ClientBackpressure => 5,
     }
 }
 
@@ -575,6 +579,7 @@ const fn decode_keyframe_reason(value: u8) -> Result<KeyframeRequestReason, Prot
         2 => Ok(KeyframeRequestReason::PacketLoss),
         3 => Ok(KeyframeRequestReason::DecoderError),
         4 => Ok(KeyframeRequestReason::Manual),
+        5 => Ok(KeyframeRequestReason::ClientBackpressure),
         _ => Err(ProtocolError::InvalidTag {
             kind: "keyframe_request_reason",
             value,

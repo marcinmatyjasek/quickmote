@@ -10,6 +10,7 @@ use quickmote_protocol::{
 };
 
 use crate::error::TransportError;
+use crate::tailscale::NetworkProfile;
 
 /// Tailscale WireGuard-safe QUIC initial and maximum UDP payload MTU in bytes.
 ///
@@ -25,7 +26,11 @@ pub const TAILSCALE_SAFE_DATAGRAM_BYTES: usize = 1150;
 
 const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const DERP_DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
 const BBR_INITIAL_WINDOW_BYTES: u64 = 512 * 1024;
+const WIFI_BBR_INITIAL_WINDOW_BYTES: u64 = 384 * 1024;
+const WAN_BBR_INITIAL_WINDOW_BYTES: u64 = 256 * 1024;
+const DERP_BBR_INITIAL_WINDOW_BYTES: u64 = 128 * 1024;
 const UDP_SOCKET_BUFFER_CANDIDATES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 
 /// Default QUIC keep-alive ping interval keeping NAT and Tailscale paths warm indefinitely.
@@ -112,19 +117,43 @@ pub fn build_transport_config() -> quinn::TransportConfig {
 
 /// Builds a Quickmote [`quinn::TransportConfig`] with explicit keep-alive and idle timeouts.
 ///
-/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB send and receive buffers, pins the
-/// QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled for Tailscale WireGuard
-/// compatibility, selects BBR congestion control for smooth pacing over Wi-Fi jitter, and applies
-/// the supplied [`TransportTimeouts`].
+/// Enables unreliable QUIC datagrams (RFC 9221) with 4 MiB receive and 2 MiB send buffers, pins
+/// the QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled for Tailscale
+/// WireGuard compatibility, selects BBR congestion control for smooth pacing over Wi-Fi jitter,
+/// and applies the supplied [`TransportTimeouts`].
 #[must_use]
 pub fn build_transport_config_with_timeouts(timeouts: TransportTimeouts) -> quinn::TransportConfig {
+    build_transport_config_for_profile(NetworkProfile::Lan, timeouts)
+}
+
+/// Builds a profile-tuned Quickmote [`quinn::TransportConfig`] for the given [`NetworkProfile`]
+/// and [`TransportTimeouts`].
+///
+/// Always pins QUIC MTU to [`TAILSCALE_SAFE_QUIC_MTU`] with PMTU discovery disabled and enables
+/// BBR congestion control, while scaling the BBR initial congestion window and outbound datagram
+/// send buffer conservatively on Wi-Fi, WAN, and DERP relay paths to prevent burst queue bloat.
+#[must_use]
+pub fn build_transport_config_for_profile(
+    profile: NetworkProfile,
+    timeouts: TransportTimeouts,
+) -> quinn::TransportConfig {
+    let (initial_window, send_buf_bytes) = match profile {
+        NetworkProfile::Lan => (BBR_INITIAL_WINDOW_BYTES, DATAGRAM_SEND_BUFFER_BYTES),
+        NetworkProfile::Wifi => (WIFI_BBR_INITIAL_WINDOW_BYTES, DATAGRAM_SEND_BUFFER_BYTES),
+        NetworkProfile::Wan => (WAN_BBR_INITIAL_WINDOW_BYTES, DATAGRAM_SEND_BUFFER_BYTES),
+        NetworkProfile::DerpRelay => (
+            DERP_BBR_INITIAL_WINDOW_BYTES,
+            DERP_DATAGRAM_SEND_BUFFER_BYTES,
+        ),
+    };
+
     let mut config = quinn::TransportConfig::default();
     config.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_BYTES));
-    config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES);
+    config.datagram_send_buffer_size(send_buf_bytes);
     config.initial_mtu(TAILSCALE_SAFE_QUIC_MTU);
     config.mtu_discovery_config(None);
     let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(BBR_INITIAL_WINDOW_BYTES);
+    bbr.initial_window(initial_window);
     config.congestion_controller_factory(Arc::new(bbr));
     config.keep_alive_interval(timeouts.keep_alive_interval);
     match timeouts.max_idle_timeout {

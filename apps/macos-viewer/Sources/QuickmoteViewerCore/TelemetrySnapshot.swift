@@ -20,6 +20,14 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var inputEnabled: Bool?
     public var inputEventsSent: UInt64?
     public var clickToDisplayP50Ms: Double?
+    public var encoderBackend: String?
+    public var encoderHardwareAccelerated: Bool?
+    public var queueWaitP50Ms: Double?
+    public var networkDroppedFrames: UInt64?
+    public var renderSkippedFrames: UInt64?
+    public var keyframeRequests: UInt64?
+    public var qualityMode: String?
+    public var passthroughHandoff: Bool?
 
     public enum CodingKeys: String, CodingKey {
         case width
@@ -40,6 +48,14 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case inputEnabled = "input_enabled"
         case inputEventsSent = "input_events_sent"
         case clickToDisplayP50Ms = "click_to_display_p50_ms"
+        case encoderBackend = "encoder_backend"
+        case encoderHardwareAccelerated = "encoder_hardware_accelerated"
+        case queueWaitP50Ms = "queue_wait_p50_ms"
+        case networkDroppedFrames = "network_dropped_frames"
+        case renderSkippedFrames = "render_skipped_frames"
+        case keyframeRequests = "keyframe_requests"
+        case qualityMode = "quality_mode"
+        case passthroughHandoff = "passthrough_handoff"
     }
 
     public init(
@@ -60,7 +76,15 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         statusText: String? = nil,
         inputEnabled: Bool? = nil,
         inputEventsSent: UInt64? = nil,
-        clickToDisplayP50Ms: Double? = nil
+        clickToDisplayP50Ms: Double? = nil,
+        encoderBackend: String? = nil,
+        encoderHardwareAccelerated: Bool? = nil,
+        queueWaitP50Ms: Double? = nil,
+        networkDroppedFrames: UInt64? = nil,
+        renderSkippedFrames: UInt64? = nil,
+        keyframeRequests: UInt64? = nil,
+        qualityMode: String? = nil,
+        passthroughHandoff: Bool? = nil
     ) {
         self.width = width
         self.height = height
@@ -80,5 +104,13 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.inputEnabled = inputEnabled
         self.inputEventsSent = inputEventsSent
         self.clickToDisplayP50Ms = clickToDisplayP50Ms
+        self.encoderBackend = encoderBackend
+        self.encoderHardwareAccelerated = encoderHardwareAccelerated
+        self.queueWaitP50Ms = queueWaitP50Ms
+        self.networkDroppedFrames = networkDroppedFrames
+        self.renderSkippedFrames = renderSkippedFrames
+        self.keyframeRequests = keyframeRequests
+        self.qualityMode = qualityMode
+        self.passthroughHandoff = passthroughHandoff
     }
 }

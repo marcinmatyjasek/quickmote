@@ -7,6 +7,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
 
         XCTAssertEqual(options.width, 0)
         XCTAssertEqual(options.height, 0)
+        XCTAssertEqual(options.scalePercent, 100)
         XCTAssertEqual(options.fps, 60)
         XCTAssertEqual(options.pixelFormat, .nv12)
         XCTAssertNil(options.displayId)
@@ -20,6 +21,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         let options = try MacCaptureCliOptions.parse([
             "--width", "1920",
             "--height", "1080",
+            "--scale-percent", "75",
             "--fps", "30",
             "--pixel-format", "bgra8",
             "--display-id", "69733248",
@@ -31,6 +33,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
 
         XCTAssertEqual(options.width, 1920)
         XCTAssertEqual(options.height, 1080)
+        XCTAssertEqual(options.scalePercent, 75)
         XCTAssertEqual(options.fps, 30)
         XCTAssertEqual(options.pixelFormat, .bgra8)
         XCTAssertEqual(options.displayId, 69_733_248)
@@ -44,6 +47,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         let options = try MacCaptureCliOptions.parse([
             "--width=2560",
             "--height=1440",
+            "--scale-percent=50",
             "--fps=60",
             "--pixel-format=nv12",
             "--display-id=1",
@@ -53,6 +57,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
 
         XCTAssertEqual(options.width, 2560)
         XCTAssertEqual(options.height, 1440)
+        XCTAssertEqual(options.scalePercent, 50)
         XCTAssertEqual(options.fps, 60)
         XCTAssertEqual(options.pixelFormat, .nv12)
         XCTAssertEqual(options.displayId, 1)
@@ -82,6 +87,15 @@ final class MacCaptureCliOptionsTests: XCTestCase {
 
         XCTAssertThrowsError(try MacCaptureCliOptions.parse(["extra-arg"])) { error in
             XCTAssertEqual(error as? MacCaptureCliParseError, .unexpectedArgument("extra-arg"))
+        }
+
+        for invalidScale in ["0", "49", "101", "abc"] {
+            XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--scale-percent", invalidScale])) { error in
+                XCTAssertEqual(
+                    error as? MacCaptureCliParseError,
+                    .invalidValue(option: "--scale-percent", value: invalidScale)
+                )
+            }
         }
     }
 }

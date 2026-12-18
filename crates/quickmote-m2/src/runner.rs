@@ -24,12 +24,13 @@ use quickmote_input::{
     RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
-    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, ClientVideoMetricsCollector,
-    ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame, DecoderBackendKind,
-    DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
-    EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
-    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder, PixelFormat,
-    RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
+    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
+    ClientVideoMetricsCollector, ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame,
+    DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind,
+    EncoderConfig, EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
+    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder,
+    NetworkFeedback, PixelFormat, QualityProfile, RawFrame, VideoDecoder, VideoDimensions,
+    VideoEncoder, DEFAULT_MAX_LATENCY_SAMPLES,
 };
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
@@ -49,15 +50,16 @@ use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
     ClientInputSender, ClientRecvEvent, ClientVideoSession, ClipboardChannel, EphemeralIdentity,
     HostControlEvent, HostInputEvent, HostInputReceiver, HostStreamConfig, HostTransportStats,
-    HostVideoSession, IncomingPeerConnection, NetworkPathKind, NetworkPolicy, QuicVideoServer,
-    TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    HostVideoSession, IncomingPeerConnectionWithState, NetworkPathKind, NetworkPolicy,
+    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice, DecoderChoice, EncoderChoice,
-    HostCliConfig, HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
-    LoopbackBenchConfig, PortalSourceChoice, RenderSinkChoice, WaylandBackendChoice,
+    recommended_bitrate_kbps, ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice,
+    DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
+    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, PortalSourceChoice,
+    RenderSinkChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
 use crate::input_pipe::{
@@ -77,7 +79,7 @@ const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
-const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 8;
+const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 6;
 const CLIENT_KEYFRAME_SEND_TIMEOUT: Duration = Duration::from_millis(20);
 const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
@@ -494,6 +496,21 @@ pub fn build_decoder_with_format(
     dimensions: VideoDimensions,
     output_format: PixelFormat,
 ) -> Result<Box<dyn VideoDecoder>, M2Error> {
+    build_decoder_with_format_and_codec(choice, dimensions, output_format, Codec::H264)
+}
+
+/// Instantiates a client video decoder according to `choice`, `dimensions`, `output_format`, and
+/// negotiated `codec` (`H264` or `Hevc`).
+///
+/// # Errors
+///
+/// Returns [`M2Error::Media`] if decoder backend selection or initialization fails.
+pub fn build_decoder_with_format_and_codec(
+    choice: DecoderChoice,
+    dimensions: VideoDimensions,
+    output_format: PixelFormat,
+    codec: Codec,
+) -> Result<Box<dyn VideoDecoder>, M2Error> {
     match choice {
         DecoderChoice::Fake => {
             let decoder = FakeVideoDecoder::new(DecoderConfig {
@@ -513,7 +530,7 @@ pub fn build_decoder_with_format(
             if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
                 return Ok(Box::new(native));
             }
-            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
+            let decoder = FfmpegH264Decoder::new_with_codec(decoder_cfg, codec)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::VideoToolbox => {
@@ -526,15 +543,18 @@ pub fn build_decoder_with_format(
             if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
                 return Ok(Box::new(native));
             }
-            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
+            let decoder = FfmpegH264Decoder::new_with_codec(decoder_cfg, codec)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::Software => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
-                dimensions,
-                output_format,
-                policy: DecoderSelectionPolicy::SoftwareOnly,
-            })?;
+            let decoder = FfmpegH264Decoder::new_with_codec(
+                DecoderConfig {
+                    dimensions,
+                    output_format,
+                    policy: DecoderSelectionPolicy::SoftwareOnly,
+                },
+                codec,
+            )?;
             Ok(Box::new(decoder))
         }
     }
@@ -543,23 +563,53 @@ pub fn build_decoder_with_format(
 const DEFAULT_MACOS_MAX_CAPTURE_WIDTH: u32 = 3840;
 const DEFAULT_MACOS_MAX_CAPTURE_HEIGHT: u32 = 2160;
 
+fn effective_host_dimensions(config: &HostCliConfig) -> (u32, u32) {
+    if config.explicit_dimensions {
+        (config.width, config.height)
+    } else {
+        config
+            .resolution_scale
+            .scale_dimensions(config.width, config.height)
+    }
+}
+
+fn effective_host_bitrate_kbps(
+    config: &HostCliConfig,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: Codec,
+) -> u32 {
+    if config.explicit_bitrate {
+        config.bitrate_kbps
+    } else {
+        let base = recommended_bitrate_kbps(width, height, fps, codec);
+        let scale = config.quality_profile.bitrate_scale_percent();
+        let scaled = (u64::from(base) * u64::from(scale) + 50) / 100;
+        u32::try_from(scaled).unwrap_or(base).clamp(4_000, 90_000)
+    }
+}
+
 fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
 ) -> MacOsCaptureConfig {
-    let (width, height) = if config.explicit_dimensions {
-        (config.width, config.height)
+    let (width, height, scale_percent) = if config.explicit_dimensions {
+        (config.width, config.height, 100)
     } else {
-        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) so ultrawide and
-        // Retina macOS displays capture crisply within H.264 hardware limits with zero black bars.
+        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) and let
+        // QuickmoteMacCapture apply `--scale-percent` against the display's actual native
+        // resolution so 75%/50% scales the display itself instead of the bounding box.
         (
             DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
             DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+            config.resolution_scale.scale_percent(),
         )
     };
     MacOsCaptureConfig {
         width,
         height,
+        scale_percent,
         fps: config.fps,
         pixel_format: preferred_wayland_capture_format(width, height),
         display_id: config.display_id,
@@ -589,11 +639,13 @@ fn build_host_source(
     let max_frames = (config.frames > 0).then_some(config.frames);
     let mut warnings = Vec::new();
 
+    let (target_width, target_height) = effective_host_dimensions(config);
+
     match config.source {
         HostSourceChoice::Synthetic => {
             let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                width: config.width,
-                height: config.height,
+                width: target_width,
+                height: target_height,
                 fps: config.fps,
                 pixel_format: CapturePixelFormat::Bgra8,
                 max_frames,
@@ -632,8 +684,8 @@ fn build_host_source(
                             "Live macOS ScreenCaptureKit capture unavailable ({err}); selected synthetic frame source."
                         )));
                         let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                            width: config.width,
-                            height: config.height,
+                            width: target_width,
+                            height: target_height,
                             fps: config.fps,
                             pixel_format: CapturePixelFormat::Bgra8,
                             max_frames,
@@ -648,8 +700,8 @@ fn build_host_source(
                     platform.as_str()
                 ));
                 let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                    width: config.width,
-                    height: config.height,
+                    width: target_width,
+                    height: target_height,
                     fps: config.fps,
                     pixel_format: CapturePixelFormat::Bgra8,
                     max_frames,
@@ -667,8 +719,8 @@ fn build_host_source(
                                 .to_string(),
                         );
                         let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                            width: config.width,
-                            height: config.height,
+                            width: target_width,
+                            height: target_height,
                             fps: config.fps,
                             pixel_format: CapturePixelFormat::Bgra8,
                             max_frames,
@@ -719,11 +771,12 @@ fn connect_wayland_source(
         WaylandBackendChoice::Mutter => WaylandBackendPreference::MutterDirect,
         WaylandBackendChoice::Portal => WaylandBackendPreference::XdgPortal,
     };
+    let (target_width, target_height) = effective_host_dimensions(config);
     let capture_config = WaylandPortalCaptureConfig {
-        width: config.width,
-        height: config.height,
+        width: target_width,
+        height: target_height,
         fps: config.fps,
-        pixel_format: preferred_wayland_capture_format(config.width, config.height),
+        pixel_format: preferred_wayland_capture_format(target_width, target_height),
         max_frames,
         profile: config.profile.clone(),
         token_store_dir,
@@ -914,6 +967,7 @@ pub async fn run_host_stream(
             video,
             max_frames,
             warnings,
+            quality_profile: QualityProfile::Auto,
         },
         Box::new(NoopInputInjector::new()),
         shutdown,
@@ -930,6 +984,8 @@ pub struct HostStreamRunParams {
     pub max_frames: u64,
     /// Non-fatal warnings accumulated during capture/encoder/injector setup.
     pub warnings: Vec<String>,
+    /// Selected visual quality vs. latency profile controlling sharpness restoration thresholds.
+    pub quality_profile: QualityProfile,
 }
 
 #[derive(Default)]
@@ -960,6 +1016,109 @@ fn format_idle_timeout_label(idle_timeout_secs: u64) -> String {
         "unlimited".to_string()
     } else {
         format!("{idle_timeout_secs}s")
+    }
+}
+
+/// Lightweight host-side motion-to-still sharpness restoration tracker backed by
+/// [`AdaptiveQualityController`].
+///
+/// Samples up to ~4,096 evenly-spaced luma pixels per raw frame (O(1) memory and a few microseconds
+/// even on 5120x1440 ultrawide displays) and triggers a one-shot sharpness-restoring keyframe once
+/// rapid visual motion settles into a still desktop view.
+struct SharpnessRestoreTracker {
+    controller: Option<AdaptiveQualityController>,
+    prev_dims: Option<(u32, u32)>,
+    prev_luma: Vec<u8>,
+    curr_luma: Vec<u8>,
+}
+
+impl SharpnessRestoreTracker {
+    fn new(quality_profile: QualityProfile, max_fps: u32) -> Self {
+        let cfg = quality_profile.to_adaptive_config(12_000, max_fps.max(1));
+        Self {
+            controller: AdaptiveQualityController::new(cfg).ok(),
+            prev_dims: None,
+            prev_luma: Vec::new(),
+            curr_luma: Vec::new(),
+        }
+    }
+
+    fn observe_frame(&mut self, raw: &RawFrame) -> bool {
+        let Some(controller) = self.controller.as_mut() else {
+            return false;
+        };
+        let width = raw.dimensions.width as usize;
+        let height = raw.dimensions.height as usize;
+        let pixel_count = width.saturating_mul(height);
+        if pixel_count == 0 {
+            return false;
+        }
+
+        // Stride so we inspect at most ~4,096 pixels per frame.
+        let stride = (pixel_count / 4_096).max(1);
+        self.curr_luma.clear();
+        match raw.pixel_format {
+            PixelFormat::Nv12 => {
+                let y_plane_len = pixel_count.min(raw.data.len());
+                let y_plane = &raw.data[..y_plane_len];
+                let mut idx = 0usize;
+                while idx < y_plane.len() {
+                    self.curr_luma.push(y_plane[idx]);
+                    idx += stride;
+                }
+            }
+            PixelFormat::Bgra8 => {
+                let mut idx = 0usize;
+                let step = stride.saturating_mul(4);
+                while idx + 3 < raw.data.len() {
+                    let b = u32::from(raw.data[idx]);
+                    let g = u32::from(raw.data[idx + 1]);
+                    let r = u32::from(raw.data[idx + 2]);
+                    let y = ((2126 * r + 7152 * g + 722 * b) / 10_000) as u8;
+                    self.curr_luma.push(y);
+                    idx += step;
+                }
+            }
+            PixelFormat::Rgb24 => {
+                let mut idx = 0usize;
+                let step = stride.saturating_mul(3);
+                while idx + 2 < raw.data.len() {
+                    let r = u32::from(raw.data[idx]);
+                    let g = u32::from(raw.data[idx + 1]);
+                    let b = u32::from(raw.data[idx + 2]);
+                    let y = ((2126 * r + 7152 * g + 722 * b) / 10_000) as u8;
+                    self.curr_luma.push(y);
+                    idx += step;
+                }
+            }
+        }
+
+        let dims = (raw.dimensions.width, raw.dimensions.height);
+        let motion_score = if self.prev_dims == Some(dims)
+            && self.prev_luma.len() == self.curr_luma.len()
+            && !self.curr_luma.is_empty()
+        {
+            let diff_sum: u64 = self
+                .prev_luma
+                .iter()
+                .zip(&self.curr_luma)
+                .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                .sum();
+            (diff_sum as f64 / (self.curr_luma.len() as f64 * 255.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        self.prev_dims = Some(dims);
+        std::mem::swap(&mut self.prev_luma, &mut self.curr_luma);
+
+        let target = controller.update(&NetworkFeedback {
+            packet_loss_pct: 0.0,
+            rtt_ms: 0.0,
+            estimated_bandwidth_kbps: None,
+            motion_score,
+        });
+        target.request_sharp_refresh
     }
 }
 
@@ -1000,6 +1159,7 @@ pub async fn run_host_stream_with_input(
         video,
         max_frames,
         mut warnings,
+        quality_profile,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec.as_str().to_string();
@@ -1085,10 +1245,12 @@ pub async fn run_host_stream_with_input(
         let enc_stop = Arc::clone(&stop_flag);
         let enc_kf = Arc::clone(&keyframe_requested);
         let enc_slot = Arc::clone(&slot_pair);
+        let enc_fps = video.fps;
         let encode_worker = tokio::task::spawn_blocking(move || {
             let (lock, cvar) = &*enc_slot;
             let mut encode_seq = 0u64;
             let mut last_forced_keyframe: Option<Instant> = None;
+            let mut sharpness_tracker = SharpnessRestoreTracker::new(quality_profile, enc_fps);
 
             loop {
                 let next_item = {
@@ -1136,6 +1298,10 @@ pub async fn run_host_stream_with_input(
                 raw.sequence = encode_seq;
                 encode_seq = encode_seq.saturating_add(1);
 
+                if sharpness_tracker.observe_frame(&raw) {
+                    enc_kf.store(true, Ordering::Release);
+                }
+
                 if let Err(err) =
                     maybe_apply_keyframe_request(&mut *encoder, &enc_kf, &mut last_forced_keyframe)
                 {
@@ -1179,9 +1345,11 @@ pub async fn run_host_stream_with_input(
     } else {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_kf = Arc::clone(&keyframe_requested);
+        let worker_fps = video.fps;
         let worker = tokio::task::spawn_blocking(move || {
             let mut captured_count = 0u64;
             let mut last_forced_keyframe: Option<Instant> = None;
+            let mut sharpness_tracker = SharpnessRestoreTracker::new(quality_profile, worker_fps);
             while !worker_stop.load(Ordering::Relaxed) && captured_count < max_frames {
                 match source.next_frame() {
                     Ok(captured) => {
@@ -1194,6 +1362,9 @@ pub async fn run_host_stream_with_input(
                                 return;
                             }
                         };
+                        if sharpness_tracker.observe_frame(&raw) {
+                            worker_kf.store(true, Ordering::Release);
+                        }
                         if let Err(err) = maybe_apply_keyframe_request(
                             &mut *encoder,
                             &worker_kf,
@@ -2028,19 +2199,61 @@ impl RollingRateWindow {
     }
 }
 
+struct QueuedClientPacket {
+    packet: EncodedPacket,
+    enqueued_at: Instant,
+}
+
+struct QueueWaitTracker {
+    samples_us: VecDeque<u64>,
+    max_samples: usize,
+}
+
+impl QueueWaitTracker {
+    fn new() -> Self {
+        Self {
+            samples_us: VecDeque::with_capacity(DEFAULT_MAX_LATENCY_SAMPLES),
+            max_samples: DEFAULT_MAX_LATENCY_SAMPLES,
+        }
+    }
+
+    fn record_us(&mut self, wait_us: u64) {
+        if self.samples_us.len() >= self.max_samples {
+            self.samples_us.pop_front();
+        }
+        self.samples_us.push_back(wait_us);
+    }
+
+    fn p50_ms(&self) -> Option<f64> {
+        if self.samples_us.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = (sorted.len() - 1) / 2;
+        Some(sorted[idx] as f64 / 1_000.0)
+    }
+}
+
 fn run_client_consumer_worker(
-    mut rx: mpsc::Receiver<EncodedPacket>,
+    mut rx: mpsc::Receiver<QueuedClientPacket>,
     mut ctx: ConsumerWorkerContext,
 ) -> Result<(), M2Error> {
     let mut rendered_count = 0u64;
     let mut last_telemetry_at = Instant::now();
     let mut published_any_telemetry = false;
     let mut rolling_rates = RollingRateWindow::new(ctx.started, ROLLING_RATE_WINDOW);
+    let mut queue_wait_tracker = QueueWaitTracker::new();
+    let passthrough_handoff = matches!(
+        ctx.decode_stage,
+        ClientDecodeStage::EncodedPassthrough { .. }
+    );
     let mut run_error: Option<M2Error> = None;
 
     let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
                                        rendered: u64,
-                                       rates: &mut RollingRateWindow|
+                                       rates: &mut RollingRateWindow,
+                                       queue_wait_p50_ms: Option<f64>|
      -> Result<(), M2Error> {
         if !published_any_telemetry
             || rendered.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
@@ -2063,6 +2276,8 @@ fn run_client_consumer_worker(
                         .as_ref()
                         .map(|counter| counter.load(Ordering::Relaxed)),
                 ),
+                queue_wait_p50_ms,
+                passthrough_handoff,
             );
             telemetry.fps = live_fps;
             telemetry.bitrate_kbps = live_bitrate_kbps;
@@ -2073,7 +2288,12 @@ fn run_client_consumer_worker(
         Ok(())
     };
 
-    while let Some(packet) = rx.blocking_recv() {
+    while let Some(queued) = rx.blocking_recv() {
+        let queue_wait_us =
+            u64::try_from(queued.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        queue_wait_tracker.record_us(queue_wait_us);
+        let packet = queued.packet;
+
         if ctx.cancel.load(Ordering::Acquire) {
             break;
         }
@@ -2110,6 +2330,7 @@ fn run_client_consumer_worker(
                             &mut *ctx.sink,
                             rendered_count,
                             &mut rolling_rates,
+                            queue_wait_tracker.p50_ms(),
                         ) {
                             run_error = Some(err);
                             break;
@@ -2147,9 +2368,12 @@ fn run_client_consumer_worker(
                     }
                     rolling_rates.record(Instant::now(), packet.payload.len() as u64);
                     rendered_count = rendered_count.saturating_add(1);
-                    if let Err(err) =
-                        maybe_publish_telemetry(&mut *ctx.sink, rendered_count, &mut rolling_rates)
-                    {
+                    if let Err(err) = maybe_publish_telemetry(
+                        &mut *ctx.sink,
+                        rendered_count,
+                        &mut rolling_rates,
+                        queue_wait_tracker.p50_ms(),
+                    ) {
                         run_error = Some(err);
                     }
                 }
@@ -2237,6 +2461,8 @@ fn run_client_consumer_worker(
                     .as_ref()
                     .map(|counter| counter.load(Ordering::Relaxed)),
             ),
+            queue_wait_tracker.p50_ms(),
+            passthrough_handoff,
         );
         let _ = ctx.sink.publish_telemetry(&final_telemetry);
     }
@@ -2303,7 +2529,7 @@ async fn run_client_stream_inner(
     } else {
         CLIENT_CONSUMER_CHANNEL_CAPACITY
     };
-    let (tx, rx) = mpsc::channel::<EncodedPacket>(consumer_capacity);
+    let (tx, rx) = mpsc::channel::<QueuedClientPacket>(consumer_capacity);
     let cancel_consumer = Arc::new(AtomicBool::new(false));
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
@@ -2382,21 +2608,25 @@ async fn run_client_stream_inner(
                                 lock_metrics(&metrics)
                                     .record_frame_dropped(FrameDropKind::DependencySkip);
                             } else {
-                                match tx.try_send(packet) {
+                                let queued = QueuedClientPacket {
+                                    packet,
+                                    enqueued_at: Instant::now(),
+                                };
+                                match tx.try_send(queued) {
                                     Ok(()) => {
                                         awaiting_consumer_keyframe = false;
                                         last_forwarded_seq = Some(pkt_seq);
                                     }
-                                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                    Err(mpsc::error::TrySendError::Full(queued)) => {
                                         if consumer_hit_limit.load(Ordering::Acquire) {
                                             let _ =
                                                 session.send_session_end("max frames reached").await;
                                             break;
                                         }
-                                        if pkt.is_keyframe {
+                                        if queued.packet.is_keyframe {
                                             match tokio::time::timeout(
                                                 CLIENT_KEYFRAME_SEND_TIMEOUT,
-                                                tx.send(pkt),
+                                                tx.send(queued),
                                             )
                                             .await
                                             {
@@ -2423,7 +2653,7 @@ async fn run_client_stream_inner(
                                                     }
                                                     let _ = session
                                                         .send_keyframe_request(
-                                                            KeyframeRequestReason::PacketLoss,
+                                                            KeyframeRequestReason::ClientBackpressure,
                                                             last_forwarded_seq,
                                                         )
                                                         .await;
@@ -2440,7 +2670,7 @@ async fn run_client_stream_inner(
                                             }
                                             let _ = session
                                                 .send_keyframe_request(
-                                                    KeyframeRequestReason::PacketLoss,
+                                                    KeyframeRequestReason::ClientBackpressure,
                                                     last_forwarded_seq,
                                                 )
                                                 .await;
@@ -2455,7 +2685,14 @@ async fn run_client_stream_inner(
                                     }
                                 }
                             }
-                        } else if tx.send(packet).await.is_err() {
+                        } else if tx
+                            .send(QueuedClientPacket {
+                                packet,
+                                enqueued_at: Instant::now(),
+                            })
+                            .await
+                            .is_err()
+                        {
                             if consumer_hit_limit.load(Ordering::Acquire) {
                                 let _ = session.send_session_end("max frames reached").await;
                             }
@@ -2534,6 +2771,7 @@ async fn run_client_stream_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // -- internal telemetry snapshot builder grouping negotiated params and live counters
 fn build_viewer_telemetry(
     video: &VideoStreamParams,
     codec: Codec,
@@ -2542,6 +2780,8 @@ fn build_viewer_telemetry(
     summary: &ClientVideoMetricsSummary,
     status_text: &str,
     input_meta: (Option<bool>, Option<u64>),
+    queue_wait_p50_ms: Option<f64>,
+    passthrough_handoff: bool,
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
     ViewerTelemetry {
@@ -2563,6 +2803,14 @@ fn build_viewer_telemetry(
         input_enabled,
         input_events_sent,
         click_to_display_p50_ms: None,
+        encoder_backend: Some(video.encoder_backend.as_str().to_string()),
+        encoder_hardware_accelerated: Some(video.hardware_accelerated),
+        queue_wait_p50_ms,
+        network_dropped_frames: Some(summary.frames_dropped_network),
+        render_skipped_frames: Some(summary.frames_dropped_render),
+        keyframe_requests: Some(summary.keyframe_requests_sent),
+        quality_mode: Some(QualityProfile::Auto.as_str().to_string()),
+        passthrough_handoff: Some(passthrough_handoff),
     }
 }
 
@@ -2679,6 +2927,8 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
 
 fn build_host_input_injector(
     config: &HostCliConfig,
+    resolved_width: u32,
+    resolved_height: u32,
     captured_macos_display_id: Option<u32>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
@@ -2690,7 +2940,7 @@ fn build_host_input_injector(
     };
 
     let build_wayland_cfg = || -> WaylandInputConfig {
-        let mut cfg = WaylandInputConfig::new(config.width, config.height);
+        let mut cfg = WaylandInputConfig::new(resolved_width, resolved_height);
         cfg.backend_preference = backend_preference;
         cfg.profile = format!("{}-input", config.profile);
         cfg.allow_interactive = !config.unattended;
@@ -2809,11 +3059,34 @@ fn try_connect_direct_wayland_encoded(
     } else {
         config.fps.saturating_mul(2).clamp(60, 180)
     };
+    let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
+        (config.width, config.height, 100)
+    } else {
+        // 0x0 signals the Wayland bridge to discover the native compositor display resolution
+        // and apply `scale_percent` (100% for Auto/Native, 75% for Scale75, 50% for Scale50)
+        // before selecting H.264 vs HEVC (>4096px).
+        (0, 0, config.resolution_scale.scale_percent())
+    };
+    let initial_codec = if req_width > 4096 || req_height > 4096 {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    };
+    let initial_bitrate_kbps = if config.explicit_bitrate {
+        config.bitrate_kbps
+    } else if req_width > 0 && req_height > 0 {
+        effective_host_bitrate_kbps(config, req_width, req_height, config.fps, initial_codec)
+    } else {
+        // Start with a generous bitrate before the bridge reports native stream dimensions;
+        // adjusted immediately via `set_bitrate_kbps` once `READY` reports the exact resolution.
+        effective_host_bitrate_kbps(config, 2560, 1440, config.fps, Codec::H264)
+    };
     let encoded_cfg = WaylandEncodedConfig {
-        width: config.width,
-        height: config.height,
+        width: req_width,
+        height: req_height,
+        scale_percent,
         fps: config.fps,
-        bitrate_kbps: config.bitrate_kbps,
+        bitrate_kbps: initial_bitrate_kbps,
         gop_size,
         max_frames,
         profile: config.profile.clone(),
@@ -2829,19 +3102,41 @@ fn try_connect_direct_wayland_encoded(
         encoder_preference,
         connector: None,
     };
-    Some(WaylandEncodedH264Source::connect(encoded_cfg))
+    Some(
+        WaylandEncodedH264Source::connect(encoded_cfg).inspect(|src| {
+            if !config.explicit_bitrate {
+                let actual_codec = match src.codec() {
+                    quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
+                    quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
+                };
+                let target_kbps = effective_host_bitrate_kbps(
+                    config,
+                    src.info().width,
+                    src.info().height,
+                    config.fps,
+                    actual_codec,
+                );
+                if target_kbps != initial_bitrate_kbps {
+                    if let Some(trigger) = src.bitrate_trigger() {
+                        let _ = trigger(target_kbps);
+                    }
+                }
+            }
+        }),
+    )
 }
 
 const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
 const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 1024 * 1024;
-const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 6;
+const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 3;
 
-/// Live host-side AIMD bitrate controller for direct hardware H.264 streaming.
+/// Live host-side AIMD bitrate controller for direct hardware H.264/HEVC streaming.
 ///
-/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and client `KeyframeRequest`
-/// bursts over WAN/Wi-Fi links, then gradually recovers toward the configured maximum bitrate
-/// once consecutive intervals complete with zero loss.
+/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and network `PacketLoss`
+/// keyframe requests over WAN/Wi-Fi links (ignoring client-side `ClientBackpressure` skips),
+/// then recovers cleanly toward the configured maximum bitrate once consecutive intervals
+/// complete with zero loss.
 struct LiveHostAbrState {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
@@ -2856,7 +3151,8 @@ struct LiveHostAbrState {
 impl LiveHostAbrState {
     fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
         let max_bitrate_kbps = initial_bitrate_kbps.max(500);
-        let min_bitrate_kbps = max_bitrate_kbps.min(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        let proportional_floor = (max_bitrate_kbps / 6).max(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        let min_bitrate_kbps = max_bitrate_kbps.min(proportional_floor);
         Self {
             min_bitrate_kbps,
             max_bitrate_kbps,
@@ -2919,7 +3215,7 @@ impl LiveHostAbrState {
                 && prev < self.max_bitrate_kbps
             {
                 self.clean_intervals = 0;
-                let step = ((self.max_bitrate_kbps - prev) / 6).clamp(500, 2_000);
+                let step = ((self.max_bitrate_kbps - prev) / 4).clamp(1_000, 4_000);
                 next = prev.saturating_add(step).min(self.max_bitrate_kbps);
             }
         }
@@ -2954,6 +3250,7 @@ pub async fn run_host_encoded_stream_with_input(
         video,
         max_frames,
         mut warnings,
+        quality_profile: _,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec.as_str().to_string();
@@ -3046,6 +3343,7 @@ pub async fn run_host_encoded_stream_with_input(
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
     let mut keyframe_requests_handled = 0u64;
+    let mut network_keyframe_requests = 0u64;
     let mut last_direct_keyframe: Option<Instant> = None;
     let mut client_ended = false;
     let mut worker_error: Option<M2Error> = None;
@@ -3121,8 +3419,11 @@ pub async fn run_host_encoded_stream_with_input(
             }
             ctrl = session.handle_control_once() => {
                 match ctrl {
-                    Ok(HostControlEvent::KeyframeRequested { .. }) => {
+                    Ok(HostControlEvent::KeyframeRequested { reason, .. }) => {
                         keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
+                        if reason == KeyframeRequestReason::PacketLoss {
+                            network_keyframe_requests = network_keyframe_requests.saturating_add(1);
+                        }
                         if let Some(trigger) = direct_keyframe_trigger.as_ref() {
                             let now = Instant::now();
                             let should_force = last_direct_keyframe.is_none_or(|prev| {
@@ -3173,15 +3474,22 @@ pub async fn run_host_encoded_stream_with_input(
                 if let (Some(abr), Some(trigger)) = (live_abr.as_mut(), direct_bitrate_trigger.as_ref()) {
                     let stats = session.transport_stats();
                     if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
-                        abr.update(stats, keyframe_requests_handled)
+                        abr.update(stats, network_keyframe_requests)
                     {
                         let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
                         eprintln!(
-                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
+                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, net_kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
                         );
                         let trigger_fn = Arc::clone(trigger);
+                        let restored_full = next_kbps > prev_kbps && next_kbps >= abr.max_bitrate_kbps;
+                        let kf_trigger = restored_full
+                            .then(|| direct_keyframe_trigger.as_ref().map(Arc::clone))
+                            .flatten();
                         drop(tokio::task::spawn_blocking(move || {
                             let _ = trigger_fn(next_kbps);
+                            if let Some(kf_fn) = kf_trigger {
+                                let _ = kf_fn();
+                            }
                         }));
                     }
                 }
@@ -3300,198 +3608,31 @@ pub async fn run_host_encoded_stream_with_input(
 ///
 /// Returns [`M2Error`] if capture, encoder setup, input injector setup, bind policy validation,
 /// or QUIC streaming fails.
-pub async fn run_host_cli(
+enum HostPipelineChoice {
+    DirectEncoded(Box<dyn EncodedFrameSource>),
+    RawAndEncoder {
+        source: Box<dyn FrameSource + Send>,
+        encoder: Box<dyn VideoEncoder + Send>,
+    },
+}
+
+struct PreparedHostPipeline {
+    pipeline: HostPipelineChoice,
+    injector: Box<dyn InputInjector>,
+    video_params: VideoStreamParams,
+    host_offer: NegotiationOffer,
+    active_codec: Codec,
+    pipeline_label: String,
+    offer_touchpad: bool,
+    warnings: Vec<String>,
+}
+
+fn build_host_offer_for_config(
     config: &HostCliConfig,
-    mut shutdown: Option<watch::Receiver<bool>>,
-) -> Result<HostRunReport, M2Error> {
-    let dimensions = VideoDimensions::new(config.width, config.height)?;
-    let max_frames = (config.frames > 0).then_some(config.frames);
-    let mut warnings = Vec::new();
-
-    enum HostPipelineChoice {
-        DirectEncoded(Box<dyn EncodedFrameSource>),
-        RawAndEncoder {
-            source: Box<dyn FrameSource + Send>,
-            encoder: Box<dyn VideoEncoder + Send>,
-        },
-    }
-
-    type BuiltHostPipeline = (HostPipelineChoice, Box<dyn InputInjector>, Vec<String>);
-    let mut pending_pipeline: Option<BuiltHostPipeline>;
-    let (video_params, pipeline_label, offer_touchpad, active_codec, startup_warnings) = if config
-        .serve
-    {
-        // Lazy per-session capture in `--serve` mode: bind UDP immediately so 1-step QUIC
-        // pairing and incoming connections work with zero idle capture/GPU overhead even
-        // before Screen Recording / Wayland portal capture is opened.
-        let codec = if config.width > 4096 || config.height > 4096 {
-            Codec::Hevc
-        } else {
-            Codec::H264
-        };
-        let backend = match config.encoder {
-            EncoderChoice::VideoToolbox => EncoderBackendKind::VideoToolbox,
-            EncoderChoice::VaApi => EncoderBackendKind::VaApi,
-            EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
-            EncoderChoice::X264 => EncoderBackendKind::SoftwareX264,
-            EncoderChoice::Fake => EncoderBackendKind::Fake,
-            EncoderChoice::Auto => {
-                if Platform::current() == Platform::MacOs {
-                    EncoderBackendKind::VideoToolbox
-                } else {
-                    EncoderBackendKind::SoftwareX264
-                }
-            }
-        };
-        let vp = VideoStreamParams {
-            width: config.width,
-            height: config.height,
-            fps: config.fps,
-            encoder_backend: backend,
-            hardware_accelerated: backend.is_hardware(),
-        };
-        pending_pipeline = None;
-        (
-            vp,
-            format!("lazy-serve:{}", backend.as_str()),
-            config.input != InputInjectorChoice::None,
-            codec,
-            Vec::new(),
-        )
-    } else {
-        let (pipeline, video_params, pipeline_label) = match try_connect_direct_wayland_encoded(
-            config, max_frames,
-        ) {
-            Some(Ok(direct_source)) => {
-                let kind = direct_source.encoder_kind();
-                let backend = direct_encoder_backend_kind(kind);
-                let video_params = VideoStreamParams {
-                    width: config.width,
-                    height: config.height,
-                    fps: config.fps,
-                    encoder_backend: backend,
-                    hardware_accelerated: kind.is_hardware(),
-                };
-                (
-                    HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
-                    video_params,
-                    format!("direct-gst:{}", kind.as_str()),
-                )
-            }
-            Some(Err(err)) => {
-                warnings.push(sanitize_text(&format!(
-                        "Direct GStreamer H.264 pipeline unavailable ({err}); falling back to raw PipeWire + FFmpeg."
-                    )));
-                let (source, src_warnings) = build_host_source(config)?;
-                warnings.extend(src_warnings);
-                let input_format = convert_pixel_format(source.source_info().pixel_format);
-                let enc_config = EncoderConfig {
-                    dimensions,
-                    fps: config.fps,
-                    bitrate_kbps: config.bitrate_kbps,
-                    keyframe_interval: host_keyframe_interval(config.fps),
-                    input_format,
-                    vaapi_device: None,
-                };
-                let BuiltEncoder {
-                    encoder,
-                    negotiated: negotiated_encoder,
-                    warnings: enc_warnings,
-                } = build_encoder(config.encoder, enc_config)?;
-                warnings.extend(enc_warnings);
-                let video_params = VideoStreamParams {
-                    width: config.width,
-                    height: config.height,
-                    fps: config.fps,
-                    encoder_backend: negotiated_encoder.backend,
-                    hardware_accelerated: negotiated_encoder.backend.is_hardware(),
-                };
-                let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
-                (
-                    HostPipelineChoice::RawAndEncoder { source, encoder },
-                    video_params,
-                    label,
-                )
-            }
-            None => {
-                let (source, src_warnings) = build_host_source(config)?;
-                warnings.extend(src_warnings);
-                let actual_info = source.source_info().clone();
-                let actual_dimensions =
-                    VideoDimensions::new(actual_info.width, actual_info.height)?;
-                let input_format = convert_pixel_format(actual_info.pixel_format);
-                let enc_config = EncoderConfig {
-                    dimensions: actual_dimensions,
-                    fps: actual_info.fps.max(1),
-                    bitrate_kbps: config.bitrate_kbps,
-                    keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
-                    input_format,
-                    vaapi_device: None,
-                };
-                let BuiltEncoder {
-                    encoder,
-                    negotiated: negotiated_encoder,
-                    warnings: enc_warnings,
-                } = build_encoder(config.encoder, enc_config)?;
-                warnings.extend(enc_warnings);
-                let video_params = VideoStreamParams {
-                    width: actual_info.width,
-                    height: actual_info.height,
-                    fps: actual_info.fps.max(1),
-                    encoder_backend: negotiated_encoder.backend,
-                    hardware_accelerated: negotiated_encoder.backend.is_hardware(),
-                };
-                let label = format!(
-                    "{}:{}",
-                    actual_info.kind.as_str(),
-                    negotiated_encoder.backend.as_str()
-                );
-                (
-                    HostPipelineChoice::RawAndEncoder { source, encoder },
-                    video_params,
-                    label,
-                )
-            }
-        };
-
-        let captured_macos_display_id = match &pipeline {
-            HostPipelineChoice::RawAndEncoder { source, .. } => {
-                parse_macos_source_display_id(&source.source_info().display_id)
-            }
-            HostPipelineChoice::DirectEncoded(_) => None,
-        };
-
-        let (injector, input_warnings) =
-            build_host_input_injector(config, captured_macos_display_id)?;
-        warnings.extend(input_warnings);
-
-        let offer_touchpad =
-            config.input != InputInjectorChoice::None && injector.supports_touchpad_multitouch();
-        let active_codec = match &pipeline {
-            HostPipelineChoice::DirectEncoded(src) => match src.codec() {
-                quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
-                quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
-            },
-            HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
-        };
-        let initial_warnings = warnings.clone();
-        pending_pipeline = Some((pipeline, injector, warnings));
-        (
-            video_params,
-            pipeline_label,
-            offer_touchpad,
-            active_codec,
-            initial_warnings,
-        )
-    };
-
-    let network_policy = if config.allow_loopback {
-        NetworkPolicy::TailscaleOrLoopback
-    } else {
-        NetworkPolicy::TailscaleOnly
-    };
+    offer_touchpad: bool,
+    active_codec: Codec,
+) -> NegotiationOffer {
     let offer_input = config.input != InputInjectorChoice::None;
-    let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
     let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
     host_offer.features = host_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
     if config.cursor != CursorModeChoice::Local {
@@ -3499,6 +3640,245 @@ pub async fn run_host_cli(
             host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
         );
     }
+    host_offer
+}
+
+fn build_host_pipeline_for_session(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+) -> Result<PreparedHostPipeline, M2Error> {
+    let mut warnings = Vec::new();
+    let (pipeline, video_params, pipeline_label) = match try_connect_direct_wayland_encoded(
+        config, max_frames,
+    ) {
+        Some(Ok(direct_source)) => {
+            let kind = direct_source.encoder_kind();
+            let backend = direct_encoder_backend_kind(kind);
+            let actual_info = direct_source.info();
+            let video_params = VideoStreamParams {
+                width: actual_info.width,
+                height: actual_info.height,
+                fps: actual_info.fps.max(1),
+                encoder_backend: backend,
+                hardware_accelerated: kind.is_hardware(),
+            };
+            (
+                HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
+                video_params,
+                format!("direct-gst:{}", kind.as_str()),
+            )
+        }
+        Some(Err(err)) => {
+            warnings.push(sanitize_text(&format!(
+                "Direct GStreamer H.264 pipeline unavailable ({err}); falling back to raw PipeWire + FFmpeg."
+            )));
+            let (source, src_warnings) = build_host_source(config)?;
+            warnings.extend(src_warnings);
+            let actual_info = source.source_info().clone();
+            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
+            let input_format = convert_pixel_format(actual_info.pixel_format);
+            let target_fps = actual_info.fps.max(1);
+            let target_codec = if actual_info.width > 4096 || actual_info.height > 4096 {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            };
+            let bitrate_kbps = effective_host_bitrate_kbps(
+                config,
+                actual_info.width,
+                actual_info.height,
+                target_fps,
+                target_codec,
+            );
+            let enc_config = EncoderConfig {
+                dimensions: actual_dimensions,
+                fps: target_fps,
+                bitrate_kbps,
+                keyframe_interval: host_keyframe_interval(target_fps),
+                input_format,
+                vaapi_device: None,
+            };
+            let BuiltEncoder {
+                encoder,
+                negotiated: negotiated_encoder,
+                warnings: enc_warnings,
+            } = build_encoder(config.encoder, enc_config)?;
+            warnings.extend(enc_warnings);
+            let video_params = VideoStreamParams {
+                width: actual_info.width,
+                height: actual_info.height,
+                fps: target_fps,
+                encoder_backend: negotiated_encoder.backend,
+                hardware_accelerated: negotiated_encoder.backend.is_hardware(),
+            };
+            let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
+            (
+                HostPipelineChoice::RawAndEncoder { source, encoder },
+                video_params,
+                label,
+            )
+        }
+        None => {
+            let (source, src_warnings) = build_host_source(config)?;
+            warnings.extend(src_warnings);
+            let actual_info = source.source_info().clone();
+            let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
+            let input_format = convert_pixel_format(actual_info.pixel_format);
+            let target_fps = actual_info.fps.max(1);
+            let target_codec = if actual_info.width > 4096 || actual_info.height > 4096 {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            };
+            let bitrate_kbps = effective_host_bitrate_kbps(
+                config,
+                actual_info.width,
+                actual_info.height,
+                target_fps,
+                target_codec,
+            );
+            let enc_config = EncoderConfig {
+                dimensions: actual_dimensions,
+                fps: target_fps,
+                bitrate_kbps,
+                keyframe_interval: host_keyframe_interval(target_fps),
+                input_format,
+                vaapi_device: None,
+            };
+            let BuiltEncoder {
+                encoder,
+                negotiated: negotiated_encoder,
+                warnings: enc_warnings,
+            } = build_encoder(config.encoder, enc_config)?;
+            warnings.extend(enc_warnings);
+            let video_params = VideoStreamParams {
+                width: actual_info.width,
+                height: actual_info.height,
+                fps: target_fps,
+                encoder_backend: negotiated_encoder.backend,
+                hardware_accelerated: negotiated_encoder.backend.is_hardware(),
+            };
+            let label = format!(
+                "{}:{}",
+                actual_info.kind.as_str(),
+                negotiated_encoder.backend.as_str()
+            );
+            (
+                HostPipelineChoice::RawAndEncoder { source, encoder },
+                video_params,
+                label,
+            )
+        }
+    };
+
+    let captured_macos_display_id = match &pipeline {
+        HostPipelineChoice::RawAndEncoder { source, .. } => {
+            parse_macos_source_display_id(&source.source_info().display_id)
+        }
+        HostPipelineChoice::DirectEncoded(_) => None,
+    };
+
+    let (injector, input_warnings) = build_host_input_injector(
+        config,
+        video_params.width,
+        video_params.height,
+        captured_macos_display_id,
+    )?;
+    warnings.extend(input_warnings);
+
+    let offer_touchpad =
+        config.input != InputInjectorChoice::None && injector.supports_touchpad_multitouch();
+    let active_codec = match &pipeline {
+        HostPipelineChoice::DirectEncoded(src) => match src.codec() {
+            quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
+            quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
+        },
+        HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
+    };
+    let host_offer = build_host_offer_for_config(config, offer_touchpad, active_codec);
+
+    Ok(PreparedHostPipeline {
+        pipeline,
+        injector,
+        video_params,
+        host_offer,
+        active_codec,
+        pipeline_label,
+        offer_touchpad,
+        warnings,
+    })
+}
+
+pub async fn run_host_cli(
+    config: &HostCliConfig,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    let _dimensions = VideoDimensions::new(config.width, config.height)?;
+    let max_frames = (config.frames > 0).then_some(config.frames);
+
+    let mut pending_pipeline: Option<PreparedHostPipeline>;
+    let (video_params, host_offer, pipeline_label, offer_touchpad, active_codec, startup_warnings) =
+        if config.serve {
+            // Lazy per-session capture in `--serve` mode: bind UDP immediately so 1-step QUIC
+            // pairing and incoming connections work with zero idle capture/GPU overhead. Actual
+            // capture/encoder parameters (resolution, codec, hardware backend) are resolved
+            // post-auth in `accept_session_or_pair_with_stream_resolver` BEFORE sending `Welcome`.
+            let codec = if config.width > 4096 || config.height > 4096 {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            };
+            let backend = match config.encoder {
+                EncoderChoice::VideoToolbox => EncoderBackendKind::VideoToolbox,
+                EncoderChoice::VaApi => EncoderBackendKind::VaApi,
+                EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
+                EncoderChoice::X264 => EncoderBackendKind::SoftwareX264,
+                EncoderChoice::Fake => EncoderBackendKind::Fake,
+                EncoderChoice::Auto => {
+                    if Platform::current() == Platform::MacOs {
+                        EncoderBackendKind::VideoToolbox
+                    } else {
+                        EncoderBackendKind::SoftwareX264
+                    }
+                }
+            };
+            let vp = VideoStreamParams {
+                width: config.width,
+                height: config.height,
+                fps: config.fps,
+                encoder_backend: backend,
+                hardware_accelerated: backend.is_hardware(),
+            };
+            let offer_tp = config.input != InputInjectorChoice::None;
+            let offer = build_host_offer_for_config(config, offer_tp, codec);
+            pending_pipeline = None;
+            (
+                vp,
+                offer,
+                format!("lazy-serve:{}", backend.as_str()),
+                offer_tp,
+                codec,
+                Vec::new(),
+            )
+        } else {
+            let prepared = build_host_pipeline_for_session(config, max_frames)?;
+            let vp = prepared.video_params.clone();
+            let offer = prepared.host_offer.clone();
+            let label = prepared.pipeline_label.clone();
+            let offer_tp = prepared.offer_touchpad;
+            let codec = prepared.active_codec;
+            let init_warnings = prepared.warnings.clone();
+            pending_pipeline = Some(prepared);
+            (vp, offer, label, offer_tp, codec, init_warnings)
+        };
+
+    let offer_input = config.input != InputInjectorChoice::None;
+    let network_policy = if config.allow_loopback {
+        NetworkPolicy::TailscaleOrLoopback
+    } else {
+        NetworkPolicy::TailscaleOnly
+    };
+    let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
 
     let trust_enforced = config.require_trust || config.config_dir.is_some();
     let trust_store_dir = if trust_enforced {
@@ -3585,11 +3965,31 @@ pub async fn run_host_cli(
             break;
         }
 
+        let prebuilt_for_accept = pending_pipeline.take();
+        let cfg_for_accept = config.clone();
+        let resolve_stream = move |_peer_fp, _client_offer: &NegotiationOffer| async move {
+            let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                prebuilt
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    build_host_pipeline_for_session(&cfg_for_accept, max_frames)
+                })
+                .await
+                .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                .map_err(|err| sanitize_text(&err.to_string()))?
+            };
+            Ok((
+                prepared.host_offer.clone(),
+                prepared.video_params.clone(),
+                prepared,
+            ))
+        };
+
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
             let trust_path = cfg_dir.join("trust-store.json");
             let pair_dir = cfg_dir.clone();
             tokio::select! {
-                res = server.accept_session_or_pair(
+                res = server.accept_session_or_pair_with_stream_resolver(
                     move |peer_fp, offer| {
                         let Some(fp) = peer_fp else {
                             return Err("client did not present a mutual-TLS device certificate".to_string());
@@ -3617,12 +4017,19 @@ pub async fn run_host_cli(
                             Some(peer_remote_addr.ip()),
                         )
                     },
+                    resolve_stream,
                 ) => Some(res),
                 () = wait_for_shutdown(&mut shutdown) => None,
             }
         } else {
             tokio::select! {
-                res = server.accept_session() => Some(res.map(IncomingPeerConnection::Session)),
+                res = server.accept_session_or_pair_with_stream_resolver(
+                    |_peer_fp, _offer| Ok(FeatureFlags::from_bits(u32::MAX)),
+                    |_fp, _remote, _code, _name| {
+                        Err("in-band pairing is disabled on this host".to_string())
+                    },
+                    resolve_stream,
+                ) => Some(res),
                 () = wait_for_shutdown(&mut shutdown) => None,
             }
         };
@@ -3637,9 +4044,9 @@ pub async fn run_host_cli(
             )));
         };
 
-        let mut session = match incoming_res {
-            Ok(IncomingPeerConnection::Session(session)) => session,
-            Ok(IncomingPeerConnection::Paired { client_name, .. }) => {
+        let (session, prepared_pipeline) = match incoming_res {
+            Ok(IncomingPeerConnectionWithState::Session { session, state }) => (session, state),
+            Ok(IncomingPeerConnectionWithState::Paired { client_name, .. }) => {
                 let clean = sanitize_text(&client_name);
                 eprintln!("QUICKMOTE_HOST_EVENT paired peer={clean}");
                 continue;
@@ -3655,72 +4062,22 @@ pub async fn run_host_cli(
             }
         };
 
-        eprintln!("QUICKMOTE_HOST_EVENT connected");
+        eprintln!(
+            "QUICKMOTE_HOST_EVENT connected pipeline={} codec={} resolution={}x{} hw={}",
+            prepared_pipeline.pipeline_label,
+            prepared_pipeline.active_codec.as_str(),
+            prepared_pipeline.video_params.width,
+            prepared_pipeline.video_params.height,
+            prepared_pipeline.video_params.hardware_accelerated,
+        );
 
-        let built_pipeline: Result<BuiltHostPipeline, M2Error> = if let Some(prebuilt) =
-            pending_pipeline.take()
-        {
-            Ok(prebuilt)
-        } else {
-            let mut fresh_warnings = Vec::new();
-            if let Some(Ok(direct_source)) = try_connect_direct_wayland_encoded(config, max_frames)
-            {
-                build_host_input_injector(config, None).map(|(inj, inj_warnings)| {
-                    fresh_warnings.extend(inj_warnings);
-                    (
-                        HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
-                        inj,
-                        fresh_warnings,
-                    )
-                })
-            } else {
-                build_host_source(config).and_then(|(source, src_warnings)| {
-                    fresh_warnings.extend(src_warnings);
-                    let actual_info = source.source_info().clone();
-                    let actual_dimensions =
-                        VideoDimensions::new(actual_info.width, actual_info.height)?;
-                    let input_format = convert_pixel_format(actual_info.pixel_format);
-                    let enc_config = EncoderConfig {
-                        dimensions: actual_dimensions,
-                        fps: actual_info.fps.max(1),
-                        bitrate_kbps: config.bitrate_kbps,
-                        keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
-                        input_format,
-                        vaapi_device: None,
-                    };
-                    let BuiltEncoder {
-                        encoder,
-                        warnings: enc_warnings,
-                        ..
-                    } = build_encoder(config.encoder, enc_config)?;
-                    fresh_warnings.extend(enc_warnings);
-                    let mac_disp = parse_macos_source_display_id(&actual_info.display_id);
-                    let (inj, inj_warnings) = build_host_input_injector(config, mac_disp)?;
-                    fresh_warnings.extend(inj_warnings);
-                    Ok((
-                        HostPipelineChoice::RawAndEncoder { source, encoder },
-                        inj,
-                        fresh_warnings,
-                    ))
-                })
-            }
-        };
-
-        let (active_pipeline, active_injector, active_warnings) = match built_pipeline {
-            Ok(ready) => ready,
-            Err(err) => {
-                let clean = sanitize_text(&err.to_string());
-                let _ = session.send_session_end(clean.clone()).await;
-                session.close();
-                eprintln!("QUICKMOTE_HOST_EVENT rejected reason={clean}");
-                eprintln!("QUICKMOTE_HOST_EVENT disconnected");
-                if config.serve {
-                    continue;
-                }
-                server.close();
-                return Err(err);
-            }
-        };
+        let PreparedHostPipeline {
+            pipeline: active_pipeline,
+            injector: active_injector,
+            video_params: active_video_params,
+            warnings: active_warnings,
+            ..
+        } = prepared_pipeline;
 
         let client_id = session
             .peer_fingerprint()
@@ -3740,9 +4097,10 @@ pub async fn run_host_cli(
         };
 
         let run_params = HostStreamRunParams {
-            video: video_params.clone(),
+            video: active_video_params,
             max_frames: config.frames,
             warnings: active_warnings,
+            quality_profile: config.quality_profile,
         };
         let report = match active_pipeline {
             HostPipelineChoice::DirectEncoded(mut direct_source) => {
@@ -4009,7 +4367,12 @@ pub(crate) async fn run_connected_client_session(
     }
 
     let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
-    let decoder = build_decoder(config.decoder, dims)?;
+    let decoder = build_decoder_with_format_and_codec(
+        config.decoder,
+        dims,
+        PixelFormat::Bgra8,
+        session.negotiated().codec,
+    )?;
     let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
     {
         RenderSinkChoice::Headless => (Box::new(HeadlessBenchSink::new()), None),
@@ -4822,6 +5185,7 @@ async fn run_click_latency_bench_loopback(
             video: video_params,
             max_frames: 0,
             warnings: Vec::new(),
+            quality_profile: QualityProfile::Auto,
         },
         host_injector,
         Some(host_stop_rx),
@@ -5554,5 +5918,28 @@ mod tests {
         assert!(next_up <= 30_000);
         assert!((loss_up - 0.0).abs() < 1e-6);
         assert_eq!(kf_up, 0);
+    }
+
+    #[test]
+    fn live_host_abr_preserves_proportional_floor_and_ignores_clean_non_network_state() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(8),
+            cwnd_bytes: 512_000,
+            sent_packets: 100,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 2 * 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(48_000, base_stats);
+        assert_eq!(abr.min_bitrate_kbps, 8_000);
+
+        // Clean network link with 0 network keyframe requests (e.g. client backpressure filtered out)
+        // must keep full 48 Mbps bitrate untouched.
+        let clean = HostTransportStats {
+            sent_packets: 400,
+            ..base_stats
+        };
+        assert!(abr.update(clean, 0).is_none());
+        assert_eq!(abr.current_bitrate_kbps, 48_000);
     }
 }

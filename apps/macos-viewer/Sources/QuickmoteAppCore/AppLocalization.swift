@@ -147,6 +147,20 @@ public struct AppStrings: Equatable, Sendable {
     public let cursorModeLabel: String
     public let cursorLocal: String
     public let cursorEmbedded: String
+    public let qualityProfileLabel: String
+    public let qualityProfileAuto: String
+    public let qualityProfileCoding: String
+    public let qualityProfileBalanced: String
+    public let qualityProfileUltraLowLatency: String
+    public let qualityProfileMaxQuality: String
+    public let resolutionScaleLabel: String
+    public let resolutionScaleAuto: String
+    public let resolutionScaleNative: String
+    public let resolutionScale75: String
+    public let resolutionScale50: String
+    public let maxBitrateLabel: String
+    public let maxBitrateAutoPlaceholder: String
+    public let maxBitrateHelp: String
     public let clientSectionTitle: String
     public let inputModeLabel: String
     public let inputAutoTranslate: String
@@ -308,6 +322,20 @@ public struct AppStrings: Equatable, Sendable {
         cursorModeLabel: "Cursor Rendering",
         cursorLocal: "Local (0 ms client cursor)",
         cursorEmbedded: "Embedded in video stream",
+        qualityProfileLabel: "Quality Profile",
+        qualityProfileAuto: "Auto (Recommended)",
+        qualityProfileCoding: "Coding (Sharp text)",
+        qualityProfileBalanced: "Balanced",
+        qualityProfileUltraLowLatency: "Ultra-Low Latency",
+        qualityProfileMaxQuality: "Max Quality",
+        resolutionScaleLabel: "Resolution Scale",
+        resolutionScaleAuto: "Auto",
+        resolutionScaleNative: "Native (100%)",
+        resolutionScale75: "75%",
+        resolutionScale50: "50%",
+        maxBitrateLabel: "Max Bitrate Cap (kbps)",
+        maxBitrateAutoPlaceholder: "Auto",
+        maxBitrateHelp: "Leave empty for automatic resolution-aware bitrate scaling.",
         clientSectionTitle: "Remote Viewer Client",
         inputModeLabel: "Keyboard Mapping",
         inputAutoTranslate: "Auto-translate shortcuts (Cmd ↔ Ctrl)",
@@ -461,6 +489,20 @@ public struct AppStrings: Equatable, Sendable {
         cursorModeLabel: "Renderowanie kursora",
         cursorLocal: "Lokalny (kursor klienta 0 ms)",
         cursorEmbedded: "Osadzony w strumieniu wideo",
+        qualityProfileLabel: "Profil jakości",
+        qualityProfileAuto: "Automatyczny (zalecany)",
+        qualityProfileCoding: "Kodowanie (ostry tekst)",
+        qualityProfileBalanced: "Zrównoważony",
+        qualityProfileUltraLowLatency: "Ultraniskie opóźnienie",
+        qualityProfileMaxQuality: "Maksymalna jakość",
+        resolutionScaleLabel: "Skalowanie rozdzielczości",
+        resolutionScaleAuto: "Automatyczne",
+        resolutionScaleNative: "Natywna (100%)",
+        resolutionScale75: "75%",
+        resolutionScale50: "50%",
+        maxBitrateLabel: "Limit przepływności (kbps)",
+        maxBitrateAutoPlaceholder: "Auto",
+        maxBitrateHelp: "Pozostaw puste dla automatycznego skalowania przepływności do rozdzielczości.",
         clientSectionTitle: "Klient podglądu zdalnego",
         inputModeLabel: "Mapowanie klawiatury",
         inputAutoTranslate: "Automatyczne skróty (Cmd ↔ Ctrl)",

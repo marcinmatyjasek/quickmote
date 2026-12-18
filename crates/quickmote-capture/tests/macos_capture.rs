@@ -222,6 +222,59 @@ fn connect_rejects_invalid_config_before_spawning() {
     assert!(matches!(result, Err(CaptureError::InvalidConfig(_))));
     #[cfg(not(target_os = "macos"))]
     assert!(matches!(result, Err(CaptureError::UnsupportedPlatform(_))));
+
+    let bad_scale = MacOsCaptureConfig {
+        scale_percent: 25,
+        ..MacOsCaptureConfig::default()
+    };
+    let scale_result = MacOsScreenCaptureSource::connect(bad_scale);
+    #[cfg(target_os = "macos")]
+    assert!(matches!(scale_result, Err(CaptureError::InvalidConfig(_))));
+    #[cfg(not(target_os = "macos"))]
+    assert!(matches!(
+        scale_result,
+        Err(CaptureError::UnsupportedPlatform(_))
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn connect_forwards_scale_percent_flag_when_below_100() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("quickmote_macos_scale_test_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let args_file = tmp_dir.join("captured_args.txt");
+    let script = tmp_dir.join("mock_scale.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'ERROR code=no_display detail=arg_probe' >&2\nexit 1\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _ = MacOsScreenCaptureSource::connect(MacOsCaptureConfig {
+        width: 3840,
+        height: 2160,
+        scale_percent: 75,
+        capture_bin: Some(script),
+        ..MacOsCaptureConfig::default()
+    });
+
+    let recorded = fs::read_to_string(&args_file).expect("recorded args file");
+    let args: Vec<&str> = recorded.lines().collect();
+    assert!(
+        args.windows(2).any(|w| w == ["--scale-percent", "75"]),
+        "expected --scale-percent 75 in {args:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[cfg(target_os = "macos")]

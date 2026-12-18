@@ -73,6 +73,14 @@ class TelemetrySnapshot:
     input_enabled: Optional[bool] = None
     input_events_sent: Optional[int] = None
     click_to_display_p50_ms: Optional[float] = None
+    encoder_backend: Optional[str] = None
+    encoder_hardware_accelerated: Optional[bool] = None
+    queue_wait_p50_ms: Optional[float] = None
+    network_dropped_frames: Optional[int] = None
+    render_skipped_frames: Optional[int] = None
+    keyframe_requests: Optional[int] = None
+    quality_mode: Optional[str] = None
+    passthrough_handoff: Optional[bool] = None
 
     @property
     def kind(self) -> str:
@@ -116,32 +124,45 @@ class TelemetrySnapshot:
                 )
             return val
 
-        input_enabled_raw = data.get("input_enabled")
-        if input_enabled_raw is not None and not isinstance(input_enabled_raw, bool):
-            raise PipeProtocolError(
-                "QM2M telemetry field 'input_enabled' must be a boolean when present"
-            )
-
-        input_events_raw = data.get("input_events_sent")
-        if input_events_raw is not None and (
-            isinstance(input_events_raw, bool)
-            or not isinstance(input_events_raw, int)
-            or input_events_raw < 0
-        ):
-            raise PipeProtocolError(
-                "QM2M telemetry field 'input_events_sent' must be a non-negative integer"
-            )
-
-        click_p50_raw = data.get("click_to_display_p50_ms")
-        click_p50: Optional[float] = None
-        if click_p50_raw is not None:
-            if isinstance(click_p50_raw, bool) or not isinstance(
-                click_p50_raw, (int, float)
-            ):
+        def opt_bool(key: str) -> Optional[bool]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, bool):
                 raise PipeProtocolError(
-                    "QM2M telemetry field 'click_to_display_p50_ms' must be a number"
+                    f"QM2M telemetry field '{key}' must be a boolean when present"
                 )
-            click_p50 = float(click_p50_raw)
+            return val
+
+        def opt_int(key: str) -> Optional[int]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a non-negative integer"
+                )
+            return val
+
+        def opt_float(key: str) -> Optional[float]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a number"
+                )
+            return float(val)
+
+        def opt_str(key: str) -> Optional[str]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a string when present"
+                )
+            return val
 
         return cls(
             width=req_int("width"),
@@ -159,9 +180,17 @@ class TelemetrySnapshot:
             decode_p50_ms=req_float("decode_p50_ms"),
             render_p50_ms=req_float("render_p50_ms"),
             status_text=req_str("status_text"),
-            input_enabled=input_enabled_raw,
-            input_events_sent=input_events_raw,
-            click_to_display_p50_ms=click_p50,
+            input_enabled=opt_bool("input_enabled"),
+            input_events_sent=opt_int("input_events_sent"),
+            click_to_display_p50_ms=opt_float("click_to_display_p50_ms"),
+            encoder_backend=opt_str("encoder_backend"),
+            encoder_hardware_accelerated=opt_bool("encoder_hardware_accelerated"),
+            queue_wait_p50_ms=opt_float("queue_wait_p50_ms"),
+            network_dropped_frames=opt_int("network_dropped_frames"),
+            render_skipped_frames=opt_int("render_skipped_frames"),
+            keyframe_requests=opt_int("keyframe_requests"),
+            quality_mode=opt_str("quality_mode"),
+            passthrough_handoff=opt_bool("passthrough_handoff"),
         )
 
 
@@ -913,6 +942,7 @@ class Localization:
     resolution: str
     frame_rate: str
     codec: str
+    encoder_backend: str
     decoder_backend: str
     hardware_acceleration: str
     yes: str
@@ -921,10 +951,16 @@ class Localization:
     network_path: str
     rtt: str
     dropped_frames: str
+    network_dropped_frames: str
+    render_skipped_frames: str
+    keyframe_requests: str
+    quality_mode: str
+    passthrough_handoff: str
     capture_latency: str
     encode_latency: str
     decode_latency: str
     render_latency: str
+    queue_wait_latency: str
     rendered_frames: str
     diagnostics_title: str
     show_diagnostics: str
@@ -972,6 +1008,7 @@ _LOCALIZATION_EN = Localization(
     resolution="Resolution",
     frame_rate="Frame rate (FPS)",
     codec="Codec",
+    encoder_backend="Encoder",
     decoder_backend="Decoder",
     hardware_acceleration="Hardware acceleration",
     yes="Yes",
@@ -980,10 +1017,16 @@ _LOCALIZATION_EN = Localization(
     network_path="Network path",
     rtt="RTT",
     dropped_frames="Dropped frames",
+    network_dropped_frames="network",
+    render_skipped_frames="render skipped",
+    keyframe_requests="Keyframe requests",
+    quality_mode="Quality mode",
+    passthrough_handoff="Passthrough handoff",
     capture_latency="Capture latency (p50)",
     encode_latency="Encode latency (p50)",
     decode_latency="Decode latency (p50)",
     render_latency="Render latency (p50)",
+    queue_wait_latency="Queue wait (p50)",
     rendered_frames="Rendered frames",
     diagnostics_title="Diagnostics",
     show_diagnostics="Diagnostics",
@@ -1019,6 +1062,7 @@ _LOCALIZATION_PL = Localization(
     resolution="Rozdzielczość",
     frame_rate="Klatki na sekundę (FPS)",
     codec="Kodek",
+    encoder_backend="Enkoder",
     decoder_backend="Dekoder",
     hardware_acceleration="Akceleracja sprzętowa",
     yes="Tak",
@@ -1027,10 +1071,16 @@ _LOCALIZATION_PL = Localization(
     network_path="Ścieżka sieciowa",
     rtt="RTT",
     dropped_frames="Pominięte klatki",
+    network_dropped_frames="sieć",
+    render_skipped_frames="pominięte w renderze",
+    keyframe_requests="Żądania klatek kluczowych",
+    quality_mode="Tryb jakości",
+    passthrough_handoff="Przekazanie passthrough",
     capture_latency="Opóźnienie przechwytywania (p50)",
     encode_latency="Opóźnienie kodowania (p50)",
     decode_latency="Opóźnienie dekodowania (p50)",
     render_latency="Opóźnienie renderowania (p50)",
+    queue_wait_latency="Oczekiwanie w kolejce (p50)",
     rendered_frames="Wyrenderowane klatki",
     diagnostics_title="Diagnostyka",
     show_diagnostics="Diagnostyka",
@@ -1055,6 +1105,83 @@ _LOCALIZATION_PL = Localization(
         "Ctrl+Alt+Shift: F pełny ekran · Z dopasuj/powiększ · 1/2/3 lewa/środek/prawa · S diagnostyka · K zwolnij klawiaturę · Q rozłącz"
     ),
 )
+
+
+def format_diagnostics_overlay(
+    snapshot: Optional[TelemetrySnapshot],
+    lang: str = "en",
+) -> str:
+    """Formats a crisp multi-line diagnostics HUD summary in English or Polish."""
+    loc = Localization.for_language(lang)
+    if snapshot is None:
+        return "\n".join(
+            [
+                f"{loc.diagnostics_title}",
+                f"{loc.status}: {loc.waiting_for_video_stream}",
+            ]
+        )
+
+    lines = [
+        f"{loc.diagnostics_title}",
+        f"{loc.status}: {snapshot.status_text}",
+        f"{loc.resolution}: {snapshot.width} x {snapshot.height} @ {snapshot.fps:.1f} FPS",
+        f"{loc.codec}: {snapshot.codec}",
+    ]
+
+    if snapshot.encoder_backend is not None:
+        if snapshot.encoder_hardware_accelerated is not None:
+            enc_hw = "HW" if snapshot.encoder_hardware_accelerated else "SW"
+            lines.append(
+                f"{loc.encoder_backend}: {snapshot.encoder_backend} ({enc_hw})"
+            )
+        else:
+            lines.append(f"{loc.encoder_backend}: {snapshot.encoder_backend}")
+
+    dec_hw = "HW" if snapshot.hardware_accelerated else "SW"
+    lines.append(f"{loc.decoder_backend}: {snapshot.decoder_backend} ({dec_hw})")
+    lines.append(
+        f"{loc.hardware_acceleration}: {loc.yes_no(snapshot.hardware_accelerated)}"
+    )
+    lines.append(f"{loc.bitrate}: {snapshot.bitrate_kbps:.0f} kbps")
+    lines.append(f"{loc.network_path}: {snapshot.network_path}")
+    lines.append(f"{loc.rtt}: {snapshot.rtt_ms:.2f} ms")
+    lines.append(f"{loc.capture_latency}: {snapshot.capture_p50_ms:.2f} ms")
+    lines.append(f"{loc.encode_latency}: {snapshot.encode_p50_ms:.2f} ms")
+    lines.append(f"{loc.decode_latency}: {snapshot.decode_p50_ms:.2f} ms")
+    lines.append(f"{loc.render_latency}: {snapshot.render_p50_ms:.2f} ms")
+    if snapshot.queue_wait_p50_ms is not None:
+        lines.append(f"{loc.queue_wait_latency}: {snapshot.queue_wait_p50_ms:.2f} ms")
+
+    drop_parts: list[str] = []
+    if snapshot.network_dropped_frames is not None:
+        drop_parts.append(
+            f"{loc.network_dropped_frames}: {snapshot.network_dropped_frames}"
+        )
+    if snapshot.render_skipped_frames is not None:
+        drop_parts.append(
+            f"{loc.render_skipped_frames}: {snapshot.render_skipped_frames}"
+        )
+    if drop_parts:
+        lines.append(
+            f"{loc.dropped_frames}: {snapshot.dropped_frames} ({', '.join(drop_parts)})"
+        )
+    else:
+        lines.append(f"{loc.dropped_frames}: {snapshot.dropped_frames}")
+
+    if snapshot.keyframe_requests is not None:
+        lines.append(f"{loc.keyframe_requests}: {snapshot.keyframe_requests}")
+    if snapshot.quality_mode is not None:
+        lines.append(f"{loc.quality_mode}: {snapshot.quality_mode}")
+    if snapshot.passthrough_handoff is not None:
+        lines.append(
+            f"{loc.passthrough_handoff}: {loc.yes_no(snapshot.passthrough_handoff)}"
+        )
+    if snapshot.click_to_display_p50_ms is not None:
+        lines.append(
+            f"{loc.click_to_display_latency}: {snapshot.click_to_display_p50_ms:.2f} ms"
+        )
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

@@ -58,6 +58,14 @@ fn sample_telemetry() -> ViewerTelemetry {
         input_enabled: None,
         input_events_sent: None,
         click_to_display_p50_ms: None,
+        encoder_backend: None,
+        encoder_hardware_accelerated: None,
+        queue_wait_p50_ms: None,
+        network_dropped_frames: None,
+        render_skipped_frames: None,
+        keyframe_requests: None,
+        quality_mode: None,
+        passthrough_handoff: None,
     }
 }
 
@@ -96,14 +104,45 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
     assert!(!json.contains("input_enabled"));
     assert!(!json.contains("input_events_sent"));
     assert!(!json.contains("click_to_display_p50_ms"));
+    assert!(!json.contains("encoder_backend"));
+    assert!(!json.contains("encoder_hardware_accelerated"));
+    assert!(!json.contains("queue_wait_p50_ms"));
+    assert!(!json.contains("network_dropped_frames"));
+    assert!(!json.contains("render_skipped_frames"));
+    assert!(!json.contains("keyframe_requests"));
+    assert!(!json.contains("quality_mode"));
+    assert!(!json.contains("passthrough_handoff"));
 
     telemetry.input_enabled = Some(true);
     telemetry.input_events_sent = Some(42);
     telemetry.click_to_display_p50_ms = Some(18.75);
-    let json_with_input = telemetry.to_json();
-    assert!(json_with_input.contains("\"input_enabled\":true"));
-    assert!(json_with_input.contains("\"input_events_sent\":42"));
-    assert!(json_with_input.contains("\"click_to_display_p50_ms\":18.750"));
+    telemetry.encoder_backend = Some("nvenc".to_string());
+    telemetry.encoder_hardware_accelerated = Some(true);
+    telemetry.queue_wait_p50_ms = Some(0.875);
+    telemetry.network_dropped_frames = Some(1);
+    telemetry.render_skipped_frames = Some(3);
+    telemetry.keyframe_requests = Some(2);
+    telemetry.quality_mode = Some("coding".to_string());
+    telemetry.passthrough_handoff = Some(true);
+    let json_with_extended = telemetry.to_json();
+    for expected in [
+        "\"input_enabled\":true",
+        "\"input_events_sent\":42",
+        "\"click_to_display_p50_ms\":18.750",
+        "\"encoder_backend\":\"nvenc\"",
+        "\"encoder_hardware_accelerated\":true",
+        "\"queue_wait_p50_ms\":0.875",
+        "\"network_dropped_frames\":1",
+        "\"render_skipped_frames\":3",
+        "\"keyframe_requests\":2",
+        "\"quality_mode\":\"coding\"",
+        "\"passthrough_handoff\":true",
+    ] {
+        assert!(
+            json_with_extended.contains(expected),
+            "missing expected fragment `{expected}` in JSON: {json_with_extended}"
+        );
+    }
 }
 
 #[test]

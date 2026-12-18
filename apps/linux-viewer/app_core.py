@@ -523,6 +523,8 @@ def parse_host_event_line(line: str) -> Optional[HostEvent]:
 VALID_LANGUAGES = ("en", "pl")
 VALID_CURSOR_MODES = ("local", "embedded")
 VALID_INPUT_MODES = ("auto-translate", "physical")
+VALID_QUALITY_PROFILES = ("auto", "coding", "balanced", "ultra-low-latency", "max-quality")
+VALID_RESOLUTION_SCALES = ("auto", "native", "75", "50")
 
 
 @dataclass
@@ -537,6 +539,9 @@ class AppSettings:
     allow_loopback: bool = False
     host_fps: int = 60
     reconnect_window_secs: int = 120
+    quality_profile: str = "auto"
+    resolution_scale: str = "auto"
+    max_bitrate_kbps: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -548,6 +553,9 @@ class AppSettings:
             "allow_loopback": self.allow_loopback,
             "host_fps": self.host_fps,
             "reconnect_window_secs": self.reconnect_window_secs,
+            "quality_profile": self.quality_profile,
+            "resolution_scale": self.resolution_scale,
+            "max_bitrate_kbps": self.max_bitrate_kbps,
         }
 
     @classmethod
@@ -583,6 +591,24 @@ class AppSettings:
         ):
             reconnect_window_secs = 120
 
+        quality_profile = data.get("quality_profile", "auto")
+        if quality_profile not in VALID_QUALITY_PROFILES:
+            quality_profile = "auto"
+
+        resolution_scale = data.get("resolution_scale", "auto")
+        if resolution_scale not in VALID_RESOLUTION_SCALES:
+            resolution_scale = "auto"
+
+        max_bitrate_raw = data.get("max_bitrate_kbps", None)
+        max_bitrate_kbps: Optional[int] = None
+        if (
+            max_bitrate_raw is not None
+            and not isinstance(max_bitrate_raw, bool)
+            and isinstance(max_bitrate_raw, int)
+            and 1 <= max_bitrate_raw <= 500_000
+        ):
+            max_bitrate_kbps = max_bitrate_raw
+
         return cls(
             lang=lang,
             host_port=host_port,
@@ -592,6 +618,9 @@ class AppSettings:
             allow_loopback=allow_loopback,
             host_fps=host_fps,
             reconnect_window_secs=reconnect_window_secs,
+            quality_profile=quality_profile,
+            resolution_scale=resolution_scale,
+            max_bitrate_kbps=max_bitrate_kbps,
         )
 
 
@@ -728,6 +757,18 @@ _EN_STRINGS: dict[str, str] = {
     "settings_input_mode": "Keyboard Input Mode",
     "settings_input_auto": "Auto-Translate (Ctrl/Cmd & Polish)",
     "settings_input_physical": "Physical (1:1 keycodes)",
+    "settings_quality_profile": "Quality Profile",
+    "settings_quality_auto": "Auto (adaptive)",
+    "settings_quality_coding": "Coding (sharp text)",
+    "settings_quality_balanced": "Balanced",
+    "settings_quality_ultra_low_latency": "Ultra-Low Latency",
+    "settings_quality_max_quality": "Max Quality",
+    "settings_resolution_scale": "Resolution Scale",
+    "settings_scale_auto": "Auto (match display)",
+    "settings_scale_native": "Native (100%)",
+    "settings_scale_75": "75%",
+    "settings_scale_50": "50%",
+    "settings_max_bitrate": "Max Bitrate (kbps, 0 = Auto)",
     "settings_portable_mode": "Portable Mode (write zero files to disk)",
     "settings_allow_loopback": "Allow Loopback (127.0.0.1 testing)",
     "settings_saved": "Settings saved",
@@ -850,6 +891,18 @@ _PL_STRINGS: dict[str, str] = {
     "settings_input_mode": "Tryb klawiatury",
     "settings_input_auto": "Auto-tłumaczenie (Ctrl/Cmd i polskie znaki)",
     "settings_input_physical": "Fizyczny (klawisze 1:1)",
+    "settings_quality_profile": "Profil jakości",
+    "settings_quality_auto": "Auto (adaptacyjny)",
+    "settings_quality_coding": "Programowanie (ostry tekst)",
+    "settings_quality_balanced": "Zrównoważony",
+    "settings_quality_ultra_low_latency": "Ultraniskie opóźnienie",
+    "settings_quality_max_quality": "Maksymalna jakość",
+    "settings_resolution_scale": "Skala rozdzielczości",
+    "settings_scale_auto": "Auto (dopasuj do ekranu)",
+    "settings_scale_native": "Natywna (100%)",
+    "settings_scale_75": "75%",
+    "settings_scale_50": "50%",
+    "settings_max_bitrate": "Maks. przepływność (kbps, 0 = Auto)",
     "settings_portable_mode": "Tryb przenośny (bez zapisu plików na dysk)",
     "settings_allow_loopback": "Zezwól na loopback (testy 127.0.0.1)",
     "settings_saved": "Zapisano ustawienia",
@@ -1250,6 +1303,11 @@ class CliCommandBuilder:
         unattended: bool = True,
         input_backend: str = "auto",
         encoder: str = "auto",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        bitrate_kbps: Optional[int] = None,
+        quality_profile: str = "auto",
+        resolution_scale: str = "auto",
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -1275,6 +1333,14 @@ class CliCommandBuilder:
                 str(fps),
             ]
         )
+        if width is not None and height is not None and width > 0 and height > 0:
+            cmd.extend(["--width", str(width), "--height", str(height)])
+        if bitrate_kbps is not None and bitrate_kbps > 0:
+            cmd.extend(["--bitrate-kbps", str(bitrate_kbps)])
+        if quality_profile in VALID_QUALITY_PROFILES and quality_profile != "auto":
+            cmd.extend(["--quality-profile", quality_profile])
+        if resolution_scale in VALID_RESOLUTION_SCALES and resolution_scale != "auto":
+            cmd.extend(["--resolution-scale", resolution_scale])
         need_loopback = (
             allow_loopback if allow_loopback is not None else is_loopback_address(bind_addr)
         )

@@ -141,6 +141,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "M6 Verification Log"
+    },
+    "stream-quality-verify": {
+      "description": "Verify real production streaming paths (lazy-serve post-auth Welcome negotiation, native resolution GUI builders, auto bitrate scaling, ClientBackpressure ABR isolation, FFmpeg HEVC decoder, and honest cross-host UNVERIFIED boundary)",
+      "command": ["node", "scripts/proofly/stream-quality-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "Stream Quality Real-Path Verification Log"
     }
   },
   "gates": {
@@ -160,7 +168,8 @@
         "m4-verify": { "mode": "blocking" },
         "large-screen-verify": { "mode": "blocking" },
         "m5-verify": { "mode": "blocking" },
-        "m6-verify": { "mode": "blocking" }
+        "m6-verify": { "mode": "blocking" },
+        "stream-quality-verify": { "mode": "blocking" }
       }
     }
   }

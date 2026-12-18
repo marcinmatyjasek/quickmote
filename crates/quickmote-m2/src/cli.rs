@@ -4,12 +4,54 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use quickmote_capture::DEFAULT_PORTAL_PROFILE;
+use quickmote_media::{Codec, QualityProfile};
 use quickmote_mvp::{
     DeviceFingerprint, DevicePermissions, DEFAULT_PAIRING_TTL_SECS, DEFAULT_RECONNECT_WINDOW,
 };
 use quickmote_transport::{CertificateFingerprint, DEFAULT_MAX_IDLE_TIMEOUT};
 
 use crate::error::M2Error;
+
+/// Computes an appropriate default average video bitrate (in kbps) for desktop/coding workloads
+/// based on capture resolution, target frame rate, and codec when `--bitrate-kbps` is not
+/// explicitly specified on the command line.
+#[must_use]
+pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32, codec: Codec) -> u32 {
+    let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
+    let base_60fps_kbps: u32 = match codec {
+        Codec::Hevc | Codec::Av1 => {
+            if pixels <= 1_000_000 {
+                7_000
+            } else if pixels <= 2_300_000 {
+                14_000
+            } else if pixels <= 4_000_000 {
+                24_000
+            } else if pixels <= 7_600_000 {
+                48_000
+            } else {
+                55_000
+            }
+        }
+        Codec::H264 => {
+            if pixels <= 1_000_000 {
+                10_000
+            } else if pixels <= 2_300_000 {
+                20_000
+            } else if pixels <= 4_000_000 {
+                32_000
+            } else if pixels <= 7_600_000 {
+                50_000
+            } else {
+                65_000
+            }
+        }
+    };
+    let effective_fps = fps.clamp(15, 120);
+    let scaled = (u64::from(base_60fps_kbps) * u64::from(effective_fps) + 30) / 60;
+    u32::try_from(scaled)
+        .unwrap_or(base_60fps_kbps)
+        .clamp(4_000, 90_000)
+}
 
 /// Output serialization format selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +226,67 @@ impl CursorModeChoice {
     }
 }
 
+/// Resolution scaling policy for host video capture when explicit `--width`/`--height` are not set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResolutionScaleChoice {
+    /// Platform default automatic resolution selection.
+    #[default]
+    Auto,
+    /// Native display resolution (100%).
+    Native,
+    /// Scale capture dimensions to 75% (even dimensions >= 2).
+    Scale75,
+    /// Scale capture dimensions to 50% (even dimensions >= 2).
+    Scale50,
+}
+
+impl ResolutionScaleChoice {
+    /// Returns the canonical lowercase CLI identifier (`"auto"`, `"native"`, `"75"`, or `"50"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Scale75 => "75",
+            Self::Scale50 => "50",
+        }
+    }
+
+    /// Returns the scaling percentage (`100` for `Auto`/`Native`, `75` for `Scale75`, `50` for `Scale50`).
+    #[must_use]
+    pub const fn scale_percent(self) -> u32 {
+        match self {
+            Self::Auto | Self::Native => 100,
+            Self::Scale75 => 75,
+            Self::Scale50 => 50,
+        }
+    }
+
+    /// Scales `(width, height)` according to this policy while guaranteeing even dimensions >= 2.
+    #[must_use]
+    pub const fn scale_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        let (scaled_w, scaled_h) = match self {
+            Self::Auto | Self::Native => (width, height),
+            Self::Scale75 => (
+                ((width as u64).saturating_mul(3) / 4) as u32,
+                ((height as u64).saturating_mul(3) / 4) as u32,
+            ),
+            Self::Scale50 => (width / 2, height / 2),
+        };
+        let even_w = if (scaled_w & !1) < 2 {
+            2
+        } else {
+            scaled_w & !1
+        };
+        let even_h = if (scaled_h & !1) < 2 {
+            2
+        } else {
+            scaled_h & !1
+        };
+        (even_w, even_h)
+    }
+}
+
 /// Parsed options for the `host` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCliConfig {
@@ -213,8 +316,16 @@ pub struct HostCliConfig {
     pub display_id: Option<u32>,
     /// Target frame rate in frames per second (default: `60`).
     pub fps: u32,
-    /// Target average encoding bitrate in kilobits per second (default: `12000`).
+    /// Target average encoding bitrate in kilobits per second (default: `12000`; automatically
+    /// scaled by capture resolution, frame rate, and codec when `--bitrate-kbps` is not explicitly specified).
     pub bitrate_kbps: u32,
+    /// Whether `--bitrate-kbps` was explicitly specified on the command line.
+    pub explicit_bitrate: bool,
+    /// High-level streaming quality profile (default: [`QualityProfile::Auto`]).
+    pub quality_profile: QualityProfile,
+    /// Capture resolution scaling policy when `--width`/`--height` are not explicitly set
+    /// (default: [`ResolutionScaleChoice::Auto`]).
+    pub resolution_scale: ResolutionScaleChoice,
     /// Maximum frames to stream (`0` = stream continuously until client disconnects or Ctrl+C).
     pub frames: u64,
     /// Pace synthetic frame generation to real-time `fps` intervals (default: `false`).
@@ -771,6 +882,8 @@ HOST OPTIONS:\n\
     --display <u32>                                  Explicit macOS CGDirectDisplayID to capture and inject input on\n\
     --fps <u32>                                      Target FPS (default: 60)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
+    --quality-profile <auto|coding|balanced|ultra-low-latency|max-quality>  Streaming quality profile (default: auto)\n\
+    --resolution-scale <auto|native|75|50>           Capture resolution scaling policy (default: auto)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
     --input <auto|wayland|macos|fake|none>           Remote input injector (default: auto)\n\
@@ -921,6 +1034,9 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut display_id: Option<u32> = None;
     let mut fps = 60u32;
     let mut bitrate_kbps = 12_000u32;
+    let mut explicit_bitrate = false;
+    let mut quality_profile = QualityProfile::Auto;
+    let mut resolution_scale = ResolutionScaleChoice::Auto;
     let mut frames = 0u64;
     let mut pace_realtime = false;
     let mut input = InputInjectorChoice::Auto;
@@ -1014,6 +1130,29 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
             "--bitrate-kbps" => {
                 let val = next_value(args, &mut idx, "--bitrate-kbps")?;
                 bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+                explicit_bitrate = true;
+            }
+            "--quality-profile" => {
+                let val = next_value(args, &mut idx, "--quality-profile")?;
+                quality_profile = QualityProfile::parse_str(val).ok_or_else(|| {
+                    M2Error::Cli(format!(
+                        "invalid `--quality-profile` value `{val}` (expected auto|coding|balanced|ultra-low-latency|max-quality)"
+                    ))
+                })?;
+            }
+            "--resolution-scale" => {
+                let val = next_value(args, &mut idx, "--resolution-scale")?;
+                resolution_scale = match val.to_ascii_lowercase().as_str() {
+                    "auto" => ResolutionScaleChoice::Auto,
+                    "native" => ResolutionScaleChoice::Native,
+                    "75" => ResolutionScaleChoice::Scale75,
+                    "50" => ResolutionScaleChoice::Scale50,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--resolution-scale` value `{other}` (expected auto|native|75|50)"
+                        )));
+                    }
+                };
             }
             "--frames" => {
                 let val = next_value(args, &mut idx, "--frames")?;
@@ -1101,6 +1240,9 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         display_id,
         fps,
         bitrate_kbps,
+        explicit_bitrate,
+        quality_profile,
+        resolution_scale,
         frames,
         pace_realtime,
         input,

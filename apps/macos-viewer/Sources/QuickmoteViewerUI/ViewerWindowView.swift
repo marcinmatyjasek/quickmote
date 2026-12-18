@@ -332,7 +332,7 @@ struct ViewerWindowView: View {
     }
 }
 
-/// Translucent diagnostics HUD displaying all M2/M3 metrics in English or Polish.
+/// Translucent diagnostics HUD displaying structured stream, pipeline, and input metrics in EN/PL.
 private struct DiagnosticsHudCard: View {
     let strings: LocalizedStrings
     let telemetry: TelemetrySnapshot?
@@ -348,13 +348,41 @@ private struct DiagnosticsHudCard: View {
     let gestureInterception: GestureInterceptionState
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(strings.diagnosticsTitle)
                 .font(.system(size: 12, weight: .bold))
                 .foregroundColor(.white)
                 .padding(.bottom, 2)
 
             metricRow(strings.status, formattedStatus)
+
+            sectionHeader(strings.sectionStream)
+            metricRow(strings.resolution, formattedResolutionAndFps)
+            metricRow(strings.codec, telemetry?.codec ?? "—")
+            metricRow(strings.encoderBackend, formattedEncoder)
+            metricRow(strings.decoderBackend, formattedDecoder)
+            metricRow(strings.bitrate, formattedBitrate)
+            if let qualityMode = telemetry?.qualityMode, !qualityMode.isEmpty {
+                metricRow(strings.qualityModeLabel, qualityMode)
+            }
+
+            sectionHeader(strings.sectionPipeline)
+            metricRow(strings.captureLatency, formattedMs(telemetry?.captureP50Ms))
+            metricRow(strings.encodeLatency, formattedMs(telemetry?.encodeP50Ms))
+            metricRow(strings.rtt, formattedMs(telemetry?.rttMs))
+            metricRow(strings.decodeLatency, formattedDecodeLatency)
+            if let queueWait = telemetry?.queueWaitP50Ms {
+                metricRow(strings.queueWaitLatency, formattedQueueLatency(queueWait))
+            }
+            metricRow(strings.renderLatency, formattedRenderLatency)
+            metricRow(strings.renderedFrames, "\(renderStats?.renderedFrameCount ?? 0)")
+
+            sectionHeader(strings.sectionTransport)
+            metricRow(strings.connectionLabel, formattedConnection)
+            metricRow(strings.droppedFrames, formattedDroppedFrames)
+            if let keyframes = telemetry?.keyframeRequests, keyframes > 0 {
+                metricRow(strings.keyframeRequestsLabel, "\(keyframes)")
+            }
             metricRow(strings.inputControl, formattedInputControl)
             if inputEnabled {
                 metricRow(strings.trackpadGesturesLabel, formattedGestureInterception)
@@ -362,20 +390,6 @@ private struct DiagnosticsHudCard: View {
             if let clickP50 = telemetry?.clickToDisplayP50Ms {
                 metricRow(strings.clickToDisplayLatency, formattedMs(clickP50))
             }
-            metricRow(strings.resolution, formattedResolution)
-            metricRow(strings.frameRate, formattedFps)
-            metricRow(strings.codec, telemetry?.codec ?? "—")
-            metricRow(strings.decoderBackend, telemetry?.decoderBackend ?? "—")
-            metricRow(strings.hardwareAcceleration, formattedHardwareAcceleration)
-            metricRow(strings.bitrate, formattedBitrate)
-            metricRow(strings.networkPath, telemetry?.networkPath ?? "—")
-            metricRow(strings.rtt, formattedMs(telemetry?.rttMs))
-            metricRow(strings.droppedFrames, formattedDroppedFrames)
-            metricRow(strings.captureLatency, formattedMs(telemetry?.captureP50Ms))
-            metricRow(strings.encodeLatency, formattedMs(telemetry?.encodeP50Ms))
-            metricRow(strings.decodeLatency, formattedDecodeLatency)
-            metricRow(strings.renderLatency, formattedRenderLatency)
-            metricRow(strings.renderedFrames, "\(renderStats?.renderedFrameCount ?? 0)")
 
             Divider()
                 .background(Color.white.opacity(0.2))
@@ -392,13 +406,24 @@ private struct DiagnosticsHudCard: View {
             }
         }
         .padding(12)
-        .frame(width: 320, alignment: .leading)
-        .background(Color.black.opacity(0.72))
+        .frame(width: 356, alignment: .leading)
+        .background(Color.black.opacity(0.75))
         .cornerRadius(10)
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .stroke(Color.white.opacity(0.16), lineWidth: 1)
         )
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Divider()
+                .background(Color.white.opacity(0.15))
+                .padding(.top, 2)
+            Text(title.uppercased())
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(.white.opacity(0.55))
+        }
     }
 
     private func metricRow(_ label: String, _ value: String) -> some View {
@@ -450,24 +475,74 @@ private struct DiagnosticsHudCard: View {
         }
     }
 
-    private var formattedResolution: String {
+    private var formattedResolutionAndFps: String {
+        let resText: String
         if let w = telemetry?.width, let h = telemetry?.height, w > 0, h > 0 {
-            return "\(w)x\(h)"
+            resText = "\(w)x\(h)"
+        } else if let res = resolution {
+            resText = "\(res.width)x\(res.height)"
+        } else {
+            resText = "—"
         }
-        if let res = resolution {
-            return "\(res.width)x\(res.height)"
+        if let fps = telemetry?.fps {
+            return String(format: "%@ @ %.1f FPS", resText, fps)
+        }
+        return resText
+    }
+
+    private var formattedEncoder: String {
+        formattedBackendWithAcceleration(
+            backend: telemetry?.encoderBackend,
+            hardwareAccelerated: telemetry?.encoderHardwareAccelerated
+        )
+    }
+
+    private var formattedDecoder: String {
+        formattedBackendWithAcceleration(
+            backend: telemetry?.decoderBackend,
+            hardwareAccelerated: telemetry?.hardwareAccelerated
+        )
+    }
+
+    private func formattedBackendWithAcceleration(
+        backend: String?,
+        hardwareAccelerated: Bool?
+    ) -> String {
+        let trimmed = backend?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let accelTag = hardwareAccelerated.map { $0 ? "HW" : "SW" }
+        if !trimmed.isEmpty, let accelTag {
+            return "\(trimmed) (\(accelTag))"
+        }
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if let accelTag {
+            return accelTag
         }
         return "—"
     }
 
-    private var formattedFps: String {
-        guard let fps = telemetry?.fps else { return "—" }
-        return String(format: "%.1f", fps)
-    }
-
-    private var formattedHardwareAcceleration: String {
-        guard let hw = telemetry?.hardwareAccelerated else { return "—" }
-        return strings.yesNo(hw)
+    private var formattedConnection: String {
+        guard let rawPath = telemetry?.networkPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawPath.isEmpty
+        else {
+            return "—"
+        }
+        let lower = rawPath.lowercased()
+        if lower == "direct" {
+            return strings.connectionDirect
+        }
+        if lower == "derp" || lower == "relayed" || lower == "relay" {
+            return strings.connectionRelayed
+        }
+        if lower.contains("derp") || lower.contains("relay") {
+            return "\(strings.connectionRelayed) · \(rawPath)"
+        }
+        if lower.hasPrefix("direct") {
+            let suffix = rawPath.dropFirst("direct".count).trimmingCharacters(in: .whitespaces)
+            return suffix.isEmpty ? strings.connectionDirect : "\(strings.connectionDirect) \(suffix)"
+        }
+        return rawPath
     }
 
     private var formattedBitrate: String {
@@ -479,6 +554,12 @@ private struct DiagnosticsHudCard: View {
     }
 
     private var formattedDroppedFrames: String {
+        if telemetry?.networkDroppedFrames != nil || telemetry?.renderSkippedFrames != nil {
+            let net = telemetry?.networkDroppedFrames ?? 0
+            let skip = max(telemetry?.renderSkippedFrames ?? 0, coalescedFrames)
+            let total = net + skip
+            return "\(total) (\(strings.droppedNetworkShort) \(net) / \(strings.droppedRenderSkipShort) \(skip))"
+        }
         let remoteDropped = telemetry?.droppedFrames ?? 0
         if coalescedFrames > 0 {
             return "\(remoteDropped) (+\(coalescedFrames))"
@@ -490,7 +571,25 @@ private struct DiagnosticsHudCard: View {
         if let stats = localDecodeStats {
             return String(format: "%.2f ms (p95 %.2f)", stats.p50Ms, stats.p95Ms)
         }
-        return formattedMs(telemetry?.decodeP50Ms)
+        if let decodeMs = telemetry?.decodeP50Ms {
+            let base = formattedMs(decodeMs)
+            if telemetry?.passthroughHandoff == true {
+                return "\(base) (\(strings.passthroughHandoffNote))"
+            }
+            return base
+        }
+        if telemetry?.passthroughHandoff == true {
+            return strings.passthroughHandoffNote
+        }
+        return "—"
+    }
+
+    private func formattedQueueLatency(_ value: Double) -> String {
+        let base = formattedMs(value)
+        if telemetry?.passthroughHandoff == true {
+            return "\(base) (\(strings.passthroughHandoffNote))"
+        }
+        return base
     }
 
     private var formattedRenderLatency: String {

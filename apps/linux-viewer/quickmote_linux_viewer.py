@@ -40,6 +40,7 @@ from viewer_core import (  # noqa: E402
     ViewerConfig,
     ViewportState,
     bgra_viewport_slice_bounds,
+    format_diagnostics_overlay,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized_viewport,
@@ -94,47 +95,19 @@ def format_diagnostics_text(
     else:
         input_state = loc.input_released
 
-    if telemetry is None:
-        lines = [
-            f"{loc.diagnostics_title}",
-            f"{loc.status}: {loc.waiting_for_video_stream}",
-            f"{loc.rendered_frames}: {rendered_frames}",
-            f"{loc.input_control}: {input_state}",
-            f"{loc.input_events_sent}: {local_input_events}",
-            loc.shortcut_hint,
-        ]
-        return "\n".join(lines)
-
+    overlay_text = format_diagnostics_overlay(telemetry, loc.language)
     events_sent = (
         telemetry.input_events_sent
-        if telemetry.input_events_sent is not None
+        if telemetry is not None and telemetry.input_events_sent is not None
         else local_input_events
     )
     lines = [
-        f"{loc.diagnostics_title}",
-        f"{loc.status}: {telemetry.status_text}",
-        f"{loc.resolution}: {telemetry.width} x {telemetry.height}",
-        f"{loc.frame_rate}: {telemetry.fps:.1f}",
-        f"{loc.codec}: {telemetry.codec}",
-        f"{loc.decoder_backend}: {telemetry.decoder_backend}",
-        f"{loc.hardware_acceleration}: {loc.yes_no(telemetry.hardware_accelerated)}",
-        f"{loc.bitrate}: {telemetry.bitrate_kbps:.0f} kbps",
-        f"{loc.network_path}: {telemetry.network_path}",
-        f"{loc.rtt}: {telemetry.rtt_ms:.2f} ms",
-        f"{loc.dropped_frames}: {telemetry.dropped_frames}",
-        f"{loc.capture_latency}: {telemetry.capture_p50_ms:.2f} ms",
-        f"{loc.encode_latency}: {telemetry.encode_p50_ms:.2f} ms",
-        f"{loc.decode_latency}: {telemetry.decode_p50_ms:.2f} ms",
-        f"{loc.render_latency}: {telemetry.render_p50_ms:.2f} ms",
+        overlay_text,
         f"{loc.rendered_frames}: {rendered_frames}",
         f"{loc.input_control}: {input_state}",
         f"{loc.input_events_sent}: {events_sent}",
+        loc.shortcut_hint,
     ]
-    if telemetry.click_to_display_p50_ms is not None:
-        lines.append(
-            f"{loc.click_to_display_latency}: {telemetry.click_to_display_p50_ms:.2f} ms"
-        )
-    lines.append(loc.shortcut_hint)
     return "\n".join(lines)
 
 

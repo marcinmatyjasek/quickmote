@@ -104,4 +104,67 @@ final class TelemetrySnapshotTests: XCTestCase {
         let roundTripped = try JSONDecoder().decode(TelemetrySnapshot.self, from: encoded)
         XCTAssertEqual(roundTripped, m3Snapshot)
     }
+
+    func testDecodesExtendedM7DiagnosticsFieldsAndPreservesLegacyCompatibility() throws {
+        // Minimal legacy JSON omits all M7.0 fields; they must decode as nil.
+        let legacyJson = """
+        {
+          "width": 1920,
+          "height": 1080,
+          "fps": 60.0
+        }
+        """
+        let legacy = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacy.width, 1920)
+        XCTAssertNil(legacy.encoderBackend)
+        XCTAssertNil(legacy.encoderHardwareAccelerated)
+        XCTAssertNil(legacy.queueWaitP50Ms)
+        XCTAssertNil(legacy.networkDroppedFrames)
+        XCTAssertNil(legacy.renderSkippedFrames)
+        XCTAssertNil(legacy.keyframeRequests)
+        XCTAssertNil(legacy.qualityMode)
+        XCTAssertNil(legacy.passthroughHandoff)
+
+        // Full extended M7.0 JSON payload.
+        let extendedJson = """
+        {
+          "width": 5120,
+          "height": 1440,
+          "fps": 60.0,
+          "codec": "HEVC",
+          "encoder_backend": "nvenc-cuda",
+          "encoder_hardware_accelerated": true,
+          "decoder_backend": "VideoToolbox",
+          "hardware_accelerated": true,
+          "bitrate_kbps": 32000.0,
+          "network_path": "direct",
+          "rtt_ms": 1.4,
+          "dropped_frames": 3,
+          "network_dropped_frames": 1,
+          "render_skipped_frames": 2,
+          "keyframe_requests": 4,
+          "capture_p50_ms": 2.1,
+          "encode_p50_ms": 3.5,
+          "decode_p50_ms": 0.4,
+          "queue_wait_p50_ms": 0.9,
+          "render_p50_ms": 1.1,
+          "quality_mode": "coding",
+          "passthrough_handoff": true,
+          "status_text": "Streaming"
+        }
+        """
+        let extended = try JSONDecoder().decode(TelemetrySnapshot.self, from: Data(extendedJson.utf8))
+        XCTAssertEqual(extended.encoderBackend, "nvenc-cuda")
+        XCTAssertEqual(extended.encoderHardwareAccelerated, true)
+        XCTAssertEqual(extended.queueWaitP50Ms, 0.9)
+        XCTAssertEqual(extended.networkDroppedFrames, 1)
+        XCTAssertEqual(extended.renderSkippedFrames, 2)
+        XCTAssertEqual(extended.keyframeRequests, 4)
+        XCTAssertEqual(extended.qualityMode, "coding")
+        XCTAssertEqual(extended.passthroughHandoff, true)
+
+        let encoded = try JSONEncoder().encode(extended)
+        let roundTripped = try JSONDecoder().decode(TelemetrySnapshot.self, from: encoded)
+        XCTAssertEqual(roundTripped, extended)
+    }
 }

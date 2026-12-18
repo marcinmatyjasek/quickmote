@@ -601,7 +601,8 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
             requestedDisplayId: options.displayId,
             requestedWidth: options.width,
             requestedHeight: options.height,
-            pixelFormat: options.pixelFormat
+            pixelFormat: options.pixelFormat,
+            scalePercent: options.scalePercent
         )
     } catch let error as DisplaySelectionError {
         switch error {

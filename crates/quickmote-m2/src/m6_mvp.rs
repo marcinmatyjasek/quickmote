@@ -59,10 +59,10 @@ use crate::cli::{
 };
 use crate::error::M2Error;
 use crate::runner::{
-    build_decoder_with_format, build_encoder, current_platform_id, host_keyframe_interval,
-    negotiation_offer, negotiation_offer_for_codec, preferred_wayland_capture_format,
-    run_click_latency_bench, run_clipboard_sync_loop, run_connected_client_session, BuiltEncoder,
-    M2SessionReport, SCHEMA_VERSION,
+    build_decoder_with_format_and_codec, build_encoder, current_platform_id,
+    host_keyframe_interval, negotiation_offer, negotiation_offer_for_codec,
+    preferred_wayland_capture_format, run_click_latency_bench, run_clipboard_sync_loop,
+    run_connected_client_session, BuiltEncoder, M2SessionReport, SCHEMA_VERSION,
 };
 use crate::sink::resolve_linux_viewer_script;
 
@@ -2697,8 +2697,12 @@ async fn measure_time_to_usable_and_loopback(
     let stream_start = Instant::now();
     let negotiated_codec = client.negotiated().codec;
     let host_encoder_backend = client.video_params().encoder_backend;
-    let mut decoder =
-        build_decoder_with_format(DecoderChoice::Auto, dimensions, PixelFormat::Bgra8)?;
+    let mut decoder = build_decoder_with_format_and_codec(
+        DecoderChoice::Auto,
+        dimensions,
+        PixelFormat::Bgra8,
+        negotiated_codec,
+    )?;
 
     let mut time_to_usable_ms: Option<f64> = None;
     let mut frames_decoded = 0u64;

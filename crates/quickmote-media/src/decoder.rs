@@ -294,6 +294,21 @@ pub fn build_ffmpeg_decoder_args(
     backend: DecoderBackendKind,
     config: &DecoderConfig,
 ) -> Result<Vec<String>, MediaError> {
+    build_ffmpeg_decoder_args_for_codec(backend, config, Codec::H264)
+}
+
+/// Builds deterministic `ffmpeg` command-line arguments for decoding Annex-B H.264 or HEVC
+/// Access Units from `pipe:0` into tightly packed raw frames (`bgra` or `nv12`) on `pipe:1`.
+///
+/// # Errors
+///
+/// Returns [`MediaError::InvalidDimensions`] if `config` fails validation, or
+/// [`MediaError::NoSuitableBackend`] if `backend` is [`DecoderBackendKind::Fake`].
+pub fn build_ffmpeg_decoder_args_for_codec(
+    backend: DecoderBackendKind,
+    config: &DecoderConfig,
+    codec: Codec,
+) -> Result<Vec<String>, MediaError> {
     config.validate()?;
 
     if backend == DecoderBackendKind::Fake {
@@ -324,7 +339,7 @@ pub fn build_ffmpeg_decoder_args(
 
     args.extend([
         "-f".to_string(),
-        "h264".to_string(),
+        codec.as_str().to_string(),
         "-i".to_string(),
         "pipe:0".to_string(),
         "-f".to_string(),
@@ -365,22 +380,32 @@ pub trait VideoDecoder: Send {
     fn flush(&mut self) -> Result<Vec<DecodedFrame>, MediaError>;
 }
 
-/// Validates that an incoming [`EncodedPacket`] carries H.264 Annex-B NAL units.
-fn validate_h264_packet(packet: &EncodedPacket) -> Result<(), MediaError> {
-    if packet.codec != Codec::H264 {
+/// Validates that an incoming [`EncodedPacket`] carries Annex-B NAL units for `expected_codec`.
+fn validate_encoded_packet(
+    packet: &EncodedPacket,
+    expected_codec: Codec,
+) -> Result<(), MediaError> {
+    if packet.codec != expected_codec {
         return Err(MediaError::InvalidConfig {
             reason: format!(
-                "H.264 decoder cannot decode packet with codec `{}`",
+                "{expected_codec} decoder cannot decode packet with codec `{}`",
                 packet.codec
             ),
         });
     }
     if parse_annex_b_nals(&packet.payload).is_empty() {
         return Err(MediaError::InvalidConfig {
-            reason: "encoded packet payload contains no valid Annex-B H.264 NAL units".to_string(),
+            reason: format!(
+                "encoded packet payload contains no valid Annex-B {expected_codec} NAL units"
+            ),
         });
     }
     Ok(())
+}
+
+/// Validates that an incoming [`EncodedPacket`] carries H.264 Annex-B NAL units.
+fn validate_h264_packet(packet: &EncodedPacket) -> Result<(), MediaError> {
+    validate_encoded_packet(packet, Codec::H264)
 }
 
 /// Deterministic in-memory H.264 decoder for fast pipeline testing without spawning external
@@ -604,6 +629,7 @@ struct StampedDecodedFrame {
 /// prevent OS pipe deadlocks and record accurate monotonic per-frame decode completion timestamps.
 pub struct FfmpegH264Decoder {
     backend: DecoderBackendKind,
+    codec: Codec,
     config: DecoderConfig,
     base_instant: Instant,
     child: Option<Child>,
@@ -645,11 +671,23 @@ impl FfmpegH264Decoder {
     /// [`MediaError::NoSuitableBackend`] if the policy selects an unavailable or unsupported
     /// backend, or [`MediaError::EncoderProcess`] if spawning or probing `ffmpeg` fails.
     pub fn new(config: DecoderConfig) -> Result<Self, MediaError> {
+        Self::new_with_codec(config, Codec::H264)
+    }
+
+    /// Creates an [`FfmpegH264Decoder`] for the requested `codec` (`H264` or `Hevc`) by probing
+    /// hardware accelerators at runtime and selecting a backend according to `config.policy`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidDimensions`] if `config` is invalid,
+    /// [`MediaError::NoSuitableBackend`] if the policy selects an unavailable or unsupported
+    /// backend, or [`MediaError::EncoderProcess`] if spawning or probing `ffmpeg` fails.
+    pub fn new_with_codec(config: DecoderConfig, codec: Codec) -> Result<Self, MediaError> {
         config.validate()?;
 
         match config.policy {
             DecoderSelectionPolicy::SoftwareOnly => {
-                Self::with_backend(DecoderBackendKind::SoftwareH264, config)
+                Self::with_backend_and_codec(DecoderBackendKind::SoftwareH264, config, codec)
             }
             DecoderSelectionPolicy::Manual(backend) => {
                 let available_hw = if backend.is_hardware() {
@@ -661,7 +699,7 @@ impl FfmpegH264Decoder {
                 if selected.is_hardware() {
                     probe_ffmpeg_decoder_usable(selected)?;
                 }
-                Self::with_backend(selected, config)
+                Self::with_backend_and_codec(selected, config, codec)
             }
             DecoderSelectionPolicy::AutoHardwareFirst => {
                 let available_hw = probe_ffmpeg_hwaccels();
@@ -670,17 +708,19 @@ impl FfmpegH264Decoder {
                         continue;
                     }
                     if probe_ffmpeg_decoder_usable(candidate).is_ok() {
-                        if let Ok(decoder) = Self::with_backend(candidate, config.clone()) {
+                        if let Ok(decoder) =
+                            Self::with_backend_and_codec(candidate, config.clone(), codec)
+                        {
                             return Ok(decoder);
                         }
                     }
                 }
-                Self::with_backend(DecoderBackendKind::SoftwareH264, config)
+                Self::with_backend_and_codec(DecoderBackendKind::SoftwareH264, config, codec)
             }
         }
     }
 
-    /// Spawns an `ffmpeg` decoder subprocess explicitly configured for `backend` and `config`.
+    /// Spawns an `ffmpeg` H.264 decoder subprocess explicitly configured for `backend` and `config`.
     ///
     /// # Errors
     ///
@@ -690,7 +730,22 @@ impl FfmpegH264Decoder {
         backend: DecoderBackendKind,
         config: DecoderConfig,
     ) -> Result<Self, MediaError> {
-        let args = build_ffmpeg_decoder_args(backend, &config)?;
+        Self::with_backend_and_codec(backend, config, Codec::H264)
+    }
+
+    /// Spawns an `ffmpeg` decoder subprocess explicitly configured for `backend`, `config`, and
+    /// `codec` (`H264` or `Hevc`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidDimensions`] or [`MediaError::NoSuitableBackend`] if arguments
+    /// cannot be built, or [`MediaError::EncoderProcess`] if spawning `ffmpeg` fails.
+    pub fn with_backend_and_codec(
+        backend: DecoderBackendKind,
+        config: DecoderConfig,
+        codec: Codec,
+    ) -> Result<Self, MediaError> {
+        let args = build_ffmpeg_decoder_args_for_codec(backend, &config, codec)?;
         let bytes_per_frame = config
             .output_format
             .bytes_per_frame(config.dimensions.width, config.dimensions.height)
@@ -783,6 +838,7 @@ impl FfmpegH264Decoder {
 
         Ok(Self {
             backend,
+            codec,
             config,
             base_instant: Instant::now(),
             child: Some(child),
@@ -935,9 +991,10 @@ impl VideoDecoder for FfmpegH264Decoder {
                 message: "cannot decode after flush() has been called".to_string(),
             });
         }
-        validate_h264_packet(packet)?;
+        validate_encoded_packet(packet, self.codec)?;
 
-        let is_keyframe = packet.is_keyframe || contains_keyframe(&packet.payload);
+        let is_keyframe =
+            packet.is_keyframe || (self.codec == Codec::H264 && contains_keyframe(&packet.payload));
         if !self.seen_keyframe {
             if !is_keyframe {
                 return Ok(Vec::new());

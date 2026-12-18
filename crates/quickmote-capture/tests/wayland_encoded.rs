@@ -354,6 +354,7 @@ fn non_linux_connect_returns_unsupported_platform() {
     let config = WaylandEncodedConfig {
         width: 1920,
         height: 1080,
+        scale_percent: 100,
         fps: 60,
         bitrate_kbps: 8000,
         gop_size: 120,
@@ -379,6 +380,7 @@ fn wayland_encoded_config_preserves_pipeline_and_portal_settings() {
     let config = WaylandEncodedConfig {
         width: 1920,
         height: 1080,
+        scale_percent: 100,
         fps: 60,
         bitrate_kbps: 8000,
         gop_size: 120,
@@ -603,4 +605,42 @@ fn ultrawide_5120x1440_selects_direct_hevc_pipeline_and_parses_hevc_ready_line()
     assert_eq!(parsed.encoder, DirectEncoderKind::NvencCuda);
     assert_eq!(parsed.stream_width, 5120);
     assert_eq!(parsed.stream_height, 1440);
+}
+
+#[test]
+fn wayland_encoded_bridge_script_passes_python_syntax_and_scaling_invariants() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let script = quickmote_capture::WAYLAND_ENCODED_BRIDGE_SCRIPT;
+    let mut child = Command::new("python3")
+        .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 for WAYLAND_ENCODED_BRIDGE_SCRIPT syntax check");
+    child
+        .stdin
+        .take()
+        .expect("python3 stdin")
+        .write_all(script.as_bytes())
+        .expect("write script to python3 stdin");
+    let output = child.wait_with_output().expect("wait for python3");
+    assert!(
+        output.status.success(),
+        "WAYLAND_ENCODED_BRIDGE_SCRIPT has Python syntax error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Native resolution scaling and READY reporting invariants.
+    assert!(script.contains("QUICKMOTE_SCALE_PERCENT"));
+    assert!(script.contains("scaled_w = (raw_w * scale_percent) // 100"));
+    assert!(script.contains("stream_width={eff_w} stream_height={eff_h}"));
+    assert!(!script.contains("stream_width={stream_w} stream_height={stream_h}"));
+    // Mutter direct path must clean up and classify encoder_unavailable on pipeline resolution errors.
+    assert!(script.contains("stop_mutter()\n            emit_error(\"encoder_unavailable\""));
+    // HEVC flag check must reference stream_codec (not undefined active_codec).
+    assert!(script.contains("if stream_codec == \"hevc\":"));
+    assert!(!script.contains("active_codec"));
 }

@@ -374,6 +374,12 @@ class TestHostEventParser(unittest.TestCase):
             HostEvent(kind="connected"),
         )
         self.assertEqual(
+            parse_host_event_line(
+                "QUICKMOTE_HOST_EVENT connected pipeline=direct-gst:nvenc-cuda codec=hevc resolution=5120x1440 hw=true"
+            ),
+            HostEvent(kind="connected"),
+        )
+        self.assertEqual(
             parse_host_event_line("QUICKMOTE_HOST_EVENT disconnected"),
             HostEvent(kind="disconnected"),
         )
@@ -458,6 +464,64 @@ class TestAppSettingsPersistence(unittest.TestCase):
 
             (cfg_dir / "gui-settings.json").write_text("{corrupt", encoding="utf-8")
             self.assertEqual(load_settings(config_dir=cfg_dir), AppSettings())
+
+    def test_settings_quality_profile_resolution_scale_and_bitrate_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "qm-m7-cfg"
+
+            # Legacy JSON without quality_profile / resolution_scale / max_bitrate_kbps loads cleanly
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            legacy_json = {
+                "lang": "pl",
+                "host_port": 4433,
+                "cursor_mode": "local",
+                "input_mode": "auto-translate",
+                "portable": False,
+                "allow_loopback": False,
+                "host_fps": 60,
+                "reconnect_window_secs": 120,
+            }
+            (cfg_dir / "gui-settings.json").write_text(
+                json.dumps(legacy_json), encoding="utf-8"
+            )
+            loaded_legacy = load_settings(config_dir=cfg_dir)
+            self.assertEqual(loaded_legacy.lang, "pl")
+            self.assertEqual(loaded_legacy.quality_profile, "auto")
+            self.assertEqual(loaded_legacy.resolution_scale, "auto")
+            self.assertIsNone(loaded_legacy.max_bitrate_kbps)
+
+            # Invalid values fall back to safe defaults
+            invalid_settings = AppSettings.from_dict(
+                {
+                    "quality_profile": "turbo-invalid",
+                    "resolution_scale": "200",
+                    "max_bitrate_kbps": -500,
+                }
+            )
+            self.assertEqual(invalid_settings.quality_profile, "auto")
+            self.assertEqual(invalid_settings.resolution_scale, "auto")
+            self.assertIsNone(invalid_settings.max_bitrate_kbps)
+
+            bool_bitrate = AppSettings.from_dict({"max_bitrate_kbps": True})
+            self.assertIsNone(bool_bitrate.max_bitrate_kbps)
+
+            # Round-trip save & load with valid M7 settings
+            custom = AppSettings(
+                lang="en",
+                host_port=4455,
+                cursor_mode="embedded",
+                input_mode="physical",
+                portable=False,
+                allow_loopback=True,
+                host_fps=60,
+                reconnect_window_secs=120,
+                quality_profile="coding",
+                resolution_scale="75",
+                max_bitrate_kbps=25000,
+            )
+            save_settings(custom, config_dir=cfg_dir)
+            reloaded = load_settings(config_dir=cfg_dir)
+            self.assertEqual(reloaded, custom)
 
 
 class TestAppLocalization(unittest.TestCase):
@@ -812,12 +876,60 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
             ],
         )
 
-        # Host command on loopback automatically adds --allow-loopback
+        # Host command on loopback automatically adds --allow-loopback and omits
+        # hardcoded --width/--height/--bitrate-kbps so the host uses native display resolution.
         host_loop = builder.host_cmd(
             bind_addr="127.0.0.1:4433", cursor_mode="embedded", fps=60
         )
         self.assertIn("--allow-loopback", host_loop)
         self.assertIn("embedded", host_loop)
+        self.assertNotIn("--width", host_loop)
+        self.assertNotIn("--height", host_loop)
+        self.assertNotIn("--bitrate-kbps", host_loop)
+
+        # Explicit resolution and bitrate overrides are forwarded cleanly when provided.
+        host_custom = builder.host_cmd(
+            bind_addr="127.0.0.1:4433",
+            cursor_mode="local",
+            fps=60,
+            width=3840,
+            height=1080,
+            bitrate_kbps=36000,
+        )
+        self.assertIn("--width", host_custom)
+        self.assertIn("3840", host_custom)
+        self.assertIn("--height", host_custom)
+        self.assertIn("1080", host_custom)
+        self.assertIn("--bitrate-kbps", host_custom)
+        self.assertIn("36000", host_custom)
+        self.assertNotIn("--quality-profile", host_custom)
+        self.assertNotIn("--resolution-scale", host_custom)
+
+        # Non-default quality_profile and resolution_scale are forwarded; defaults are omitted.
+        host_m7 = builder.host_cmd(
+            bind_addr=addr,
+            cursor_mode="local",
+            fps=60,
+            bitrate_kbps=18000,
+            quality_profile="ultra-low-latency",
+            resolution_scale="75",
+        )
+        self.assertIn("--bitrate-kbps", host_m7)
+        self.assertIn("18000", host_m7)
+        self.assertIn("--quality-profile", host_m7)
+        self.assertEqual(host_m7[host_m7.index("--quality-profile") + 1], "ultra-low-latency")
+        self.assertIn("--resolution-scale", host_m7)
+        self.assertEqual(host_m7[host_m7.index("--resolution-scale") + 1], "75")
+
+        host_defaults = builder.host_cmd(
+            bind_addr=addr,
+            quality_profile="auto",
+            resolution_scale="auto",
+            bitrate_kbps=None,
+        )
+        self.assertNotIn("--quality-profile", host_defaults)
+        self.assertNotIn("--resolution-scale", host_defaults)
+        self.assertNotIn("--bitrate-kbps", host_defaults)
 
         # Connect command
         self.assertEqual(

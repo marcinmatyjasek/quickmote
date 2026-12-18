@@ -77,6 +77,17 @@ final class AppLocalizationTests: XCTestCase {
         XCTAssertNotEqual(en.permissionMissingBadge, pl.permissionMissingBadge)
         XCTAssertNotEqual(en.openAccessibilitySettings, pl.openAccessibilitySettings)
         XCTAssertNotEqual(en.openInputMonitoringSettings, pl.openInputMonitoringSettings)
+        XCTAssertNotEqual(en.qualityProfileLabel, pl.qualityProfileLabel)
+        XCTAssertNotEqual(en.qualityProfileAuto, pl.qualityProfileAuto)
+        XCTAssertNotEqual(en.qualityProfileCoding, pl.qualityProfileCoding)
+        XCTAssertNotEqual(en.qualityProfileBalanced, pl.qualityProfileBalanced)
+        XCTAssertNotEqual(en.qualityProfileUltraLowLatency, pl.qualityProfileUltraLowLatency)
+        XCTAssertNotEqual(en.qualityProfileMaxQuality, pl.qualityProfileMaxQuality)
+        XCTAssertNotEqual(en.resolutionScaleLabel, pl.resolutionScaleLabel)
+        XCTAssertNotEqual(en.resolutionScaleAuto, pl.resolutionScaleAuto)
+        XCTAssertNotEqual(en.resolutionScaleNative, pl.resolutionScaleNative)
+        XCTAssertNotEqual(en.maxBitrateLabel, pl.maxBitrateLabel)
+        XCTAssertNotEqual(en.maxBitrateHelp, pl.maxBitrateHelp)
     }
 
     func testAppLanguageParsing() {

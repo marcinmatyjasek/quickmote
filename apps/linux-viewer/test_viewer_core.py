@@ -45,6 +45,7 @@ from viewer_core import (
     ViewerConfig,
     ViewportState,
     bgra_viewport_slice_bounds,
+    format_diagnostics_overlay,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized,
@@ -156,6 +157,53 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertIsNone(snap.input_enabled)
         self.assertIsNone(snap.input_events_sent)
         self.assertIsNone(snap.click_to_display_p50_ms)
+        self.assertIsNone(snap.encoder_backend)
+        self.assertIsNone(snap.encoder_hardware_accelerated)
+        self.assertIsNone(snap.queue_wait_p50_ms)
+        self.assertIsNone(snap.network_dropped_frames)
+        self.assertIsNone(snap.render_skipped_frames)
+        self.assertIsNone(snap.keyframe_requests)
+        self.assertIsNone(snap.quality_mode)
+        self.assertIsNone(snap.passthrough_handoff)
+
+    def test_decode_telemetry_with_extended_m7_diagnostics_fields(self) -> None:
+        extended = {
+            **SAMPLE_TELEMETRY_DICT,
+            "encoder_backend": "videotoolbox-hevc",
+            "encoder_hardware_accelerated": True,
+            "queue_wait_p50_ms": 0.45,
+            "network_dropped_frames": 2,
+            "render_skipped_frames": 3,
+            "keyframe_requests": 4,
+            "quality_mode": "coding",
+            "passthrough_handoff": True,
+        }
+        snap = TelemetrySnapshot.from_dict(extended)
+        self.assertEqual(snap.encoder_backend, "videotoolbox-hevc")
+        self.assertTrue(snap.encoder_hardware_accelerated)
+        self.assertAlmostEqual(snap.queue_wait_p50_ms or 0.0, 0.45, places=3)
+        self.assertEqual(snap.network_dropped_frames, 2)
+        self.assertEqual(snap.render_skipped_frames, 3)
+        self.assertEqual(snap.keyframe_requests, 4)
+        self.assertEqual(snap.quality_mode, "coding")
+        self.assertTrue(snap.passthrough_handoff)
+
+        # Reject invalid types for extended optional fields
+        invalid_cases = [
+            ("encoder_backend", 123),
+            ("encoder_hardware_accelerated", "yes"),
+            ("queue_wait_p50_ms", True),
+            ("network_dropped_frames", -1),
+            ("render_skipped_frames", False),
+            ("keyframe_requests", "4"),
+            ("quality_mode", 99),
+            ("passthrough_handoff", 1),
+        ]
+        for key, bad_val in invalid_cases:
+            with self.subTest(key=key, bad_val=bad_val):
+                bad = {**SAMPLE_TELEMETRY_DICT, key: bad_val}
+                with self.assertRaises(PipeProtocolError):
+                    TelemetrySnapshot.from_dict(bad)
 
     def test_read_next_packet_from_stream_and_clean_eof(self) -> None:
         bgra = b"\x01\x02\x03\x04"
@@ -758,6 +806,52 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertIn("Rozdzielczość", pl_text)
         self.assertIn("Akceleracja sprzętowa", pl_text)
         self.assertIn("Zwolnione", pl_text)
+
+    def test_format_diagnostics_overlay_en_and_pl(self) -> None:
+        extended = TelemetrySnapshot.from_dict(
+            {
+                **SAMPLE_TELEMETRY_DICT,
+                "codec": "hevc",
+                "encoder_backend": "nvenc-cuda",
+                "encoder_hardware_accelerated": True,
+                "queue_wait_p50_ms": 0.6,
+                "network_dropped_frames": 1,
+                "render_skipped_frames": 2,
+                "keyframe_requests": 3,
+                "quality_mode": "coding",
+                "passthrough_handoff": True,
+            }
+        )
+
+        en_overlay = format_diagnostics_overlay(extended, "en")
+        self.assertIn("Diagnostics", en_overlay)
+        self.assertIn("1920 x 1080 @ 59.9 FPS", en_overlay)
+        self.assertIn("Codec: hevc", en_overlay)
+        self.assertIn("Encoder: nvenc-cuda (HW)", en_overlay)
+        self.assertIn("Decoder: vaapi (HW)", en_overlay)
+        self.assertIn("Queue wait (p50): 0.60 ms", en_overlay)
+        self.assertIn("Dropped frames: 1 (network: 1, render skipped: 2)", en_overlay)
+        self.assertIn("Keyframe requests: 3", en_overlay)
+        self.assertIn("Quality mode: coding", en_overlay)
+        self.assertIn("Passthrough handoff: Yes", en_overlay)
+        self.assertIn("Network path: tailscale-direct", en_overlay)
+
+        pl_overlay = format_diagnostics_overlay(extended, "pl")
+        self.assertIn("Diagnostyka", pl_overlay)
+        self.assertIn("Rozdzielczość: 1920 x 1080 @ 59.9 FPS", pl_overlay)
+        self.assertIn("Kodek: hevc", pl_overlay)
+        self.assertIn("Enkoder: nvenc-cuda (HW)", pl_overlay)
+        self.assertIn("Dekoder: vaapi (HW)", pl_overlay)
+        self.assertIn("Oczekiwanie w kolejce (p50): 0.60 ms", pl_overlay)
+        self.assertIn("Pominięte klatki: 1 (sieć: 1, pominięte w renderze: 2)", pl_overlay)
+        self.assertIn("Żądania klatek kluczowych: 3", pl_overlay)
+        self.assertIn("Tryb jakości: coding", pl_overlay)
+        self.assertIn("Przekazanie passthrough: Tak", pl_overlay)
+        self.assertIn("Ścieżka sieciowa: tailscale-direct", pl_overlay)
+
+        # None snapshot renders waiting banner cleanly in both languages
+        self.assertIn("Waiting for video stream...", format_diagnostics_overlay(None, "en"))
+        self.assertIn("Oczekiwanie na strumień wideo...", format_diagnostics_overlay(None, "pl"))
 
 
 class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):

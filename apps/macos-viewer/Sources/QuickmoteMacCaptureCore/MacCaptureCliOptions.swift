@@ -85,6 +85,7 @@ public enum MacCaptureCliParseError: Error, Equatable, CustomStringConvertible {
 public struct MacCaptureCliOptions: Equatable, Sendable {
     public var width: UInt32
     public var height: UInt32
+    public var scalePercent: UInt32
     public var fps: UInt32
     public var pixelFormat: MacCapturePixelFormat
     public var displayId: UInt32?
@@ -98,6 +99,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public init(
         width: UInt32 = 0,
         height: UInt32 = 0,
+        scalePercent: UInt32 = 100,
         fps: UInt32 = 60,
         pixelFormat: MacCapturePixelFormat = .nv12,
         displayId: UInt32? = nil,
@@ -110,6 +112,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     ) {
         self.width = width
         self.height = height
+        self.scalePercent = scalePercent
         self.fps = fps
         self.pixelFormat = pixelFormat
         self.displayId = displayId
@@ -127,6 +130,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     Options:
       --width <u32>                 Output frame width (0 = native display width, default: 0)
       --height <u32>                Output frame height (0 = native display height, default: 0)
+      --scale-percent <u32>         Scale native display resolution (50..100, default: 100)
       --fps <u32>                   Target frame rate (default: 60)
       --pixel-format <nv12|bgra8>   Output pixel layout (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
@@ -181,6 +185,13 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
                 }
                 options.height = parsed
+
+            case "--scale-percent":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = UInt32(raw), (50...100).contains(parsed) else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.scalePercent = parsed
 
             case "--fps":
                 let raw = try requireValue(flag: flag, inline: inlineValue)

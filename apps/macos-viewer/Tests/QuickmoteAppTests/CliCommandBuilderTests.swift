@@ -216,12 +216,53 @@ final class CliCommandBuilderTests: XCTestCase {
                 "--source", "macos",
                 "--input", "macos",
                 "--encoder", "videotoolbox",
-                "--width", "2560",
-                "--height", "1440",
                 "--cursor", "local",
                 "--fps", "60",
             ]
         )
+        XCTAssertFalse(tailscaleArgs.contains("--width"))
+        XCTAssertFalse(tailscaleArgs.contains("--height"))
+        XCTAssertFalse(tailscaleArgs.contains("--bitrate-kbps"))
+        XCTAssertFalse(tailscaleArgs.contains("--quality-profile"))
+        XCTAssertFalse(tailscaleArgs.contains("--resolution-scale"))
+
+        let customArgs = CliCommandBuilder.hostServe(
+            bindAddress: Self.sampleTailscaleAddr,
+            cursorMode: .local,
+            fps: 60,
+            allowLoopback: false,
+            width: 3840,
+            height: 1080,
+            bitrateKbps: 36_000,
+            qualityProfile: .coding,
+            resolutionScale: .scale75
+        )
+        XCTAssertTrue(customArgs.contains("--width"))
+        XCTAssertTrue(customArgs.contains("3840"))
+        XCTAssertTrue(customArgs.contains("--height"))
+        XCTAssertTrue(customArgs.contains("1080"))
+        XCTAssertTrue(customArgs.contains("--quality-profile"))
+        XCTAssertTrue(customArgs.contains("coding"))
+        XCTAssertTrue(customArgs.contains("--resolution-scale"))
+        XCTAssertTrue(customArgs.contains("75"))
+        XCTAssertTrue(customArgs.contains("--bitrate-kbps"))
+        XCTAssertTrue(customArgs.contains("36000"))
+
+        let ultraLowLatencyNativeArgs = CliCommandBuilder.hostServe(
+            bindAddress: Self.sampleTailscaleAddr,
+            cursorMode: .local,
+            fps: 60,
+            allowLoopback: false,
+            bitrateKbps: 18_000,
+            qualityProfile: .ultraLowLatency,
+            resolutionScale: .native
+        )
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("--quality-profile"))
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("ultra-low-latency"))
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("--resolution-scale"))
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("native"))
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("--bitrate-kbps"))
+        XCTAssertTrue(ultraLowLatencyNativeArgs.contains("18000"))
 
         let loopbackArgs = CliCommandBuilder.hostServe(
             bindAddress: "127.0.0.1:4433",
@@ -267,6 +308,10 @@ final class CliCommandBuilderTests: XCTestCase {
         )
         XCTAssertEqual(
             HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT connected"),
+            .connected
+        )
+        XCTAssertEqual(
+            HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT connected pipeline=direct-gst:nvenc-cuda codec=hevc resolution=5120x1440 hw=true"),
             .connected
         )
         XCTAssertEqual(

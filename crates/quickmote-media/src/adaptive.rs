@@ -37,6 +37,169 @@ impl fmt::Display for AdaptationMode {
     }
 }
 
+/// High-level streaming quality profile controlling bitrate scaling, frame-rate targets,
+/// congestion sensitivity, and still-image sharpness restoration cadence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QualityProfile {
+    /// Automatic balanced defaults suitable for general desktop streaming.
+    #[default]
+    Auto,
+    /// Optimized for IDEs, terminals, and dense text: higher bitrate and rapid sharpness restore.
+    Coding,
+    /// Balanced visual fidelity and latency for mixed desktop and media workloads.
+    Balanced,
+    /// Minimizes end-to-end latency with leaner bitrates and stricter congestion backoff.
+    UltraLowLatency,
+    /// Maximizes visual sharpness and detail with generous bitrate headroom.
+    MaximumQuality,
+}
+
+impl QualityProfile {
+    /// Returns the canonical lowercase CLI/telemetry identifier for this quality profile.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Coding => "coding",
+            Self::Balanced => "balanced",
+            Self::UltraLowLatency => "ultra-low-latency",
+            Self::MaximumQuality => "max-quality",
+        }
+    }
+
+    /// Parses a quality profile from a case-insensitive string identifier.
+    #[must_use]
+    pub fn parse_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "coding" => Some(Self::Coding),
+            "balanced" => Some(Self::Balanced),
+            "ultra-low-latency" => Some(Self::UltraLowLatency),
+            "max-quality" | "maximum-quality" => Some(Self::MaximumQuality),
+            _ => None,
+        }
+    }
+
+    /// Returns the nominal target frame rate in frames per second for this profile.
+    #[must_use]
+    pub const fn target_fps(self) -> u32 {
+        match self {
+            Self::Auto | Self::Coding | Self::Balanced | Self::MaximumQuality => 60,
+            Self::UltraLowLatency => 120,
+        }
+    }
+
+    /// Returns the bitrate multiplier percentage applied to automatic base bitrate calculation.
+    #[must_use]
+    pub const fn bitrate_scale_percent(self) -> u32 {
+        match self {
+            Self::Auto | Self::Balanced => 100,
+            Self::Coding => 125,
+            Self::UltraLowLatency => 80,
+            Self::MaximumQuality => 150,
+        }
+    }
+
+    /// Returns the number of consecutive still frames after motion before requesting a
+    /// sharpness-restoring keyframe.
+    #[must_use]
+    pub const fn still_hold_frames(self) -> u32 {
+        match self {
+            Self::Auto | Self::Balanced => 6,
+            Self::Coding => 3,
+            Self::UltraLowLatency => 10,
+            Self::MaximumQuality => 2,
+        }
+    }
+
+    /// Builds a validated [`AdaptiveControllerConfig`] tailored to this profile for the given
+    /// `base_bitrate_kbps` and `max_fps`.
+    #[must_use]
+    pub fn to_adaptive_config(
+        self,
+        base_bitrate_kbps: u32,
+        max_fps: u32,
+    ) -> AdaptiveControllerConfig {
+        let safe_base = base_bitrate_kbps.max(500);
+        let initial_scaled =
+            (u64::from(safe_base) * u64::from(self.bitrate_scale_percent()) + 50) / 100;
+        let initial_bitrate_kbps = u32::try_from(initial_scaled)
+            .unwrap_or(90_000)
+            .clamp(500, 90_000);
+
+        let (min_div, max_mult_pct, loss_pct, rtt_ms, motion_thresh) = match self {
+            Self::Auto | Self::Balanced => (6u32, 150u64, 1.0, 50.0, 0.015),
+            Self::Coding => (4u32, 160u64, 1.5, 60.0, 0.012),
+            Self::UltraLowLatency => (8u32, 130u64, 0.5, 30.0, 0.020),
+            Self::MaximumQuality => (4u32, 175u64, 2.0, 75.0, 0.010),
+        };
+
+        let min_bitrate_kbps = (initial_bitrate_kbps / min_div)
+            .clamp(500, initial_bitrate_kbps)
+            .max(1);
+        let max_scaled = (u64::from(initial_bitrate_kbps) * max_mult_pct + 50) / 100;
+        let max_bitrate_kbps = u32::try_from(max_scaled)
+            .unwrap_or(100_000)
+            .clamp(initial_bitrate_kbps, 100_000);
+
+        let effective_max_fps = if max_fps == 0 {
+            self.target_fps()
+        } else {
+            max_fps
+        };
+        let min_fps = match self {
+            Self::Auto | Self::Balanced => 24.min(effective_max_fps).max(1),
+            Self::Coding | Self::MaximumQuality => 20.min(effective_max_fps).max(1),
+            Self::UltraLowLatency => 30.min(effective_max_fps).max(1),
+        };
+
+        AdaptiveControllerConfig {
+            min_bitrate_kbps,
+            max_bitrate_kbps,
+            initial_bitrate_kbps,
+            min_fps,
+            max_fps: effective_max_fps,
+            loss_backoff_threshold_pct: loss_pct,
+            high_rtt_threshold_ms: rtt_ms,
+            motion_threshold: motion_thresh,
+            still_hold_frames: self.still_hold_frames(),
+        }
+    }
+}
+
+impl fmt::Display for QualityProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Chroma subsampling format for encoded video streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChromaSubsampling {
+    /// Standard 4:2:0 chroma subsampling with universal hardware encode/decode support.
+    #[default]
+    Yuv420,
+    /// Experimental 4:4:4 full-chroma mode for ultra-crisp colored text when supported.
+    Yuv444Experimental,
+}
+
+impl ChromaSubsampling {
+    /// Returns the canonical lowercase identifier for this chroma subsampling format.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "yuv420",
+            Self::Yuv444Experimental => "yuv444-experimental",
+        }
+    }
+}
+
+impl fmt::Display for ChromaSubsampling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Configuration bounds and thresholds for [`AdaptiveQualityController`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveControllerConfig {

@@ -1,7 +1,8 @@
 use quickmote_media::{
     estimate_frame_motion, generate_text_sharpness_test_frame, AdaptationMode,
-    AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget, FrameRateAccounting,
-    FrameRateAccountingSummary, MediaError, NetworkFeedback, PixelFormat,
+    AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget, ChromaSubsampling,
+    FrameRateAccounting, FrameRateAccountingSummary, MediaError, NetworkFeedback, PixelFormat,
+    QualityProfile,
 };
 
 #[test]
@@ -400,4 +401,96 @@ fn frame_rate_accounting_validates_nominal_fps_and_handles_empty_window() {
     assert_eq!(empty.unintended_drop_rate_pct, 0.0);
     assert_eq!(empty.adapted_delivery_ratio, 0.0);
     assert_eq!(empty.intentional_fps_reduction_frames, 0.0);
+}
+
+#[test]
+fn quality_profiles_parse_display_defaults_and_generate_valid_adaptive_configs() {
+    assert_eq!(QualityProfile::default(), QualityProfile::Auto);
+
+    let all_profiles = [
+        (QualityProfile::Auto, "auto", 60, 100, 6),
+        (QualityProfile::Coding, "coding", 60, 125, 3),
+        (QualityProfile::Balanced, "balanced", 60, 100, 6),
+        (
+            QualityProfile::UltraLowLatency,
+            "ultra-low-latency",
+            120,
+            80,
+            10,
+        ),
+        (QualityProfile::MaximumQuality, "max-quality", 60, 150, 2),
+    ];
+
+    for (profile, expected_str, expected_fps, expected_scale, expected_hold) in all_profiles {
+        assert_eq!(profile.as_str(), expected_str);
+        assert_eq!(profile.to_string(), expected_str);
+        assert_eq!(QualityProfile::parse_str(expected_str), Some(profile));
+        assert_eq!(
+            QualityProfile::parse_str(&expected_str.to_ascii_uppercase()),
+            Some(profile)
+        );
+        assert_eq!(profile.target_fps(), expected_fps);
+        assert_eq!(profile.bitrate_scale_percent(), expected_scale);
+        assert_eq!(profile.still_hold_frames(), expected_hold);
+
+        let cfg = profile.to_adaptive_config(12_000, 60);
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("profile {profile} config must validate: {e}"));
+        assert_eq!(cfg.max_fps, 60);
+        assert_eq!(cfg.still_hold_frames, expected_hold);
+        assert!(cfg.min_bitrate_kbps <= cfg.initial_bitrate_kbps);
+        assert!(cfg.initial_bitrate_kbps <= cfg.max_bitrate_kbps);
+
+        // Controller construction must also succeed for every profile.
+        let controller = AdaptiveQualityController::new(cfg.clone())
+            .expect("controller must accept profile config");
+        assert_eq!(
+            controller.current_target().bitrate_kbps,
+            cfg.initial_bitrate_kbps
+        );
+    }
+
+    assert_eq!(
+        QualityProfile::parse_str("maximum-quality"),
+        Some(QualityProfile::MaximumQuality)
+    );
+    assert_eq!(QualityProfile::parse_str("invalid-profile"), None);
+
+    // Relative ordering of initial bitrates across profiles for the same base bitrate.
+    let ull = QualityProfile::UltraLowLatency.to_adaptive_config(20_000, 60);
+    let bal = QualityProfile::Balanced.to_adaptive_config(20_000, 60);
+    let coding = QualityProfile::Coding.to_adaptive_config(20_000, 60);
+    let max_q = QualityProfile::MaximumQuality.to_adaptive_config(20_000, 60);
+    assert!(ull.initial_bitrate_kbps < bal.initial_bitrate_kbps);
+    assert!(bal.initial_bitrate_kbps < coding.initial_bitrate_kbps);
+    assert!(coding.initial_bitrate_kbps < max_q.initial_bitrate_kbps);
+
+    // Edge cases: zero max_fps falls back to profile.target_fps(), low fps clamps min_fps cleanly.
+    let zero_fps_cfg = QualityProfile::UltraLowLatency.to_adaptive_config(10_000, 0);
+    zero_fps_cfg
+        .validate()
+        .expect("zero max_fps falls back cleanly");
+    assert_eq!(zero_fps_cfg.max_fps, 120);
+
+    let low_fps_cfg = QualityProfile::Coding.to_adaptive_config(500, 15);
+    low_fps_cfg
+        .validate()
+        .expect("low fps and bitrate validate cleanly");
+    assert_eq!(low_fps_cfg.max_fps, 15);
+    assert!(low_fps_cfg.min_fps <= 15);
+}
+
+#[test]
+fn chroma_subsampling_defaults_and_strings() {
+    assert_eq!(ChromaSubsampling::default(), ChromaSubsampling::Yuv420);
+    assert_eq!(ChromaSubsampling::Yuv420.as_str(), "yuv420");
+    assert_eq!(ChromaSubsampling::Yuv420.to_string(), "yuv420");
+    assert_eq!(
+        ChromaSubsampling::Yuv444Experimental.as_str(),
+        "yuv444-experimental"
+    );
+    assert_eq!(
+        ChromaSubsampling::Yuv444Experimental.to_string(),
+        "yuv444-experimental"
+    );
 }
