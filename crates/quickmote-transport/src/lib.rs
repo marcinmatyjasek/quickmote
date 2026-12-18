@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod error;
 pub mod impairment;
 pub mod input;
+mod pacing;
 pub mod quic;
 pub mod session;
 pub mod tailscale;

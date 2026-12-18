@@ -25,6 +25,7 @@ use crate::clipboard::{
 use crate::error::TransportError;
 use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
+use crate::pacing::VideoPacer;
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
     write_control_message, ControlStreamReader, TransportTimeouts, TAILSCALE_SAFE_DATAGRAM_BYTES,
@@ -49,8 +50,8 @@ const RETRANSMIT_CACHE_CAPACITY: usize = 16;
 const CLIENT_NACK_GAP_AGE_US: u64 = 10_000;
 
 /// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
-/// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links where Quinn's BBR
-/// pacer handles pacing natively without user-space sleep stalls.
+/// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links.
+/// The separate loss and send-buffer policies apply on either path.
 #[must_use]
 pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
     if rtt.as_micros() >= WAN_PACING_RTT_THRESHOLD.as_micros() {
@@ -60,12 +61,12 @@ pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
     }
 }
 
-/// Returns `true` when [`HostVideoSession::send_video_packet_paced`] should insert a brief 1 ms
+/// Returns `true` when the WAN or local send-buffer policy calls for a brief 1 ms
 /// pacing pause after transmitting `sent_fragments` of a frame, based on both observed QUIC `rtt`
 /// and Quinn's remaining `datagram_send_buffer_space` bytes.
 ///
 /// - On `< 40 ms` Direct/LAN links with healthy send-buffer headroom (`>= 256 KiB`), returns
-///   `false` so Quinn's native BBR pacer drives transmission without blind user-space sleeps.
+///   `false`. A separate pacing schedule handles recent burst loss.
 /// - On `>= 40 ms` high-RTT WAN/DERP links, or whenever send-buffer headroom drops below
 ///   `256 KiB`, returns `true` every 64 fragments.
 #[must_use]
@@ -748,6 +749,7 @@ impl QuicVideoServer {
                 negotiated,
                 started_at: Instant::now(),
                 input_receiver_taken: false,
+                video_pacer: Mutex::new(VideoPacer::new(resolved_video.fps)),
                 retransmit_cache,
                 nack_retransmit_enabled,
             },
@@ -961,6 +963,7 @@ pub struct HostVideoSession {
     negotiated: NegotiatedSession,
     started_at: Instant,
     input_receiver_taken: bool,
+    video_pacer: Mutex<VideoPacer>,
     retransmit_cache: Arc<Mutex<RetransmitCache>>,
     nack_retransmit_enabled: Arc<AtomicBool>,
 }
@@ -1163,11 +1166,11 @@ impl HostVideoSession {
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
     /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Uses Quinn's backpressure-aware `send_datagram_wait` paired with Quinn's built-in BBR
-    /// packet pacer so saturated WAN links never silently evict mid-frame fragments and large
-    /// ultrawide frames (`5120x1440` keyframes / motion bursts) never suffer Tokio 1 ms
-    /// timer-wheel sleep stalls. On multi-hundred-fragment frames, cooperatively yields every
-    /// 64 fragments so concurrent control and input tasks remain immediately responsive.
+    /// Uses Quinn's backpressure-aware `send_datagram_wait` and BBR pacer. On large frames,
+    /// yields at least every 64 fragments so control and input tasks can run.
+    ///
+    /// After QUIC reports burst loss, spreads sends over part of one frame interval even if
+    /// the local send queue is empty. Clean paths gradually return to native pacing.
     ///
     /// When [`FeatureFlags::VIDEO_FEC`] is active and [`should_reinforce_keyframe_fec`] returns
     /// `true` (keyframes over `>= 15 ms` RTT or lossy paths), appends a second pass of only the
@@ -1201,6 +1204,11 @@ impl HostVideoSession {
         };
         let total_count = fragments.len() + parity_reinforcements.len();
         let rtt = stats.rtt;
+        let schedule = self
+            .video_pacer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_frame(Instant::now(), stats.lost_packets, total_count);
         for (idx, fragment) in fragments
             .into_iter()
             .chain(parity_reinforcements)
@@ -1211,13 +1219,18 @@ impl HostVideoSession {
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < total_count {
-                if should_pace_video_burst(rtt, self.connection.datagram_send_buffer_space(), sent)
-                {
-                    tokio::time::sleep(WAN_PACING_INTERVAL).await;
-                } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
-                    tokio::task::yield_now().await;
-                }
+            if sent == total_count {
+                break;
+            }
+            let deadline = schedule.as_ref().and_then(|plan| plan.deadline_after(sent));
+            if let Some(deadline) = deadline.filter(|&when| when > Instant::now()) {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else if sent.is_multiple_of(WAN_PACING_BURST_FRAGMENTS)
+                && should_pace_video_burst(rtt, self.connection.datagram_send_buffer_space(), sent)
+            {
+                tokio::time::sleep(WAN_PACING_INTERVAL).await;
+            } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
+                tokio::task::yield_now().await;
             }
         }
         Ok(total_count)

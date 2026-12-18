@@ -175,14 +175,20 @@ async function main() {
   const kfThrottleRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "keyframe_throttle"], rootDir);
   const waylandEncRes = runCommand("cargo", ["test", "-p", "quickmote-capture", "--test", "wayland_encoded"], rootDir);
   const reassemblyRes = runCommand("cargo", ["test", "-p", "quickmote-protocol", "--test", "reassembly_tests", "--", "--show-output"], rootDir);
-  const quicSessRes = runCommand("cargo", ["test", "-p", "quickmote-transport", "--test", "quic_session_tests"], rootDir);
+  const quicSessRes = runCommand("cargo", ["test", "-p", "quickmote-transport", "--lib", "--test", "quic_session_tests", "--", "--show-output"], rootDir);
   const burstRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "--test", "pipeline_tests", "client_stream_"], rootDir);
   const replay = reassemblyRes.stdout.split("\n").find((line) => line.startsWith("Motion replay ("));
+  const pacedMotion = quicSessRes.stdout.split("\n").find((line) => line.startsWith("Motion after loss ("));
+  const pacingPassed = Boolean(pacedMotion) && quicSessRes.ok
+    && quicSessRes.stdout.includes("motion_after_burst_loss_keeps_frames_in_order_on_a_shallow_link ... ok")
+    && quicSessRes.stdout.includes("clean_links_small_frames_and_recovered_paths_skip_extra_pacing ... ok")
+    && quicSessRes.stdout.includes("repeated_small_losses_trigger_pacing_but_isolated_loss_does_not ... ok")
+    && quicSessRes.stdout.includes("burst_deadlines_stay_inside_one_frame_at_high_refresh_rates ... ok");
   const recoveryPassed = Boolean(replay) && reassemblyRes.ok && quicSessRes.ok && burstRes.ok
     && reassemblyRes.stdout.includes("test single_datagram_loss_during_motion_does_not_stall_until_next_keyframe ... ok")
     && quicSessRes.stdout.includes("test idle_nack_timer_recovers_a_completely_lost_delta_from_the_host_cache ... ok")
     && burstRes.stdout.includes("test client_stream_preserves_dependencies_across_a_short_burst ... ok");
-  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && recoveryPassed) {
+  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && recoveryPassed && pacingPassed) {
     pushScenario(
       "stream-quality-abr-and-network-profiles",
       "Real-time streaming stability: pre-encoder leaky queue, dynamic QUIC pacing, keyframe storm guard, ABR & network profiles",
@@ -205,7 +211,7 @@ async function main() {
     findings.push({
       severity: "error",
       rule: "stream-quality/abr-and-network-profiles",
-      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr || "Missing motion replay or QUIC recovery evidence"}`,
+      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr || "Missing motion replay, burst pacing or QUIC recovery evidence"}`,
       location: { file: "crates/quickmote-m2/src/runner.rs", line: 2880 },
     });
     pushScenario(
@@ -220,6 +226,23 @@ async function main() {
   }
 
   const stability = scenarios.find((entry) => entry.scenario === "stream-quality-abr-and-network-profiles");
+  stability.executedAssertions.push({
+    title: "expect(motionReplay.orderedFramesAfterBurstLoss).toEqual(true)",
+    matcher: "toEqual",
+    expected: "true",
+    target: "motionReplay.orderedFramesAfterBurstLoss",
+    passed: pacingPassed,
+    weak: false,
+    step: "Verify 120 ordered frames with zero drops and gaps below 100 ms after burst loss on a simulated 25 ms path, and a return to native pacing after recovery",
+    criterionIds: ["goal-8"],
+    file: "crates/quickmote-transport/src/pacing.rs",
+    line: 1,
+  });
+  rows.push([
+    "Synthetic motion after burst loss, bounded queue",
+    pacingPassed ? "PASS" : "FAIL",
+    pacedMotion || "Paced motion metrics missing",
+  ]);
   stability.executedAssertions.push({
     title: "expect(motionReplay.orderedRecoveryWithoutStutter).toEqual(true)",
     matcher: "toEqual",

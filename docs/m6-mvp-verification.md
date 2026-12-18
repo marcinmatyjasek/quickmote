@@ -43,6 +43,26 @@ Measured with `cargo build --release -p quickmote-m2` on `macos-aarch64` using h
 | 1440p60 HW session CPU (% of 1 core) | `< 10.00 %` | unmeasured | unmeasured | **UNVERIFIED** |
 | Median latency vs RustDesk | `<= 0.5x RustDesk` | unmeasured | unmeasured | **UNVERIFIED** |
 
+## Motion and scene changes over a constrained link
+
+The host can have free space in its QUIC send buffer while a downstream queue drops part of a large frame. Losing that frame can also block the following deltas until recovery. After a burst or repeated losses, the host now spaces groups of datagrams across part of one frame interval. It gradually returns to normal pacing as losses subside.
+
+Run `cargo run --release -p quickmote-transport --example motion_link -- 40 16 360` to replay the local experiment. The arguments select the forward rate in Mbps, queue depth in full packets and number of frames. A loopback relay adds 25 ms base RTT. The real QUIC sender and receiver process synthetic payloads at 60 Hz with 22 KB deltas and 60 KB scene changes. The test excludes capture, codec work, adaptive bitrate and presentation.
+
+Five alternating runs per build compared the same replay against `a7aa7eb`. The timing rows are medians across the five runs. Inter-frame percentiles exclude startup. The longest interruption includes any time left without a frame at the end of the replay.
+
+| Transport measurement | Before | With burst pacing |
+| --- | ---: | ---: |
+| Frames delivered across all runs | 1,412 / 1,800 | 1,800 / 1,800 |
+| Inter-frame gap P95 | 60.4 ms | 18.0 ms |
+| Inter-frame gap P99 | 79.0 ms | 26.1 ms |
+| Longest interruption per run | 270.8 ms | 58.0 ms |
+| Interruptions over 100 ms across all runs | 10 | 0 |
+
+One baseline run stopped delivering frames for the final 5.2 seconds. With pacing, a separate 30 Mbps / 12-packet run still lost 10 of 360 frames and took 230 ms to deliver the first frame. Both builds delivered all 360 frames on an 80 Mbps / 128-packet control run. Wall-clock results vary with scheduling.
+
+Live playback remains **UNVERIFIED**. To confirm the change, repeat the same video and tab switches at 1920 × 1200 on the Ubuntu host and macOS viewer over the same Tailscale path, changing only the host build. Compare display FPS, P95/P99 frame intervals and the increase in stalls and dependency drops over equal durations.
+
 ## MVP Requirement Checklist
 
 | Requirement Area | Status | Notes |

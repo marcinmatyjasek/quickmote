@@ -49,6 +49,9 @@ cargo run -p quickmote-m2 -- loopback-bench --width 1280 --height 720 --fps 60 -
 cargo run --release -p quickmote-m2 -- click-latency-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
 cargo run --release -p quickmote-m2 -- m4-matrix-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
 
+# Replay 360 synthetic motion frames over local QUIC with 25 ms RTT, 40 Mbps and a 16-packet queue
+cargo run --release -p quickmote-transport --example motion_link -- 40 16 360
+
 # RustDesk comparison template, Python helper self-test & head-to-head evaluator
 cargo run -p quickmote-m2 -- compare-rustdesk --template
 python3 scripts/rustdesk-latency-bench.py --self-test
