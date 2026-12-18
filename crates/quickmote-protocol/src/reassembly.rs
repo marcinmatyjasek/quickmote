@@ -1,6 +1,6 @@
 //! Dependency-aware video datagram reassembly and stale-frame recovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quickmote_media::{Codec, EncodedPacket, EncoderBackendKind};
 
@@ -33,9 +33,10 @@ const ADAPTIVE_WAN_MAX_INFLIGHT_FRAMES: usize = 10;
 const MAX_NACK_MISSING_PER_FRAME: usize = 32;
 const MAX_NACK_ATTEMPTS_PER_FRAGMENT: u8 = 2;
 const DEFAULT_NACK_RTT_US: u64 = 25_000;
-const MIN_NACK_RETRY_INTERVAL_US: u64 = 12_000;
-const MAX_NACK_RETRY_INTERVAL_US: u64 = 45_000;
-const MAX_NACK_DEADLINE_MARGIN_US: u64 = 20_000;
+const MIN_NACK_RETRY_INTERVAL_US: u64 = 15_000;
+const MAX_NACK_RETRY_INTERVAL_US: u64 = 120_000;
+const MIN_NACK_DEADLINE_MARGIN_US: u64 = 10_000;
+const MAX_TRACKED_AWAITING_KEYFRAME_DROPS: usize = 128;
 
 /// Reason a video frame or datagram was dropped by [`FrameReassembler`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -198,6 +199,7 @@ struct InflightFrame {
     fragments: Vec<Option<Vec<u8>>>,
     received_count: usize,
     fec_parity: Vec<Option<Vec<u8>>>,
+    frag_missing_since_us: Vec<Option<u64>>,
     frag_nack_attempts: Vec<u8>,
     frag_last_nack_us: Vec<u64>,
     used_fec_recovery: bool,
@@ -213,6 +215,7 @@ impl InflightFrame {
 
         let mut fragments = vec![None; frag_count];
         let mut fec_parity = vec![None; fec_parity_count(frag_count)];
+        let mut frag_missing_since_us = vec![None; frag_count];
         let received_count = if is_parity {
             if idx < fec_parity.len() {
                 fec_parity[idx] = Some(payload.to_vec());
@@ -220,6 +223,9 @@ impl InflightFrame {
             0
         } else {
             fragments[idx] = Some(payload.to_vec());
+            for slot in &mut frag_missing_since_us[..idx] {
+                *slot = Some(now_us);
+            }
             1
         };
 
@@ -230,6 +236,7 @@ impl InflightFrame {
             fragments,
             received_count,
             fec_parity,
+            frag_missing_since_us,
             frag_nack_attempts: vec![0; frag_count],
             frag_last_nack_us: vec![0; frag_count],
             used_fec_recovery: false,
@@ -416,6 +423,7 @@ impl InflightFrame {
         header: &VideoDatagramHeader,
         payload: &[u8],
         now_us: u64,
+        min_nack_recovery_delay_us: u64,
     ) -> Result<(), ProtocolError> {
         if header.frag_count != self.header.frag_count {
             return Err(ProtocolError::InconsistentFragmentMetadata {
@@ -452,11 +460,20 @@ impl InflightFrame {
         } else {
             let idx = usize::from(header.frag_idx);
             if self.fragments[idx].is_none() {
-                if self.frag_nack_attempts[idx] > 0 {
+                if self.frag_nack_attempts[idx] > 1
+                    || (self.frag_nack_attempts[idx] == 1
+                        && now_us.saturating_sub(self.frag_last_nack_us[idx])
+                            >= min_nack_recovery_delay_us)
+                {
                     self.used_nack_recovery = true;
                 }
                 self.fragments[idx] = Some(payload.to_vec());
                 self.received_count += 1;
+                for j in 0..idx {
+                    if self.fragments[j].is_none() && self.frag_missing_since_us[j].is_none() {
+                        self.frag_missing_since_us[j] = Some(now_us);
+                    }
+                }
                 if let Some(parity_idx) = fec_parity_index_for_data(self.fragments.len(), idx) {
                     self.try_recover_fec_group(parity_idx);
                 }
@@ -464,6 +481,40 @@ impl InflightFrame {
         }
         self.last_seen_us = now_us;
         Ok(())
+    }
+
+    fn fragment_nack_ready_at_us(
+        &self,
+        idx: usize,
+        interior_end: usize,
+        newer_frame_arrived: bool,
+        min_gap_age_us: u64,
+        retry_interval_us: u64,
+    ) -> Option<u64> {
+        if self.fragments[idx].is_some() {
+            return None;
+        }
+        let attempts = self.frag_nack_attempts[idx];
+        if attempts >= MAX_NACK_ATTEMPTS_PER_FRAGMENT {
+            return None;
+        }
+        let initial_ready_at = if idx < interior_end {
+            let gap_since = self.frag_missing_since_us[idx].unwrap_or(self.first_seen_us);
+            gap_since.saturating_add(min_gap_age_us)
+        } else {
+            let trailing_idle_us = if newer_frame_arrived {
+                min_gap_age_us / 2
+            } else {
+                min_gap_age_us
+            };
+            self.last_seen_us.saturating_add(trailing_idle_us)
+        };
+        let ready_at = if attempts == 0 {
+            initial_ready_at
+        } else {
+            initial_ready_at.max(self.frag_last_nack_us[idx].saturating_add(retry_interval_us))
+        };
+        Some(ready_at)
     }
 
     fn into_reassembled_frame(self, received_at_us: u64) -> ReassembledFrame {
@@ -513,7 +564,9 @@ pub struct FrameReassembler {
     nack_recovered_frames: u64,
     last_delivered_seq: Option<u64>,
     discarded_up_to: Option<u64>,
+    awaiting_keyframe_dropped_seqs: BTreeSet<u64>,
     earliest_expiry_us: Option<u64>,
+    last_rtt_us: u64,
 }
 
 impl FrameReassembler {
@@ -534,7 +587,9 @@ impl FrameReassembler {
             nack_recovered_frames: 0,
             last_delivered_seq: None,
             discarded_up_to: None,
+            awaiting_keyframe_dropped_seqs: BTreeSet::new(),
             earliest_expiry_us: None,
+            last_rtt_us: DEFAULT_NACK_RTT_US,
         }
     }
 
@@ -630,7 +685,7 @@ impl FrameReassembler {
         let (header, slice) = parse_video_datagram(bytes)?;
         let mut output = ReassemblyOutput::default();
 
-        if self.is_late_or_discarded(header.frame_seq) {
+        if self.is_late_or_discarded(header.frame_seq, header.is_keyframe()) {
             if !header.is_fec_parity() {
                 output
                     .dropped
@@ -654,7 +709,7 @@ impl FrameReassembler {
                 .is_some_and(|earliest| now_us >= earliest)
         {
             self.expire_stale_into(now_us, &mut output);
-            if self.is_late_or_discarded(header.frame_seq) {
+            if self.is_late_or_discarded(header.frame_seq, header.is_keyframe()) {
                 if !header.is_fec_parity() {
                     output
                         .dropped
@@ -665,10 +720,15 @@ impl FrameReassembler {
         }
 
         let mut expiry_dirty = false;
+        let min_nack_recovery_delay_us = if self.last_rtt_us >= MIN_NACK_RETRY_INTERVAL_US {
+            self.last_rtt_us / 2
+        } else {
+            0
+        };
         if let Some(existing) = self.inflight.get_mut(&header.frame_seq) {
             let was_large = existing.fragments.len() >= LARGE_FRAME_MIN_FRAGMENTS;
             let was_complete = existing.is_complete();
-            existing.insert_fragment(&header, slice, now_us)?;
+            existing.insert_fragment(&header, slice, now_us, min_nack_recovery_delay_us)?;
             if !was_complete && existing.is_complete() {
                 if existing.used_fec_recovery {
                     self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
@@ -688,7 +748,7 @@ impl FrameReassembler {
                 if header.is_fec_parity() {
                     return Ok(output);
                 }
-                self.record_discarded(header.frame_seq);
+                self.record_awaiting_keyframe_drop(header.frame_seq);
                 self.record_drop(&mut output, header.frame_seq, DropReason::AwaitingKeyframe);
                 if self.should_request_keyframe(now_us) {
                     self.record_keyframe_request(now_us, &mut output);
@@ -746,16 +806,18 @@ impl FrameReassembler {
     }
 
     /// Scans in-flight incomplete frames in sequence order and emits per-fragment [`NackRequest`]s
-    /// with up to 2 RTT-paced attempts per missing data fragment once a gap has persisted for at
-    /// least `min_gap_age_us` (or `min_gap_age_us / 2` when a newer frame is already in flight).
+    /// with up to 2 RTT-paced attempts (`1.25 * RTT`, clamped to `15..=120 ms`) per missing data
+    /// fragment.
     ///
-    /// While fragments of a frame are still actively arriving (`idle_us < min_gap_age_us`) and no
-    /// newer frame has arrived, only interior gaps (`idx < highest_received_idx`) are requested so
-    /// large frames taking `>= min_gap_age_us` to transmit do not emit spurious NACKs for
-    /// still-in-flight trailing fragments. Trailing missing fragments (`idx > highest_received_idx`)
-    /// are included once a newer frame arrives or the frame goes idle for at least `min_gap_age_us`.
+    /// - Interior gaps (`idx < highest_received_idx`) are tracked per fragment from the first time
+    ///   a higher-index fragment arrives and become eligible once that individual gap has persisted
+    ///   for at least `min_gap_age_us`, preventing spurious NACKs during packet reordering on large
+    ///   frames.
+    /// - Trailing missing fragments (`idx > highest_received_idx`) become eligible once the frame
+    ///   has been idle for at least `min_gap_age_us`, or `min_gap_age_us / 2` when a newer frame
+    ///   is already in flight.
     ///
-    /// Frames whose remaining expiry budget is smaller than `rtt_us.min(20_000)` are skipped
+    /// Frames whose remaining expiry budget is smaller than `rtt_us.max(10_000)` are skipped
     /// because a retransmission would not arrive in time. Frames with more than 32 qualifying
     /// missing data fragments are skipped so reassembly expiry/IDR recovery handles heavy burst
     /// loss without flooding NACK requests.
@@ -765,11 +827,12 @@ impl FrameReassembler {
         min_gap_age_us: u64,
         rtt_us: u64,
     ) -> Vec<NackRequest> {
+        self.last_rtt_us = rtt_us;
         let highest_inflight_seq = self.inflight.keys().next_back().copied().unwrap_or(0);
-        let half_gap_age_us = min_gap_age_us / 2;
-        let retry_interval_us =
-            rtt_us.clamp(MIN_NACK_RETRY_INTERVAL_US, MAX_NACK_RETRY_INTERVAL_US);
-        let deadline_margin_us = rtt_us.min(MAX_NACK_DEADLINE_MARGIN_US);
+        let retry_interval_us = rtt_us
+            .saturating_add(rtt_us / 4)
+            .clamp(MIN_NACK_RETRY_INTERVAL_US, MAX_NACK_RETRY_INTERVAL_US);
+        let deadline_margin_us = rtt_us.max(MIN_NACK_DEADLINE_MARGIN_US);
         let base_age = self.config.max_frame_age_us;
         let mut requests = Vec::new();
 
@@ -782,39 +845,23 @@ impl FrameReassembler {
                 continue;
             }
 
-            let age_us = now_us.saturating_sub(frame.first_seen_us);
-            let idle_us = now_us.saturating_sub(frame.last_seen_us);
             let newer_frame_arrived = highest_inflight_seq > frame.header.frame_seq;
-            let triggered =
-                age_us >= min_gap_age_us || (newer_frame_arrived && age_us >= half_gap_age_us);
-            if !triggered {
-                continue;
-            }
-
-            let highest_received_idx = frame.fragments.iter().rposition(Option::is_some);
-            let include_trailing = newer_frame_arrived || idle_us >= min_gap_age_us;
-            let scan_end = if include_trailing {
-                frame.fragments.len()
-            } else {
-                highest_received_idx.unwrap_or(0)
-            };
-
-            let missing_fragments: Vec<u16> = frame.fragments[..scan_end]
+            let interior_end = frame
+                .fragments
                 .iter()
-                .enumerate()
-                .filter_map(|(idx, slot)| {
-                    if slot.is_some() {
-                        return None;
-                    }
-                    let attempts = frame.frag_nack_attempts[idx];
-                    let eligible = match attempts {
-                        0 => true,
-                        1 => {
-                            now_us.saturating_sub(frame.frag_last_nack_us[idx]) >= retry_interval_us
-                        }
-                        _ => false,
-                    };
-                    if eligible {
+                .rposition(Option::is_some)
+                .unwrap_or(0);
+
+            let missing_fragments: Vec<u16> = (0..frame.fragments.len())
+                .filter_map(|idx| {
+                    let ready_at = frame.fragment_nack_ready_at_us(
+                        idx,
+                        interior_end,
+                        newer_frame_arrived,
+                        min_gap_age_us,
+                        retry_interval_us,
+                    )?;
+                    if now_us >= ready_at {
                         u16::try_from(idx).ok()
                     } else {
                         None
@@ -861,10 +908,10 @@ impl FrameReassembler {
         rtt_us: u64,
     ) -> Option<u64> {
         let highest_inflight_seq = self.inflight.keys().next_back().copied().unwrap_or(0);
-        let half_gap_age_us = min_gap_age_us / 2;
-        let retry_interval_us =
-            rtt_us.clamp(MIN_NACK_RETRY_INTERVAL_US, MAX_NACK_RETRY_INTERVAL_US);
-        let deadline_margin_us = rtt_us.min(MAX_NACK_DEADLINE_MARGIN_US);
+        let retry_interval_us = rtt_us
+            .saturating_add(rtt_us / 4)
+            .clamp(MIN_NACK_RETRY_INTERVAL_US, MAX_NACK_RETRY_INTERVAL_US);
+        let deadline_margin_us = rtt_us.max(MIN_NACK_DEADLINE_MARGIN_US);
         let mut min_delay: Option<u64> = None;
 
         for frame in self.inflight.values() {
@@ -877,16 +924,6 @@ impl FrameReassembler {
             }
 
             let newer_frame_arrived = highest_inflight_seq > frame.header.frame_seq;
-            let trigger_at = if newer_frame_arrived {
-                frame.first_seen_us.saturating_add(half_gap_age_us)
-            } else {
-                frame.first_seen_us.saturating_add(min_gap_age_us)
-            };
-            let trailing_scan_at = if newer_frame_arrived {
-                trigger_at
-            } else {
-                trigger_at.max(frame.last_seen_us.saturating_add(min_gap_age_us))
-            };
             let interior_end = frame
                 .fragments
                 .iter()
@@ -894,23 +931,15 @@ impl FrameReassembler {
                 .unwrap_or(0);
 
             let mut earliest_ready: Option<u64> = None;
-            for (idx, slot) in frame.fragments.iter().enumerate() {
-                if slot.is_some() {
+            for idx in 0..frame.fragments.len() {
+                let Some(frag_ready_at) = frame.fragment_nack_ready_at_us(
+                    idx,
+                    interior_end,
+                    newer_frame_arrived,
+                    min_gap_age_us,
+                    retry_interval_us,
+                ) else {
                     continue;
-                }
-                let attempts = frame.frag_nack_attempts[idx];
-                if attempts >= MAX_NACK_ATTEMPTS_PER_FRAGMENT {
-                    continue;
-                }
-                let scan_at = if newer_frame_arrived || idx < interior_end {
-                    trigger_at
-                } else {
-                    trailing_scan_at
-                };
-                let frag_ready_at = if attempts == 0 {
-                    scan_at
-                } else {
-                    scan_at.max(frame.frag_last_nack_us[idx].saturating_add(retry_interval_us))
                 };
                 let effective_at = frag_ready_at.max(now_us);
                 earliest_ready =
@@ -924,27 +953,17 @@ impl FrameReassembler {
                 continue;
             }
 
-            let include_trailing = newer_frame_arrived || target_us >= trailing_scan_at;
-            let scan_end = if include_trailing {
-                frame.fragments.len()
-            } else {
-                interior_end
-            };
-            let eligible_at_target = frame.fragments[..scan_end]
-                .iter()
-                .enumerate()
-                .filter(|(idx, slot)| {
-                    if slot.is_some() {
-                        return false;
-                    }
-                    match frame.frag_nack_attempts[*idx] {
-                        0 => true,
-                        1 => {
-                            target_us.saturating_sub(frame.frag_last_nack_us[*idx])
-                                >= retry_interval_us
-                        }
-                        _ => false,
-                    }
+            let eligible_at_target = (0..frame.fragments.len())
+                .filter(|&idx| {
+                    frame
+                        .fragment_nack_ready_at_us(
+                            idx,
+                            interior_end,
+                            newer_frame_arrived,
+                            min_gap_age_us,
+                            retry_interval_us,
+                        )
+                        .is_some_and(|ready_at| target_us >= ready_at)
                 })
                 .count();
 
@@ -968,9 +987,10 @@ impl FrameReassembler {
         now_us >= self.frame_expiry_at_us(frame)
     }
 
-    fn is_late_or_discarded(&self, seq: u64) -> bool {
+    fn is_late_or_discarded(&self, seq: u64, is_keyframe: bool) -> bool {
         self.last_delivered_seq.is_some_and(|last| seq <= last)
             || self.discarded_up_to.is_some_and(|floor| seq <= floor)
+            || (!is_keyframe && self.awaiting_keyframe_dropped_seqs.contains(&seq))
     }
 
     fn has_inflight_keyframe_before(&self, seq: u64) -> bool {
@@ -1021,6 +1041,13 @@ impl FrameReassembler {
         self.discarded_up_to = Some(self.discarded_up_to.map_or(seq, |prev| prev.max(seq)));
     }
 
+    fn record_awaiting_keyframe_drop(&mut self, seq: u64) {
+        self.awaiting_keyframe_dropped_seqs.insert(seq);
+        while self.awaiting_keyframe_dropped_seqs.len() > MAX_TRACKED_AWAITING_KEYFRAME_DROPS {
+            let _ = self.awaiting_keyframe_dropped_seqs.pop_first();
+        }
+    }
+
     fn deliver_keyframe_jump(
         &mut self,
         keyframe_seq: u64,
@@ -1039,6 +1066,7 @@ impl FrameReassembler {
 
         if let Some(frame) = self.inflight.remove(&keyframe_seq) {
             self.awaiting_keyframe = false;
+            self.awaiting_keyframe_dropped_seqs.clear();
             self.last_keyframe_request_us = None;
             self.consecutive_keyframe_requests = 0;
             self.last_delivered_seq = Some(keyframe_seq);

@@ -1095,11 +1095,12 @@ fn collect_nacks_emits_exact_missing_fragments_once_and_retransmission_completes
     }
 
     let min_gap_age_us = 8_000;
-    // Before min_gap_age_us (age = 7_999 us): no NACK emitted.
-    assert!(reassembler.collect_nacks(17_999, min_gap_age_us).is_empty());
+    // Frag 1 became missing at 10_200 (due at 18_200); frag 4 became missing at 10_500 (due at 18_500).
+    // Before either gap reaches min_gap_age_us (at 18_199 us): no NACK emitted.
+    assert!(reassembler.collect_nacks(18_199, min_gap_age_us).is_empty());
 
-    // At min_gap_age_us (age = 8_000 us): exact missing indices [1, 4] are emitted.
-    let nacks = reassembler.collect_nacks(18_000, min_gap_age_us);
+    // Once both gaps have persisted for >= min_gap_age_us (at 18_500 us): exact missing indices [1, 4] are emitted.
+    let nacks = reassembler.collect_nacks(18_500, min_gap_age_us);
     assert_eq!(
         nacks,
         vec![NackRequest {
@@ -1108,7 +1109,7 @@ fn collect_nacks_emits_exact_missing_fragments_once_and_retransmission_completes
         }]
     );
 
-    // Subsequent collect_nacks calls do not re-emit for the same frame.
+    // Subsequent collect_nacks calls do not re-emit for the same frame within retry window.
     assert!(reassembler.collect_nacks(25_000, min_gap_age_us).is_empty());
 
     // Deliver retransmitted fragments 1 and 4 before expiry -> frame completes cleanly with 0 drops.
@@ -1327,22 +1328,29 @@ fn next_nack_delay_tracks_interior_and_trailing_gaps_and_clears_when_nacked_or_c
         Some(8_000)
     );
 
-    // Fragment 2 arrives at 13_000: creates interior gap at idx 1 (due at first_seen + 10_000 = 20_000)
-    // while trailing gap at idx 3 would be due at last_seen + 10_000 = 23_000.
-    // Earliest eligible NACK is the interior gap at 20_000 -> delay = 7_000 us at now = 13_000.
+    // Fragment 2 arrives at 13_000: marks interior gap at idx 1 as missing since 13_000
+    // (due at 13_000 + 10_000 = 23_000).
     reassembler.push_datagram(&p2_frags[2], 13_000).unwrap();
     assert_eq!(
         reassembler.next_nack_delay_us(13_000, min_gap_age_us),
+        Some(10_000)
+    );
+    // Fragment 3 arrives at 16_000? Keep 3 missing so trailing gap is due at 16_000 + 10_000 = 26_000;
+    // instead, send a duplicate of frag 2 at 16_000 to advance last_seen_us to 16_000 while keeping
+    // interior gap 1 missing since 13_000 (due at 23_000) and trailing gap 3 due at 26_000.
+    reassembler.push_datagram(&p2_frags[2], 16_000).unwrap();
+    assert_eq!(
+        reassembler.next_nack_delay_us(16_000, min_gap_age_us),
         Some(7_000)
     );
     assert_eq!(
-        reassembler.next_nack_delay_us(20_000, min_gap_age_us),
+        reassembler.next_nack_delay_us(23_000, min_gap_age_us),
         Some(0)
     );
 
     // Emitting the NACK for interior fragment 1 still leaves trailing fragment 3 pending at
-    // last_seen (13_000) + min_gap_age_us (10_000) = 23_000 -> delay = 3_000 us at now = 20_000.
-    let nacks = reassembler.collect_nacks(20_000, min_gap_age_us);
+    // last_seen (16_000) + min_gap_age_us (10_000) = 26_000 -> delay = 3_000 us at now = 23_000.
+    let nacks = reassembler.collect_nacks(23_000, min_gap_age_us);
     assert_eq!(
         nacks,
         vec![NackRequest {
@@ -1351,15 +1359,15 @@ fn next_nack_delay_tracks_interior_and_trailing_gaps_and_clears_when_nacked_or_c
         }]
     );
     assert_eq!(
-        reassembler.next_nack_delay_us(20_000, min_gap_age_us),
+        reassembler.next_nack_delay_us(23_000, min_gap_age_us),
         Some(3_000)
     );
 
     // Completing frame 2 keeps next_nack_delay_us at None.
-    reassembler.push_datagram(&p2_frags[1], 21_000).unwrap();
-    let out = reassembler.push_datagram(&p2_frags[3], 21_500).unwrap();
+    reassembler.push_datagram(&p2_frags[1], 24_000).unwrap();
+    let out = reassembler.push_datagram(&p2_frags[3], 24_500).unwrap();
     assert_eq!(out.ready_frames.len(), 1);
-    assert_eq!(reassembler.next_nack_delay_us(21_500, min_gap_age_us), None);
+    assert_eq!(reassembler.next_nack_delay_us(24_500, min_gap_age_us), None);
 
     // Frame 3 with only trailing loss (frags 0, 1 arrived at 30_000 and 34_000):
     // due at last_seen + 10_000 = 44_000 -> delay = 10_000 at 34_000.
@@ -1389,44 +1397,54 @@ fn per_fragment_nack_requests_newly_lost_fragment_after_earlier_nack_on_same_fra
     let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
     reassembler.push_datagram(&idr1[0], 1_000).unwrap();
 
-    // 6-fragment P-frame 2: fragment 0 arrives at 10_000, fragment 2 at 12_000 (interior gap: 1).
+    // 6-fragment P-frame 2: fragment 0 arrives at 10_000, fragment 2 at 12_000 (interior gap: 1),
+    // and fragment 3 at 16_000 (advancing last_seen_us so trailing fragments stay active at t=22_000).
     let p2 = make_p_frame(2, 5 * 550 + 200);
     let p2_frags = fragment_encoded_packet(&p2, 600).unwrap();
     assert_eq!(p2_frags.len(), 6);
     reassembler.push_datagram(&p2_frags[0], 10_000).unwrap();
     reassembler.push_datagram(&p2_frags[2], 12_000).unwrap();
+    reassembler.push_datagram(&p2_frags[3], 16_000).unwrap();
 
     let min_gap_age_us = 10_000;
     let rtt_us = 20_000;
 
-    // At t = 20_000 (age = 10_000, idle = 8_000 < 10_000): interior gap [1] is NACKed.
+    // At t = 22_000 (gap_since[1] = 12_000, age = 10_000; idle = 6_000 < 10_000): interior gap [1] is NACKed.
     assert_eq!(
-        reassembler.collect_nacks_with_rtt(20_000, min_gap_age_us, rtt_us),
+        reassembler.collect_nacks_with_rtt(22_000, min_gap_age_us, rtt_us),
         vec![NackRequest {
             frame_seq: 2,
             missing_fragments: vec![1],
         }]
     );
 
-    // Fragment 5 arrives at t = 24_000, exposing newly lost interior fragments [3, 4] while
-    // fragment 1 is still within its 20 ms retry window.
+    // Fragment 5 arrives at t = 24_000, marking interior fragment [4] as missing since 24_000.
+    // It must wait min_gap_age_us (until 34_000) before being NACKed, while fragment 1 is still
+    // within its 25 ms (1.25 * 20 ms) retry window (until 47_000).
     reassembler.push_datagram(&p2_frags[5], 24_000).unwrap();
     assert_eq!(
         reassembler.next_nack_delay_with_rtt_us(24_000, min_gap_age_us, rtt_us),
+        Some(10_000)
+    );
+    assert!(reassembler
+        .collect_nacks_with_rtt(33_999, min_gap_age_us, rtt_us)
+        .is_empty());
+    assert_eq!(
+        reassembler.next_nack_delay_with_rtt_us(34_000, min_gap_age_us, rtt_us),
         Some(0)
     );
     assert_eq!(
-        reassembler.collect_nacks_with_rtt(24_000, min_gap_age_us, rtt_us),
+        reassembler.collect_nacks_with_rtt(34_000, min_gap_age_us, rtt_us),
         vec![NackRequest {
             frame_seq: 2,
-            missing_fragments: vec![3, 4],
+            missing_fragments: vec![4],
         }]
     );
 
-    // Delivering fragments 1, 3, and 4 completes frame 2 with zero drops.
-    reassembler.push_datagram(&p2_frags[1], 26_000).unwrap();
-    reassembler.push_datagram(&p2_frags[3], 26_500).unwrap();
-    let out = reassembler.push_datagram(&p2_frags[4], 27_000).unwrap();
+    // Delivering retransmitted fragments 1 and 4 (>= rtt_us / 2 after NACK) completes frame 2
+    // with zero drops and counts as NACK recovery.
+    reassembler.push_datagram(&p2_frags[1], 45_000).unwrap();
+    let out = reassembler.push_datagram(&p2_frags[4], 46_000).unwrap();
     assert_eq!(out.ready_frames.len(), 1);
     assert_eq!(out.ready_frames[0].sequence, 2);
     assert_eq!(out.ready_frames[0].payload, p2.payload);
@@ -1453,34 +1471,34 @@ fn nack_retries_once_after_rtt_interval_and_stops_after_two_attempts() {
     reassembler.push_datagram(&p2_frags[3], 11_000).unwrap();
 
     let min_gap_age_us = 8_000;
-    // rtt_us = 18_000 -> retry_interval_us = 18_000 (clamped within 12_000..=45_000).
+    // rtt_us = 18_000 -> retry_interval_us = 18_000 * 1.25 = 22_500 (clamped within 15_000..=120_000).
     let rtt_us = 18_000;
 
-    // Attempt 1 at t = 18_000.
+    // Attempt 1 at t = 18_500 (gap_since[1] = 10_500 + 8_000).
     assert_eq!(
-        reassembler.collect_nacks_with_rtt(18_000, min_gap_age_us, rtt_us),
+        reassembler.collect_nacks_with_rtt(18_500, min_gap_age_us, rtt_us),
         vec![NackRequest {
             frame_seq: 2,
             missing_fragments: vec![1],
         }]
     );
 
-    // Retry is scheduled for 18_000 + 18_000 = 36_000.
+    // Retry is scheduled for 18_500 + 22_500 = 41_000.
     assert_eq!(
         reassembler.next_nack_delay_with_rtt_us(20_000, min_gap_age_us, rtt_us),
-        Some(16_000)
+        Some(21_000)
     );
     assert!(reassembler
-        .collect_nacks_with_rtt(35_999, min_gap_age_us, rtt_us)
+        .collect_nacks_with_rtt(40_999, min_gap_age_us, rtt_us)
         .is_empty());
 
-    // Attempt 2 at t = 36_000.
+    // Attempt 2 at t = 41_000.
     assert_eq!(
-        reassembler.next_nack_delay_with_rtt_us(36_000, min_gap_age_us, rtt_us),
+        reassembler.next_nack_delay_with_rtt_us(41_000, min_gap_age_us, rtt_us),
         Some(0)
     );
     assert_eq!(
-        reassembler.collect_nacks_with_rtt(36_000, min_gap_age_us, rtt_us),
+        reassembler.collect_nacks_with_rtt(41_000, min_gap_age_us, rtt_us),
         vec![NackRequest {
             frame_seq: 2,
             missing_fragments: vec![1],
@@ -1489,7 +1507,7 @@ fn nack_retries_once_after_rtt_interval_and_stops_after_two_attempts() {
 
     // After 2 attempts, no further retries are scheduled or emitted even well before expiry.
     assert_eq!(
-        reassembler.next_nack_delay_with_rtt_us(36_000, min_gap_age_us, rtt_us),
+        reassembler.next_nack_delay_with_rtt_us(41_000, min_gap_age_us, rtt_us),
         None
     );
     assert!(reassembler
@@ -1562,7 +1580,7 @@ fn nack_recovered_frames_increments_once_per_completed_nack_recovered_frame() {
             .push_datagram(&p2_frags[idx], 10_000 + (idx as u64) * 100)
             .unwrap();
     }
-    let nacks = reassembler.collect_nacks(18_000, 8_000);
+    let nacks = reassembler.collect_nacks(18_500, 8_000);
     assert_eq!(
         nacks,
         vec![NackRequest {
@@ -1571,20 +1589,287 @@ fn nack_recovered_frames_increments_once_per_completed_nack_recovered_frame() {
         }]
     );
 
-    // First retransmitted fragment arrives (frame still incomplete) -> counter still 0.
-    reassembler.push_datagram(&p2_frags[1], 21_000).unwrap();
+    // First retransmitted fragment arrives (>= default RTT / 2 = 12_500 us after NACK; frame still
+    // incomplete) -> counter still 0.
+    reassembler.push_datagram(&p2_frags[1], 31_500).unwrap();
     assert_eq!(reassembler.nack_recovered_frames(), 0);
 
     // Second retransmitted fragment completes frame 2 -> counter increments to 1.
-    let out2 = reassembler.push_datagram(&p2_frags[4], 22_000).unwrap();
+    let out2 = reassembler.push_datagram(&p2_frags[4], 32_000).unwrap();
     assert_eq!(out2.ready_frames.len(), 1);
     assert_eq!(out2.ready_frames[0].payload, p2.payload);
     assert_eq!(reassembler.nack_recovered_frames(), 1);
 
     // Frame 3: lossless multi-fragment delivery -> counter stays 1.
     let p3_frags = fragment_encoded_packet(&make_p_frame(3, 1_600), 900).unwrap();
-    reassembler.push_datagram(&p3_frags[0], 30_000).unwrap();
-    let out3 = reassembler.push_datagram(&p3_frags[1], 30_500).unwrap();
+    reassembler.push_datagram(&p3_frags[0], 40_000).unwrap();
+    let out3 = reassembler.push_datagram(&p3_frags[1], 40_500).unwrap();
     assert_eq!(out3.ready_frames.len(), 1);
     assert_eq!(reassembler.nack_recovered_frames(), 1);
+}
+
+#[test]
+fn out_of_order_delta_ahead_of_rescue_idr_does_not_discard_idr() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 60_000,
+        ..FrameReassemblerConfig::default()
+    });
+
+    // Frame 1 (IDR) delivered cleanly.
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+    assert_eq!(out1.ready_frames.len(), 1);
+    assert_eq!(out1.ready_frames[0].sequence, 1);
+    assert!(!reassembler.is_awaiting_keyframe());
+
+    // Frame 2 (P-frame) loses its second fragment and expires -> enters awaiting_keyframe.
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 1_600), 900).unwrap();
+    assert_eq!(p2.len(), 2);
+    reassembler.push_datagram(&p2[0], 10_000).unwrap();
+    let expired = reassembler.expire_stale(70_000);
+    assert_eq!(expired.dropped, vec![(2, DropReason::IncompleteFrame)]);
+    assert!(expired.request_keyframe);
+    assert!(reassembler.is_awaiting_keyframe());
+
+    // Out-of-order delta frame 4 arrives 1 ms BEFORE rescue IDR frame 3.
+    let p4_early = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    let out4_early = reassembler.push_datagram(&p4_early[0], 80_000).unwrap();
+    assert!(out4_early.ready_frames.is_empty());
+    assert_eq!(out4_early.dropped, vec![(4, DropReason::AwaitingKeyframe)]);
+    assert!(reassembler.is_awaiting_keyframe());
+
+    // Rescue IDR frame 3 arrives 1 ms later -> MUST NOT be discarded as DuplicateOrLate!
+    let idr3 = make_idr(3, 600);
+    let idr3_frags = fragment_encoded_packet(&idr3, 1_200).unwrap();
+    let out3 = reassembler.push_datagram(&idr3_frags[0], 81_000).unwrap();
+    assert!(
+        out3.dropped.is_empty(),
+        "rescue IDR 3 must not be dropped, got {:?}",
+        out3.dropped
+    );
+    assert_eq!(out3.ready_frames.len(), 1);
+    assert_eq!(out3.ready_frames[0].sequence, 3);
+    assert_eq!(out3.ready_frames[0].payload, idr3.payload);
+    assert!(!reassembler.is_awaiting_keyframe());
+    assert_eq!(reassembler.last_delivered_sequence(), Some(3));
+
+    // Subsequent frames 4 and 5 deliver cleanly without being blocked by prior AwaitingKeyframe drop.
+    let p4 = make_p_frame(4, 300);
+    let p4_frags = fragment_encoded_packet(&p4, 1_200).unwrap();
+    let out4 = reassembler.push_datagram(&p4_frags[0], 96_000).unwrap();
+    assert!(out4.dropped.is_empty());
+    assert_eq!(out4.ready_frames.len(), 1);
+    assert_eq!(out4.ready_frames[0].sequence, 4);
+
+    let p5 = make_p_frame(5, 300);
+    let p5_frags = fragment_encoded_packet(&p5, 1_200).unwrap();
+    let out5 = reassembler.push_datagram(&p5_frags[0], 112_000).unwrap();
+    assert!(out5.dropped.is_empty());
+    assert_eq!(out5.ready_frames.len(), 1);
+    assert_eq!(out5.ready_frames[0].sequence, 5);
+    assert_eq!(out5.ready_frames[0].payload, p5.payload);
+    assert_eq!(reassembler.last_delivered_sequence(), Some(5));
+}
+
+#[test]
+fn reordered_60kb_frame_with_zero_loss_emits_zero_nacks() {
+    let max_dgram = 1_000;
+    let idr = make_idr(1, 60_000);
+    let frags = fragment_encoded_packet(&idr, max_dgram).unwrap();
+    assert!(
+        frags.len() >= 60,
+        "expected >= 60 fragments for 60 KB frame, got {}",
+        frags.len()
+    );
+
+    // Build arrival schedule over ~20 ms with 10 swapped adjacent pairs spaced 1 ms apart.
+    let swap_starts: [usize; 10] = [4, 10, 16, 22, 28, 34, 40, 46, 52, 58];
+    let step_us = 20_000u64 / (frags.len() as u64);
+    let mut schedule: Vec<(u64, usize)> = Vec::with_capacity(frags.len());
+    let mut idx = 0usize;
+    while idx < frags.len() {
+        let base_ts = 1_000 + (idx as u64) * step_us;
+        if swap_starts.contains(&idx) && idx + 1 < frags.len() {
+            // Fragment idx + 1 arrives first, then fragment idx arrives 1 ms later.
+            schedule.push((base_ts, idx + 1));
+            schedule.push((base_ts + 1_000, idx));
+            idx += 2;
+        } else {
+            schedule.push((base_ts, idx));
+            idx += 1;
+        }
+    }
+    schedule.sort_by_key(|&(ts, frag_idx)| (ts, frag_idx));
+
+    let min_gap_age_us = 10_000;
+    let rtt_us = 20_000;
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    let mut delivered = None;
+
+    for (now_us, frag_idx) in schedule {
+        let out = reassembler.push_datagram(&frags[frag_idx], now_us).unwrap();
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        let nacks = reassembler.collect_nacks_with_rtt(now_us, min_gap_age_us, rtt_us);
+        assert!(
+            nacks.is_empty(),
+            "1 ms reordered 60 KB frame with 0% loss must emit 0 NACKs at t={now_us} (frag {frag_idx}), got {nacks:?}"
+        );
+        if let Some(frame) = out.ready_frames.into_iter().next() {
+            delivered = Some(frame);
+        }
+    }
+
+    let frame = delivered.expect("reordered 60 KB frame must complete cleanly");
+    assert_eq!(frame.sequence, 1);
+    assert_eq!(frame.payload, idr.payload);
+    assert_eq!(reassembler.nack_recovered_frames(), 0);
+}
+
+#[test]
+fn doomed_nack_suppressed_and_retry_respects_high_rtt_at_40ms() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 150_000,
+        ..FrameReassemblerConfig::default()
+    });
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    // P-frame 2: 4 fragments, missing interior fragment 1 (detected at t = 11_000).
+    let p2 = make_p_frame(2, 3 * 550 + 200);
+    let p2_frags = fragment_encoded_packet(&p2, 600).unwrap();
+    assert_eq!(p2_frags.len(), 4);
+    reassembler.push_datagram(&p2_frags[0], 10_000).unwrap();
+    reassembler.push_datagram(&p2_frags[2], 11_000).unwrap();
+    reassembler.push_datagram(&p2_frags[3], 12_000).unwrap();
+
+    let min_gap_age_us = 10_000;
+    let rtt_us = 40_000; // retry_interval = 1.25 * 40_000 = 50_000; deadline_margin = 40_000.
+
+    // Attempt 1 fires at t = 21_000 (11_000 + 10_000).
+    assert_eq!(
+        reassembler.collect_nacks_with_rtt(21_000, min_gap_age_us, rtt_us),
+        vec![NackRequest {
+            frame_seq: 2,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    // Retry must wait >= 50 ms (1.25 * 40 ms -> due at t = 71_000).
+    assert_eq!(
+        reassembler.next_nack_delay_with_rtt_us(21_000, min_gap_age_us, rtt_us),
+        Some(50_000)
+    );
+    assert!(reassembler
+        .collect_nacks_with_rtt(70_999, min_gap_age_us, rtt_us)
+        .is_empty());
+    assert_eq!(
+        reassembler.next_nack_delay_with_rtt_us(71_000, min_gap_age_us, rtt_us),
+        Some(0)
+    );
+    assert_eq!(
+        reassembler.collect_nacks_with_rtt(71_000, min_gap_age_us, rtt_us),
+        vec![NackRequest {
+            frame_seq: 2,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    // Complete P-frame 2 so P-frame 3 can be tested cleanly.
+    let out2 = reassembler.push_datagram(&p2_frags[1], 95_000).unwrap();
+    assert_eq!(out2.ready_frames.len(), 1);
+
+    // P-frame 3: arrives at t = 100_000 -> expires at t = 250_000.
+    // At 40 ms RTT, deadline_margin = 40_000 -> cutoff at t = 210_000.
+    let p3_frags = fragment_encoded_packet(&make_p_frame(3, 1_600), 900).unwrap();
+    assert_eq!(p3_frags.len(), 2);
+    reassembler.push_datagram(&p3_frags[0], 100_000).unwrap();
+
+    // At t = 210_001 (39.999 ms < 40 ms remaining): doomed, no NACK scheduled or emitted.
+    assert_eq!(
+        reassembler.next_nack_delay_with_rtt_us(210_001, min_gap_age_us, rtt_us),
+        None
+    );
+    assert!(reassembler
+        .collect_nacks_with_rtt(210_001, min_gap_age_us, rtt_us)
+        .is_empty());
+
+    // At t = 210_000 (exactly 40 ms remaining): still eligible, emits NACK.
+    assert_eq!(
+        reassembler.next_nack_delay_with_rtt_us(210_000, min_gap_age_us, rtt_us),
+        Some(0)
+    );
+    assert_eq!(
+        reassembler.collect_nacks_with_rtt(210_000, min_gap_age_us, rtt_us),
+        vec![NackRequest {
+            frame_seq: 3,
+            missing_fragments: vec![1],
+        }]
+    );
+}
+
+#[test]
+fn late_original_arriving_immediately_after_nack_not_counted_as_nack_recovery() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 150_000,
+        ..FrameReassemblerConfig::default()
+    });
+
+    let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr1[0], 1_000).unwrap();
+
+    let min_gap_age_us = 10_000;
+    let rtt_us = 40_000; // Half-RTT attribution threshold = 20_000 us.
+
+    // Frame 2: missing fragment 1 is NACKed at t = 21_000, then original arrives 1 ms later (22_000).
+    let p2 = make_p_frame(2, 3 * 550 + 200);
+    let p2_frags = fragment_encoded_packet(&p2, 600).unwrap();
+    assert_eq!(p2_frags.len(), 4);
+    reassembler.push_datagram(&p2_frags[0], 10_000).unwrap();
+    reassembler.push_datagram(&p2_frags[2], 11_000).unwrap();
+    reassembler.push_datagram(&p2_frags[3], 12_000).unwrap();
+    assert_eq!(
+        reassembler.collect_nacks_with_rtt(21_000, min_gap_age_us, rtt_us),
+        vec![NackRequest {
+            frame_seq: 2,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    let out2 = reassembler.push_datagram(&p2_frags[1], 22_000).unwrap();
+    assert_eq!(out2.ready_frames.len(), 1);
+    assert_eq!(out2.ready_frames[0].payload, p2.payload);
+    assert_eq!(
+        reassembler.nack_recovered_frames(),
+        0,
+        "fragment arriving 1 ms after NACK at 40 ms RTT must not be counted as NACK recovery"
+    );
+
+    // Frame 3: missing fragment 1 is NACKed at t = 61_000, then retransmission arrives 35 ms later (96_000).
+    let p3 = make_p_frame(3, 3 * 550 + 200);
+    let p3_frags = fragment_encoded_packet(&p3, 600).unwrap();
+    assert_eq!(p3_frags.len(), 4);
+    reassembler.push_datagram(&p3_frags[0], 50_000).unwrap();
+    reassembler.push_datagram(&p3_frags[2], 51_000).unwrap();
+    reassembler.push_datagram(&p3_frags[3], 52_000).unwrap();
+    assert_eq!(
+        reassembler.collect_nacks_with_rtt(61_000, min_gap_age_us, rtt_us),
+        vec![NackRequest {
+            frame_seq: 3,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    let out3 = reassembler.push_datagram(&p3_frags[1], 96_000).unwrap();
+    assert_eq!(out3.ready_frames.len(), 1);
+    assert_eq!(out3.ready_frames[0].payload, p3.payload);
+    assert_eq!(
+        reassembler.nack_recovered_frames(),
+        1,
+        "retransmission arriving 35 ms after NACK at 40 ms RTT must increment nack_recovered_frames"
+    );
 }
