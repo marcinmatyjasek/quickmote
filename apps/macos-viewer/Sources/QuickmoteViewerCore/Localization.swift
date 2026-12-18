@@ -70,6 +70,7 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let droppedRenderSkipShort: String
     public let keyframeRequestsLabel: String
     public let recoveryNackFecLabel: String
+    public let recoveryNackOkSentFecLabel: String
     public let sectionStream: String
     public let sectionPipeline: String
     public let sectionTransport: String
@@ -132,6 +133,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedRenderSkipShort: String,
         keyframeRequestsLabel: String,
         recoveryNackFecLabel: String,
+        recoveryNackOkSentFecLabel: String,
         sectionStream: String,
         sectionPipeline: String,
         sectionTransport: String
@@ -193,6 +195,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.droppedRenderSkipShort = droppedRenderSkipShort
         self.keyframeRequestsLabel = keyframeRequestsLabel
         self.recoveryNackFecLabel = recoveryNackFecLabel
+        self.recoveryNackOkSentFecLabel = recoveryNackOkSentFecLabel
         self.sectionStream = sectionStream
         self.sectionPipeline = sectionPipeline
         self.sectionTransport = sectionTransport
@@ -269,6 +272,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedRenderSkipShort: "skip",
         keyframeRequestsLabel: "Keyframe requests",
         recoveryNackFecLabel: "Recovery (NACK / FEC)",
+        recoveryNackOkSentFecLabel: "Recovery (NACK ok/sent / FEC)",
         sectionStream: "Stream",
         sectionPipeline: "Pipeline & Latency",
         sectionTransport: "Transport & Input"
@@ -332,6 +336,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedRenderSkipShort: "pominięte",
         keyframeRequestsLabel: "Żądania klatek kluczowych",
         recoveryNackFecLabel: "Odzyskiwanie (NACK / FEC)",
+        recoveryNackOkSentFecLabel: "Odzyskiwanie (NACK ok/wysł / FEC)",
         sectionStream: "Strumień",
         sectionPipeline: "Potok i opóźnienia",
         sectionTransport: "Transport i wejście"

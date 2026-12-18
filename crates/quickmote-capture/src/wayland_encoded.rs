@@ -13,6 +13,7 @@ use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -2297,7 +2298,7 @@ pub struct WaylandEncodedH264Source {
     active_backend: String,
     encoder_kind: DirectEncoderKind,
     codec: DirectVideoCodec,
-    initial_bitrate_kbps: u32,
+    current_bitrate_kbps: Arc<AtomicU32>,
     max_frames: Option<u64>,
     frames_emitted: u64,
     stopped: bool,
@@ -2611,7 +2612,7 @@ impl WaylandEncodedH264Source {
             active_backend: ready.backend,
             encoder_kind: ready.encoder,
             codec: ready.codec,
-            initial_bitrate_kbps: config.bitrate_kbps,
+            current_bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
             max_frames: config.max_frames,
             frames_emitted: 0,
             stopped: false,
@@ -2691,7 +2692,7 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
     }
 
     fn initial_bitrate_kbps(&self) -> Option<u32> {
-        Some(self.initial_bitrate_kbps)
+        Some(self.current_bitrate_kbps.load(Ordering::Relaxed))
     }
 
     fn next_encoded_frame(&mut self) -> Result<EncodedCaptureFrame, CaptureError> {
@@ -2823,6 +2824,7 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 
     fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
         let stdin_shared = Arc::clone(&self.stdin);
+        let current_bitrate = Arc::clone(&self.current_bitrate_kbps);
         Some(Arc::new(move |bitrate_kbps: u32| {
             if bitrate_kbps == 0 {
                 return Err(CaptureError::InvalidConfig(
@@ -2845,7 +2847,9 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
                 CaptureError::Io(format!(
                     "failed flushing BITRATE command to Wayland encoded bridge: {err}"
                 ))
-            })
+            })?;
+            current_bitrate.store(bitrate_kbps, Ordering::Relaxed);
+            Ok(())
         }))
     }
 

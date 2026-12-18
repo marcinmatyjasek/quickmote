@@ -396,7 +396,7 @@ private struct DiagnosticsHudCard: View {
                 metricRow(strings.keyframeRequestsLabel, "\(keyframes)")
             }
             if let recovery = formattedRecoveryNackFec {
-                metricRow(strings.recoveryNackFecLabel, recovery)
+                metricRow(recovery.label, recovery.value)
             }
             metricRow(strings.inputControl, formattedInputControl)
             if inputEnabled {
@@ -615,13 +615,19 @@ private struct DiagnosticsHudCard: View {
         return "\(remoteDropped)"
     }
 
-    private var formattedRecoveryNackFec: String? {
-        guard telemetry?.nackRequestsSent != nil || telemetry?.fecRecoveredFrames != nil else {
+    private var formattedRecoveryNackFec: (label: String, value: String)? {
+        guard telemetry?.nackRequestsSent != nil
+            || telemetry?.nackRecoveredFrames != nil
+            || telemetry?.fecRecoveredFrames != nil
+        else {
             return nil
         }
-        let nack = telemetry?.nackRequestsSent ?? 0
+        let nackSent = telemetry?.nackRequestsSent ?? 0
         let fec = telemetry?.fecRecoveredFrames ?? 0
-        return "\(nack) / \(fec)"
+        if let nackOk = telemetry?.nackRecoveredFrames {
+            return (strings.recoveryNackOkSentFecLabel, "\(nackOk)/\(nackSent) / \(fec)")
+        }
+        return (strings.recoveryNackFecLabel, "\(nackSent) / \(fec)")
     }
 
     private var formattedDecodeLatency: String {

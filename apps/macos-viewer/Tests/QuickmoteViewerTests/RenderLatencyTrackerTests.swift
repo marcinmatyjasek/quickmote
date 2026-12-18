@@ -174,4 +174,35 @@ final class RenderLatencyTrackerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(stats.presentIntervalP99Ms), 16.6667, accuracy: 0.01)
         XCTAssertEqual(stats.stutterCount100Ms, 0)
     }
+
+    func testPresentFpsUsesTwoSecondRollingWindowNotSessionAverage() throws {
+        var tracker = RenderLatencyTracker(maxSamples: 1_000)
+        var tsNs: UInt64 = 1_000_000_000
+        tracker.record(durationUs: 400, presentedAtNs: tsNs)
+
+        // Slow phase: 5 FPS (200 ms intervals) for 3 seconds (15 intervals, all > 100 ms stutters).
+        for _ in 0..<15 {
+            tsNs += 200_000_000
+            tracker.record(durationUs: 400, presentedAtNs: tsNs)
+        }
+        let slowStats = try XCTUnwrap(tracker.stats())
+        XCTAssertEqual(try XCTUnwrap(slowStats.presentFps), 5.0, accuracy: 0.1)
+        XCTAssertEqual(slowStats.stutterCount100Ms, 15)
+
+        // Smooth phase: 60 FPS (16.666667 ms intervals) for 2 seconds (120 intervals).
+        // Old 5 FPS timestamps fall outside the 2-second sliding window and must be evicted.
+        for _ in 0..<120 {
+            tsNs += 16_666_667
+            tracker.record(durationUs: 400, presentedAtNs: tsNs)
+        }
+
+        let recoveredStats = try XCTUnwrap(tracker.stats())
+        // Session average across all 135 intervals over 5 seconds would be ~27 FPS;
+        // the 2-second rolling window must reflect ~60 FPS.
+        XCTAssertEqual(try XCTUnwrap(recoveredStats.presentFps), 60.0, accuracy: 0.5)
+        // Cumulative stutter count and interval percentiles remain intact.
+        XCTAssertEqual(recoveredStats.stutterCount100Ms, 15)
+        XCTAssertNotNil(recoveredStats.presentIntervalP95Ms)
+        XCTAssertNotNil(recoveredStats.presentIntervalP99Ms)
+    }
 }

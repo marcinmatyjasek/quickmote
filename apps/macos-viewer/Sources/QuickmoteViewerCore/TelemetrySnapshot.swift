@@ -34,6 +34,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var frameIntervalP99Ms: Double?
     public var stutterCount100Ms: UInt64?
     public var nackRequestsSent: UInt64?
+    public var nackRecoveredFrames: UInt64?
     public var fecRecoveredFrames: UInt64?
 
     public enum CodingKeys: String, CodingKey {
@@ -69,6 +70,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case frameIntervalP99Ms = "frame_interval_p99_ms"
         case stutterCount100Ms = "stutter_count_100ms"
         case nackRequestsSent = "nack_requests_sent"
+        case nackRecoveredFrames = "nack_recovered_frames"
         case fecRecoveredFrames = "fec_recovered_frames"
     }
 
@@ -105,6 +107,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         frameIntervalP99Ms: Double? = nil,
         stutterCount100Ms: UInt64? = nil,
         nackRequestsSent: UInt64? = nil,
+        nackRecoveredFrames: UInt64? = nil,
         fecRecoveredFrames: UInt64? = nil
     ) {
         self.width = width
@@ -139,6 +142,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.frameIntervalP99Ms = frameIntervalP99Ms
         self.stutterCount100Ms = stutterCount100Ms
         self.nackRequestsSent = nackRequestsSent
+        self.nackRecoveredFrames = nackRecoveredFrames
         self.fecRecoveredFrames = fecRecoveredFrames
     }
 }

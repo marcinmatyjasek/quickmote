@@ -2,11 +2,12 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use quickmote_m2::cli::{
-    help_text, parse_args, version_text, CliAction, DecoderChoice, EncoderChoice, HostSourceChoice,
-    InputBackendChoice, InputInjectorChoice, InputModeChoice, OutputFormat, PortalSourceChoice,
-    RenderSinkChoice, ViewerLang, WaylandBackendChoice,
+    help_text, parse_args, recommended_bitrate_kbps, version_text, CliAction, DecoderChoice,
+    EncoderChoice, HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
+    OutputFormat, PortalSourceChoice, RenderSinkChoice, ViewerLang, WaylandBackendChoice,
 };
 use quickmote_m2::error::M2Error;
+use quickmote_media::Codec;
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_string()).collect()
@@ -572,4 +573,74 @@ fn m5_cli_options_parse_macos_host_linux_window_and_verify_macos() {
     let help = help_text();
     assert!(help.contains("verify-macos"));
     assert!(help.contains("linux-window"));
+}
+
+#[test]
+fn recommended_bitrate_is_smooth_and_monotonic_without_2_3m_pixel_cliff() {
+    let hevc_720p = recommended_bitrate_kbps(1280, 720, 60, Codec::Hevc);
+    let hevc_1080p = recommended_bitrate_kbps(1920, 1080, 60, Codec::Hevc);
+    let hevc_wuxga = recommended_bitrate_kbps(1920, 1200, 60, Codec::Hevc);
+    let hevc_1440p = recommended_bitrate_kbps(2560, 1440, 60, Codec::Hevc);
+    let hevc_5120 = recommended_bitrate_kbps(5120, 1440, 60, Codec::Hevc);
+    let hevc_4k = recommended_bitrate_kbps(3840, 2160, 60, Codec::Hevc);
+
+    assert_eq!(hevc_720p, 7_000);
+    assert_eq!(hevc_1080p, 14_000);
+    assert_eq!(hevc_1440p, 24_000);
+    assert_eq!(hevc_5120, 46_000);
+    assert_eq!(hevc_4k, 52_000);
+
+    // 1920x1200 (2,304,000 px) must interpolate smoothly above 1080p (~15,429 kbps),
+    // with no abrupt step cliff at 2.3M pixels.
+    assert!(
+        (15_000..=16_000).contains(&hevc_wuxga),
+        "expected 1920x1200 HEVC @ 60fps near 15,400 kbps, got {hevc_wuxga}"
+    );
+    assert!(hevc_720p < hevc_1080p);
+    assert!(hevc_1080p < hevc_wuxga);
+    assert!(hevc_wuxga < hevc_1440p);
+    assert!(hevc_1440p < hevc_5120);
+    assert!(hevc_5120 < hevc_4k);
+
+    // Verify continuity directly across the former 2.3M-pixel threshold.
+    let just_below_2_3m = recommended_bitrate_kbps(2_300, 1_000, 60, Codec::Hevc);
+    let just_above_2_3m = recommended_bitrate_kbps(1_920, 1_200, 60, Codec::Hevc);
+    assert!(
+        just_above_2_3m.saturating_sub(just_below_2_3m) <= 100,
+        "bitrate jumped abruptly across 2.3M pixels: {just_below_2_3m} -> {just_above_2_3m}"
+    );
+
+    // Verify H.264 anchors and smooth monotonicity as well.
+    let h264_720p = recommended_bitrate_kbps(1280, 720, 60, Codec::H264);
+    let h264_1080p = recommended_bitrate_kbps(1920, 1080, 60, Codec::H264);
+    let h264_wuxga = recommended_bitrate_kbps(1920, 1200, 60, Codec::H264);
+    let h264_1440p = recommended_bitrate_kbps(2560, 1440, 60, Codec::H264);
+    let h264_5120 = recommended_bitrate_kbps(5120, 1440, 60, Codec::H264);
+    let h264_4k = recommended_bitrate_kbps(3840, 2160, 60, Codec::H264);
+
+    assert_eq!(h264_720p, 10_000);
+    assert_eq!(h264_1080p, 20_000);
+    assert_eq!(h264_1440p, 32_000);
+    assert_eq!(h264_5120, 52_000);
+    assert_eq!(h264_4k, 60_000);
+    assert!(h264_720p < h264_1080p);
+    assert!(h264_1080p < h264_wuxga);
+    assert!(h264_wuxga < h264_1440p);
+    assert!(h264_1440p < h264_5120);
+    assert!(h264_5120 < h264_4k);
+    assert!(
+        (21_000..=22_500).contains(&h264_wuxga),
+        "expected 1920x1200 H.264 @ 60fps near 21,700 kbps, got {h264_wuxga}"
+    );
+
+    // Verify AV1 matches HEVC curve and FPS scaling stays clamped to 4,000..=90,000.
+    assert_eq!(
+        recommended_bitrate_kbps(1920, 1200, 60, Codec::Av1),
+        hevc_wuxga
+    );
+    assert_eq!(recommended_bitrate_kbps(640, 360, 15, Codec::Hevc), 4_000);
+    assert_eq!(
+        recommended_bitrate_kbps(5120, 1440, 120, Codec::Hevc),
+        90_000
+    );
 }

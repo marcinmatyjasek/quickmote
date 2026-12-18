@@ -4,7 +4,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
@@ -730,16 +731,25 @@ impl QuicVideoServer {
         };
         write_control_message(&mut control_send, &welcome).await?;
 
+        let retransmit_cache = Arc::new(Mutex::new(RetransmitCache::default()));
+        let nack_retransmit_enabled = Arc::new(AtomicBool::new(true));
+        let control = HostControlSession {
+            connection: connection.clone(),
+            control_send,
+            control_reader: ControlStreamReader::new(control_recv),
+            retransmit_cache: Arc::clone(&retransmit_cache),
+            nack_retransmit_enabled: Arc::clone(&nack_retransmit_enabled),
+        };
+
         Ok(IncomingPeerConnectionWithState::Session {
             session: HostVideoSession {
                 connection,
-                control_send,
-                control_reader: ControlStreamReader::new(control_recv),
+                control: Some(control),
                 negotiated,
                 started_at: Instant::now(),
                 input_receiver_taken: false,
-                retransmit_cache: std::sync::Mutex::new(RetransmitCache::default()),
-                nack_retransmit_enabled: true,
+                retransmit_cache,
+                nack_retransmit_enabled,
             },
             state: resolved_state,
         })
@@ -792,16 +802,167 @@ impl RetransmitCache {
     }
 }
 
-/// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
-pub struct HostVideoSession {
+/// Dedicated host-side `SessionControl` handler split out of [`HostVideoSession`].
+///
+/// Running [`HostControlSession::handle_control_once`] on an independent Tokio task allows
+/// selective NACK retransmissions, `Ping`/`Pong`, and `KeyframeRequest` events to be serviced
+/// immediately without waiting behind paced video datagram transmission.
+pub struct HostControlSession {
     connection: quinn::Connection,
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
+    retransmit_cache: Arc<Mutex<RetransmitCache>>,
+    nack_retransmit_enabled: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for HostControlSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostControlSession")
+            .field("remote_addr", &self.connection.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostControlSession {
+    /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
+    /// [`TransportError::ControlStream`] if reading fails.
+    pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control_reader.read_message().await
+    }
+
+    /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding or
+    /// stream write failure.
+    pub async fn send_control_message(
+        &mut self,
+        msg: &ControlMessage,
+    ) -> Result<(), TransportError> {
+        write_control_message(&mut self.control_send, msg).await
+    }
+
+    /// Reads and handles one control message from the client.
+    ///
+    /// Automatically replies to [`ControlMessage::Ping`] with a matching [`ControlMessage::Pong`],
+    /// selectively retransmits cached data fragments for [`ControlMessage::Nack`], and surfaces
+    /// keyframe requests, session termination, or other control messages as [`HostControlEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if reading from or replying on the control stream fails.
+    pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
+        match self.recv_control_message().await? {
+            ControlMessage::Ping { nonce, sent_at_us } => {
+                self.send_control_message(&ControlMessage::Pong {
+                    nonce,
+                    echoed_sent_at_us: sent_at_us,
+                })
+                .await?;
+                Ok(HostControlEvent::PingReplied { nonce })
+            }
+            ControlMessage::KeyframeRequest {
+                reason,
+                last_good_sequence,
+            } => Ok(HostControlEvent::KeyframeRequested {
+                reason,
+                last_good_sequence,
+            }),
+            ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            } => {
+                let to_resend = if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
+                    self.retransmit_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_fragments(frame_seq, &missing_fragments)
+                } else {
+                    Vec::new()
+                };
+                let mut retransmitted = 0usize;
+                for bytes in to_resend {
+                    if self.connection.send_datagram(bytes.into()).is_ok() {
+                        retransmitted += 1;
+                    }
+                }
+                Ok(HostControlEvent::NackRequested {
+                    frame_seq,
+                    missing_fragments,
+                    retransmitted,
+                })
+            }
+            ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
+            other => Ok(HostControlEvent::Other(other)),
+        }
+    }
+
+    /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
+    /// stream without immediately tearing down in-flight video datagrams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// termination frame fails.
+    pub async fn send_session_end(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::SessionEnd {
+            reason: reason.into(),
+        })
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Sends a [`ControlMessage::AccessDenied`] notice and finishes the outbound control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// rejection frame fails.
+    pub async fn send_access_denied(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::AccessDenied {
+            reason: reason.into(),
+        })
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Pushes a live [`ControlMessage::PermissionUpdate`] over the reliable control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// control frame fails.
+    pub async fn send_permission_update(
+        &mut self,
+        permissions_bits: u32,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::PermissionUpdate { permissions_bits })
+            .await
+    }
+}
+
+/// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
+pub struct HostVideoSession {
+    connection: quinn::Connection,
+    control: Option<HostControlSession>,
     negotiated: NegotiatedSession,
     started_at: Instant,
     input_receiver_taken: bool,
-    retransmit_cache: std::sync::Mutex<RetransmitCache>,
-    nack_retransmit_enabled: bool,
+    retransmit_cache: Arc<Mutex<RetransmitCache>>,
+    nack_retransmit_enabled: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -819,7 +980,17 @@ impl HostVideoSession {
     /// Enabled by default (`true`) for all live sessions; impaired-loss benchmarks can disable it
     /// to measure unrecovered packet-loss keyframe fallback behavior in isolation.
     pub fn set_nack_retransmit_enabled(&mut self, enabled: bool) {
-        self.nack_retransmit_enabled = enabled;
+        self.nack_retransmit_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Takes exclusive ownership of the host-side [`HostControlSession`] so `SessionControl`
+    /// messages (including selective NACK retransmissions and `KeyframeRequest`s) can be serviced
+    /// concurrently on a dedicated Tokio task without waiting behind video datagram pacing.
+    ///
+    /// Returns `None` if the control session was already taken.
+    pub fn take_control_session(&mut self) -> Option<HostControlSession> {
+        self.control.take()
     }
 
     /// Returns the negotiated protocol version, active feature mask, and video codec.
@@ -1073,7 +1244,7 @@ impl HostVideoSession {
         shaper: &mut ImpairedDatagramShaper,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
-        if self.nack_retransmit_enabled {
+        if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
             self.cache_retransmit_fragments(packet.sequence, &fragments);
         }
         let mut sent_count = 0usize;
@@ -1146,6 +1317,12 @@ impl HostVideoSession {
         }
     }
 
+    fn control_mut(&mut self) -> Result<&mut HostControlSession, TransportError> {
+        self.control
+            .as_mut()
+            .ok_or_else(|| TransportError::SessionEnded("control session taken".to_string()))
+    }
+
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
     ///
     /// # Errors
@@ -1153,7 +1330,7 @@ impl HostVideoSession {
     /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
     /// [`TransportError::ControlStream`] if reading fails.
     pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
-        self.control_reader.read_message().await
+        self.control_mut()?.recv_control_message().await
     }
 
     /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
@@ -1166,7 +1343,7 @@ impl HostVideoSession {
         &mut self,
         msg: &ControlMessage,
     ) -> Result<(), TransportError> {
-        write_control_message(&mut self.control_send, msg).await
+        self.control_mut()?.send_control_message(msg).await
     }
 
     /// Reads and handles one control message from the client.
@@ -1179,49 +1356,7 @@ impl HostVideoSession {
     ///
     /// Returns [`TransportError`] if reading from or replying on the control stream fails.
     pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
-        match self.recv_control_message().await? {
-            ControlMessage::Ping { nonce, sent_at_us } => {
-                self.send_control_message(&ControlMessage::Pong {
-                    nonce,
-                    echoed_sent_at_us: sent_at_us,
-                })
-                .await?;
-                Ok(HostControlEvent::PingReplied { nonce })
-            }
-            ControlMessage::KeyframeRequest {
-                reason,
-                last_good_sequence,
-            } => Ok(HostControlEvent::KeyframeRequested {
-                reason,
-                last_good_sequence,
-            }),
-            ControlMessage::Nack {
-                frame_seq,
-                missing_fragments,
-            } => {
-                let to_resend = if self.nack_retransmit_enabled {
-                    self.retransmit_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_fragments(frame_seq, &missing_fragments)
-                } else {
-                    Vec::new()
-                };
-                let mut retransmitted = 0usize;
-                for bytes in to_resend {
-                    if self.connection.send_datagram(bytes.into()).is_ok() {
-                        retransmitted += 1;
-                    }
-                }
-                Ok(HostControlEvent::NackRequested {
-                    frame_seq,
-                    missing_fragments,
-                    retransmitted,
-                })
-            }
-            ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
-            other => Ok(HostControlEvent::Other(other)),
-        }
+        self.control_mut()?.handle_control_once().await
     }
 
     /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
@@ -1235,12 +1370,7 @@ impl HostVideoSession {
         &mut self,
         reason: impl Into<String>,
     ) -> Result<(), TransportError> {
-        self.send_control_message(&ControlMessage::SessionEnd {
-            reason: reason.into(),
-        })
-        .await?;
-        let _ = self.control_send.finish();
-        Ok(())
+        self.control_mut()?.send_session_end(reason).await
     }
 
     /// Sends a [`ControlMessage::AccessDenied`] notice and finishes the outbound control stream.
@@ -1253,12 +1383,7 @@ impl HostVideoSession {
         &mut self,
         reason: impl Into<String>,
     ) -> Result<(), TransportError> {
-        self.send_control_message(&ControlMessage::AccessDenied {
-            reason: reason.into(),
-        })
-        .await?;
-        let _ = self.control_send.finish();
-        Ok(())
+        self.control_mut()?.send_access_denied(reason).await
     }
 
     /// Pushes a live [`ControlMessage::PermissionUpdate`] over the reliable control stream.
@@ -1271,7 +1396,8 @@ impl HostVideoSession {
         &mut self,
         permissions_bits: u32,
     ) -> Result<(), TransportError> {
-        self.send_control_message(&ControlMessage::PermissionUpdate { permissions_bits })
+        self.control_mut()?
+            .send_permission_update(permissions_bits)
             .await
     }
 
@@ -1516,6 +1642,13 @@ impl ClientVideoSession {
     #[must_use]
     pub const fn nack_requests_sent(&self) -> u64 {
         self.nack_requests_sent
+    }
+
+    /// Returns the cumulative number of frames recovered via selective NACK retransmission by this
+    /// client session's reassembler.
+    #[must_use]
+    pub const fn nack_recovered_frames(&self) -> u64 {
+        self.reassembler.nack_recovered_frames()
     }
 
     /// Returns the cumulative number of frames recovered via XOR FEC parity by this client
@@ -1776,10 +1909,12 @@ impl ClientVideoSession {
                 }
             }
 
-            match self
-                .reassembler
-                .next_nack_delay_us(now_us, CLIENT_NACK_GAP_AGE_US)
-            {
+            let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
+            match self.reassembler.next_nack_delay_with_rtt_us(
+                now_us,
+                CLIENT_NACK_GAP_AGE_US,
+                rtt_us,
+            ) {
                 Some(delay_us) => {
                     let effective_delay_us = delay_us.max(1_000);
                     let target_us = now_us.saturating_add(effective_delay_us);
@@ -1817,9 +1952,13 @@ impl ClientVideoSession {
                             let output = self.reassembler.push_datagram(&bytes, recv_now_us)?;
                             dropped.extend(output.dropped);
 
-                            let nacks = self
-                                .reassembler
-                                .collect_nacks(recv_now_us, CLIENT_NACK_GAP_AGE_US);
+                            let rtt_us = u64::try_from(self.connection.rtt().as_micros())
+                                .unwrap_or(25_000);
+                            let nacks = self.reassembler.collect_nacks_with_rtt(
+                                recv_now_us,
+                                CLIENT_NACK_GAP_AGE_US,
+                                rtt_us,
+                            );
                             for NackRequest {
                                 frame_seq,
                                 missing_fragments,
@@ -1933,9 +2072,12 @@ impl ClientVideoSession {
                 () = &mut nack_timer, if nack_armed => {
                     nack_armed = false;
                     let nack_now_us = self.elapsed_us();
-                    let nacks = self
-                        .reassembler
-                        .collect_nacks(nack_now_us, CLIENT_NACK_GAP_AGE_US);
+                    let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
+                    let nacks = self.reassembler.collect_nacks_with_rtt(
+                        nack_now_us,
+                        CLIENT_NACK_GAP_AGE_US,
+                        rtt_us,
+                    );
                     for NackRequest {
                         frame_seq,
                         missing_fragments,

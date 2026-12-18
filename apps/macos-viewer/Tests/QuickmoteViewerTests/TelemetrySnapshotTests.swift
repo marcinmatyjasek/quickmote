@@ -130,6 +130,7 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertNil(legacy.frameIntervalP99Ms)
         XCTAssertNil(legacy.stutterCount100Ms)
         XCTAssertNil(legacy.nackRequestsSent)
+        XCTAssertNil(legacy.nackRecoveredFrames)
         XCTAssertNil(legacy.fecRecoveredFrames)
 
         // Full extended M7.0+ JSON payload including dependency drops, frame pacing, and content mode.
@@ -152,6 +153,7 @@ final class TelemetrySnapshotTests: XCTestCase {
           "render_skipped_frames": 2,
           "keyframe_requests": 4,
           "nack_requests_sent": 7,
+          "nack_recovered_frames": 5,
           "fec_recovered_frames": 2,
           "capture_p50_ms": 2.1,
           "encode_p50_ms": 3.5,
@@ -176,6 +178,7 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertEqual(extended.renderSkippedFrames, 2)
         XCTAssertEqual(extended.keyframeRequests, 4)
         XCTAssertEqual(extended.nackRequestsSent, 7)
+        XCTAssertEqual(extended.nackRecoveredFrames, 5)
         XCTAssertEqual(extended.fecRecoveredFrames, 2)
         XCTAssertEqual(extended.frameIntervalP95Ms, 17.8)
         XCTAssertEqual(extended.frameIntervalP99Ms, 24.5)

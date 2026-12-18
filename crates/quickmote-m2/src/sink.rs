@@ -115,6 +115,8 @@ pub struct ViewerTelemetry {
     pub content_mode: Option<String>,
     /// Optional cumulative selective retransmission (`Nack`) requests sent to the host.
     pub nack_requests_sent: Option<u64>,
+    /// Optional cumulative frames recovered via selective NACK retransmission on the client.
+    pub nack_recovered_frames: Option<u64>,
     /// Optional cumulative frames recovered via XOR FEC parity on the client.
     pub fec_recovered_frames: Option<u64>,
 }
@@ -235,6 +237,9 @@ impl ViewerTelemetry {
         }
         if let Some(nack_requests) = self.nack_requests_sent {
             let _ = write!(out, ",\"nack_requests_sent\":{nack_requests}");
+        }
+        if let Some(nack_recovered) = self.nack_recovered_frames {
+            let _ = write!(out, ",\"nack_recovered_frames\":{nack_recovered}");
         }
         if let Some(fec_recovered) = self.fec_recovered_frames {
             let _ = write!(out, ",\"fec_recovered_frames\":{fec_recovered}");

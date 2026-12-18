@@ -463,6 +463,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         stutter_count_100ms: None,
         content_mode: None,
         nack_requests_sent: None,
+        nack_recovered_frames: None,
         fec_recovered_frames: None,
     };
 
@@ -482,6 +483,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "stutter_count_100ms",
         "content_mode",
         "nack_requests_sent",
+        "nack_recovered_frames",
         "fec_recovered_frames",
     ] {
         assert!(
@@ -504,6 +506,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
     telemetry.stutter_count_100ms = Some(1);
     telemetry.content_mode = Some("video".to_string());
     telemetry.nack_requests_sent = Some(4);
+    telemetry.nack_recovered_frames = Some(2);
     telemetry.fec_recovered_frames = Some(6);
 
     let full = telemetry.to_json();
@@ -522,6 +525,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "\"stutter_count_100ms\":1",
         "\"content_mode\":\"video\"",
         "\"nack_requests_sent\":4",
+        "\"nack_recovered_frames\":2",
         "\"fec_recovered_frames\":6",
     ] {
         assert!(full.contains(expected), "missing `{expected}` in {full}");

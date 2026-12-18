@@ -40,9 +40,12 @@ public struct RenderLatencyStats: Codable, Equatable, Sendable {
 }
 
 /// Tracks render commit durations in microseconds and on-screen presentation
-/// inter-frame intervals over a bounded rolling window using O(1) ring buffers.
+/// inter-frame intervals over a bounded rolling window using O(1) ring buffers,
+/// plus a 2-second sliding presentation timestamp window for `presentFps`.
 public struct RenderLatencyTracker: Sendable {
     private static let stutterThresholdNs: UInt64 = 100_000_000
+    private static let presentFpsWindowNs: UInt64 = 2_000_000_000
+    private static let maxPresentWindowSamples: Int = 4_096
 
     public let maxSamples: Int
     public private(set) var renderedFrameCount: UInt64 = 0
@@ -52,12 +55,15 @@ public struct RenderLatencyTracker: Sendable {
     private var intervalBufferNs: [UInt64] = []
     private var intervalWriteIndex: Int = 0
     private var lastPresentedAtNs: UInt64?
+    private var recentPresentTimestampsNs: [UInt64] = []
+    private var recentPresentHeadIndex: Int = 0
 
     public init(maxSamples: Int = 1_000) {
         self.maxSamples = max(1, maxSamples)
         let reserveCount = min(self.maxSamples, 1_024)
         self.buffer.reserveCapacity(reserveCount)
         self.intervalBufferNs.reserveCapacity(reserveCount)
+        self.recentPresentTimestampsNs.reserveCapacity(256)
     }
 
     public mutating func record(
@@ -75,6 +81,7 @@ public struct RenderLatencyTracker: Sendable {
             writeIndex = 0
         }
 
+        let effectivePresentedAtNs: UInt64
         if let previousNs = lastPresentedAtNs {
             let intervalNs = presentedAtNs >= previousNs ? (presentedAtNs - previousNs) : 0
             if intervalNs > Self.stutterThresholdNs {
@@ -91,9 +98,37 @@ public struct RenderLatencyTracker: Sendable {
             }
             if presentedAtNs > previousNs {
                 lastPresentedAtNs = presentedAtNs
+                effectivePresentedAtNs = presentedAtNs
+            } else {
+                effectivePresentedAtNs = previousNs
             }
         } else {
             lastPresentedAtNs = presentedAtNs
+            effectivePresentedAtNs = presentedAtNs
+        }
+
+        recordPresentTimestamp(effectivePresentedAtNs)
+    }
+
+    private mutating func recordPresentTimestamp(_ timestampNs: UInt64) {
+        recentPresentTimestampsNs.append(timestampNs)
+        let cutoffNs = timestampNs > Self.presentFpsWindowNs
+            ? (timestampNs - Self.presentFpsWindowNs)
+            : 0
+        while recentPresentHeadIndex < recentPresentTimestampsNs.count
+            && recentPresentTimestampsNs[recentPresentHeadIndex] < cutoffNs
+        {
+            recentPresentHeadIndex += 1
+        }
+        let activeCount = recentPresentTimestampsNs.count - recentPresentHeadIndex
+        if activeCount > Self.maxPresentWindowSamples {
+            recentPresentHeadIndex += activeCount - Self.maxPresentWindowSamples
+        }
+        if recentPresentHeadIndex >= 256
+            && recentPresentHeadIndex * 2 >= recentPresentTimestampsNs.count
+        {
+            recentPresentTimestampsNs.removeFirst(recentPresentHeadIndex)
+            recentPresentHeadIndex = 0
         }
     }
 
@@ -112,20 +147,27 @@ public struct RenderLatencyTracker: Sendable {
 
         let presentP95Ms: Double?
         let presentP99Ms: Double?
-        let presentFps: Double?
         if !intervalBufferNs.isEmpty {
             let sortedIntervals = intervalBufferNs.sorted()
             let p95Ns = percentileNearestRank(sortedIntervals, percentile: 0.95)
             let p99Ns = percentileNearestRank(sortedIntervals, percentile: 0.99)
             presentP95Ms = Double(p95Ns) / 1_000_000.0
             presentP99Ms = Double(p99Ns) / 1_000_000.0
-            let totalNs = intervalBufferNs.reduce(0.0) { $0 + Double($1) }
-            presentFps = totalNs > 0.0
-                ? (Double(intervalBufferNs.count) * 1_000_000_000.0) / totalNs
-                : nil
         } else {
             presentP95Ms = nil
             presentP99Ms = nil
+        }
+
+        let presentFps: Double?
+        let activePresentCount = recentPresentTimestampsNs.count - recentPresentHeadIndex
+        if activePresentCount >= 2 {
+            let oldestNs = recentPresentTimestampsNs[recentPresentHeadIndex]
+            let newestNs = recentPresentTimestampsNs[recentPresentTimestampsNs.count - 1]
+            let spanNs = newestNs > oldestNs ? (newestNs - oldestNs) : 0
+            presentFps = spanNs > 0
+                ? (Double(activePresentCount - 1) * 1_000_000_000.0) / Double(spanNs)
+                : nil
+        } else {
             presentFps = nil
         }
 

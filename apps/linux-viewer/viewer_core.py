@@ -87,6 +87,7 @@ class TelemetrySnapshot:
     frame_interval_p99_ms: Optional[float] = None
     stutter_count_100ms: Optional[int] = None
     nack_requests_sent: Optional[int] = None
+    nack_recovered_frames: Optional[int] = None
     fec_recovered_frames: Optional[int] = None
 
     @property
@@ -204,6 +205,7 @@ class TelemetrySnapshot:
             frame_interval_p99_ms=opt_float("frame_interval_p99_ms"),
             stutter_count_100ms=opt_int("stutter_count_100ms"),
             nack_requests_sent=opt_int("nack_requests_sent"),
+            nack_recovered_frames=opt_int("nack_recovered_frames"),
             fec_recovered_frames=opt_int("fec_recovered_frames"),
         )
 
@@ -970,6 +972,7 @@ class Localization:
     render_skipped_frames: str
     keyframe_requests: str
     recovery_nack_fec: str
+    recovery_nack_ok_sent_fec: str
     quality_mode: str
     content_mode: str
     frame_interval: str
@@ -1041,6 +1044,7 @@ _LOCALIZATION_EN = Localization(
     render_skipped_frames="render skipped",
     keyframe_requests="Keyframe requests",
     recovery_nack_fec="Recovery (NACK / FEC)",
+    recovery_nack_ok_sent_fec="Recovery (NACK ok/sent / FEC)",
     quality_mode="Quality mode",
     content_mode="Content mode",
     frame_interval="Frame interval (p95/p99)",
@@ -1100,6 +1104,7 @@ _LOCALIZATION_PL = Localization(
     render_skipped_frames="pominięte w renderze",
     keyframe_requests="Żądania klatek kluczowych",
     recovery_nack_fec="Odzyskiwanie (NACK / FEC)",
+    recovery_nack_ok_sent_fec="Odzyskiwanie (NACK ok/wysł / FEC)",
     quality_mode="Tryb jakości",
     content_mode="Tryb treści",
     frame_interval="Interwał klatek (p95/p99)",
@@ -1219,11 +1224,18 @@ def format_diagnostics_overlay(
         lines.append(f"{loc.keyframe_requests}: {snapshot.keyframe_requests}")
     if (
         snapshot.nack_requests_sent is not None
+        or snapshot.nack_recovered_frames is not None
         or snapshot.fec_recovered_frames is not None
     ):
-        nack = snapshot.nack_requests_sent or 0
+        nack_sent = snapshot.nack_requests_sent or 0
         fec = snapshot.fec_recovered_frames or 0
-        lines.append(f"{loc.recovery_nack_fec}: {nack} / {fec}")
+        if snapshot.nack_recovered_frames is not None:
+            lines.append(
+                f"{loc.recovery_nack_ok_sent_fec}: "
+                f"{snapshot.nack_recovered_frames}/{nack_sent} / {fec}"
+            )
+        else:
+            lines.append(f"{loc.recovery_nack_fec}: {nack_sent} / {fec}")
     if snapshot.quality_mode is not None:
         lines.append(f"{loc.quality_mode}: {snapshot.quality_mode}")
     if snapshot.content_mode is not None:

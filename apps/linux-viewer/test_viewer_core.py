@@ -171,6 +171,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertIsNone(snap.frame_interval_p99_ms)
         self.assertIsNone(snap.stutter_count_100ms)
         self.assertIsNone(snap.nack_requests_sent)
+        self.assertIsNone(snap.nack_recovered_frames)
         self.assertIsNone(snap.fec_recovered_frames)
 
     def test_decode_telemetry_with_extended_m7_diagnostics_fields(self) -> None:
@@ -184,6 +185,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             "render_skipped_frames": 3,
             "keyframe_requests": 4,
             "nack_requests_sent": 7,
+            "nack_recovered_frames": 5,
             "fec_recovered_frames": 2,
             "quality_mode": "coding",
             "content_mode": "video",
@@ -201,6 +203,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertEqual(snap.render_skipped_frames, 3)
         self.assertEqual(snap.keyframe_requests, 4)
         self.assertEqual(snap.nack_requests_sent, 7)
+        self.assertEqual(snap.nack_recovered_frames, 5)
         self.assertEqual(snap.fec_recovered_frames, 2)
         self.assertEqual(snap.quality_mode, "coding")
         self.assertEqual(snap.content_mode, "video")
@@ -227,6 +230,9 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             ("stutter_count_100ms", -1),
             ("nack_requests_sent", -1),
             ("nack_requests_sent", True),
+            ("nack_recovered_frames", -1),
+            ("nack_recovered_frames", True),
+            ("nack_recovered_frames", "5"),
             ("fec_recovered_frames", -1),
             ("fec_recovered_frames", "2"),
         ]
@@ -851,6 +857,7 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
                 "render_skipped_frames": 2,
                 "keyframe_requests": 3,
                 "nack_requests_sent": 5,
+                "nack_recovered_frames": 4,
                 "fec_recovered_frames": 2,
                 "quality_mode": "coding",
                 "content_mode": "desktop",
@@ -875,7 +882,7 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
             en_overlay,
         )
         self.assertIn("Keyframe requests: 3", en_overlay)
-        self.assertIn("Recovery (NACK / FEC): 5 / 2", en_overlay)
+        self.assertIn("Recovery (NACK ok/sent / FEC): 4/5 / 2", en_overlay)
         self.assertIn("Quality mode: coding", en_overlay)
         self.assertIn("Content mode: desktop", en_overlay)
         self.assertIn("Passthrough handoff: Yes", en_overlay)
@@ -895,16 +902,33 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
             pl_overlay,
         )
         self.assertIn("Żądania klatek kluczowych: 3", pl_overlay)
-        self.assertIn("Odzyskiwanie (NACK / FEC): 5 / 2", pl_overlay)
+        self.assertIn("Odzyskiwanie (NACK ok/wysł / FEC): 4/5 / 2", pl_overlay)
         self.assertIn("Tryb jakości: coding", pl_overlay)
         self.assertIn("Tryb treści: desktop", pl_overlay)
         self.assertIn("Przekazanie passthrough: Tak", pl_overlay)
         self.assertIn("Ścieżka sieciowa: tailscale-direct", pl_overlay)
 
+        # Snapshot with NACK sent + FEC but without nack_recovered_frames keeps legacy label
+        without_nack_ok = TelemetrySnapshot.from_dict(
+            {
+                **SAMPLE_TELEMETRY_DICT,
+                "nack_requests_sent": 5,
+                "fec_recovered_frames": 2,
+            }
+        )
+        self.assertIn(
+            "Recovery (NACK / FEC): 5 / 2",
+            format_diagnostics_overlay(without_nack_ok, "en"),
+        )
+        self.assertIn(
+            "Odzyskiwanie (NACK / FEC): 5 / 2",
+            format_diagnostics_overlay(without_nack_ok, "pl"),
+        )
+
         # Legacy snapshot without NACK/FEC counters omits the recovery line cleanly
         legacy = TelemetrySnapshot.from_dict(SAMPLE_TELEMETRY_DICT)
-        self.assertNotIn("Recovery (NACK / FEC)", format_diagnostics_overlay(legacy, "en"))
-        self.assertNotIn("Odzyskiwanie (NACK / FEC)", format_diagnostics_overlay(legacy, "pl"))
+        self.assertNotIn("Recovery (NACK", format_diagnostics_overlay(legacy, "en"))
+        self.assertNotIn("Odzyskiwanie (NACK", format_diagnostics_overlay(legacy, "pl"))
 
         # None snapshot renders waiting banner cleanly in both languages
         self.assertIn("Waiting for video stream...", format_diagnostics_overlay(None, "en"))

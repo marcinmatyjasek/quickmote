@@ -1024,22 +1024,31 @@ async fn idle_expiry_timer_requests_keyframe_for_incomplete_frame_without_subseq
         );
         conn.send_datagram(p2_frags[0].clone().into()).unwrap();
 
-        // 3) Client first emits a timer-driven Nack for the missing trailing fragments, and when
-        //    no retransmission arrives, expires frame 2 on its idle timer and sends
-        //    KeyframeRequest(PacketLoss) without needing any subsequent video datagram.
-        let nack_msg =
-            tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
+        // 3) Client first emits timer-driven Nack(s) (with RTT-aware retries) for the missing
+        //    trailing fragments, and when no retransmission arrives, expires frame 2 on its idle
+        //    timer and sends KeyframeRequest(PacketLoss) without needing any subsequent video
+        //    datagram.
+        let mut nack_count = 0usize;
+        let kf_req = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
                 .await
-                .expect("client NACK timer must emit Nack without new datagrams")
+                .expect("client NACK/idle expiry timer must emit control messages without new datagrams")
                 .unwrap();
+            match msg {
+                ControlMessage::Nack { frame_seq: 2, .. } => {
+                    nack_count += 1;
+                    assert!(
+                        nack_count <= 3,
+                        "expected bounded NACK retries before idle expiry, got {nack_count}"
+                    );
+                }
+                other => break other,
+            }
+        };
         assert!(
-            matches!(nack_msg, ControlMessage::Nack { frame_seq: 2, .. }),
-            "expected initial Nack for frame 2, got {nack_msg:?}"
+            nack_count >= 1,
+            "expected at least one initial Nack for frame 2 before KeyframeRequest"
         );
-        let kf_req = tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
-            .await
-            .expect("client idle expiry timer must trigger KeyframeRequest without new datagrams")
-            .unwrap();
         assert_eq!(
             kf_req,
             ControlMessage::KeyframeRequest {
@@ -2259,6 +2268,150 @@ async fn trailing_loss_without_subsequent_frame_wakes_nack_timer_and_recovers_fr
             reason: "trailing nack recovery complete".to_string(),
         }
     );
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
+}
+
+#[tokio::test]
+async fn split_host_control_session_handles_nack_concurrently_and_increments_nack_recovered_frames()
+{
+    use quickmote_transport::{
+        HostControlSession, ImpairedDatagramShaper, NetworkImpairmentConfig,
+    };
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    // Disable FEC so recovery of dropped fragments proves concurrent NACK retransmission
+    // and increments `client.nack_recovered_frames()` to 1.
+    let features = FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST);
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server for split HostControlSession NACK test");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    let keyframe = sample_keyframe_packet(1, 12_000);
+    let pframe = sample_pframe_packet(2, 1_200);
+    let expected_packets = [keyframe.clone(), pframe.clone()];
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept host session");
+        let mut control: HostControlSession = host
+            .take_control_session()
+            .expect("first take_control_session returns Some");
+        assert!(
+            host.take_control_session().is_none(),
+            "second take_control_session must return None"
+        );
+        assert!(
+            matches!(
+                host.handle_control_once().await,
+                Err(TransportError::SessionEnded(_))
+            ),
+            "handle_control_once after take_control_session must report SessionEnded"
+        );
+
+        let control_task = tokio::spawn(async move {
+            let nack_event =
+                tokio::time::timeout(Duration::from_secs(3), control.handle_control_once())
+                    .await
+                    .expect("concurrent control task should receive Nack promptly")
+                    .expect("handle_control_once ok");
+            assert_eq!(
+                nack_event,
+                HostControlEvent::NackRequested {
+                    frame_seq: 1,
+                    missing_fragments: vec![0, 2],
+                    retransmitted: 2,
+                }
+            );
+            control
+        });
+
+        let mut shaper =
+            ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(vec![0, 2]))
+                .expect("valid partial loss shaper");
+        host.send_video_packet_impaired(&keyframe, &mut shaper)
+            .await
+            .expect("send impaired keyframe");
+
+        // Concurrently continue sending follow-up video while the independent control task
+        // services the client's NACK from the shared RetransmitCache.
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        host.send_video_packet_paced(&pframe)
+            .await
+            .expect("send follow-up p-frame");
+
+        let mut control = control_task.await.expect("control task completed cleanly");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        control
+            .send_session_end("split control nack complete")
+            .await
+            .expect("send session end via HostControlSession");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    let mut received = Vec::new();
+    let ended_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame should not hang")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame {
+                frame,
+                dropped,
+                keyframe_requested,
+                ..
+            } => {
+                assert!(
+                    dropped.is_empty(),
+                    "concurrent NACK recovery must avoid drops, got {dropped:?}"
+                );
+                assert!(
+                    !keyframe_requested,
+                    "concurrent NACK recovery must not trigger KeyframeRequest"
+                );
+                received.push(frame);
+            }
+            ClientRecvEvent::Ended { reason } => break reason,
+        }
+    };
+
+    assert_eq!(ended_reason, "split control nack complete");
+    assert_eq!(client.nack_requests_sent(), 1);
+    assert_eq!(client.nack_recovered_frames(), 1);
+    assert_eq!(client.fec_recovered_frames(), 0);
+    assert_eq!(received.len(), expected_packets.len());
+    for (got, expected) in received.iter().zip(expected_packets.iter()) {
+        assert_eq!(got.sequence, expected.sequence);
+        assert_eq!(got.is_keyframe, expected.is_keyframe);
+        assert_eq!(got.payload, expected.payload);
+    }
 
     client.close();
     host_task.await.expect("host task completed cleanly");

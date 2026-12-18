@@ -12,40 +12,67 @@ use quickmote_transport::{CertificateFingerprint, DEFAULT_MAX_IDLE_TIMEOUT};
 
 use crate::error::M2Error;
 
+/// Piecewise-linear 60 FPS bitrate anchors `(pixels, kbps)` for HEVC and AV1.
+const HEVC_BITRATE_ANCHORS_60FPS: [(u64, u32); 5] = [
+    (921_600, 7_000),
+    (2_073_600, 14_000),
+    (3_686_400, 24_000),
+    (7_372_800, 46_000),
+    (8_294_400, 52_000),
+];
+
+/// Piecewise-linear 60 FPS bitrate anchors `(pixels, kbps)` for H.264.
+const H264_BITRATE_ANCHORS_60FPS: [(u64, u32); 5] = [
+    (921_600, 10_000),
+    (2_073_600, 20_000),
+    (3_686_400, 32_000),
+    (7_372_800, 52_000),
+    (8_294_400, 60_000),
+];
+
+/// Interpolates a smooth 60 FPS target bitrate (in kbps) across piecewise-linear pixel anchors.
+fn interpolate_60fps_bitrate_kbps(pixels: u64, anchors: &[(u64, u32); 5]) -> u32 {
+    let (first_px, first_kbps) = anchors[0];
+    if pixels <= first_px {
+        let scaled = (u128::from(first_kbps) * u128::from(pixels) + u128::from(first_px) / 2)
+            / u128::from(first_px);
+        return u32::try_from(scaled)
+            .unwrap_or(first_kbps)
+            .clamp(4_000, 90_000);
+    }
+
+    for window in anchors.windows(2) {
+        let (p0, b0) = window[0];
+        let (p1, b1) = window[1];
+        if pixels <= p1 {
+            let span_px = u128::from(p1 - p0);
+            let offset_px = u128::from(pixels - p0);
+            let span_kbps = u128::from(b1 - b0);
+            let interp = u128::from(b0) + (span_kbps * offset_px + span_px / 2) / span_px;
+            return u32::try_from(interp).unwrap_or(b1).clamp(4_000, 90_000);
+        }
+    }
+
+    let (p_prev, b_prev) = anchors[anchors.len() - 2];
+    let (p_last, b_last) = anchors[anchors.len() - 1];
+    let span_px = u128::from(p_last - p_prev);
+    let extra_px = u128::from(pixels - p_last);
+    let span_kbps = u128::from(b_last - b_prev);
+    let extrap = u128::from(b_last) + (span_kbps * extra_px + span_px / 2) / span_px;
+    u32::try_from(extrap).unwrap_or(90_000).clamp(4_000, 90_000)
+}
+
 /// Computes an appropriate default average video bitrate (in kbps) for desktop/coding workloads
 /// based on capture resolution, target frame rate, and codec when `--bitrate-kbps` is not
 /// explicitly specified on the command line.
 #[must_use]
 pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32, codec: Codec) -> u32 {
     let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
-    let base_60fps_kbps: u32 = match codec {
-        Codec::Hevc | Codec::Av1 => {
-            if pixels <= 1_000_000 {
-                7_000
-            } else if pixels <= 2_300_000 {
-                14_000
-            } else if pixels <= 4_000_000 {
-                24_000
-            } else if pixels <= 7_600_000 {
-                48_000
-            } else {
-                55_000
-            }
-        }
-        Codec::H264 => {
-            if pixels <= 1_000_000 {
-                10_000
-            } else if pixels <= 2_300_000 {
-                20_000
-            } else if pixels <= 4_000_000 {
-                32_000
-            } else if pixels <= 7_600_000 {
-                50_000
-            } else {
-                65_000
-            }
-        }
+    let anchors = match codec {
+        Codec::Hevc | Codec::Av1 => &HEVC_BITRATE_ANCHORS_60FPS,
+        Codec::H264 => &H264_BITRATE_ANCHORS_60FPS,
     };
+    let base_60fps_kbps = interpolate_60fps_bitrate_kbps(pixels, anchors);
     let effective_fps = fps.clamp(15, 120);
     let scaled = (u64::from(base_60fps_kbps) * u64::from(effective_fps) + 30) / 60;
     u32::try_from(scaled)

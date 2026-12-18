@@ -2153,6 +2153,7 @@ struct ConsumerWorkerContext {
     input_enabled: Option<bool>,
     input_events_sent: Option<Arc<AtomicU64>>,
     nack_requests_sent: Arc<AtomicU64>,
+    nack_recovered_frames: Arc<AtomicU64>,
     fec_recovered_frames: Arc<AtomicU64>,
     end_reason: Arc<Mutex<Option<String>>>,
 }
@@ -2414,6 +2415,7 @@ fn run_client_consumer_worker(
                 content_mode,
                 (
                     ctx.nack_requests_sent.load(Ordering::Relaxed),
+                    ctx.nack_recovered_frames.load(Ordering::Relaxed),
                     ctx.fec_recovered_frames.load(Ordering::Relaxed),
                 ),
             );
@@ -2631,6 +2633,7 @@ fn run_client_consumer_worker(
             content_mode_classifier.current_mode(),
             (
                 ctx.nack_requests_sent.load(Ordering::Relaxed),
+                ctx.nack_recovered_frames.load(Ordering::Relaxed),
                 ctx.fec_recovered_frames.load(Ordering::Relaxed),
             ),
         );
@@ -2704,6 +2707,7 @@ async fn run_client_stream_inner(
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
     let nack_requests_sent = Arc::new(AtomicU64::new(0));
+    let nack_recovered_frames = Arc::new(AtomicU64::new(0));
     let fec_recovered_frames = Arc::new(AtomicU64::new(0));
     let end_reason = Arc::new(Mutex::new(None::<String>));
 
@@ -2723,6 +2727,7 @@ async fn run_client_stream_inner(
         input_enabled,
         input_events_sent,
         nack_requests_sent: Arc::clone(&nack_requests_sent),
+        nack_recovered_frames: Arc::clone(&nack_recovered_frames),
         fec_recovered_frames: Arc::clone(&fec_recovered_frames),
         end_reason: Arc::clone(&end_reason),
     };
@@ -2744,6 +2749,8 @@ async fn run_client_stream_inner(
                         keyframe_requested,
                     }) => {
                         nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+                        nack_recovered_frames
+                            .store(session.nack_recovered_frames(), Ordering::Relaxed);
                         fec_recovered_frames
                             .store(session.fec_recovered_frames(), Ordering::Relaxed);
                         {
@@ -2912,6 +2919,7 @@ async fn run_client_stream_inner(
     }
 
     nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+    nack_recovered_frames.store(session.nack_recovered_frames(), Ordering::Relaxed);
     fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
 
     drop(tx);
@@ -2964,11 +2972,11 @@ fn build_viewer_telemetry(
     passthrough_handoff: bool,
     pacing: (Option<f64>, Option<f64>, u64),
     content_mode: ContentMode,
-    recovery_stats: (u64, u64),
+    recovery_stats: (u64, u64, u64),
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
     let (frame_interval_p95_ms, frame_interval_p99_ms, stutter_count_100ms) = pacing;
-    let (nack_requests_sent, fec_recovered_frames) = recovery_stats;
+    let (nack_requests_sent, nack_recovered_frames, fec_recovered_frames) = recovery_stats;
     ViewerTelemetry {
         width: video.width,
         height: video.height,
@@ -3002,6 +3010,7 @@ fn build_viewer_telemetry(
         stutter_count_100ms: Some(stutter_count_100ms),
         content_mode: Some(content_mode.as_str().to_string()),
         nack_requests_sent: Some(nack_requests_sent),
+        nack_recovered_frames: Some(nack_recovered_frames),
         fec_recovered_frames: Some(fec_recovered_frames),
     }
 }
@@ -3614,10 +3623,97 @@ pub async fn run_host_encoded_stream_with_input(
 
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
-    let mut keyframe_requests_handled = 0u64;
-    let mut network_keyframe_requests = 0u64;
+    let keyframe_requests_handled = Arc::new(AtomicU64::new(0));
+    let network_keyframe_requests = Arc::new(AtomicU64::new(0));
     let mut direct_keyframe_throttle = KeyframeThrottle::new();
-    let mut client_ended = false;
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let control_ended_notify = Arc::new(Notify::new());
+    let control_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (control_stop_tx, mut control_stop_rx) = watch::channel(false);
+    let control_task = session.take_control_session().map(|mut ctrl_session| {
+        let kf_handled = Arc::clone(&keyframe_requests_handled);
+        let net_kf_reqs = Arc::clone(&network_keyframe_requests);
+        let ctrl_stop_flag = Arc::clone(&stop_flag);
+        let ctrl_client_ended = Arc::clone(&client_ended);
+        let ctrl_ended_notify = Arc::clone(&control_ended_notify);
+        let ctrl_warnings = Arc::clone(&control_warnings);
+        let ctrl_kf_trigger = direct_keyframe_trigger.clone();
+        let ctrl_kf_flag = Arc::clone(&keyframe_requested);
+        tokio::spawn(async move {
+            let mut keyframe_throttle = KeyframeThrottle::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = control_stop_rx.changed() => {
+                        if changed.is_err() || *control_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ctrl = ctrl_session.handle_control_once() => {
+                        match ctrl {
+                            Ok(HostControlEvent::KeyframeRequested { reason, .. }) => {
+                                kf_handled.fetch_add(1, Ordering::Relaxed);
+                                if reason == KeyframeRequestReason::PacketLoss {
+                                    net_kf_reqs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(trigger) = ctrl_kf_trigger.as_ref() {
+                                    if keyframe_throttle.allow_and_record(Instant::now()) {
+                                        let trigger_fn = Arc::clone(trigger);
+                                        drop(tokio::task::spawn_blocking(move || {
+                                            let _ = trigger_fn();
+                                        }));
+                                    }
+                                } else {
+                                    ctrl_kf_flag.store(true, Ordering::Release);
+                                }
+                            }
+                            Ok(HostControlEvent::SessionEnded { reason })
+                            | Ok(HostControlEvent::Other(ControlMessage::SessionCancel {
+                                reason,
+                            })) => {
+                                let clean = sanitize_text(&reason);
+                                eprintln!("Host session ended by client: {clean}");
+                                if !is_expected_session_end_reason(&clean) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Client ended session: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                            Ok(HostControlEvent::PingReplied { .. }
+                                | HostControlEvent::NackRequested { .. }
+                                | HostControlEvent::Other(_)) => {}
+                            Err(err) => {
+                                let clean = sanitize_text(&err.to_string());
+                                eprintln!("Host session ended (control stream): {clean}");
+                                if !matches!(err, TransportError::SessionEnded(_)) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Host control stream ended: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ctrl_session
+        })
+    });
     let mut worker_error: Option<M2Error> = None;
     let mut live_abr = if max_frames == 0 {
         initial_bitrate_kbps.and_then(|kbps| {
@@ -3633,6 +3729,9 @@ pub async fn run_host_encoded_stream_with_input(
     abr_tick.tick().await;
 
     loop {
+        if client_ended.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
             maybe_pkt = rx.recv() => {
                 match maybe_pkt {
@@ -3669,7 +3768,7 @@ pub async fn run_host_encoded_stream_with_input(
                                         &format!("Host video transport ended: {clean}"),
                                     );
                                 }
-                                client_ended = true;
+                                client_ended.store(true, Ordering::Release);
                                 stop_flag.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -3683,61 +3782,14 @@ pub async fn run_host_encoded_stream_with_input(
                     None => break,
                 }
             }
-            ctrl = session.handle_control_once() => {
-                match ctrl {
-                    Ok(HostControlEvent::KeyframeRequested { reason, .. }) => {
-                        keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        if reason == KeyframeRequestReason::PacketLoss {
-                            network_keyframe_requests = network_keyframe_requests.saturating_add(1);
-                        }
-                        if let Some(trigger) = direct_keyframe_trigger.as_ref() {
-                            if direct_keyframe_throttle.allow_and_record(Instant::now()) {
-                                let trigger_fn = Arc::clone(trigger);
-                                drop(tokio::task::spawn_blocking(move || {
-                                    let _ = trigger_fn();
-                                }));
-                            }
-                        } else {
-                            keyframe_requested.store(true, Ordering::Release);
-                        }
-                    }
-                    Ok(HostControlEvent::SessionEnded { reason })
-                    | Ok(HostControlEvent::Other(ControlMessage::SessionCancel { reason })) => {
-                        let clean = sanitize_text(&reason);
-                        eprintln!("Host session ended by client: {clean}");
-                        if !is_expected_session_end_reason(&clean) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Client ended session: {clean}"),
-                            );
-                        }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Ok(HostControlEvent::PingReplied { .. }
-                        | HostControlEvent::NackRequested { .. }
-                        | HostControlEvent::Other(_)) => {}
-                    Err(err) => {
-                        let clean = sanitize_text(&err.to_string());
-                        eprintln!("Host session ended (control stream): {clean}");
-                        if !matches!(err, TransportError::SessionEnded(_)) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Host control stream ended: {clean}"),
-                            );
-                        }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
+            () = control_ended_notify.notified() => {
+                break;
             }
             _ = abr_tick.tick(), if live_abr.is_some() => {
                 if let (Some(abr), Some(trigger)) = (live_abr.as_mut(), direct_bitrate_trigger.as_ref()) {
                     let stats = session.transport_stats();
                     if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
-                        abr.update(stats, network_keyframe_requests)
+                        abr.update(stats, network_keyframe_requests.load(Ordering::Relaxed))
                     {
                         let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
                         eprintln!(
@@ -3776,8 +3828,13 @@ pub async fn run_host_encoded_stream_with_input(
     let _ = worker.await;
 
     if let Some(err) = worker_error {
+        let _ = control_stop_tx.send(true);
+        if let Some(handle) = control_task {
+            if let Ok(mut ctrl) = handle.await {
+                let _ = ctrl.send_session_end("host pipeline error").await;
+            }
+        }
         let _ = input_stop_tx.send(true);
-        let _ = session.send_session_end("host pipeline error").await;
         session.close();
         if let Some(handle) = input_task {
             let _ = handle.await;
@@ -3785,46 +3842,49 @@ pub async fn run_host_encoded_stream_with_input(
         return Err(err);
     }
 
-    if !client_ended {
+    if !client_ended.load(Ordering::Acquire) {
         let drain_deadline =
             tokio::time::Instant::now() + Duration::from_millis(HOST_PRE_END_DRAIN_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(drain_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. }
-                        | HostControlEvent::NackRequested { .. }
-                        | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => {
-                            client_ended = true;
-                            break;
-                        }
-                    }
-                }
-            }
+        tokio::select! {
+            () = tokio::time::sleep_until(drain_deadline) => {}
+            () = control_ended_notify.notified() => {}
         }
     }
 
-    if !client_ended {
-        let _ = session.send_session_end("stream complete").await;
-        let close_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(close_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. }
-                        | HostControlEvent::NackRequested { .. }
-                        | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
+    let _ = control_stop_tx.send(true);
+    let recovered_control = if let Some(handle) = control_task {
+        handle.await.ok()
+    } else {
+        None
+    };
+
+    {
+        let extra = control_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for warning in extra.iter() {
+            push_runtime_warning(&mut warnings, warning);
+        }
+    }
+
+    if !client_ended.load(Ordering::Acquire) {
+        if let Some(mut ctrl) = recovered_control {
+            let _ = ctrl.send_session_end("stream complete").await;
+            let close_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(close_deadline) => break,
+                    res = ctrl.handle_control_once() => {
+                        match res {
+                            Ok(HostControlEvent::PingReplied { .. }
+                            | HostControlEvent::NackRequested { .. }
+                            | HostControlEvent::Other(_)) => {}
+                            Ok(HostControlEvent::KeyframeRequested { .. }) => {
+                                keyframe_requests_handled.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                         }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                     }
                 }
             }
@@ -3852,7 +3912,7 @@ pub async fn run_host_encoded_stream_with_input(
         target_fps: video.fps,
         frames_sent,
         datagrams_sent,
-        keyframe_requests_handled,
+        keyframe_requests_handled: keyframe_requests_handled.load(Ordering::Relaxed),
         rtt_ms,
         input_control_negotiated,
         input_backend,
