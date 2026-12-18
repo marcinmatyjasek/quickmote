@@ -71,6 +71,8 @@ fn sample_telemetry() -> ViewerTelemetry {
         frame_interval_p99_ms: None,
         stutter_count_100ms: None,
         content_mode: None,
+        nack_requests_sent: None,
+        fec_recovered_frames: None,
     }
 }
 
@@ -122,6 +124,8 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
     assert!(!json.contains("frame_interval_p99_ms"));
     assert!(!json.contains("stutter_count_100ms"));
     assert!(!json.contains("content_mode"));
+    assert!(!json.contains("nack_requests_sent"));
+    assert!(!json.contains("fec_recovered_frames"));
 
     telemetry.input_enabled = Some(true);
     telemetry.input_events_sent = Some(42);
@@ -139,6 +143,8 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
     telemetry.frame_interval_p99_ms = Some(24.5);
     telemetry.stutter_count_100ms = Some(1);
     telemetry.content_mode = Some("motion".to_string());
+    telemetry.nack_requests_sent = Some(5);
+    telemetry.fec_recovered_frames = Some(7);
     let json_with_extended = telemetry.to_json();
     for expected in [
         "\"input_enabled\":true",
@@ -157,6 +163,8 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
         "\"frame_interval_p99_ms\":24.500",
         "\"stutter_count_100ms\":1",
         "\"content_mode\":\"motion\"",
+        "\"nack_requests_sent\":5",
+        "\"fec_recovered_frames\":7",
     ] {
         assert!(
             json_with_extended.contains(expected),

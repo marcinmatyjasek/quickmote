@@ -607,15 +607,18 @@ async fn severe_loss_exceeding_fec_triggers_incomplete_frame_drop_and_keyframe_r
         ClientRecvEvent::Frame { frame, dropped, .. } if frame.sequence == 1 && dropped.is_empty()
     ));
 
-    // Frame 2: 4 data fragments + 1 XOR parity (single stripe). Dropping 2 fragments exceeds FEC.
-    let broken_pframe = sample_pframe_packet(2, 3_800);
+    // Frame 2: ~48 data fragments + XOR parity. Dropping the first 40 datagrams (leaving > 32
+    // unrecoverable data fragments even after block-2 XOR FEC) exceeds both XOR FEC and the
+    // 32-fragment selective NACK cap, forcing incomplete-frame expiry and IDR recovery.
+    let broken_pframe = sample_pframe_packet(2, 52_000);
+    let drop_indices: Vec<usize> = (0..40).collect();
     let mut severe_shaper =
-        ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(vec![0, 1]))
+        ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(drop_indices))
             .expect("severe shaper");
     host.send_video_packet_impaired(&broken_pframe, &mut severe_shaper)
         .await
         .expect("send impaired p-frame");
-    assert_eq!(severe_shaper.stats().datagrams_dropped, 2);
+    assert_eq!(severe_shaper.stats().datagrams_dropped, 40);
 
     // Client runs recv_next_frame concurrently while host awaits the automatic KeyframeRequest.
     let client_task = tokio::spawn(async move {

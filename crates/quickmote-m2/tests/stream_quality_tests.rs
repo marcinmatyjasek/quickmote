@@ -462,6 +462,8 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         frame_interval_p99_ms: None,
         stutter_count_100ms: None,
         content_mode: None,
+        nack_requests_sent: None,
+        fec_recovered_frames: None,
     };
 
     let minimal = telemetry.to_json();
@@ -479,6 +481,8 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "frame_interval_p99_ms",
         "stutter_count_100ms",
         "content_mode",
+        "nack_requests_sent",
+        "fec_recovered_frames",
     ] {
         assert!(
             !minimal.contains(absent),
@@ -499,6 +503,8 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
     telemetry.frame_interval_p99_ms = Some(33.25);
     telemetry.stutter_count_100ms = Some(1);
     telemetry.content_mode = Some("video".to_string());
+    telemetry.nack_requests_sent = Some(4);
+    telemetry.fec_recovered_frames = Some(6);
 
     let full = telemetry.to_json();
     for expected in [
@@ -515,6 +521,8 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "\"frame_interval_p99_ms\":33.250",
         "\"stutter_count_100ms\":1",
         "\"content_mode\":\"video\"",
+        "\"nack_requests_sent\":4",
+        "\"fec_recovered_frames\":6",
     ] {
         assert!(full.contains(expected), "missing `{expected}` in {full}");
     }

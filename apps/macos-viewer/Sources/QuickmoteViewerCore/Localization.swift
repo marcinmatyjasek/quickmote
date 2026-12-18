@@ -69,6 +69,7 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let droppedDependencyShort: String
     public let droppedRenderSkipShort: String
     public let keyframeRequestsLabel: String
+    public let recoveryNackFecLabel: String
     public let sectionStream: String
     public let sectionPipeline: String
     public let sectionTransport: String
@@ -130,6 +131,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedDependencyShort: String,
         droppedRenderSkipShort: String,
         keyframeRequestsLabel: String,
+        recoveryNackFecLabel: String,
         sectionStream: String,
         sectionPipeline: String,
         sectionTransport: String
@@ -190,6 +192,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.droppedDependencyShort = droppedDependencyShort
         self.droppedRenderSkipShort = droppedRenderSkipShort
         self.keyframeRequestsLabel = keyframeRequestsLabel
+        self.recoveryNackFecLabel = recoveryNackFecLabel
         self.sectionStream = sectionStream
         self.sectionPipeline = sectionPipeline
         self.sectionTransport = sectionTransport
@@ -265,6 +268,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedDependencyShort: "dep",
         droppedRenderSkipShort: "skip",
         keyframeRequestsLabel: "Keyframe requests",
+        recoveryNackFecLabel: "Recovery (NACK / FEC)",
         sectionStream: "Stream",
         sectionPipeline: "Pipeline & Latency",
         sectionTransport: "Transport & Input"
@@ -327,6 +331,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         droppedDependencyShort: "zal",
         droppedRenderSkipShort: "pominięte",
         keyframeRequestsLabel: "Żądania klatek kluczowych",
+        recoveryNackFecLabel: "Odzyskiwanie (NACK / FEC)",
         sectionStream: "Strumień",
         sectionPipeline: "Potok i opóźnienia",
         sectionTransport: "Transport i wejście"

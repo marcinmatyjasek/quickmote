@@ -2,7 +2,7 @@ use quickmote_media::{Codec, EncoderBackendKind};
 use quickmote_protocol::{
     decode_control_message, decode_control_payload, encode_control_message, ControlMessage,
     FeatureFlags, KeyframeRequestReason, NegotiatedSession, NegotiationOffer, ProtocolError,
-    ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES,
+    ProtocolVersion, MAX_CONTROL_MESSAGE_BYTES, MAX_NACK_FRAGMENTS,
 };
 
 fn sample_messages() -> Vec<ControlMessage> {
@@ -86,6 +86,10 @@ fn sample_messages() -> Vec<ControlMessage> {
         },
         ControlMessage::PermissionUpdate {
             permissions_bits: 0x0000_0063,
+        },
+        ControlMessage::Nack {
+            frame_seq: 123_456,
+            missing_fragments: vec![0, 3, 7, 15],
         },
     ]
 }
@@ -304,4 +308,83 @@ fn pair_request_and_pair_response_round_trip() {
         decode_control_message(&resp_bytes).expect("decode PairResponse"),
         resp
     );
+}
+
+#[test]
+fn nack_round_trip_wire_layout_and_bounds_validation() {
+    assert_eq!(MAX_NACK_FRAGMENTS, 64);
+
+    // Single missing fragment and deterministic big-endian layout check.
+    let single = ControlMessage::Nack {
+        frame_seq: 0x0102_0304_0506_0708,
+        missing_fragments: vec![42],
+    };
+    let encoded = encode_control_message(&single).expect("encode single Nack");
+    // 4-byte len prefix + 1-byte tag (13) + 8-byte frame_seq + 2-byte count (1) + 2-byte frag_idx (42).
+    assert_eq!(encoded.len(), 4 + 1 + 8 + 2 + 2);
+    assert_eq!(encoded[4], 13);
+    assert_eq!(&encoded[5..13], &0x0102_0304_0506_0708u64.to_be_bytes());
+    assert_eq!(&encoded[13..15], &1u16.to_be_bytes());
+    assert_eq!(&encoded[15..17], &42u16.to_be_bytes());
+    assert_eq!(
+        decode_control_message(&encoded).expect("decode single Nack"),
+        single
+    );
+
+    // Maximum permitted fragment count round-trips cleanly.
+    let max_nack = ControlMessage::Nack {
+        frame_seq: 99,
+        missing_fragments: (0..MAX_NACK_FRAGMENTS as u16).collect(),
+    };
+    let max_encoded = encode_control_message(&max_nack).expect("encode max Nack");
+    assert_eq!(
+        decode_control_message(&max_encoded).expect("decode max Nack"),
+        max_nack
+    );
+
+    // Empty NACK payload is rejected on encode and decode.
+    let empty_nack = ControlMessage::Nack {
+        frame_seq: 10,
+        missing_fragments: Vec::new(),
+    };
+    assert!(matches!(
+        encode_control_message(&empty_nack),
+        Err(ProtocolError::EmptyPayload)
+    ));
+    let mut raw_empty = vec![13u8];
+    raw_empty.extend_from_slice(&10u64.to_be_bytes());
+    raw_empty.extend_from_slice(&0u16.to_be_bytes());
+    assert!(matches!(
+        decode_control_payload(&raw_empty),
+        Err(ProtocolError::EmptyPayload)
+    ));
+
+    // Oversized NACK payload (> MAX_NACK_FRAGMENTS) is rejected on encode and decode.
+    let oversized_nack = ControlMessage::Nack {
+        frame_seq: 11,
+        missing_fragments: (0..=(MAX_NACK_FRAGMENTS as u16)).collect(),
+    };
+    assert!(matches!(
+        encode_control_message(&oversized_nack),
+        Err(ProtocolError::FieldTooLarge {
+            field: "missing_fragments",
+            len,
+            max_len: MAX_NACK_FRAGMENTS,
+        }) if len == MAX_NACK_FRAGMENTS + 1
+    ));
+
+    let mut raw_oversized = vec![13u8];
+    raw_oversized.extend_from_slice(&11u64.to_be_bytes());
+    raw_oversized.extend_from_slice(&((MAX_NACK_FRAGMENTS + 1) as u16).to_be_bytes());
+    for idx in 0..=(MAX_NACK_FRAGMENTS as u16) {
+        raw_oversized.extend_from_slice(&idx.to_be_bytes());
+    }
+    assert!(matches!(
+        decode_control_payload(&raw_oversized),
+        Err(ProtocolError::FieldTooLarge {
+            field: "missing_fragments",
+            len,
+            max_len: MAX_NACK_FRAGMENTS,
+        }) if len == MAX_NACK_FRAGMENTS + 1
+    ));
 }

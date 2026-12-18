@@ -395,6 +395,9 @@ private struct DiagnosticsHudCard: View {
             if let keyframes = telemetry?.keyframeRequests, keyframes > 0 {
                 metricRow(strings.keyframeRequestsLabel, "\(keyframes)")
             }
+            if let recovery = formattedRecoveryNackFec {
+                metricRow(strings.recoveryNackFecLabel, recovery)
+            }
             metricRow(strings.inputControl, formattedInputControl)
             if inputEnabled {
                 metricRow(strings.trackpadGesturesLabel, formattedGestureInterception)
@@ -610,6 +613,15 @@ private struct DiagnosticsHudCard: View {
             return "\(remoteDropped) (+\(coalescedFrames))"
         }
         return "\(remoteDropped)"
+    }
+
+    private var formattedRecoveryNackFec: String? {
+        guard telemetry?.nackRequestsSent != nil || telemetry?.fecRecoveredFrames != nil else {
+            return nil
+        }
+        let nack = telemetry?.nackRequestsSent ?? 0
+        let fec = telemetry?.fecRecoveredFrames ?? 0
+        return "\(nack) / \(fec)"
     }
 
     private var formattedDecodeLatency: String {

@@ -170,6 +170,8 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertIsNone(snap.frame_interval_p95_ms)
         self.assertIsNone(snap.frame_interval_p99_ms)
         self.assertIsNone(snap.stutter_count_100ms)
+        self.assertIsNone(snap.nack_requests_sent)
+        self.assertIsNone(snap.fec_recovered_frames)
 
     def test_decode_telemetry_with_extended_m7_diagnostics_fields(self) -> None:
         extended = {
@@ -181,6 +183,8 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             "dependency_dropped_frames": 5,
             "render_skipped_frames": 3,
             "keyframe_requests": 4,
+            "nack_requests_sent": 7,
+            "fec_recovered_frames": 2,
             "quality_mode": "coding",
             "content_mode": "video",
             "passthrough_handoff": True,
@@ -196,6 +200,8 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertEqual(snap.dependency_dropped_frames, 5)
         self.assertEqual(snap.render_skipped_frames, 3)
         self.assertEqual(snap.keyframe_requests, 4)
+        self.assertEqual(snap.nack_requests_sent, 7)
+        self.assertEqual(snap.fec_recovered_frames, 2)
         self.assertEqual(snap.quality_mode, "coding")
         self.assertEqual(snap.content_mode, "video")
         self.assertTrue(snap.passthrough_handoff)
@@ -219,6 +225,10 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             ("frame_interval_p95_ms", False),
             ("frame_interval_p99_ms", "20ms"),
             ("stutter_count_100ms", -1),
+            ("nack_requests_sent", -1),
+            ("nack_requests_sent", True),
+            ("fec_recovered_frames", -1),
+            ("fec_recovered_frames", "2"),
         ]
         for key, bad_val in invalid_cases:
             with self.subTest(key=key, bad_val=bad_val):
@@ -840,6 +850,8 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
                 "dependency_dropped_frames": 4,
                 "render_skipped_frames": 2,
                 "keyframe_requests": 3,
+                "nack_requests_sent": 5,
+                "fec_recovered_frames": 2,
                 "quality_mode": "coding",
                 "content_mode": "desktop",
                 "passthrough_handoff": True,
@@ -863,6 +875,7 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
             en_overlay,
         )
         self.assertIn("Keyframe requests: 3", en_overlay)
+        self.assertIn("Recovery (NACK / FEC): 5 / 2", en_overlay)
         self.assertIn("Quality mode: coding", en_overlay)
         self.assertIn("Content mode: desktop", en_overlay)
         self.assertIn("Passthrough handoff: Yes", en_overlay)
@@ -882,10 +895,16 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
             pl_overlay,
         )
         self.assertIn("Żądania klatek kluczowych: 3", pl_overlay)
+        self.assertIn("Odzyskiwanie (NACK / FEC): 5 / 2", pl_overlay)
         self.assertIn("Tryb jakości: coding", pl_overlay)
         self.assertIn("Tryb treści: desktop", pl_overlay)
         self.assertIn("Przekazanie passthrough: Tak", pl_overlay)
         self.assertIn("Ścieżka sieciowa: tailscale-direct", pl_overlay)
+
+        # Legacy snapshot without NACK/FEC counters omits the recovery line cleanly
+        legacy = TelemetrySnapshot.from_dict(SAMPLE_TELEMETRY_DICT)
+        self.assertNotIn("Recovery (NACK / FEC)", format_diagnostics_overlay(legacy, "en"))
+        self.assertNotIn("Odzyskiwanie (NACK / FEC)", format_diagnostics_overlay(legacy, "pl"))
 
         # None snapshot renders waiting banner cleanly in both languages
         self.assertIn("Waiting for video stream...", format_diagnostics_overlay(None, "en"))

@@ -129,6 +129,8 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertNil(legacy.frameIntervalP95Ms)
         XCTAssertNil(legacy.frameIntervalP99Ms)
         XCTAssertNil(legacy.stutterCount100Ms)
+        XCTAssertNil(legacy.nackRequestsSent)
+        XCTAssertNil(legacy.fecRecoveredFrames)
 
         // Full extended M7.0+ JSON payload including dependency drops, frame pacing, and content mode.
         let extendedJson = """
@@ -149,6 +151,8 @@ final class TelemetrySnapshotTests: XCTestCase {
           "dependency_dropped_frames": 3,
           "render_skipped_frames": 2,
           "keyframe_requests": 4,
+          "nack_requests_sent": 7,
+          "fec_recovered_frames": 2,
           "capture_p50_ms": 2.1,
           "encode_p50_ms": 3.5,
           "decode_p50_ms": 0.4,
@@ -171,6 +175,8 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertEqual(extended.dependencyDroppedFrames, 3)
         XCTAssertEqual(extended.renderSkippedFrames, 2)
         XCTAssertEqual(extended.keyframeRequests, 4)
+        XCTAssertEqual(extended.nackRequestsSent, 7)
+        XCTAssertEqual(extended.fecRecoveredFrames, 2)
         XCTAssertEqual(extended.frameIntervalP95Ms, 17.8)
         XCTAssertEqual(extended.frameIntervalP99Ms, 24.5)
         XCTAssertEqual(extended.stutterCount100Ms, 2)

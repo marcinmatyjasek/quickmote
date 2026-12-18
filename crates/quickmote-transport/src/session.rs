@@ -11,7 +11,7 @@ use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
     classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
     negotiate_session, parse_video_datagram, ControlMessage, DatagramChannel, DropReason,
-    FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason,
+    FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason, NackRequest,
     NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame, TrafficClass,
     FLAG_FEC_PARITY,
 };
@@ -42,8 +42,10 @@ const WAN_PACING_BURST_FRAGMENTS: usize = 64;
 const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
 const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
 const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
-const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 60_000;
+const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
+const RETRANSMIT_CACHE_CAPACITY: usize = 16;
+const CLIENT_NACK_GAP_AGE_US: u64 = 10_000;
 
 /// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
 /// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links where Quinn's BBR
@@ -122,7 +124,7 @@ pub struct HostTransportStats {
 pub fn effective_reassembly_age_us(base_age_us: u64, rtt: Duration) -> u64 {
     let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
     let rtt_budget = rtt_us
-        .saturating_mul(3)
+        .saturating_mul(2)
         .saturating_add(RTT_REASSEMBLY_JITTER_MARGIN_US)
         .min(RTT_REASSEMBLY_AGE_CAP_US);
     base_age_us.max(rtt_budget)
@@ -246,6 +248,15 @@ pub enum HostControlEvent {
         reason: KeyframeRequestReason,
         /// Last frame sequence successfully reassembled/decoded before recovery, if any.
         last_good_sequence: Option<u64>,
+    },
+    /// Client requested selective retransmission of missing data fragments for an in-flight frame.
+    NackRequested {
+        /// Monotonic frame sequence number requested by the client.
+        frame_seq: u64,
+        /// Zero-based missing data fragment indices requested by the client.
+        missing_fragments: Vec<u16>,
+        /// Number of requested fragments found in the host retransmit cache and re-sent.
+        retransmitted: usize,
     },
     /// Client requested graceful session termination.
     SessionEnded {
@@ -727,6 +738,8 @@ impl QuicVideoServer {
                 negotiated,
                 started_at: Instant::now(),
                 input_receiver_taken: false,
+                retransmit_cache: std::sync::Mutex::new(RetransmitCache::default()),
+                nack_retransmit_enabled: true,
             },
             state: resolved_state,
         })
@@ -738,6 +751,47 @@ impl QuicVideoServer {
     }
 }
 
+/// Bounded ring buffer of recently transmitted non-FEC data fragment datagrams for selective NACK
+/// retransmission.
+#[derive(Debug, Default)]
+struct RetransmitCache {
+    frames: VecDeque<(u64, Vec<Vec<u8>>)>,
+}
+
+impl RetransmitCache {
+    fn insert_frame(&mut self, frame_seq: u64, fragments: &[Vec<u8>]) {
+        let data_fragments: Vec<Vec<u8>> = fragments
+            .iter()
+            .filter(|frag| !is_fec_parity_datagram(frag))
+            .cloned()
+            .collect();
+        if data_fragments.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.frames.iter_mut().find(|(seq, _)| *seq == frame_seq) {
+            existing.1 = data_fragments;
+            return;
+        }
+        if self.frames.len() >= RETRANSMIT_CACHE_CAPACITY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((frame_seq, data_fragments));
+    }
+
+    fn get_fragments(&self, frame_seq: u64, missing_fragments: &[u16]) -> Vec<Vec<u8>> {
+        let Some((_, data_fragments)) = self.frames.iter().rev().find(|(seq, _)| *seq == frame_seq)
+        else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::with_capacity(missing_fragments.len());
+        missing_fragments
+            .iter()
+            .filter(|&&frag_idx| seen.insert(frag_idx))
+            .filter_map(|&frag_idx| data_fragments.get(usize::from(frag_idx)).cloned())
+            .collect()
+    }
+}
+
 /// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
 pub struct HostVideoSession {
     connection: quinn::Connection,
@@ -746,6 +800,8 @@ pub struct HostVideoSession {
     negotiated: NegotiatedSession,
     started_at: Instant,
     input_receiver_taken: bool,
+    retransmit_cache: std::sync::Mutex<RetransmitCache>,
+    nack_retransmit_enabled: bool,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -758,6 +814,14 @@ impl fmt::Debug for HostVideoSession {
 }
 
 impl HostVideoSession {
+    /// Enables or disables automatic selective NACK fragment retransmission on this host session.
+    ///
+    /// Enabled by default (`true`) for all live sessions; impaired-loss benchmarks can disable it
+    /// to measure unrecovered packet-loss keyframe fallback behavior in isolation.
+    pub fn set_nack_retransmit_enabled(&mut self, enabled: bool) {
+        self.nack_retransmit_enabled = enabled;
+    }
+
     /// Returns the negotiated protocol version, active feature mask, and video codec.
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
@@ -915,6 +979,7 @@ impl HostVideoSession {
     /// [`TransportError::Protocol`] if the packet cannot be fragmented.
     pub fn send_video_packet(&self, packet: &EncodedPacket) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
+        self.cache_retransmit_fragments(packet.sequence, &fragments);
         let count = fragments.len();
         for fragment in fragments {
             self.connection
@@ -950,6 +1015,7 @@ impl HostVideoSession {
         packet: &EncodedPacket,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
+        self.cache_retransmit_fragments(packet.sequence, &fragments);
         let stats = self.transport_stats();
         let parity_reinforcements: Vec<Vec<u8>> = if self.fec_enabled()
             && should_reinforce_keyframe_fec(packet.is_keyframe, stats.rtt, stats.lost_packets)
@@ -1007,6 +1073,9 @@ impl HostVideoSession {
         shaper: &mut ImpairedDatagramShaper,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
+        if self.nack_retransmit_enabled {
+            self.cache_retransmit_fragments(packet.sequence, &fragments);
+        }
         let mut sent_count = 0usize;
         for (frag_idx, fragment) in fragments.into_iter().enumerate() {
             match shaper.decide(frag_idx, fragment.len(), self.elapsed_us()) {
@@ -1042,6 +1111,13 @@ impl HostVideoSession {
             .map_err(map_connection_error)?;
         apply_bulk_stream_priority(&send)?;
         Ok(send)
+    }
+
+    fn cache_retransmit_fragments(&self, frame_seq: u64, fragments: &[Vec<u8>]) {
+        self.retransmit_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_frame(frame_seq, fragments);
     }
 
     fn elapsed_us(&self) -> u64 {
@@ -1119,6 +1195,30 @@ impl HostVideoSession {
                 reason,
                 last_good_sequence,
             }),
+            ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            } => {
+                let to_resend = if self.nack_retransmit_enabled {
+                    self.retransmit_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_fragments(frame_seq, &missing_fragments)
+                } else {
+                    Vec::new()
+                };
+                let mut retransmitted = 0usize;
+                for bytes in to_resend {
+                    if self.connection.send_datagram(bytes.into()).is_ok() {
+                        retransmitted += 1;
+                    }
+                }
+                Ok(HostControlEvent::NackRequested {
+                    frame_seq,
+                    missing_fragments,
+                    retransmitted,
+                })
+            }
             ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
             other => Ok(HostControlEvent::Other(other)),
         }
@@ -1196,6 +1296,7 @@ pub struct ClientVideoSession {
     pending_end_reason: Option<String>,
     latest_permissions_bits: Option<u32>,
     input_sender_taken: bool,
+    nack_requests_sent: u64,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -1334,6 +1435,7 @@ impl ClientVideoSession {
                 pending_end_reason: None,
                 latest_permissions_bits: None,
                 input_sender_taken: false,
+                nack_requests_sent: 0,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -1407,6 +1509,20 @@ impl ClientVideoSession {
         self.negotiated
             .active_features
             .contains(FeatureFlags::VIDEO_FEC)
+    }
+
+    /// Returns the cumulative number of selective retransmission [`ControlMessage::Nack`] requests
+    /// sent by this client session.
+    #[must_use]
+    pub const fn nack_requests_sent(&self) -> u64 {
+        self.nack_requests_sent
+    }
+
+    /// Returns the cumulative number of frames recovered via XOR FEC parity by this client
+    /// session's reassembler.
+    #[must_use]
+    pub const fn fec_recovered_frames(&self) -> u64 {
+        self.reassembler.fec_recovered_frames()
     }
 
     /// Opens a dedicated bidirectional QUIC clipboard stream configured at
@@ -1519,6 +1635,28 @@ impl ClientVideoSession {
         .await
     }
 
+    /// Sends a selective retransmission [`ControlMessage::Nack`] to the host over `SessionControl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on write failure.
+    pub async fn send_nack(
+        &mut self,
+        frame_seq: u64,
+        missing_fragments: Vec<u16>,
+    ) -> Result<(), TransportError> {
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            },
+        )
+        .await?;
+        self.nack_requests_sent = self.nack_requests_sent.saturating_add(1);
+        Ok(())
+    }
+
     /// Sends a [`ControlMessage::Ping`] with `nonce` and waits for the matching
     /// [`ControlMessage::Pong`], returning the measured control-stream round-trip duration.
     ///
@@ -1602,12 +1740,18 @@ impl ClientVideoSession {
             effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
         self.reassembler.set_max_frame_age_us(effective_age);
 
-        // Reuse a single pinned expiry timer across all datagrams of a frame so multi-hundred-
-        // fragment ultrawide frames do not allocate and cancel a Tokio timer on every fragment.
+        // Reuse single pinned expiry and NACK timers across all datagrams of a frame so
+        // multi-hundred-fragment ultrawide frames do not allocate and cancel Tokio timers on every
+        // fragment.
         let expiry_timer = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(expiry_timer);
         let mut expiry_armed = false;
         let mut armed_deadline_us = 0u64;
+
+        let nack_timer = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(nack_timer);
+        let mut nack_armed = false;
+        let mut armed_nack_deadline_us = 0u64;
 
         loop {
             let now_us = self.elapsed_us();
@@ -1632,6 +1776,29 @@ impl ClientVideoSession {
                 }
             }
 
+            match self
+                .reassembler
+                .next_nack_delay_us(now_us, CLIENT_NACK_GAP_AGE_US)
+            {
+                Some(delay_us) => {
+                    let effective_delay_us = delay_us.max(1_000);
+                    let target_us = now_us.saturating_add(effective_delay_us);
+                    if !nack_armed
+                        || target_us < armed_nack_deadline_us
+                        || target_us.saturating_sub(armed_nack_deadline_us) >= 2_000
+                    {
+                        nack_timer.as_mut().reset(
+                            tokio::time::Instant::now() + Duration::from_micros(effective_delay_us),
+                        );
+                        nack_armed = true;
+                        armed_nack_deadline_us = target_us;
+                    }
+                }
+                None => {
+                    nack_armed = false;
+                }
+            }
+
             tokio::select! {
                 biased;
 
@@ -1649,6 +1816,17 @@ impl ClientVideoSession {
                             let recv_now_us = self.elapsed_us();
                             let output = self.reassembler.push_datagram(&bytes, recv_now_us)?;
                             dropped.extend(output.dropped);
+
+                            let nacks = self
+                                .reassembler
+                                .collect_nacks(recv_now_us, CLIENT_NACK_GAP_AGE_US);
+                            for NackRequest {
+                                frame_seq,
+                                missing_fragments,
+                            } in nacks
+                            {
+                                let _ = self.send_nack(frame_seq, missing_fragments).await;
+                            }
 
                             if output.request_keyframe {
                                 keyframe_requested = true;
@@ -1749,6 +1927,21 @@ impl ClientVideoSession {
                             return Ok(ClientRecvEvent::Ended { reason });
                         }
                         Err(err) => return Err(err),
+                    }
+                }
+
+                () = &mut nack_timer, if nack_armed => {
+                    nack_armed = false;
+                    let nack_now_us = self.elapsed_us();
+                    let nacks = self
+                        .reassembler
+                        .collect_nacks(nack_now_us, CLIENT_NACK_GAP_AGE_US);
+                    for NackRequest {
+                        frame_seq,
+                        missing_fragments,
+                    } in nacks
+                    {
+                        let _ = self.send_nack(frame_seq, missing_fragments).await;
                     }
                 }
 

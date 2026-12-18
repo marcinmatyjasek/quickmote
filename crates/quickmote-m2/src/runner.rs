@@ -1487,7 +1487,9 @@ pub async fn run_host_stream_with_input(
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                    Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                     Err(err) => {
                         let clean = sanitize_text(&err.to_string());
                         eprintln!("Host session ended (control stream): {clean}");
@@ -1545,7 +1547,9 @@ pub async fn run_host_stream_with_input(
                 () = tokio::time::sleep_until(drain_deadline) => break,
                 ctrl = session.handle_control_once() => {
                     match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                        Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                         Ok(HostControlEvent::KeyframeRequested { .. }) => {
                             keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         }
@@ -1568,7 +1572,9 @@ pub async fn run_host_stream_with_input(
                 () = tokio::time::sleep_until(close_deadline) => break,
                 ctrl = session.handle_control_once() => {
                     match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                        Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                         Ok(HostControlEvent::KeyframeRequested { .. }) => {
                             keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         }
@@ -2146,6 +2152,8 @@ struct ConsumerWorkerContext {
     done: Arc<Notify>,
     input_enabled: Option<bool>,
     input_events_sent: Option<Arc<AtomicU64>>,
+    nack_requests_sent: Arc<AtomicU64>,
+    fec_recovered_frames: Arc<AtomicU64>,
     end_reason: Arc<Mutex<Option<String>>>,
 }
 
@@ -2404,6 +2412,10 @@ fn run_client_consumer_worker(
                 passthrough_handoff,
                 (p95_ms, p99_ms, pacing.stutter_count_100ms()),
                 content_mode,
+                (
+                    ctx.nack_requests_sent.load(Ordering::Relaxed),
+                    ctx.fec_recovered_frames.load(Ordering::Relaxed),
+                ),
             );
             telemetry.fps = live_fps;
             telemetry.bitrate_kbps = live_bitrate_kbps;
@@ -2617,6 +2629,10 @@ fn run_client_consumer_worker(
             passthrough_handoff,
             (p95_ms, p99_ms, frame_pacing.stutter_count_100ms()),
             content_mode_classifier.current_mode(),
+            (
+                ctx.nack_requests_sent.load(Ordering::Relaxed),
+                ctx.fec_recovered_frames.load(Ordering::Relaxed),
+            ),
         );
         let _ = ctx.sink.publish_telemetry(&final_telemetry);
     }
@@ -2687,6 +2703,8 @@ async fn run_client_stream_inner(
     let cancel_consumer = Arc::new(AtomicBool::new(false));
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
+    let nack_requests_sent = Arc::new(AtomicU64::new(0));
+    let fec_recovered_frames = Arc::new(AtomicU64::new(0));
     let end_reason = Arc::new(Mutex::new(None::<String>));
 
     let worker_ctx = ConsumerWorkerContext {
@@ -2704,6 +2722,8 @@ async fn run_client_stream_inner(
         done: Arc::clone(&consumer_done),
         input_enabled,
         input_events_sent,
+        nack_requests_sent: Arc::clone(&nack_requests_sent),
+        fec_recovered_frames: Arc::clone(&fec_recovered_frames),
         end_reason: Arc::clone(&end_reason),
     };
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
@@ -2723,6 +2743,9 @@ async fn run_client_stream_inner(
                         dropped,
                         keyframe_requested,
                     }) => {
+                        nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+                        fec_recovered_frames
+                            .store(session.fec_recovered_frames(), Ordering::Relaxed);
                         {
                             let mut guard = lock_metrics(&metrics);
                             if datagrams_received > 0 {
@@ -2888,6 +2911,9 @@ async fn run_client_stream_inner(
         }
     }
 
+    nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+    fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
+
     drop(tx);
     if let Some(bridge) = input_bridge {
         warnings.extend(bridge.stop().await);
@@ -2938,9 +2964,11 @@ fn build_viewer_telemetry(
     passthrough_handoff: bool,
     pacing: (Option<f64>, Option<f64>, u64),
     content_mode: ContentMode,
+    recovery_stats: (u64, u64),
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
     let (frame_interval_p95_ms, frame_interval_p99_ms, stutter_count_100ms) = pacing;
+    let (nack_requests_sent, fec_recovered_frames) = recovery_stats;
     ViewerTelemetry {
         width: video.width,
         height: video.height,
@@ -2973,6 +3001,8 @@ fn build_viewer_telemetry(
         frame_interval_p99_ms,
         stutter_count_100ms: Some(stutter_count_100ms),
         content_mode: Some(content_mode.as_str().to_string()),
+        nack_requests_sent: Some(nack_requests_sent),
+        fec_recovered_frames: Some(fec_recovered_frames),
     }
 }
 
@@ -3215,9 +3245,9 @@ fn try_connect_direct_wayland_encoded(
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
     let gop_size = if max_frames.is_none() {
-        // Bounded 5-second GOP balances steady-state bitrate efficiency with fast client decoder
+        // Bounded 2-second GOP balances steady-state bitrate efficiency with fast client decoder
         // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
-        config.fps.saturating_mul(5).clamp(120, 300)
+        config.fps.saturating_mul(2).clamp(60, 120)
     } else {
         config.fps.saturating_mul(2).clamp(60, 180)
     };
@@ -3685,7 +3715,9 @@ pub async fn run_host_encoded_stream_with_input(
                         stop_flag.store(true, Ordering::Relaxed);
                         break;
                     }
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                    Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                     Err(err) => {
                         let clean = sanitize_text(&err.to_string());
                         eprintln!("Host session ended (control stream): {clean}");
@@ -3761,7 +3793,9 @@ pub async fn run_host_encoded_stream_with_input(
                 () = tokio::time::sleep_until(drain_deadline) => break,
                 ctrl = session.handle_control_once() => {
                     match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                        Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                         Ok(HostControlEvent::KeyframeRequested { .. }) => {
                             keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         }
@@ -3784,7 +3818,9 @@ pub async fn run_host_encoded_stream_with_input(
                 () = tokio::time::sleep_until(close_deadline) => break,
                 ctrl = session.handle_control_once() => {
                     match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
+                        Ok(HostControlEvent::PingReplied { .. }
+                        | HostControlEvent::NackRequested { .. }
+                        | HostControlEvent::Other(_)) => {}
                         Ok(HostControlEvent::KeyframeRequested { .. }) => {
                             keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
                         }

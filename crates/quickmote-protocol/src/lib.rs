@@ -16,7 +16,7 @@ pub use clipboard::{
 };
 pub use control::{
     decode_control_message, decode_control_payload, encode_control_message, ControlMessage,
-    KeyframeRequestReason, MAX_CONTROL_MESSAGE_BYTES,
+    KeyframeRequestReason, MAX_CONTROL_MESSAGE_BYTES, MAX_NACK_FRAGMENTS,
 };
 pub use error::ProtocolError;
 pub use input::{
@@ -28,7 +28,8 @@ pub use input::{
 };
 pub use priority::{TrafficClass, TransportKind};
 pub use reassembly::{
-    DropReason, FrameReassembler, FrameReassemblerConfig, ReassembledFrame, ReassemblyOutput,
+    DropReason, FrameReassembler, FrameReassemblerConfig, NackRequest, ReassembledFrame,
+    ReassemblyOutput,
 };
 pub use version::{
     negotiate_session, FeatureFlags, NegotiatedSession, NegotiationError, NegotiationOffer,

@@ -8,6 +8,9 @@ use crate::version::{FeatureFlags, NegotiatedSession, NegotiationOffer, Protocol
 /// Maximum permitted byte length of a single control message payload (excluding the 4-byte length prefix).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Maximum number of missing fragment indices carried in a single [`ControlMessage::Nack`].
+pub const MAX_NACK_FRAGMENTS: usize = 64;
+
 const TAG_HELLO: u8 = 1;
 const TAG_WELCOME: u8 = 2;
 const TAG_VERSION_MISMATCH: u8 = 3;
@@ -20,6 +23,7 @@ const TAG_ACCESS_DENIED: u8 = 9;
 const TAG_PERMISSION_UPDATE: u8 = 10;
 const TAG_PAIR_REQUEST: u8 = 11;
 const TAG_PAIR_RESPONSE: u8 = 12;
+const TAG_NACK: u8 = 13;
 
 /// Reason a receiver is requesting an immediate IDR keyframe from the host encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +142,14 @@ pub enum ControlMessage {
         permissions_bits: u32,
         /// Human-readable status or rejection reason.
         reason: String,
+    },
+    /// Selective retransmission request from client to host naming specific missing data
+    /// fragment indices for an in-flight video frame before its reassembly deadline expires.
+    Nack {
+        /// Monotonic frame sequence number with missing fragments.
+        frame_seq: u64,
+        /// Zero-based missing data fragment indices (non-empty, at most [`MAX_NACK_FRAGMENTS`]).
+        missing_fragments: Vec<u16>,
     },
 }
 
@@ -264,6 +276,27 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
             write_string(&mut payload, "host_name", host_name)?;
             payload.extend_from_slice(&permissions_bits.to_be_bytes());
             write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::Nack {
+            frame_seq,
+            missing_fragments,
+        } => {
+            if missing_fragments.is_empty() {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if missing_fragments.len() > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: missing_fragments.len(),
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            payload.push(TAG_NACK);
+            payload.extend_from_slice(&frame_seq.to_be_bytes());
+            write_u16_len(&mut payload, "missing_fragments", missing_fragments.len())?;
+            for &frag_idx in missing_fragments {
+                payload.extend_from_slice(&frag_idx.to_be_bytes());
+            }
         }
     }
 
@@ -479,6 +512,28 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
                 host_name,
                 permissions_bits,
                 reason,
+            }
+        }
+        TAG_NACK => {
+            let frame_seq = reader.read_u64()?;
+            let count = usize::from(reader.read_u16()?);
+            if count == 0 {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if count > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: count,
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            let mut missing_fragments = Vec::with_capacity(count);
+            for _ in 0..count {
+                missing_fragments.push(reader.read_u16()?);
+            }
+            ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
             }
         }
         other => {

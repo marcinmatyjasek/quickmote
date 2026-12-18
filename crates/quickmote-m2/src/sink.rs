@@ -113,6 +113,10 @@ pub struct ViewerTelemetry {
     pub stutter_count_100ms: Option<u64>,
     /// Optional automatic content-aware streaming mode (`"desktop"`, `"motion"`, `"video"`).
     pub content_mode: Option<String>,
+    /// Optional cumulative selective retransmission (`Nack`) requests sent to the host.
+    pub nack_requests_sent: Option<u64>,
+    /// Optional cumulative frames recovered via XOR FEC parity on the client.
+    pub fec_recovered_frames: Option<u64>,
 }
 
 impl ViewerTelemetry {
@@ -228,6 +232,12 @@ impl ViewerTelemetry {
         }
         if let Some(ref content_mode) = self.content_mode {
             let _ = write!(out, ",\"content_mode\":{}", json_quote(content_mode));
+        }
+        if let Some(nack_requests) = self.nack_requests_sent {
+            let _ = write!(out, ",\"nack_requests_sent\":{nack_requests}");
+        }
+        if let Some(fec_recovered) = self.fec_recovered_frames {
+            let _ = write!(out, ",\"fec_recovered_frames\":{fec_recovered}");
         }
         out.push('}');
         out

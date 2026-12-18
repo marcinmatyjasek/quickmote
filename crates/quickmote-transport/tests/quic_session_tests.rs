@@ -1024,8 +1024,18 @@ async fn idle_expiry_timer_requests_keyframe_for_incomplete_frame_without_subseq
         );
         conn.send_datagram(p2_frags[0].clone().into()).unwrap();
 
-        // 3) Client must expire frame 2 on its idle timer and send KeyframeRequest(PacketLoss)
-        //    without needing any subsequent video datagram.
+        // 3) Client first emits a timer-driven Nack for the missing trailing fragments, and when
+        //    no retransmission arrives, expires frame 2 on its idle timer and sends
+        //    KeyframeRequest(PacketLoss) without needing any subsequent video datagram.
+        let nack_msg =
+            tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
+                .await
+                .expect("client NACK timer must emit Nack without new datagrams")
+                .unwrap();
+        assert!(
+            matches!(nack_msg, ControlMessage::Nack { frame_seq: 2, .. }),
+            "expected initial Nack for frame 2, got {nack_msg:?}"
+        );
         let kf_req = tokio::time::timeout(Duration::from_secs(2), read_control_message(&mut recv))
             .await
             .expect("client idle expiry timer must trigger KeyframeRequest without new datagrams")
@@ -1383,19 +1393,19 @@ async fn quic_session_supports_unlimited_idle_timeout_config() {
 fn effective_reassembly_age_scales_for_wan_rtt_without_inflating_lan() {
     use quickmote_transport::effective_reassembly_age_us;
 
-    // LAN (1 ms RTT): 3 * 1 ms + 60 ms jitter margin = 63 ms.
+    // LAN (1 ms RTT): 2 * 1 ms + 40 ms jitter margin = 42 ms -> keeps 60 ms base without inflation.
     assert_eq!(
         effective_reassembly_age_us(60_000, Duration::from_millis(1)),
-        63_000
+        60_000
     );
-    // Tailscale Direct / WAN (31 ms RTT): 3 * 31 ms + 60 ms = 153 ms.
+    // Tailscale Direct / WAN (31 ms RTT): 2 * 31 ms + 40 ms = 102 ms.
     assert_eq!(
         effective_reassembly_age_us(60_000, Duration::from_millis(31)),
-        153_000
+        102_000
     );
-    // High-latency WAN (120 ms RTT): capped at 300 ms.
+    // High-latency WAN (150 ms RTT): capped at 300 ms.
     assert_eq!(
-        effective_reassembly_age_us(60_000, Duration::from_millis(120)),
+        effective_reassembly_age_us(60_000, Duration::from_millis(150)),
         300_000
     );
     // Caller-supplied larger base budget is never shrunk.
@@ -1977,4 +1987,279 @@ fn duplicate_keyframe_fec_parity_datagrams_reassemble_cleanly_and_survive_parity
     assert_eq!(burst_delivered[0].sequence, keyframe.sequence);
     assert!(burst_delivered[0].is_keyframe);
     assert_eq!(burst_delivered[0].payload, keyframe.payload);
+}
+
+#[tokio::test]
+async fn selective_nack_retransmits_only_two_missing_fragments_in_same_fec_block() {
+    use quickmote_transport::{ImpairedDatagramShaper, NetworkImpairmentConfig};
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let features = FeatureFlags::VIDEO_H264
+        .union(FeatureFlags::KEYFRAME_REQUEST)
+        .union(FeatureFlags::VIDEO_FEC);
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server for NACK test");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    // 12 KiB keyframe spans ~12 data fragments + 2 interleaved XOR FEC parity datagrams.
+    // Dropping data fragments 0 and 2 hits the SAME even-lane XOR FEC group so FEC alone cannot
+    // recover frame 1, exercising client NACK emission and host RetransmitCache retransmission.
+    let keyframe = sample_keyframe_packet(1, 12_000);
+    let followup_pframe = sample_pframe_packet(2, 400);
+    let expected_packets = [keyframe.clone(), followup_pframe.clone()];
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept host session");
+        let mut shaper =
+            ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(vec![0, 2]))
+                .expect("valid partial loss shaper");
+
+        let sent_kf = host
+            .send_video_packet_impaired(&keyframe, &mut shaper)
+            .await
+            .expect("send impaired keyframe");
+        assert!(sent_kf >= 10, "expected >= 10 transmitted datagrams");
+
+        // Wait > 10 ms so the client's 10 ms gap threshold elapses, then send frame 2 so the
+        // client processes a datagram and emits ControlMessage::Nack for frame 1.
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        host.send_video_packet(&followup_pframe)
+            .expect("send follow-up p-frame");
+
+        // Host must receive ControlMessage::Nack for frame 1 requesting ONLY fragments [0, 2]
+        // and retransmit exactly those 2 fragments from its RetransmitCache.
+        let nack_event = tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+            .await
+            .expect("host should receive Nack promptly")
+            .expect("handle_control_once ok");
+        assert_eq!(
+            nack_event,
+            HostControlEvent::NackRequested {
+                frame_seq: 1,
+                missing_fragments: vec![0, 2],
+                retransmitted: 2,
+            }
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host.send_session_end("nack recovery complete")
+            .await
+            .expect("send session end");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    let mut received = Vec::new();
+    let ended_reason = loop {
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame should not hang")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame {
+                frame,
+                dropped,
+                keyframe_requested,
+                ..
+            } => {
+                assert!(
+                    dropped.is_empty(),
+                    "NACK recovery must avoid dependency/incomplete drops, got {dropped:?}"
+                );
+                assert!(
+                    !keyframe_requested,
+                    "NACK recovery must complete frame without triggering KeyframeRequest"
+                );
+                received.push(frame);
+            }
+            ClientRecvEvent::Ended { reason } => break reason,
+        }
+    };
+
+    assert_eq!(ended_reason, "nack recovery complete");
+    assert_eq!(client.nack_requests_sent(), 1);
+    // Once the first retransmitted fragment arrives, the buffered XOR FEC parity can immediately
+    // recover the second missing fragment in the same lane without waiting for the second packet.
+    assert!(client.fec_recovered_frames() <= 1);
+    assert_eq!(received.len(), expected_packets.len());
+    for (got, expected) in received.iter().zip(expected_packets.iter()) {
+        assert_eq!(got.sequence, expected.sequence);
+        assert_eq!(got.is_keyframe, expected.is_keyframe);
+        assert_eq!(got.payload, expected.payload);
+    }
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
+}
+
+#[tokio::test]
+async fn trailing_loss_without_subsequent_frame_wakes_nack_timer_and_recovers_frame() {
+    use quickmote_transport::{ImpairedDatagramShaper, NetworkImpairmentConfig};
+
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    // Disable FEC so dropping the final two trailing fragments requires timer-driven NACK recovery.
+    let features = FeatureFlags::VIDEO_H264.union(FeatureFlags::KEYFRAME_REQUEST);
+
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server for trailing-loss NACK timer test");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    let keyframe = sample_keyframe_packet(1, 12_000);
+    let expected_keyframe = keyframe.clone();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept host session");
+        let total_frags = fragment_encoded_packet(&keyframe, host.max_datagram_size())
+            .expect("fragment keyframe")
+            .len();
+        assert!(total_frags >= 4, "expected multi-fragment keyframe");
+        let trailing_indices = vec![total_frags - 2, total_frags - 1];
+        let expected_missing: Vec<u16> = trailing_indices
+            .iter()
+            .map(|&idx| u16::try_from(idx).unwrap())
+            .collect();
+
+        let mut shaper = ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(
+            trailing_indices,
+        ))
+        .expect("valid partial loss shaper");
+
+        let sent = host
+            .send_video_packet_impaired(&keyframe, &mut shaper)
+            .await
+            .expect("send impaired keyframe");
+        assert_eq!(sent, total_frags - 2);
+
+        // Do NOT send any subsequent frame: client must wake up via its NACK timer on its own.
+        let nack_event = tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+            .await
+            .expect("host should receive timer-driven Nack promptly")
+            .expect("handle_control_once ok");
+        assert_eq!(
+            nack_event,
+            HostControlEvent::NackRequested {
+                frame_seq: 1,
+                missing_fragments: expected_missing,
+                retransmitted: 2,
+            }
+        );
+
+        // Also verify RetransmitCache deduplicates repeated frag_idx values in a single NACK.
+        let dup_nack_event =
+            tokio::time::timeout(Duration::from_secs(3), host.handle_control_once())
+                .await
+                .expect("host should receive duplicate-index Nack")
+                .expect("handle_control_once ok");
+        assert_eq!(
+            dup_nack_event,
+            HostControlEvent::NackRequested {
+                frame_seq: 1,
+                missing_fragments: vec![0, 1, 0, 1, 0],
+                retransmitted: 2,
+            }
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        host.send_session_end("trailing nack recovery complete")
+            .await
+            .expect("send session end");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    )
+    .await
+    .expect("client connect");
+
+    let event = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .expect("recv_next_frame should wake on NACK timer and recover frame")
+        .expect("recv_next_frame ok");
+    match event {
+        ClientRecvEvent::Frame {
+            frame,
+            dropped,
+            keyframe_requested,
+            ..
+        } => {
+            assert!(
+                dropped.is_empty(),
+                "timer-driven NACK recovery must avoid drops, got {dropped:?}"
+            );
+            assert!(
+                !keyframe_requested,
+                "timer-driven NACK recovery must not trigger KeyframeRequest"
+            );
+            assert_eq!(frame.sequence, expected_keyframe.sequence);
+            assert!(frame.is_keyframe);
+            assert_eq!(frame.payload, expected_keyframe.payload);
+        }
+        other => panic!("expected recovered Frame event, got {other:?}"),
+    }
+    assert_eq!(client.nack_requests_sent(), 1);
+
+    // Send a NACK with duplicate fragment indices to verify RetransmitCache deduplication.
+    client
+        .send_nack(1, vec![0, 1, 0, 1, 0])
+        .await
+        .expect("send duplicate-index NACK");
+
+    let end_event = tokio::time::timeout(Duration::from_secs(3), client.recv_next_frame())
+        .await
+        .expect("recv session end")
+        .expect("recv_next_frame ok");
+    assert_eq!(
+        end_event,
+        ClientRecvEvent::Ended {
+            reason: "trailing nack recovery complete".to_string(),
+        }
+    );
+
+    client.close();
+    host_task.await.expect("host task completed cleanly");
 }
