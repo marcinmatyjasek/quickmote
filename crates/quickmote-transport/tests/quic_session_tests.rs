@@ -1458,6 +1458,31 @@ fn direct_35ms_link_avoids_blind_pacing_stalls_when_send_buffer_is_healthy() {
     }
 }
 
+fn sample_hevc_packet(seq: u64, payload_size: usize) -> EncodedPacket {
+    let mut payload = if seq == 0 {
+        vec![
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x01, // VPS
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x02, // SPS
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x03, // PPS
+            0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x04, // IDR
+        ]
+    } else {
+        vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x05]
+    };
+    payload.resize(payload_size, (seq as u8).wrapping_mul(29).wrapping_add(7));
+    EncodedPacket {
+        sequence: seq,
+        codec: Codec::Hevc,
+        backend: EncoderBackendKind::VideoToolbox,
+        is_keyframe: seq == 0,
+        capture_start_us: seq * 16_666,
+        capture_done_us: seq * 16_666 + 400,
+        encode_start_us: seq * 16_666 + 400,
+        encode_done_us: seq * 16_666 + 8_000,
+        payload,
+    }
+}
+
 #[tokio::test]
 async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec() {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1491,34 +1516,9 @@ async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec
     let server_fp = server.fingerprint();
 
     // Realistic 5120x1440 frame sizes: 1x 500 KB HEVC keyframe + 5x 250 KB P-frames.
-    let mut packets = Vec::new();
-    for seq in 0u64..6 {
-        let mut payload = if seq == 0 {
-            vec![
-                0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x01, // VPS
-                0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x02, // SPS
-                0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0x03, // PPS
-                0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0x04, // IDR
-            ]
-        } else {
-            vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x05]
-        };
-        payload.resize(
-            if seq == 0 { 500_000 } else { 250_000 },
-            (seq as u8).wrapping_mul(29).wrapping_add(7),
-        );
-        packets.push(EncodedPacket {
-            sequence: seq,
-            codec: Codec::Hevc,
-            backend: EncoderBackendKind::VideoToolbox,
-            is_keyframe: seq == 0,
-            capture_start_us: seq * 16_666,
-            capture_done_us: seq * 16_666 + 400,
-            encode_start_us: seq * 16_666 + 400,
-            encode_done_us: seq * 16_666 + 8_000,
-            payload,
-        });
-    }
+    let packets: Vec<_> = (0..6)
+        .map(|seq| sample_hevc_packet(seq, if seq == 0 { 500_000 } else { 250_000 }))
+        .collect();
 
     let expected = packets.clone();
     let host_task = tokio::spawn(async move {
@@ -2415,4 +2415,94 @@ async fn split_host_control_session_handles_nack_concurrently_and_increments_nac
 
     client.close();
     host_task.await.expect("host task completed cleanly");
+}
+
+#[tokio::test]
+async fn idle_nack_timer_recovers_a_completely_lost_delta_from_the_host_cache() {
+    use quickmote_transport::{ImpairedDatagramShaper, NetworkImpairmentConfig};
+
+    let features = FeatureFlags::VIDEO_HEVC
+        .union(FeatureFlags::KEYFRAME_REQUEST)
+        .union(FeatureFlags::VIDEO_FEC);
+    let mut offer = default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features);
+    offer.codecs = vec![Codec::Hevc];
+    let server = QuicVideoServer::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .unwrap();
+    let (mut host, mut client) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            server.local_addr().unwrap(),
+            ClientConnectConfig {
+                offer,
+                preferred_width: 1280,
+                preferred_height: 720,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(server.fingerprint()),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .unwrap();
+    let key = sample_hevc_packet(0, 500);
+    let lost = sample_hevc_packet(1, 400);
+    let next = sample_hevc_packet(2, 6_000);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        host.send_video_packet_paced(&key).await.unwrap();
+        assert!(matches!(
+            client.recv_next_frame().await.unwrap(),
+            ClientRecvEvent::Frame { .. }
+        ));
+        let mut shaper =
+            ImpairedDatagramShaper::new(NetworkImpairmentConfig::partial_frame_loss(vec![0]))
+                .unwrap();
+        assert_eq!(
+            host.send_video_packet_impaired(&lost, &mut shaper)
+                .await
+                .unwrap(),
+            0
+        );
+        host.send_video_packet_paced(&next).await.unwrap();
+
+        // No more traffic. Only the receiver timer can ask for the missing frame.
+        let handle = async {
+            assert_eq!(
+                host.handle_control_once().await.unwrap(),
+                HostControlEvent::NackRequested {
+                    frame_seq: 1,
+                    missing_fragments: vec![0],
+                    retransmitted: 1,
+                }
+            );
+        };
+        let receive = async {
+            for packet in [lost, next] {
+                let ClientRecvEvent::Frame {
+                    frame,
+                    dropped,
+                    keyframe_requested,
+                    ..
+                } = client.recv_next_frame().await.unwrap()
+                else {
+                    panic!("stream ended during recovery");
+                };
+                assert_eq!(frame.sequence, packet.sequence);
+                assert_eq!(frame.payload, packet.payload);
+                assert!(dropped.is_empty());
+                assert!(!keyframe_requested);
+            }
+        };
+        tokio::join!(handle, receive);
+    })
+    .await
+    .expect("lost delta should be recovered promptly");
+    assert_eq!(client.nack_requests_sent(), 1);
+    assert_eq!(client.nack_recovered_frames(), 1);
 }

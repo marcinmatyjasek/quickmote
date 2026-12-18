@@ -1873,3 +1873,167 @@ fn late_original_arriving_immediately_after_nack_not_counted_as_nack_recovery() 
         "retransmission arriving 35 ms after NACK at 40 ms RTT must increment nack_recovered_frames"
     );
 }
+
+#[derive(Debug)]
+struct MotionReplay {
+    delivered: Vec<u64>,
+    dependency_drops: u64,
+    keyframe_requests: u64,
+    max_gap_us: u64,
+}
+
+fn replay_motion_with_one_lost_delta(cache_hit: bool) -> MotionReplay {
+    // At 60 Hz a small delta can disappear entirely between two larger changes.
+    // Model the live reassembly deadline (2 RTT + 40 ms) and a cached reply one RTT later.
+    let rtt = 33_220;
+    let mut rx = FrameReassembler::new(FrameReassemblerConfig {
+        max_frame_age_us: 2 * rtt + 40_000,
+        ..FrameReassemblerConfig::low_latency()
+    });
+    let missing = fragment_encoded_packet_with_fec(&make_p_frame(1, 480), 1150).unwrap();
+    assert_eq!(missing.len(), 1);
+    let mut deliveries = Vec::new();
+    let mut reply_at = None;
+    let mut requests = 0;
+    let mut force_idr_at = None;
+    for ms in 0..=400u64 {
+        let now = ms * 1_000;
+        let mut arrivals = Vec::new();
+        if reply_at == Some(now) {
+            arrivals.push(missing[0].clone());
+        }
+        let seq = ms * 60 / 1000;
+        if ms == 0 || seq != (ms - 1) * 60 / 1000 {
+            let frame = if seq == 0 || force_idr_at.is_some_and(|at| now >= at) {
+                force_idr_at = None;
+                make_idr(seq, 60_000)
+            } else if seq == 1 {
+                continue;
+            } else {
+                make_p_frame(seq, if seq == 2 { 42_000 } else { 6_000 })
+            };
+            arrivals.extend(fragment_encoded_packet_with_fec(&frame, 1150).unwrap());
+        }
+        let mut outputs = vec![rx.expire_stale(now)];
+        for datagram in arrivals {
+            outputs.push(rx.push_datagram(&datagram, now).unwrap());
+        }
+        for output in outputs {
+            if output.request_keyframe {
+                requests += 1;
+                force_idr_at = Some(now + rtt);
+            }
+            for frame in output.ready_frames {
+                deliveries.push((frame.sequence, now));
+            }
+        }
+        if rx.next_nack_delay_with_rtt_us(now, 10_000, rtt) == Some(0) {
+            for nack in rx.collect_nacks_with_rtt(now, 10_000, rtt) {
+                assert_eq!(nack.frame_seq, 1);
+                assert_eq!(nack.missing_fragments, [0]);
+                if cache_hit {
+                    reply_at = Some(now + rtt.div_ceil(1000) * 1000);
+                }
+            }
+        }
+    }
+    let gap = deliveries
+        .windows(2)
+        .map(|w| w[1].1 - w[0].1)
+        .max()
+        .unwrap();
+    MotionReplay {
+        delivered: deliveries.into_iter().map(|(seq, _)| seq).collect(),
+        dependency_drops: rx.dependency_drops(),
+        keyframe_requests: requests,
+        max_gap_us: gap,
+    }
+}
+
+#[test]
+fn single_datagram_loss_during_motion_does_not_stall_until_next_keyframe() {
+    let fallback = replay_motion_with_one_lost_delta(false);
+    let recovered = replay_motion_with_one_lost_delta(true);
+    println!("Motion replay (60 Hz, 33.22 ms RTT, one lost delta) — cache miss vs hit, max gap {} vs {} us, dependency drops {} vs {}",
+        fallback.max_gap_us, recovered.max_gap_us, fallback.dependency_drops, recovered.dependency_drops);
+    assert_eq!(fallback.keyframe_requests, 1);
+    assert!(fallback.dependency_drops > 0);
+    assert!(fallback.max_gap_us > 100_000);
+    assert!(recovered.max_gap_us < 100_000);
+    assert_eq!(recovered.dependency_drops, 0);
+    assert_eq!(recovered.keyframe_requests, 0);
+    assert_eq!(recovered.delivered, (0..=24).collect::<Vec<_>>());
+}
+
+#[test]
+fn fec_recovery_does_not_backdate_new_gaps() {
+    // Six data fragments followed by even and odd parity. At 19 ms, odd
+    // parity repairs 5 and exposes a gap at 4 for the first time.
+    let packets = fragment_encoded_packet_with_fec(&make_idr(0, 6_000), 1150).unwrap();
+    assert_eq!(packets.len(), 8);
+    let mut rx = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    for (idx, ts) in [(0, 0), (1, 5_000), (2, 10_000), (3, 15_000), (7, 19_000)] {
+        rx.push_datagram(&packets[idx], ts).unwrap();
+    }
+    assert_eq!(rx.next_nack_delay_us(19_000, 10_000), Some(10_000));
+    assert!(rx.collect_nacks(19_000, 10_000).is_empty());
+    let out = rx.push_datagram(&packets[4], 20_000).unwrap();
+    assert_eq!(out.ready_frames[0].payload, make_idr(0, 6_000).payload);
+    assert_eq!(rx.fec_recovered_frames(), 1);
+    assert_eq!(rx.nack_recovered_frames(), 0);
+}
+
+#[test]
+fn missing_frame_probe_respects_reordering_retries_and_expiry() {
+    let mut rx = FrameReassembler::new(FrameReassemblerConfig::default());
+    let key = fragment_encoded_packet(&make_idr(0, 300), 1150).unwrap();
+    rx.push_datagram(&key[0], 0).unwrap();
+    let later = fragment_encoded_packet(&make_p_frame(2, 300), 1150).unwrap();
+    rx.push_datagram(&later[0], 10_000).unwrap();
+    let expected = [NackRequest {
+        frame_seq: 1,
+        missing_fragments: vec![0],
+    }];
+    assert_eq!(
+        rx.next_nack_delay_with_rtt_us(10_000, 10_000, 32_000),
+        Some(10_000)
+    );
+    assert!(rx.collect_nacks_with_rtt(19_999, 10_000, 32_000).is_empty());
+    assert_eq!(rx.collect_nacks_with_rtt(20_000, 10_000, 32_000), expected);
+    assert_eq!(
+        rx.next_nack_delay_with_rtt_us(20_000, 10_000, 32_000),
+        Some(40_000)
+    );
+    assert!(rx.collect_nacks_with_rtt(59_999, 10_000, 32_000).is_empty());
+    assert_eq!(rx.collect_nacks_with_rtt(60_000, 10_000, 32_000), expected);
+    assert_eq!(rx.next_nack_delay_with_rtt_us(60_000, 10_000, 32_000), None);
+    assert!(rx
+        .collect_nacks_with_rtt(110_000, 10_000, 32_000)
+        .is_empty());
+    let expired = rx.expire_stale(260_000);
+    assert!(expired.ready_frames.is_empty());
+    assert!(expired.request_keyframe);
+    assert_eq!(expired.dropped, [(2, DropReason::AwaitingKeyframe)]);
+}
+
+#[test]
+fn missing_frame_probe_skips_big_gaps_imminent_expiry_and_keyframe_jumps() {
+    let key = fragment_encoded_packet(&make_idr(0, 300), 1150).unwrap();
+    for frame in [
+        make_p_frame(50_000, 300),
+        make_p_frame(2, 300),
+        make_idr(2, 50_000),
+    ] {
+        let mut rx = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+        rx.push_datagram(&key[0], 0).unwrap();
+        let packets = fragment_encoded_packet(&frame, 1150).unwrap();
+        rx.push_datagram(&packets[0], 1_000).unwrap();
+        let rtt = if frame.sequence == 2 && !frame.is_keyframe {
+            51_000
+        } else {
+            20_000
+        };
+        assert_eq!(rx.next_nack_delay_with_rtt_us(1_000, 10_000, rtt), None);
+        assert!(rx.collect_nacks_with_rtt(11_000, 10_000, rtt).is_empty());
+    }
+}

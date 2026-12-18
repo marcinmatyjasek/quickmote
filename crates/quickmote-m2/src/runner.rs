@@ -80,6 +80,9 @@ const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
 const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 6;
+// A retransmission can release several frames in decode order at once. Give the
+// consumer a fraction of a 60 Hz frame to free a slot before breaking the chain.
+const CLIENT_DELTA_SEND_TIMEOUT: Duration = Duration::from_millis(4);
 const CLIENT_KEYFRAME_SEND_TIMEOUT: Duration = Duration::from_millis(20);
 const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
@@ -2807,57 +2810,36 @@ async fn run_client_stream_inner(
                                                 session.send_session_end("max frames reached").await;
                                             break;
                                         }
-                                        if queued.packet.is_keyframe {
-                                            match tokio::time::timeout(
-                                                CLIENT_KEYFRAME_SEND_TIMEOUT,
-                                                tx.send(queued),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(())) => {
-                                                    awaiting_consumer_keyframe = false;
-                                                    last_forwarded_seq = Some(pkt_seq);
-                                                }
-                                                Ok(Err(_)) => {
-                                                    if consumer_hit_limit.load(Ordering::Acquire) {
-                                                        let _ = session
-                                                            .send_session_end("max frames reached")
-                                                            .await;
-                                                    }
-                                                    break;
-                                                }
-                                                Err(_) => {
-                                                    awaiting_consumer_keyframe = true;
-                                                    {
-                                                        let mut guard = lock_metrics(&metrics);
-                                                        guard.record_frame_dropped(
-                                                            FrameDropKind::RenderSkip,
-                                                        );
-                                                        guard.record_keyframe_request();
-                                                    }
-                                                    let _ = session
-                                                        .send_keyframe_request(
-                                                            KeyframeRequestReason::ClientBackpressure,
-                                                            last_forwarded_seq,
-                                                        )
-                                                        .await;
-                                                }
-                                            }
+                                        let timeout = if pkt_is_keyframe {
+                                            CLIENT_KEYFRAME_SEND_TIMEOUT
                                         } else {
-                                            awaiting_consumer_keyframe = true;
-                                            {
-                                                let mut guard = lock_metrics(&metrics);
-                                                guard.record_frame_dropped(
-                                                    FrameDropKind::RenderSkip,
-                                                );
-                                                guard.record_keyframe_request();
+                                            CLIENT_DELTA_SEND_TIMEOUT
+                                        };
+                                        match tx.send_timeout(queued, timeout).await {
+                                            Ok(()) => {
+                                                awaiting_consumer_keyframe = false;
+                                                last_forwarded_seq = Some(pkt_seq);
                                             }
-                                            let _ = session
-                                                .send_keyframe_request(
-                                                    KeyframeRequestReason::ClientBackpressure,
-                                                    last_forwarded_seq,
-                                                )
-                                                .await;
+                                            Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                                                if consumer_hit_limit.load(Ordering::Acquire) {
+                                                    let _ = session.send_session_end("max frames reached").await;
+                                                }
+                                                break;
+                                            }
+                                            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                                awaiting_consumer_keyframe = true;
+                                                {
+                                                    let mut guard = lock_metrics(&metrics);
+                                                    guard.record_frame_dropped(FrameDropKind::RenderSkip);
+                                                    guard.record_keyframe_request();
+                                                }
+                                                let _ = session
+                                                    .send_keyframe_request(
+                                                        KeyframeRequestReason::ClientBackpressure,
+                                                        last_forwarded_seq,
+                                                    )
+                                                    .await;
+                                            }
                                         }
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {

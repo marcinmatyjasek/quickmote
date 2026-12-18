@@ -174,9 +174,15 @@ async function main() {
   const hostAbrRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "live_host_abr"], rootDir);
   const kfThrottleRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "keyframe_throttle"], rootDir);
   const waylandEncRes = runCommand("cargo", ["test", "-p", "quickmote-capture", "--test", "wayland_encoded"], rootDir);
-  const reassemblyRes = runCommand("cargo", ["test", "-p", "quickmote-protocol", "--test", "reassembly_tests"], rootDir);
+  const reassemblyRes = runCommand("cargo", ["test", "-p", "quickmote-protocol", "--test", "reassembly_tests", "--", "--show-output"], rootDir);
   const quicSessRes = runCommand("cargo", ["test", "-p", "quickmote-transport", "--test", "quic_session_tests"], rootDir);
-  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && reassemblyRes.ok && quicSessRes.ok) {
+  const burstRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "--test", "pipeline_tests", "client_stream_"], rootDir);
+  const replay = reassemblyRes.stdout.split("\n").find((line) => line.startsWith("Motion replay ("));
+  const recoveryPassed = Boolean(replay) && reassemblyRes.ok && quicSessRes.ok && burstRes.ok
+    && reassemblyRes.stdout.includes("test single_datagram_loss_during_motion_does_not_stall_until_next_keyframe ... ok")
+    && quicSessRes.stdout.includes("test idle_nack_timer_recovers_a_completely_lost_delta_from_the_host_cache ... ok")
+    && burstRes.stdout.includes("test client_stream_preserves_dependencies_across_a_short_burst ... ok");
+  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && recoveryPassed) {
     pushScenario(
       "stream-quality-abr-and-network-profiles",
       "Real-time streaming stability: pre-encoder leaky queue, dynamic QUIC pacing, keyframe storm guard, ABR & network profiles",
@@ -191,7 +197,7 @@ async function main() {
       "adaptive_tests + network_profile_tests + live_host_abr + keyframe_throttle + wayland_encoded + reassembly_tests + quic_session_tests passed",
     ]);
   } else {
-    const combinedErr = [abrRes, netRes, hostAbrRes, kfThrottleRes, waylandEncRes, reassemblyRes, quicSessRes]
+    const combinedErr = [abrRes, netRes, hostAbrRes, kfThrottleRes, waylandEncRes, reassemblyRes, quicSessRes, burstRes]
       .filter((r) => !r.ok)
       .map((r) => r.stderr || r.stdout)
       .join("\n")
@@ -199,7 +205,7 @@ async function main() {
     findings.push({
       severity: "error",
       rule: "stream-quality/abr-and-network-profiles",
-      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr}`,
+      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr || "Missing motion replay or QUIC recovery evidence"}`,
       location: { file: "crates/quickmote-m2/src/runner.rs", line: 2880 },
     });
     pushScenario(
@@ -212,6 +218,25 @@ async function main() {
     );
     rows.push(["Real-time stability, pacing & ABR", "FAIL", "See findings"]);
   }
+
+  const stability = scenarios.find((entry) => entry.scenario === "stream-quality-abr-and-network-profiles");
+  stability.executedAssertions.push({
+    title: "expect(motionReplay.orderedRecoveryWithoutStutter).toEqual(true)",
+    matcher: "toEqual",
+    expected: "true",
+    target: "motionReplay.orderedRecoveryWithoutStutter",
+    passed: recoveryPassed,
+    weak: false,
+    step: "Verify ordered recovery with zero dependency drops and gaps below 100 ms, QUIC cache retransmission and bounded queue bursts",
+    criterionIds: ["goal-6", "goal-7"],
+    file: "crates/quickmote-protocol/tests/reassembly_tests.rs",
+    line: 1,
+  });
+  rows.push([
+    "Synthetic motion and scene change, local QUIC recovery and decoder burst",
+    recoveryPassed ? "PASS" : "FAIL",
+    replay || "Motion replay metrics missing",
+  ]);
 
   // 3. Ubuntu GTK4 GUI command builder (verifies no hardcoded 720p/12Mbps)
   const pyRes = runCommand(

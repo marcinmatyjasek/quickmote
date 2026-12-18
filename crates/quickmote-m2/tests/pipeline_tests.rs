@@ -557,8 +557,10 @@ async fn client_passthrough_stream_emits_qm2h_without_decoding_over_quic() {
     ]));
 }
 
-#[tokio::test]
-async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip() {
+async fn stream_unpaced_burst(
+    total_frames: u64,
+    sink_delay: Duration,
+) -> quickmote_m2::M2SessionReport {
     let dimensions = VideoDimensions::new(160, 90).expect("valid dimensions");
     let offer = NegotiationOffer {
         min_version: ProtocolVersion::CURRENT,
@@ -588,9 +590,6 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
     let addr = server.local_addr().expect("server local addr");
     let fingerprint = server.fingerprint();
 
-    // Send 40 unpaced frames rapidly against a slow 12ms/frame sink so the capacity-16
-    // consumer queue fills and triggers non-blocking RenderSkip drops on stale non-keyframes.
-    let total_frames = 40u64;
     let source = SyntheticFrameSource::new(SyntheticSourceConfig {
         width: 160,
         height: 90,
@@ -633,7 +632,7 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
     )
     .expect("handshake succeeds");
 
-    let slow_sink = SlowBenchSink::new(Duration::from_millis(12));
+    let slow_sink = SlowBenchSink::new(sink_delay);
 
     let (host_report, client_report) = tokio::try_join!(
         run_host_stream(
@@ -661,6 +660,23 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
 
     assert_eq!(host_report.frames_sent, total_frames);
     assert_eq!(client_report.metrics.frames_received, total_frames);
+    client_report
+}
+
+#[tokio::test]
+async fn client_stream_preserves_dependencies_across_a_short_burst() {
+    // Recovery can release several complete frames at once to a healthy decoder.
+    let report = stream_unpaced_burst(10, Duration::from_millis(1)).await;
+    assert_eq!(report.metrics.frames_dropped_dependency, 0);
+    assert_eq!(report.metrics.frames_dropped_total, 0);
+    assert_eq!(report.metrics.frames_rendered, 10);
+    assert_eq!(report.metrics.keyframe_requests_sent, 0);
+}
+
+#[tokio::test]
+async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip() {
+    let total_frames = 40;
+    let client_report = stream_unpaced_burst(total_frames, Duration::from_millis(12)).await;
     assert!(
         client_report.metrics.frames_dropped_render > 0,
         "expected RenderSkip drops when slow sink falls behind bounded consumer channel; got render_drops={}, rendered={}",
