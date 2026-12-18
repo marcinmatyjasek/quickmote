@@ -24,10 +24,15 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var encoderHardwareAccelerated: Bool?
     public var queueWaitP50Ms: Double?
     public var networkDroppedFrames: UInt64?
+    public var dependencyDroppedFrames: UInt64?
     public var renderSkippedFrames: UInt64?
     public var keyframeRequests: UInt64?
     public var qualityMode: String?
+    public var contentMode: String?
     public var passthroughHandoff: Bool?
+    public var frameIntervalP95Ms: Double?
+    public var frameIntervalP99Ms: Double?
+    public var stutterCount100Ms: UInt64?
 
     public enum CodingKeys: String, CodingKey {
         case width
@@ -52,10 +57,15 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case encoderHardwareAccelerated = "encoder_hardware_accelerated"
         case queueWaitP50Ms = "queue_wait_p50_ms"
         case networkDroppedFrames = "network_dropped_frames"
+        case dependencyDroppedFrames = "dependency_dropped_frames"
         case renderSkippedFrames = "render_skipped_frames"
         case keyframeRequests = "keyframe_requests"
         case qualityMode = "quality_mode"
+        case contentMode = "content_mode"
         case passthroughHandoff = "passthrough_handoff"
+        case frameIntervalP95Ms = "frame_interval_p95_ms"
+        case frameIntervalP99Ms = "frame_interval_p99_ms"
+        case stutterCount100Ms = "stutter_count_100ms"
     }
 
     public init(
@@ -81,10 +91,15 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         encoderHardwareAccelerated: Bool? = nil,
         queueWaitP50Ms: Double? = nil,
         networkDroppedFrames: UInt64? = nil,
+        dependencyDroppedFrames: UInt64? = nil,
         renderSkippedFrames: UInt64? = nil,
         keyframeRequests: UInt64? = nil,
         qualityMode: String? = nil,
-        passthroughHandoff: Bool? = nil
+        contentMode: String? = nil,
+        passthroughHandoff: Bool? = nil,
+        frameIntervalP95Ms: Double? = nil,
+        frameIntervalP99Ms: Double? = nil,
+        stutterCount100Ms: UInt64? = nil
     ) {
         self.width = width
         self.height = height
@@ -108,9 +123,14 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.encoderHardwareAccelerated = encoderHardwareAccelerated
         self.queueWaitP50Ms = queueWaitP50Ms
         self.networkDroppedFrames = networkDroppedFrames
+        self.dependencyDroppedFrames = dependencyDroppedFrames
         self.renderSkippedFrames = renderSkippedFrames
         self.keyframeRequests = keyframeRequests
         self.qualityMode = qualityMode
+        self.contentMode = contentMode
         self.passthroughHandoff = passthroughHandoff
+        self.frameIntervalP95Ms = frameIntervalP95Ms
+        self.frameIntervalP99Ms = frameIntervalP99Ms
+        self.stutterCount100Ms = stutterCount100Ms
     }
 }

@@ -213,7 +213,8 @@ fn parse_encoded_bridge_control_line_maps_error_codes_and_rejects_malformed_line
 
 #[test]
 fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
-    let suffix = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true";
+    let pre_q = "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
+    let suffix = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false";
 
     let nvenc_cuda = build_direct_gst_pipeline_desc(
         81,
@@ -228,10 +229,15 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc_cuda,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc_cuda.contains("videorate"));
+    assert!(!nvenc_cuda.contains("drop=true"));
+    assert!(
+        nvenc_cuda.find("leaky=downstream").expect("leaky queue")
+            < nvenc_cuda.find("nvh264enc").expect("encoder")
+    );
 
     let nvenc =
         build_direct_gst_pipeline_desc(81, None, 1920, 1080, 8000, 120, DirectEncoderKind::Nvenc)
@@ -239,10 +245,15 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc.contains("videorate"));
+    assert!(!nvenc.contains("drop=true"));
+    assert!(
+        nvenc.find("leaky=downstream").expect("leaky queue")
+            < nvenc.find("nvh264enc").expect("encoder")
+    );
 
     let vaapi =
         build_direct_gst_pipeline_desc(81, None, 1280, 720, 4500, 60, DirectEncoderKind::VaApi)
@@ -250,10 +261,15 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         vaapi,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc rate-control=cbr bitrate=4500 key-int-max=60 b-frames=0 ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width=1280,height=720 ! vah264enc rate-control=cbr bitrate=4500 key-int-max=60 b-frames=0 ! {suffix}"
         )
     );
     assert!(!vaapi.contains("videorate"));
+    assert!(!vaapi.contains("drop=true"));
+    assert!(
+        vaapi.find("leaky=downstream").expect("leaky queue")
+            < vaapi.find("vah264enc").expect("encoder")
+    );
 
     let x264 =
         build_direct_gst_pipeline_desc(81, None, 1280, 720, 3500, 60, DirectEncoderKind::X264)
@@ -261,10 +277,15 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         x264,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width=1280,height=720 ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=60 bframes=0 byte-stream=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width=1280,height=720 ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=60 bframes=0 byte-stream=true ! {suffix}"
         )
     );
     assert!(!x264.contains("videorate"));
+    assert!(!x264.contains("drop=true"));
+    assert!(
+        x264.find("leaky=downstream").expect("leaky queue")
+            < x264.find("x264enc").expect("encoder")
+    );
 }
 
 #[test]
@@ -279,8 +300,9 @@ fn build_direct_gst_pipeline_desc_includes_optional_pipewire_fd() {
         DirectEncoderKind::NvencCuda,
     )
     .expect("pipeline with pw_fd");
-    assert!(with_fd
-        .starts_with("pipewiresrc fd=19 path=74 do-timestamp=true ! video/x-raw ! cudaupload"));
+    assert!(with_fd.starts_with(
+        "pipewiresrc fd=19 path=74 do-timestamp=true ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! video/x-raw ! cudaupload"
+    ));
 }
 
 #[test]
@@ -518,10 +540,25 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("org.gnome.SessionManager"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("WARN keyframe_request_failed"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("reacquire_mutter"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("pre_enc_q"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("\"leaky\""));
+    assert!(
+        WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(sink, \"max-buffers\", 8)")
+    );
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(sink, \"drop\", False)"));
+    assert!(!WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(sink, \"drop\", True)"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"max-bitrate\""));
+    assert!(
+        WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"vbv-buffer-size\"")
+    );
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("QUICKMOTE_PREFER_HEVC"));
     assert!(!WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("videorate"));
 
     let mut child = Command::new("python3")
-        .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+        .args([
+            "-c",
+            "import ast, sys; src = sys.stdin.read(); ast.parse(src); compile(src, '<bridge>', 'exec')",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -597,6 +634,15 @@ fn ultrawide_5120x1440_selects_direct_hevc_pipeline_and_parses_hevc_ready_line()
     assert!(hevc_nvenc.contains("h265parse config-interval=-1"));
     assert!(hevc_nvenc.contains("video/x-h265,stream-format=byte-stream,alignment=au"));
     assert!(hevc_nvenc.contains("width=5120,height=1440"));
+    assert!(hevc_nvenc
+        .contains("queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream"));
+    assert!(hevc_nvenc
+        .contains("appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false"));
+    assert!(!hevc_nvenc.contains("drop=true"));
+    assert!(
+        hevc_nvenc.find("leaky=downstream").expect("leaky queue")
+            < hevc_nvenc.find("nvh265enc").expect("nvh265enc")
+    );
     assert!(!hevc_nvenc.contains("videorate"));
 
     let ready_hevc = "READY backend=mutter-screencast encoder=nvenc-cuda codec=hevc node_id=88 stream_width=5120 stream_height=1440 used_restore_token=false display_picker_shown=false restore_token=";

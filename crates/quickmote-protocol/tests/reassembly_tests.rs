@@ -168,6 +168,7 @@ fn expired_incomplete_frame_drops_dependent_p_frames_and_requests_keyframe() {
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 8,
         max_frame_age_us: 150_000,
+        ..FrameReassemblerConfig::default()
     });
 
     let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
@@ -219,6 +220,7 @@ fn inflight_capacity_eviction_drops_incomplete_and_dependent_p_frames() {
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 3,
         max_frame_age_us: 150_000,
+        ..FrameReassemblerConfig::default()
     });
 
     let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
@@ -256,6 +258,7 @@ fn sequence_gap_before_completed_p_frame_transitions_to_awaiting_keyframe_on_exp
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 8,
         max_frame_age_us: 100_000,
+        ..FrameReassemblerConfig::default()
     });
 
     let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
@@ -317,6 +320,7 @@ fn expired_incomplete_recovery_keyframe_reemits_keyframe_request() {
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 8,
         max_frame_age_us: 100_000,
+        ..FrameReassemblerConfig::default()
     });
 
     // Trigger initial keyframe request via P-frame while awaiting keyframe.
@@ -431,14 +435,14 @@ fn awaiting_keyframe_retries_keyframe_request_after_cooldown_if_recovery_idr_is_
     assert!(out1.request_keyframe);
     assert_eq!(out1.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
 
-    // Within 250ms cooldown (t=200_000), subsequent P-frames do not spam KeyframeRequest.
+    // Within 100ms initial cooldown (t=90_000), subsequent P-frames do not spam KeyframeRequest.
     let p2 = fragment_encoded_packet(&make_p_frame(2, 300), 1_200).unwrap();
-    let out2 = reassembler.push_datagram(&p2[0], 200_000).unwrap();
+    let out2 = reassembler.push_datagram(&p2[0], 90_000).unwrap();
     assert!(!out2.request_keyframe);
 
-    // Once 250ms cooldown elapses without an IDR (t=260_000), KeyframeRequest retries automatically.
+    // Once 100ms initial cooldown elapses without an IDR (t=110_000), KeyframeRequest retries automatically.
     let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
-    let out3 = reassembler.push_datagram(&p3[0], 260_000).unwrap();
+    let out3 = reassembler.push_datagram(&p3[0], 110_000).unwrap();
     assert!(out3.request_keyframe);
     assert_eq!(out3.dropped, vec![(3, DropReason::AwaitingKeyframe)]);
 }
@@ -598,6 +602,7 @@ fn fec_unrecoverable_two_even_fragment_loss_expires_and_requests_keyframe() {
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 8,
         max_frame_age_us: 60_000,
+        ..FrameReassemblerConfig::default()
     });
 
     let idr1 = make_idr(1, 300);
@@ -641,6 +646,7 @@ fn fec_parity_completing_fresh_idr_triggers_stale_gop_jump_without_keyframe_requ
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
         max_inflight_frames: 8,
         max_frame_age_us: 60_000,
+        ..FrameReassemblerConfig::default()
     });
 
     let idr1 = make_idr(1, 300);
@@ -843,4 +849,221 @@ fn adaptive_lan_config_strictly_evicts_stale_incomplete_frame() {
     let expired = reassembler.expire_stale(29_000);
     assert_eq!(expired.dropped, vec![(1, DropReason::IncompleteFrame)]);
     assert!(expired.request_keyframe);
+}
+
+#[test]
+fn dependency_drops_counts_awaiting_keyframe_and_stale_gop_jump_only() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::default());
+    assert_eq!(reassembler.dependency_drops(), 0);
+
+    // P-frame while awaiting keyframe -> AwaitingKeyframe (+1).
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 300), 1_200).unwrap();
+    let out1 = reassembler.push_datagram(&p1[0], 1_000).unwrap();
+    assert_eq!(out1.dropped, vec![(1, DropReason::AwaitingKeyframe)]);
+    assert_eq!(reassembler.dependency_drops(), 1);
+
+    // Duplicate/late datagram does NOT increment dependency_drops.
+    let out_dup = reassembler.push_datagram(&p1[0], 2_000).unwrap();
+    assert_eq!(out_dup.dropped, vec![(1, DropReason::DuplicateOrLate)]);
+    assert_eq!(reassembler.dependency_drops(), 1);
+
+    // Deliver IDR 2, then partial P-frame 3 and queued P-frame 4.
+    let idr2 = fragment_encoded_packet(&make_idr(2, 300), 1_200).unwrap();
+    reassembler.push_datagram(&idr2[0], 10_000).unwrap();
+
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 1_600), 900).unwrap();
+    let p4 = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p3[0], 26_000).unwrap();
+    reassembler.push_datagram(&p4[0], 42_000).unwrap();
+
+    // Newer complete IDR 5 jumps over 3 and 4 -> 2x StaleGopJump (+2 -> total 3).
+    let idr5 = fragment_encoded_packet(&make_idr(5, 300), 1_200).unwrap();
+    let out5 = reassembler.push_datagram(&idr5[0], 58_000).unwrap();
+    assert_eq!(
+        out5.dropped,
+        vec![(3, DropReason::StaleGopJump), (4, DropReason::StaleGopJump)]
+    );
+    assert_eq!(reassembler.dependency_drops(), 3);
+
+    // Expiring an incomplete P-frame 6 alone -> IncompleteFrame (does NOT increment dependency_drops).
+    let p6 = fragment_encoded_packet(&make_p_frame(6, 1_600), 900).unwrap();
+    reassembler.push_datagram(&p6[0], 70_000).unwrap();
+    let expired = reassembler.expire_stale(320_000);
+    assert_eq!(expired.dropped, vec![(6, DropReason::IncompleteFrame)]);
+    assert_eq!(reassembler.dependency_drops(), 3);
+}
+
+#[test]
+fn keyframe_storm_guard_backs_off_cooldown_and_resets_on_clean_recovery() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 60_000,
+        keyframe_request_cooldown_us: 100_000,
+    });
+    assert!(!reassembler.is_in_recovery_storm());
+
+    // Request #1 at t = 10_000 (immediate).
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p1[0], 10_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(!reassembler.is_in_recovery_storm());
+
+    // Request #2: fast initial cooldown (100 ms -> t = 110_000).
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p2[0], 109_999)
+            .unwrap()
+            .request_keyframe
+    );
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p3[0], 110_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(!reassembler.is_in_recovery_storm());
+
+    // Request #3: fast initial cooldown (100 ms -> t = 210_000), enters recovery storm.
+    let p4 = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p4[0], 209_999)
+            .unwrap()
+            .request_keyframe
+    );
+    let p5 = fragment_encoded_packet(&make_p_frame(5, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p5[0], 210_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(reassembler.is_in_recovery_storm());
+
+    // Request #4: storm backoff 2x (200 ms -> t = 410_000).
+    let p6 = fragment_encoded_packet(&make_p_frame(6, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p6[0], 310_000)
+            .unwrap()
+            .request_keyframe
+    );
+    let p7 = fragment_encoded_packet(&make_p_frame(7, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p7[0], 409_999)
+            .unwrap()
+            .request_keyframe
+    );
+    let p8 = fragment_encoded_packet(&make_p_frame(8, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p8[0], 410_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(reassembler.is_in_recovery_storm());
+
+    // Request #5: storm backoff 4x (400 ms -> t = 810_000).
+    let p9 = fragment_encoded_packet(&make_p_frame(9, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p9[0], 809_999)
+            .unwrap()
+            .request_keyframe
+    );
+    let p10 = fragment_encoded_packet(&make_p_frame(10, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p10[0], 810_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(reassembler.is_in_recovery_storm());
+
+    // Clean IDR recovery resets storm state and restores fast initial recovery cooldown.
+    let idr11 = fragment_encoded_packet(&make_idr(11, 300), 1_200).unwrap();
+    let out_idr = reassembler.push_datagram(&idr11[0], 820_000).unwrap();
+    assert_eq!(out_idr.ready_frames.len(), 1);
+    assert!(!reassembler.is_in_recovery_storm());
+
+    // Subsequent loss after clean delivery starts back at 1x cooldown (not 4x).
+    let p12 = fragment_encoded_packet(&make_p_frame(12, 1_600), 900).unwrap();
+    reassembler.push_datagram(&p12[0], 830_000).unwrap();
+    let expired = reassembler.expire_stale(890_000);
+    assert!(expired.request_keyframe);
+    assert!(!reassembler.is_in_recovery_storm());
+
+    let p13 = fragment_encoded_packet(&make_p_frame(13, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p13[0], 990_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(!reassembler.is_in_recovery_storm());
+}
+
+#[test]
+fn keyframe_storm_backoff_caps_at_500ms() {
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 60_000,
+        keyframe_request_cooldown_us: 200_000,
+    });
+
+    // Trigger 4 requests to reach the 4x tier (4 * 200ms = 800ms -> capped at 500ms).
+    let p1 = fragment_encoded_packet(&make_p_frame(1, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p1[0], 0)
+            .unwrap()
+            .request_keyframe
+    );
+    let p2 = fragment_encoded_packet(&make_p_frame(2, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p2[0], 200_000)
+            .unwrap()
+            .request_keyframe
+    );
+    let p3 = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p3[0], 400_000)
+            .unwrap()
+            .request_keyframe
+    );
+    assert!(reassembler.is_in_recovery_storm());
+
+    // 2x tier: 400 ms -> t = 800_000.
+    let p4 = fragment_encoded_packet(&make_p_frame(4, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p4[0], 800_000)
+            .unwrap()
+            .request_keyframe
+    );
+
+    // 4x tier capped at 500 ms -> rejected at 1_299_999, accepted at 1_300_000.
+    let p5 = fragment_encoded_packet(&make_p_frame(5, 300), 1_200).unwrap();
+    assert!(
+        !reassembler
+            .push_datagram(&p5[0], 1_299_999)
+            .unwrap()
+            .request_keyframe
+    );
+    let p6 = fragment_encoded_packet(&make_p_frame(6, 300), 1_200).unwrap();
+    assert!(
+        reassembler
+            .push_datagram(&p6[0], 1_300_000)
+            .unwrap()
+            .request_keyframe
+    );
 }

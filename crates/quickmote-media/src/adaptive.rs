@@ -200,6 +200,121 @@ impl fmt::Display for ChromaSubsampling {
     }
 }
 
+/// Automatic content-aware streaming mode derived from frame-to-frame motion characteristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ContentMode {
+    /// Static desktop or sparse small-area edits (text editing, terminals, documents).
+    #[default]
+    Desktop,
+    /// Short burst motion such as scrolling or window dragging.
+    Motion,
+    /// Sustained continuous motion such as video playback or animation.
+    Video,
+}
+
+impl ContentMode {
+    /// Returns the canonical lowercase identifier for this content mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Motion => "motion",
+            Self::Video => "video",
+        }
+    }
+}
+
+impl fmt::Display for ContentMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default normalized motion score threshold separating still desktop frames from active motion.
+const CONTENT_MODE_MOTION_THRESHOLD: f64 = 0.015;
+/// Consecutive low-motion frames required to return to [`ContentMode::Desktop`].
+const CONTENT_MODE_DESKTOP_HOLD_FRAMES: u32 = 6;
+/// Consecutive high-motion frames required to promote from [`ContentMode::Motion`] to
+/// [`ContentMode::Video`].
+const CONTENT_MODE_VIDEO_MIN_FRAMES: u32 = 15;
+
+/// Stateful classifier that maps normalized inter-frame motion scores (`0.0..=1.0`) into
+/// [`ContentMode`] (`Desktop`, `Motion`, or `Video`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentModeClassifier {
+    motion_threshold: f64,
+    desktop_hold_frames: u32,
+    video_min_frames: u32,
+    consecutive_motion_frames: u32,
+    consecutive_still_frames: u32,
+    current_mode: ContentMode,
+}
+
+impl Default for ContentModeClassifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentModeClassifier {
+    /// Creates a new [`ContentModeClassifier`] starting in [`ContentMode::Desktop`] with default
+    /// thresholds (`motion_threshold = 0.015`, `desktop_hold_frames = 6`, `video_min_frames = 15`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            motion_threshold: CONTENT_MODE_MOTION_THRESHOLD,
+            desktop_hold_frames: CONTENT_MODE_DESKTOP_HOLD_FRAMES,
+            video_min_frames: CONTENT_MODE_VIDEO_MIN_FRAMES,
+            consecutive_motion_frames: 0,
+            consecutive_still_frames: 0,
+            current_mode: ContentMode::Desktop,
+        }
+    }
+
+    /// Returns the currently classified [`ContentMode`].
+    #[must_use]
+    pub const fn current_mode(&self) -> ContentMode {
+        self.current_mode
+    }
+
+    /// Resets the classifier back to [`ContentMode::Desktop`] with zeroed streak counters.
+    pub fn reset(&mut self) {
+        self.consecutive_motion_frames = 0;
+        self.consecutive_still_frames = 0;
+        self.current_mode = ContentMode::Desktop;
+    }
+
+    /// Observes a normalized inter-frame motion score (`0.0..=1.0`) and returns the updated
+    /// [`ContentMode`].
+    ///
+    /// Non-finite scores are treated as `0.0`.
+    pub fn observe(&mut self, motion_score: f64) -> ContentMode {
+        let score = if motion_score.is_finite() {
+            motion_score.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        if score >= self.motion_threshold {
+            self.consecutive_still_frames = 0;
+            self.consecutive_motion_frames = self.consecutive_motion_frames.saturating_add(1);
+            if self.consecutive_motion_frames >= self.video_min_frames {
+                self.current_mode = ContentMode::Video;
+            } else if self.current_mode != ContentMode::Video {
+                self.current_mode = ContentMode::Motion;
+            }
+        } else {
+            self.consecutive_motion_frames = 0;
+            self.consecutive_still_frames = self.consecutive_still_frames.saturating_add(1);
+            if self.consecutive_still_frames >= self.desktop_hold_frames {
+                self.current_mode = ContentMode::Desktop;
+            }
+        }
+
+        self.current_mode
+    }
+}
+
 /// Configuration bounds and thresholds for [`AdaptiveQualityController`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveControllerConfig {

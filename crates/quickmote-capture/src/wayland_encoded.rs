@@ -319,9 +319,12 @@ def candidate_encoders(pref, codec="h264"):
 
 
 def choose_codec_and_candidates(encoder_pref, width, height):
-    wants_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
-    if wants_hevc and has_element("h265parse"):
+    needs_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
+    prefer_hevc = os.environ.get("QUICKMOTE_PREFER_HEVC", "0").strip() == "1"
+    if (needs_hevc or prefer_hevc) and has_element("h265parse"):
         hevc_candidates = candidate_encoders(encoder_pref, codec="hevc")
+        if prefer_hevc and not needs_hevc:
+            hevc_candidates = [c for c in hevc_candidates if c != "x264"]
         if hevc_candidates:
             return "hevc", hevc_candidates
     return "h264", candidate_encoders(encoder_pref, codec="h264")
@@ -401,7 +404,15 @@ def build_pipeline_for_encoder(
     src.set_property("path", str(int(node_id)))
     set_prop_if_supported(src, "do-timestamp", True)
 
-    elements = [src]
+    pre_enc_q = Gst.ElementFactory.make("queue", "pre_enc_q")
+    if pre_enc_q is None:
+        raise RuntimeError("failed to create pre-encoder queue element")
+    set_prop_if_supported(pre_enc_q, "max-size-buffers", 1)
+    set_prop_if_supported(pre_enc_q, "max-size-bytes", 0)
+    set_prop_if_supported(pre_enc_q, "max-size-time", 0)
+    set_enum_candidates(pre_enc_q, "leaky", [2, "downstream"])
+
+    elements = [src, pre_enc_q]
     src_caps_str = (
         f"video/x-raw,width={width},height={height};video/x-raw"
         if prefer_src_size
@@ -557,8 +568,8 @@ def build_pipeline_for_encoder(
     )
     set_prop_if_supported(sink, "emit-signals", False)
     set_prop_if_supported(sink, "sync", False)
-    set_prop_if_supported(sink, "max-buffers", 2)
-    set_prop_if_supported(sink, "drop", True)
+    set_prop_if_supported(sink, "max-buffers", 8)
+    set_prop_if_supported(sink, "drop", False)
 
     elements.extend([parser, encoded_caps, sink])
 
@@ -2187,17 +2198,19 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
         Some(fd) => format!("pipewiresrc fd={fd} path={node_id} do-timestamp=true"),
         None => format!("pipewiresrc path={node_id} do-timestamp=true"),
     };
+    let pre_enc_queue =
+        "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
 
     let (nvenc_elem, va_elem, sink) = match codec {
         DirectVideoCodec::H264 => (
             "nvh264enc",
             "vah264enc",
-            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false",
         ),
         DirectVideoCodec::Hevc => (
             "nvh265enc",
             "vah265enc",
-            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false",
         ),
     };
 
@@ -2221,7 +2234,7 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
         },
     };
 
-    Ok(format!("{src} ! {middle} ! {sink}"))
+    Ok(format!("{src} ! {pre_enc_queue} ! {middle} ! {sink}"))
 }
 
 /// Thread-safe callback that updates the active direct encoder's target bitrate (in kbps).

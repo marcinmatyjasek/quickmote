@@ -1383,15 +1383,15 @@ async fn quic_session_supports_unlimited_idle_timeout_config() {
 fn effective_reassembly_age_scales_for_wan_rtt_without_inflating_lan() {
     use quickmote_transport::effective_reassembly_age_us;
 
-    // LAN (1 ms RTT): keeps 60 ms low-latency budget unchanged.
+    // LAN (1 ms RTT): 3 * 1 ms + 60 ms jitter margin = 63 ms.
     assert_eq!(
         effective_reassembly_age_us(60_000, Duration::from_millis(1)),
-        60_000
+        63_000
     );
-    // WAN (31 ms RTT): 3 * 31 ms + 40 ms = 133 ms.
+    // Tailscale Direct / WAN (31 ms RTT): 3 * 31 ms + 60 ms = 153 ms.
     assert_eq!(
         effective_reassembly_age_us(60_000, Duration::from_millis(31)),
-        133_000
+        153_000
     );
     // High-latency WAN (120 ms RTT): capped at 300 ms.
     assert_eq!(
@@ -1403,6 +1403,40 @@ fn effective_reassembly_age_scales_for_wan_rtt_without_inflating_lan() {
         effective_reassembly_age_us(500_000, Duration::from_millis(31)),
         500_000
     );
+}
+
+#[test]
+fn direct_35ms_link_avoids_blind_pacing_stalls_when_send_buffer_is_healthy() {
+    use quickmote_transport::session::should_pace_video_burst;
+    use quickmote_transport::wan_pacing_burst_fragments;
+
+    let healthy_buffer_bytes = 512 * 1024;
+    let low_buffer_bytes = 128 * 1024;
+
+    // Direct Tailscale links (< 40 ms RTT) rely on Quinn's BBR pacer when buffer space is healthy.
+    for rtt_ms in [1, 15, 34, 35, 39] {
+        let rtt = Duration::from_millis(rtt_ms);
+        assert_eq!(wan_pacing_burst_fragments(rtt), None);
+        for sent in [1, 32, 64, 96, 128, 256] {
+            assert!(
+                !should_pace_video_burst(rtt, healthy_buffer_bytes, sent),
+                "healthy {rtt_ms}ms direct link must not sleep at fragment {sent}"
+            );
+        }
+        // When Quinn's send buffer headroom genuinely drops below 256 KiB, pace every 64 fragments.
+        assert!(!should_pace_video_burst(rtt, low_buffer_bytes, 32));
+        assert!(should_pace_video_burst(rtt, low_buffer_bytes, 64));
+        assert!(should_pace_video_burst(rtt, low_buffer_bytes, 128));
+    }
+
+    // High-RTT WAN / DERP links (>= 40 ms RTT) pace every 64 fragments even with healthy buffer.
+    for rtt_ms in [40, 65, 120] {
+        let rtt = Duration::from_millis(rtt_ms);
+        assert_eq!(wan_pacing_burst_fragments(rtt), Some(64));
+        assert!(!should_pace_video_burst(rtt, healthy_buffer_bytes, 32));
+        assert!(should_pace_video_burst(rtt, healthy_buffer_bytes, 64));
+        assert!(should_pace_video_burst(rtt, healthy_buffer_bytes, 128));
+    }
 }
 
 #[tokio::test]
@@ -1524,8 +1558,12 @@ async fn large_ultrawide_frames_stream_cleanly_over_tailscale_safe_quic_with_fec
         None
     );
     assert_eq!(
-        quickmote_transport::wan_pacing_burst_fragments(Duration::from_millis(22)),
-        Some(32)
+        quickmote_transport::wan_pacing_burst_fragments(Duration::from_millis(35)),
+        None
+    );
+    assert_eq!(
+        quickmote_transport::wan_pacing_burst_fragments(Duration::from_millis(45)),
+        Some(64)
     );
     client.close();
 }

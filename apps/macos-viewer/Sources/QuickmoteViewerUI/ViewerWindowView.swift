@@ -358,12 +358,18 @@ private struct DiagnosticsHudCard: View {
 
             sectionHeader(strings.sectionStream)
             metricRow(strings.resolution, formattedResolutionAndFps)
+            if let presentFps = formattedPresentFps {
+                metricRow(strings.presentFpsLabel, presentFps)
+            }
             metricRow(strings.codec, telemetry?.codec ?? "—")
             metricRow(strings.encoderBackend, formattedEncoder)
             metricRow(strings.decoderBackend, formattedDecoder)
             metricRow(strings.bitrate, formattedBitrate)
             if let qualityMode = telemetry?.qualityMode, !qualityMode.isEmpty {
                 metricRow(strings.qualityModeLabel, qualityMode)
+            }
+            if let contentMode = telemetry?.contentMode, !contentMode.isEmpty {
+                metricRow(strings.contentModeLabel, contentMode)
             }
 
             sectionHeader(strings.sectionPipeline)
@@ -375,6 +381,12 @@ private struct DiagnosticsHudCard: View {
                 metricRow(strings.queueWaitLatency, formattedQueueLatency(queueWait))
             }
             metricRow(strings.renderLatency, formattedRenderLatency)
+            if let frameInterval = formattedFrameInterval {
+                metricRow(strings.frameIntervalLabel, frameInterval)
+            }
+            if let stutters = formattedStutters100Ms {
+                metricRow(strings.stutters100MsLabel, stutters)
+            }
             metricRow(strings.renderedFrames, "\(renderStats?.renderedFrameCount ?? 0)")
 
             sectionHeader(strings.sectionTransport)
@@ -553,12 +565,45 @@ private struct DiagnosticsHudCard: View {
         return String(format: "%.0f kbps", kbps)
     }
 
+    private var formattedPresentFps: String? {
+        guard let fps = renderStats?.presentFps else { return nil }
+        return String(format: "%.1f FPS", fps)
+    }
+
+    private var formattedFrameInterval: String? {
+        if let p95 = renderStats?.presentIntervalP95Ms,
+           let p99 = renderStats?.presentIntervalP99Ms
+        {
+            return String(format: "%.1f / %.1f ms", p95, p99)
+        }
+        if let p95 = telemetry?.frameIntervalP95Ms,
+           let p99 = telemetry?.frameIntervalP99Ms
+        {
+            return String(format: "%.1f / %.1f ms", p95, p99)
+        }
+        if let p95 = telemetry?.frameIntervalP95Ms {
+            return String(format: "%.1f ms", p95)
+        }
+        return nil
+    }
+
+    private var formattedStutters100Ms: String? {
+        let localReady = renderStats?.presentIntervalP95Ms != nil
+        guard localReady || telemetry?.stutterCount100Ms != nil else { return nil }
+        let count = max(telemetry?.stutterCount100Ms ?? 0, renderStats?.stutterCount100Ms ?? 0)
+        return "\(count)"
+    }
+
     private var formattedDroppedFrames: String {
-        if telemetry?.networkDroppedFrames != nil || telemetry?.renderSkippedFrames != nil {
+        if telemetry?.networkDroppedFrames != nil
+            || telemetry?.dependencyDroppedFrames != nil
+            || telemetry?.renderSkippedFrames != nil
+        {
             let net = telemetry?.networkDroppedFrames ?? 0
+            let dep = telemetry?.dependencyDroppedFrames ?? 0
             let skip = max(telemetry?.renderSkippedFrames ?? 0, coalescedFrames)
-            let total = net + skip
-            return "\(total) (\(strings.droppedNetworkShort) \(net) / \(strings.droppedRenderSkipShort) \(skip))"
+            let total = net + dep + skip
+            return "\(total) (\(strings.droppedNetworkShort) \(net) / \(strings.droppedDependencyShort) \(dep) / \(strings.droppedRenderSkipShort) \(skip))"
         }
         let remoteDropped = telemetry?.droppedFrames ?? 0
         if coalescedFrames > 0 {

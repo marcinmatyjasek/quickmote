@@ -172,22 +172,26 @@ async function main() {
     rootDir,
   );
   const hostAbrRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "live_host_abr"], rootDir);
-  if (abrRes.ok && netRes.ok && hostAbrRes.ok) {
+  const kfThrottleRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "keyframe_throttle"], rootDir);
+  const waylandEncRes = runCommand("cargo", ["test", "-p", "quickmote-capture", "--test", "wayland_encoded"], rootDir);
+  const reassemblyRes = runCommand("cargo", ["test", "-p", "quickmote-protocol", "--test", "reassembly_tests"], rootDir);
+  const quicSessRes = runCommand("cargo", ["test", "-p", "quickmote-transport", "--test", "quic_session_tests"], rootDir);
+  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && reassemblyRes.ok && quicSessRes.ok) {
     pushScenario(
       "stream-quality-abr-and-network-profiles",
-      "Host ABR isolation, adaptive quality profiles, and QUIC network profiles / DERP transitions",
+      "Real-time streaming stability: pre-encoder leaky queue, dynamic QUIC pacing, keyframe storm guard, ABR & network profiles",
       "crates/quickmote-transport/tests/network_profile_tests.rs",
       1,
       true,
-      18,
+      65,
     );
     rows.push([
-      "ABR isolation, quality & network profiles",
+      "Real-time stability, pacing & ABR",
       "PASS",
-      "adaptive_tests + network_profile_tests + live_host_abr passed",
+      "adaptive_tests + network_profile_tests + live_host_abr + keyframe_throttle + wayland_encoded + reassembly_tests + quic_session_tests passed",
     ]);
   } else {
-    const combinedErr = [abrRes, netRes, hostAbrRes]
+    const combinedErr = [abrRes, netRes, hostAbrRes, kfThrottleRes, waylandEncRes, reassemblyRes, quicSessRes]
       .filter((r) => !r.ok)
       .map((r) => r.stderr || r.stdout)
       .join("\n")
@@ -195,18 +199,18 @@ async function main() {
     findings.push({
       severity: "error",
       rule: "stream-quality/abr-and-network-profiles",
-      message: `ABR/adaptive/network profile tests failed: ${combinedErr}`,
+      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr}`,
       location: { file: "crates/quickmote-m2/src/runner.rs", line: 2880 },
     });
     pushScenario(
       "stream-quality-abr-and-network-profiles",
-      "Host ABR isolation, adaptive quality profiles, and QUIC network profiles / DERP transitions",
+      "Real-time streaming stability: pre-encoder leaky queue, dynamic QUIC pacing, keyframe storm guard, ABR & network profiles",
       "crates/quickmote-transport/tests/network_profile_tests.rs",
       1,
       false,
       0,
     );
-    rows.push(["ABR isolation, quality & network profiles", "FAIL", "See findings"]);
+    rows.push(["Real-time stability, pacing & ABR", "FAIL", "See findings"]);
   }
 
   // 3. Ubuntu GTK4 GUI command builder (verifies no hardcoded 720p/12Mbps)

@@ -36,21 +36,47 @@ use crate::tls::{
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
-const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(2);
-const WAN_PACING_BURST_FRAGMENTS: usize = 32;
+const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
+const WAN_PACING_BURST_FRAGMENTS: usize = 64;
 const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
-const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
+const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
+const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 60_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
 
-/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on WAN
-/// paths (`rtt >= 2 ms`), or `None` on sub-2 ms loopback/LAN paths where user-space sleeps would
-/// waste throughput without preventing router queue overflow.
+/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
+/// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links where Quinn's BBR
+/// pacer handles pacing natively without user-space sleep stalls.
 #[must_use]
 pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
     if rtt.as_micros() >= WAN_PACING_RTT_THRESHOLD.as_micros() {
         Some(WAN_PACING_BURST_FRAGMENTS)
     } else {
         None
+    }
+}
+
+/// Returns `true` when [`HostVideoSession::send_video_packet_paced`] should insert a brief 1 ms
+/// pacing pause after transmitting `sent_fragments` of a frame, based on both observed QUIC `rtt`
+/// and Quinn's remaining `datagram_send_buffer_space` bytes.
+///
+/// - On `< 40 ms` Direct/LAN links with healthy send-buffer headroom (`>= 256 KiB`), returns
+///   `false` so Quinn's native BBR pacer drives transmission without blind user-space sleeps.
+/// - On `>= 40 ms` high-RTT WAN/DERP links, or whenever send-buffer headroom drops below
+///   `256 KiB`, returns `true` every 64 fragments.
+#[must_use]
+pub const fn should_pace_video_burst(
+    rtt: Duration,
+    datagram_send_buffer_space: usize,
+    sent_fragments: usize,
+) -> bool {
+    if sent_fragments == 0 {
+        return false;
+    }
+    if let Some(burst) = wan_pacing_burst_fragments(rtt) {
+        sent_fragments.is_multiple_of(burst)
+    } else {
+        datagram_send_buffer_space < SEND_BUFFER_LOW_WATER_BYTES
+            && sent_fragments.is_multiple_of(WAN_PACING_BURST_FRAGMENTS)
     }
 }
 
@@ -893,7 +919,7 @@ impl HostVideoSession {
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
         let count = fragments.len();
-        let wan_burst = wan_pacing_burst_fragments(self.connection.rtt());
+        let rtt = self.connection.rtt();
         for (idx, fragment) in fragments.into_iter().enumerate() {
             self.connection
                 .send_datagram_wait(fragment.into())
@@ -901,10 +927,9 @@ impl HostVideoSession {
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
             if sent < count {
-                if let Some(burst) = wan_burst {
-                    if sent.is_multiple_of(burst) {
-                        tokio::time::sleep(WAN_PACING_INTERVAL).await;
-                    }
+                if should_pace_video_burst(rtt, self.connection.datagram_send_buffer_space(), sent)
+                {
+                    tokio::time::sleep(WAN_PACING_INTERVAL).await;
                 } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
                     tokio::task::yield_now().await;
                 }

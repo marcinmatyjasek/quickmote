@@ -120,12 +120,17 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertNil(legacy.encoderHardwareAccelerated)
         XCTAssertNil(legacy.queueWaitP50Ms)
         XCTAssertNil(legacy.networkDroppedFrames)
+        XCTAssertNil(legacy.dependencyDroppedFrames)
         XCTAssertNil(legacy.renderSkippedFrames)
         XCTAssertNil(legacy.keyframeRequests)
         XCTAssertNil(legacy.qualityMode)
+        XCTAssertNil(legacy.contentMode)
         XCTAssertNil(legacy.passthroughHandoff)
+        XCTAssertNil(legacy.frameIntervalP95Ms)
+        XCTAssertNil(legacy.frameIntervalP99Ms)
+        XCTAssertNil(legacy.stutterCount100Ms)
 
-        // Full extended M7.0 JSON payload.
+        // Full extended M7.0+ JSON payload including dependency drops, frame pacing, and content mode.
         let extendedJson = """
         {
           "width": 5120,
@@ -139,8 +144,9 @@ final class TelemetrySnapshotTests: XCTestCase {
           "bitrate_kbps": 32000.0,
           "network_path": "direct",
           "rtt_ms": 1.4,
-          "dropped_frames": 3,
+          "dropped_frames": 6,
           "network_dropped_frames": 1,
+          "dependency_dropped_frames": 3,
           "render_skipped_frames": 2,
           "keyframe_requests": 4,
           "capture_p50_ms": 2.1,
@@ -148,7 +154,11 @@ final class TelemetrySnapshotTests: XCTestCase {
           "decode_p50_ms": 0.4,
           "queue_wait_p50_ms": 0.9,
           "render_p50_ms": 1.1,
+          "frame_interval_p95_ms": 17.8,
+          "frame_interval_p99_ms": 24.5,
+          "stutter_count_100ms": 2,
           "quality_mode": "coding",
+          "content_mode": "motion",
           "passthrough_handoff": true,
           "status_text": "Streaming"
         }
@@ -158,9 +168,14 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertEqual(extended.encoderHardwareAccelerated, true)
         XCTAssertEqual(extended.queueWaitP50Ms, 0.9)
         XCTAssertEqual(extended.networkDroppedFrames, 1)
+        XCTAssertEqual(extended.dependencyDroppedFrames, 3)
         XCTAssertEqual(extended.renderSkippedFrames, 2)
         XCTAssertEqual(extended.keyframeRequests, 4)
+        XCTAssertEqual(extended.frameIntervalP95Ms, 17.8)
+        XCTAssertEqual(extended.frameIntervalP99Ms, 24.5)
+        XCTAssertEqual(extended.stutterCount100Ms, 2)
         XCTAssertEqual(extended.qualityMode, "coding")
+        XCTAssertEqual(extended.contentMode, "motion")
         XCTAssertEqual(extended.passthroughHandoff, true)
 
         let encoded = try JSONEncoder().encode(extended)

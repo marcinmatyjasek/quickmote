@@ -61,7 +61,12 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let connectionDirect: String
     public let connectionRelayed: String
     public let qualityModeLabel: String
+    public let contentModeLabel: String
+    public let presentFpsLabel: String
+    public let frameIntervalLabel: String
+    public let stutters100MsLabel: String
     public let droppedNetworkShort: String
+    public let droppedDependencyShort: String
     public let droppedRenderSkipShort: String
     public let keyframeRequestsLabel: String
     public let sectionStream: String
@@ -117,7 +122,12 @@ public struct LocalizedStrings: Equatable, Sendable {
         connectionDirect: String,
         connectionRelayed: String,
         qualityModeLabel: String,
+        contentModeLabel: String,
+        presentFpsLabel: String,
+        frameIntervalLabel: String,
+        stutters100MsLabel: String,
         droppedNetworkShort: String,
+        droppedDependencyShort: String,
         droppedRenderSkipShort: String,
         keyframeRequestsLabel: String,
         sectionStream: String,
@@ -172,7 +182,12 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.connectionDirect = connectionDirect
         self.connectionRelayed = connectionRelayed
         self.qualityModeLabel = qualityModeLabel
+        self.contentModeLabel = contentModeLabel
+        self.presentFpsLabel = presentFpsLabel
+        self.frameIntervalLabel = frameIntervalLabel
+        self.stutters100MsLabel = stutters100MsLabel
         self.droppedNetworkShort = droppedNetworkShort
+        self.droppedDependencyShort = droppedDependencyShort
         self.droppedRenderSkipShort = droppedRenderSkipShort
         self.keyframeRequestsLabel = keyframeRequestsLabel
         self.sectionStream = sectionStream
@@ -242,7 +257,12 @@ public struct LocalizedStrings: Equatable, Sendable {
         connectionDirect: "Direct",
         connectionRelayed: "DERP (Relayed)",
         qualityModeLabel: "Quality mode",
+        contentModeLabel: "Content mode",
+        presentFpsLabel: "Display FPS",
+        frameIntervalLabel: "Frame interval (p95/p99)",
+        stutters100MsLabel: "Stutters (>100 ms)",
         droppedNetworkShort: "net",
+        droppedDependencyShort: "dep",
         droppedRenderSkipShort: "skip",
         keyframeRequestsLabel: "Keyframe requests",
         sectionStream: "Stream",
@@ -299,7 +319,12 @@ public struct LocalizedStrings: Equatable, Sendable {
         connectionDirect: "Bezpośrednie",
         connectionRelayed: "DERP (Przekaźnik)",
         qualityModeLabel: "Tryb jakości",
+        contentModeLabel: "Tryb treści",
+        presentFpsLabel: "FPS ekranu",
+        frameIntervalLabel: "Interwał klatek (p95/p99)",
+        stutters100MsLabel: "Zacięcia (>100 ms)",
         droppedNetworkShort: "sieć",
+        droppedDependencyShort: "zal",
         droppedRenderSkipShort: "pominięte",
         keyframeRequestsLabel: "Żądania klatek kluczowych",
         sectionStream: "Strumień",

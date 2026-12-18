@@ -13,8 +13,8 @@ pub mod videotoolbox;
 
 pub use adaptive::{
     AdaptationMode, AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget,
-    ChromaSubsampling, FrameRateAccounting, FrameRateAccountingSummary, NetworkFeedback,
-    QualityProfile,
+    ChromaSubsampling, ContentMode, ContentModeClassifier, FrameRateAccounting,
+    FrameRateAccountingSummary, NetworkFeedback, QualityProfile,
 };
 pub use client_metrics::{
     ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind,

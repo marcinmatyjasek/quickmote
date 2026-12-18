@@ -25,12 +25,12 @@ use quickmote_input::{
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
-    ClientVideoMetricsCollector, ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame,
-    DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind,
-    EncoderConfig, EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
-    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder,
-    NetworkFeedback, PixelFormat, QualityProfile, RawFrame, VideoDecoder, VideoDimensions,
-    VideoEncoder, DEFAULT_MAX_LATENCY_SAMPLES,
+    ClientVideoMetricsCollector, ClientVideoMetricsSummary, Codec, CodecNegotiator, ContentMode,
+    ContentModeClassifier, DecodedFrame, DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy,
+    EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderSelectionPolicy, FakeVideoDecoder,
+    FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder, FrameDropKind, FrameTimestamps,
+    MediaError, NegotiatedEncoder, NetworkFeedback, PixelFormat, QualityProfile, RawFrame,
+    VideoDecoder, VideoDimensions, VideoEncoder, DEFAULT_MAX_LATENCY_SAMPLES,
 };
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
@@ -86,6 +86,8 @@ const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacO
 const TELEMETRY_FRAME_INTERVAL: u64 = 10;
 const TELEMETRY_TIME_INTERVAL: Duration = Duration::from_millis(250);
 const ROLLING_RATE_WINDOW: Duration = Duration::from_secs(2);
+const CLIENT_CONTENT_MOTION_MIN_PACKET_BYTES: usize = 4_096;
+const CLIENT_CONTENT_MOTION_MAX_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Complete session report produced by `quickmote-m2 client` or `quickmote-m2 loopback-bench`.
 #[derive(Debug, Clone, PartialEq)]
@@ -2235,6 +2237,122 @@ impl QueueWaitTracker {
     }
 }
 
+/// Inter-frame presentation gap threshold in microseconds (`100 ms`) above which a frame gap is
+/// counted as a visible presentation stutter.
+pub const FRAME_STUTTER_THRESHOLD_US: u64 = 100_000;
+
+/// Lightweight rolling tracker for client inter-frame presentation pacing (P95/P99 intervals and
+/// `> 100 ms` stutter counts).
+#[derive(Debug, Clone)]
+pub struct FramePacingTracker {
+    intervals_us: VecDeque<u64>,
+    max_samples: usize,
+    last_frame_at: Option<Instant>,
+    stutter_count_100ms: u64,
+}
+
+impl Default for FramePacingTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePacingTracker {
+    /// Creates an empty [`FramePacingTracker`] retaining up to [`DEFAULT_MAX_LATENCY_SAMPLES`]
+    /// recent inter-frame intervals.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_samples(DEFAULT_MAX_LATENCY_SAMPLES)
+    }
+
+    /// Creates an empty [`FramePacingTracker`] with a custom rolling window capacity.
+    #[must_use]
+    pub fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            intervals_us: VecDeque::with_capacity(cap),
+            max_samples: cap,
+            last_frame_at: None,
+            stutter_count_100ms: 0,
+        }
+    }
+
+    /// Records a presented frame timestamp, updating the rolling interval buffer and stutter count
+    /// when a previous frame timestamp exists.
+    pub fn record_frame(&mut self, presented_at: Instant) {
+        if let Some(prev) = self.last_frame_at {
+            let interval_us =
+                u64::try_from(presented_at.saturating_duration_since(prev).as_micros())
+                    .unwrap_or(u64::MAX);
+            self.record_interval_us(interval_us);
+        }
+        self.last_frame_at = Some(presented_at);
+    }
+
+    /// Records an explicit inter-frame presentation interval in microseconds.
+    pub fn record_interval_us(&mut self, interval_us: u64) {
+        if interval_us > FRAME_STUTTER_THRESHOLD_US {
+            self.stutter_count_100ms = self.stutter_count_100ms.saturating_add(1);
+        }
+        if self.intervals_us.len() >= self.max_samples {
+            self.intervals_us.pop_front();
+        }
+        self.intervals_us.push_back(interval_us);
+    }
+
+    /// Computes `(p95_ms, p99_ms)` over the rolling inter-frame interval buffer in a single sort.
+    #[must_use]
+    pub fn percentiles_ms(&self) -> (Option<f64>, Option<f64>) {
+        if self.intervals_us.is_empty() {
+            return (None, None);
+        }
+        let mut sorted: Vec<u64> = self.intervals_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let idx_for = |pct: f64| -> usize {
+            ((pct * n as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1)
+        };
+        let p95_ms = sorted[idx_for(0.95)] as f64 / 1_000.0;
+        let p99_ms = sorted[idx_for(0.99)] as f64 / 1_000.0;
+        (Some(p95_ms), Some(p99_ms))
+    }
+
+    /// Returns the 95th percentile inter-frame presentation interval in milliseconds, if available.
+    #[must_use]
+    pub fn p95_ms(&self) -> Option<f64> {
+        self.percentiles_ms().0
+    }
+
+    /// Returns the 99th percentile inter-frame presentation interval in milliseconds, if available.
+    #[must_use]
+    pub fn p99_ms(&self) -> Option<f64> {
+        self.percentiles_ms().1
+    }
+
+    /// Returns the cumulative count of recorded inter-frame intervals exceeding `100 ms`.
+    #[must_use]
+    pub const fn stutter_count_100ms(&self) -> u64 {
+        self.stutter_count_100ms
+    }
+}
+
+fn estimate_packet_motion_score(
+    is_keyframe: bool,
+    payload_len: usize,
+    inter_frame_interval: Option<Duration>,
+) -> f64 {
+    if !is_keyframe
+        && payload_len >= CLIENT_CONTENT_MOTION_MIN_PACKET_BYTES
+        && inter_frame_interval.is_some_and(|dt| dt <= CLIENT_CONTENT_MOTION_MAX_INTERVAL)
+    {
+        (payload_len as f64 / 65_536.0).min(1.0)
+    } else {
+        0.0
+    }
+}
+
 fn run_client_consumer_worker(
     mut rx: mpsc::Receiver<QueuedClientPacket>,
     mut ctx: ConsumerWorkerContext,
@@ -2244,6 +2362,9 @@ fn run_client_consumer_worker(
     let mut published_any_telemetry = false;
     let mut rolling_rates = RollingRateWindow::new(ctx.started, ROLLING_RATE_WINDOW);
     let mut queue_wait_tracker = QueueWaitTracker::new();
+    let mut frame_pacing = FramePacingTracker::new();
+    let mut content_mode_classifier = ContentModeClassifier::default();
+    let mut last_frame_presented_at: Option<Instant> = None;
     let passthrough_handoff = matches!(
         ctx.decode_stage,
         ClientDecodeStage::EncodedPassthrough { .. }
@@ -2253,7 +2374,9 @@ fn run_client_consumer_worker(
     let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
                                        rendered: u64,
                                        rates: &mut RollingRateWindow,
-                                       queue_wait_p50_ms: Option<f64>|
+                                       queue_wait_p50_ms: Option<f64>,
+                                       pacing: &FramePacingTracker,
+                                       content_mode: ContentMode|
      -> Result<(), M2Error> {
         if !published_any_telemetry
             || rendered.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
@@ -2263,6 +2386,7 @@ fn run_client_consumer_worker(
             let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
             let (live_fps, live_bitrate_kbps) = rates.rates(now);
+            let (p95_ms, p99_ms) = pacing.percentiles_ms();
             let mut telemetry = build_viewer_telemetry(
                 &ctx.video_params,
                 ctx.codec,
@@ -2278,6 +2402,8 @@ fn run_client_consumer_worker(
                 ),
                 queue_wait_p50_ms,
                 passthrough_handoff,
+                (p95_ms, p99_ms, pacing.stutter_count_100ms()),
+                content_mode,
             );
             telemetry.fps = live_fps;
             telemetry.bitrate_kbps = live_bitrate_kbps;
@@ -2323,7 +2449,17 @@ fn run_client_consumer_worker(
                             guard.record_frame_decoded(&decoded);
                             guard.record_frame_rendered(render_us);
                         }
-                        rolling_rates.record(Instant::now(), packet_bytes);
+                        let presented_at = Instant::now();
+                        let inter_frame_interval = last_frame_presented_at
+                            .replace(presented_at)
+                            .map(|prev| presented_at.saturating_duration_since(prev));
+                        content_mode_classifier.observe(estimate_packet_motion_score(
+                            packet.is_keyframe,
+                            usize::try_from(packet_bytes).unwrap_or(usize::MAX),
+                            inter_frame_interval,
+                        ));
+                        rolling_rates.record(presented_at, packet_bytes);
+                        frame_pacing.record_frame(presented_at);
                         packet_bytes = 0;
                         rendered_count = rendered_count.saturating_add(1);
                         if let Err(err) = maybe_publish_telemetry(
@@ -2331,6 +2467,8 @@ fn run_client_consumer_worker(
                             rendered_count,
                             &mut rolling_rates,
                             queue_wait_tracker.p50_ms(),
+                            &frame_pacing,
+                            content_mode_classifier.current_mode(),
                         ) {
                             run_error = Some(err);
                             break;
@@ -2366,13 +2504,25 @@ fn run_client_consumer_worker(
                         guard.record_frame_decoded(&meta);
                         guard.record_frame_rendered(render_us);
                     }
-                    rolling_rates.record(Instant::now(), packet.payload.len() as u64);
+                    let presented_at = Instant::now();
+                    let inter_frame_interval = last_frame_presented_at
+                        .replace(presented_at)
+                        .map(|prev| presented_at.saturating_duration_since(prev));
+                    content_mode_classifier.observe(estimate_packet_motion_score(
+                        packet.is_keyframe,
+                        packet.payload.len(),
+                        inter_frame_interval,
+                    ));
+                    rolling_rates.record(presented_at, packet.payload.len() as u64);
+                    frame_pacing.record_frame(presented_at);
                     rendered_count = rendered_count.saturating_add(1);
                     if let Err(err) = maybe_publish_telemetry(
                         &mut *ctx.sink,
                         rendered_count,
                         &mut rolling_rates,
                         queue_wait_tracker.p50_ms(),
+                        &frame_pacing,
+                        content_mode_classifier.current_mode(),
                     ) {
                         run_error = Some(err);
                     }
@@ -2422,6 +2572,7 @@ fn run_client_consumer_worker(
                             guard.record_frame_decoded(&decoded);
                             guard.record_frame_rendered(render_us);
                         }
+                        frame_pacing.record_frame(Instant::now());
                         rendered_count = rendered_count.saturating_add(1);
                     }
                 }
@@ -2448,6 +2599,7 @@ fn run_client_consumer_worker(
                 _ => "Stream ended".to_string(),
             }
         };
+        let (p95_ms, p99_ms) = frame_pacing.percentiles_ms();
         let final_telemetry = build_viewer_telemetry(
             &ctx.video_params,
             ctx.codec,
@@ -2463,6 +2615,8 @@ fn run_client_consumer_worker(
             ),
             queue_wait_tracker.p50_ms(),
             passthrough_handoff,
+            (p95_ms, p99_ms, frame_pacing.stutter_count_100ms()),
+            content_mode_classifier.current_mode(),
         );
         let _ = ctx.sink.publish_telemetry(&final_telemetry);
     }
@@ -2782,8 +2936,11 @@ fn build_viewer_telemetry(
     input_meta: (Option<bool>, Option<u64>),
     queue_wait_p50_ms: Option<f64>,
     passthrough_handoff: bool,
+    pacing: (Option<f64>, Option<f64>, u64),
+    content_mode: ContentMode,
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
+    let (frame_interval_p95_ms, frame_interval_p99_ms, stutter_count_100ms) = pacing;
     ViewerTelemetry {
         width: video.width,
         height: video.height,
@@ -2811,6 +2968,11 @@ fn build_viewer_telemetry(
         keyframe_requests: Some(summary.keyframe_requests_sent),
         quality_mode: Some(QualityProfile::Auto.as_str().to_string()),
         passthrough_handoff: Some(passthrough_handoff),
+        dependency_dropped_frames: Some(summary.frames_dropped_dependency),
+        frame_interval_p95_ms,
+        frame_interval_p99_ms,
+        stutter_count_100ms: Some(stutter_count_100ms),
+        content_mode: Some(content_mode.as_str().to_string()),
     }
 }
 
@@ -3130,14 +3292,67 @@ const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
 const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 1024 * 1024;
 const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 3;
+const HOST_ABR_SEVERE_BACKOFF_PCT: u64 = 78;
+const HOST_ABR_MILD_BACKOFF_PCT: u64 = 88;
+const HOST_ABR_BACKOFF_COOLDOWN_INTERVALS: u32 = 1;
+
+const KEYFRAME_MIN_INTERVAL_NORMAL: Duration = Duration::from_millis(100);
+const KEYFRAME_MIN_INTERVAL_STORM: Duration = Duration::from_millis(250);
+const KEYFRAME_STORM_WINDOW: Duration = Duration::from_millis(1_000);
+const KEYFRAME_STORM_THRESHOLD: usize = 4;
+
+/// Storm-guarded forced-keyframe throttle.
+///
+/// Permits snappy `100 ms` minimum spacing for isolated packet-loss recovery, and automatically
+/// widens to `250 ms` whenever `>= 4` keyframes have been forced within the last `1000 ms` to
+/// prevent IDR storm loops.
+struct KeyframeThrottle {
+    recent_forced: VecDeque<Instant>,
+}
+
+impl KeyframeThrottle {
+    fn new() -> Self {
+        Self {
+            recent_forced: VecDeque::with_capacity(8),
+        }
+    }
+
+    fn allow_and_record(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.recent_forced.front() {
+            if now.saturating_duration_since(oldest) >= KEYFRAME_STORM_WINDOW {
+                self.recent_forced.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let min_interval = if self.recent_forced.len() >= KEYFRAME_STORM_THRESHOLD {
+            KEYFRAME_MIN_INTERVAL_STORM
+        } else {
+            KEYFRAME_MIN_INTERVAL_NORMAL
+        };
+
+        let allowed = self
+            .recent_forced
+            .back()
+            .is_none_or(|&prev| now.saturating_duration_since(prev) >= min_interval);
+        if allowed {
+            self.recent_forced.push_back(now);
+        }
+        allowed
+    }
+}
 
 /// Live host-side AIMD bitrate controller for direct hardware H.264/HEVC streaming.
 ///
-/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and network `PacketLoss`
-/// keyframe requests over WAN/Wi-Fi links (ignoring client-side `ClientBackpressure` skips),
-/// then recovers cleanly toward the configured maximum bitrate once consecutive intervals
-/// complete with zero loss.
-struct LiveHostAbrState {
+/// Reacts to QUIC packet loss, send-buffer backpressure, and network `PacketLoss` keyframe
+/// requests over WAN/Wi-Fi links (ignoring client-side `ClientBackpressure` skips) using gentle
+/// multiplicative backoff (`-22%` severe / `-12%` mild) with a 1-interval backoff cooldown so
+/// consecutive 500 ms ticks do not double-penalize the same in-flight congestion event, then
+/// recovers cleanly toward the configured maximum bitrate once consecutive intervals complete with
+/// zero loss.
+#[derive(Debug, Clone)]
+pub struct LiveHostAbrState {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     current_bitrate_kbps: u32,
@@ -3146,10 +3361,13 @@ struct LiveHostAbrState {
     prev_congestion_events: u64,
     prev_keyframe_requests: u64,
     clean_intervals: u32,
+    backoff_cooldown: u32,
 }
 
 impl LiveHostAbrState {
-    fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
+    /// Creates a new [`LiveHostAbrState`] anchored at `initial_bitrate_kbps` and `initial_stats`.
+    #[must_use]
+    pub fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
         let max_bitrate_kbps = initial_bitrate_kbps.max(500);
         let proportional_floor = (max_bitrate_kbps / 6).max(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
         let min_bitrate_kbps = max_bitrate_kbps.min(proportional_floor);
@@ -3162,10 +3380,25 @@ impl LiveHostAbrState {
             prev_congestion_events: initial_stats.congestion_events,
             prev_keyframe_requests: 0,
             clean_intervals: 0,
+            backoff_cooldown: 0,
         }
     }
 
-    fn update(
+    /// Returns the current target bitrate in kilobits per second.
+    #[must_use]
+    pub const fn current_bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps
+    }
+
+    /// Returns the proportional minimum bitrate floor in kilobits per second.
+    #[must_use]
+    pub const fn min_bitrate_kbps(&self) -> u32 {
+        self.min_bitrate_kbps
+    }
+
+    /// Evaluates the latest transport counters and cumulative network keyframe requests, returning
+    /// `Some((prev_kbps, next_kbps, loss_pct, delta_kf))` whenever the target bitrate changes.
+    pub fn update(
         &mut self,
         stats: HostTransportStats,
         total_keyframe_requests: u64,
@@ -3197,19 +3430,31 @@ impl LiveHostAbrState {
 
         if severe_congestion || mild_congestion {
             self.clean_intervals = 0;
-            let scale_num = if severe_congestion { 65u64 } else { 80u64 };
-            next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
+            if self.backoff_cooldown > 0 {
+                self.backoff_cooldown -= 1;
+            } else {
+                let scale_num = if severe_congestion {
+                    HOST_ABR_SEVERE_BACKOFF_PCT
+                } else {
+                    HOST_ABR_MILD_BACKOFF_PCT
+                };
+                next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
 
-            let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
-            if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
-                let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
-                if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
-                    let cap = bbr_kbps.round() as u32;
-                    next = next.min(cap);
+                let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+                if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
+                    let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
+                    if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
+                        let cap = bbr_kbps.round() as u32;
+                        next = next.min(cap);
+                    }
+                }
+                next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+                if next < prev {
+                    self.backoff_cooldown = HOST_ABR_BACKOFF_COOLDOWN_INTERVALS;
                 }
             }
-            next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
         } else if delta_sent >= 10 && delta_lost == 0 && delta_kf == 0 && !send_backlog_high {
+            self.backoff_cooldown = 0;
             self.clean_intervals = self.clean_intervals.saturating_add(1);
             if self.clean_intervals >= HOST_ABR_CLEAN_INTERVALS_FOR_RAMP
                 && prev < self.max_bitrate_kbps
@@ -3218,6 +3463,8 @@ impl LiveHostAbrState {
                 let step = ((self.max_bitrate_kbps - prev) / 4).clamp(1_000, 4_000);
                 next = prev.saturating_add(step).min(self.max_bitrate_kbps);
             }
+        } else {
+            self.backoff_cooldown = self.backoff_cooldown.saturating_sub(1);
         }
 
         if next != prev {
@@ -3295,20 +3542,15 @@ pub async fn run_host_encoded_stream_with_input(
     let negotiated_codec = session.negotiated().codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
-        let mut last_forced_keyframe: Option<Instant> = None;
+        let mut keyframe_throttle = KeyframeThrottle::new();
 
         while !worker_stop.load(Ordering::Relaxed)
             && (max_frames == 0 || emitted_count < max_frames)
         {
-            if worker_keyframe.swap(false, Ordering::AcqRel) {
-                let now = Instant::now();
-                let should_force = last_forced_keyframe.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= Duration::from_millis(200)
-                });
-                if should_force {
-                    let _ = source.request_keyframe();
-                    last_forced_keyframe = Some(now);
-                }
+            if worker_keyframe.swap(false, Ordering::AcqRel)
+                && keyframe_throttle.allow_and_record(Instant::now())
+            {
+                let _ = source.request_keyframe();
             }
 
             match source.next_encoded_frame() {
@@ -3344,7 +3586,7 @@ pub async fn run_host_encoded_stream_with_input(
     let mut datagrams_sent = 0u64;
     let mut keyframe_requests_handled = 0u64;
     let mut network_keyframe_requests = 0u64;
-    let mut last_direct_keyframe: Option<Instant> = None;
+    let mut direct_keyframe_throttle = KeyframeThrottle::new();
     let mut client_ended = false;
     let mut worker_error: Option<M2Error> = None;
     let mut live_abr = if max_frames == 0 {
@@ -3378,13 +3620,7 @@ pub async fn run_host_encoded_stream_with_input(
                                     ),
                                 );
                                 if let Some(trigger) = direct_keyframe_trigger.as_ref() {
-                                    let now = Instant::now();
-                                    let should_force = last_direct_keyframe.is_none_or(|prev| {
-                                        now.saturating_duration_since(prev)
-                                            >= Duration::from_millis(200)
-                                    });
-                                    if should_force {
-                                        last_direct_keyframe = Some(now);
+                                    if direct_keyframe_throttle.allow_and_record(Instant::now()) {
                                         let trigger_fn = Arc::clone(trigger);
                                         drop(tokio::task::spawn_blocking(move || {
                                             let _ = trigger_fn();
@@ -3425,12 +3661,7 @@ pub async fn run_host_encoded_stream_with_input(
                             network_keyframe_requests = network_keyframe_requests.saturating_add(1);
                         }
                         if let Some(trigger) = direct_keyframe_trigger.as_ref() {
-                            let now = Instant::now();
-                            let should_force = last_direct_keyframe.is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= Duration::from_millis(200)
-                            });
-                            if should_force {
-                                last_direct_keyframe = Some(now);
+                            if direct_keyframe_throttle.allow_and_record(Instant::now()) {
                                 let trigger_fn = Arc::clone(trigger);
                                 drop(tokio::task::spawn_blocking(move || {
                                     let _ = trigger_fn();
@@ -5874,7 +6105,7 @@ mod tests {
         };
         let mut abr = LiveHostAbrState::new(30_000, base_stats);
 
-        // Severe keyframe request burst + 10% packet loss triggers immediate steep backoff.
+        // Severe keyframe request burst + 10% packet loss triggers gentle -22% backoff.
         let congested = HostTransportStats {
             sent_packets: 200,
             lost_packets: 20,
@@ -5885,7 +6116,7 @@ mod tests {
             .update(congested, 2)
             .expect("congestion must trigger bitrate backoff");
         assert_eq!(prev, 30_000);
-        assert!(next <= 19_500);
+        assert!(next <= 23_400);
         assert!(loss_pct >= 9.9);
         assert_eq!(delta_kf, 2);
 
@@ -5941,5 +6172,80 @@ mod tests {
         };
         assert!(abr.update(clean, 0).is_none());
         assert_eq!(abr.current_bitrate_kbps, 48_000);
+    }
+
+    #[test]
+    fn live_host_abr_enforces_one_interval_backoff_cooldown() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(12),
+            cwnd_bytes: 512_000,
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 2 * 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(30_000, base_stats);
+
+        // Tick 1: mild congestion (-12% -> 26_400) sets 1-interval cooldown.
+        let mild_1 = HostTransportStats {
+            sent_packets: 100,
+            lost_packets: 2,
+            congestion_events: 1,
+            ..base_stats
+        };
+        let (prev1, next1, _, _) = abr
+            .update(mild_1, 1)
+            .expect("first mild congestion tick must back off");
+        assert_eq!(prev1, 30_000);
+        assert_eq!(next1, 26_400);
+
+        // Tick 2: consecutive congestion tick is absorbed by the 1-interval cooldown.
+        let mild_2 = HostTransportStats {
+            sent_packets: 200,
+            lost_packets: 12,
+            congestion_events: 3,
+            ..base_stats
+        };
+        assert!(
+            abr.update(mild_2, 3).is_none(),
+            "cooldown must prevent back-to-back double backoff"
+        );
+        assert_eq!(abr.current_bitrate_kbps(), 26_400);
+
+        // Tick 3: persistent congestion after cooldown expires backs off again (-22% severe).
+        let severe_3 = HostTransportStats {
+            sent_packets: 300,
+            lost_packets: 22,
+            congestion_events: 5,
+            ..base_stats
+        };
+        let (prev3, next3, _, _) = abr
+            .update(severe_3, 5)
+            .expect("persistent congestion after cooldown must back off again");
+        assert_eq!(prev3, 26_400);
+        assert_eq!(next3, (26_400 * 78) / 100);
+    }
+
+    #[test]
+    fn keyframe_throttle_allows_100ms_normal_and_widens_to_250ms_during_storm() {
+        let mut throttle = KeyframeThrottle::new();
+        let t0 = Instant::now();
+
+        // First 4 keyframes at 100 ms spacing all succeed.
+        assert!(throttle.allow_and_record(t0));
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(80)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(100)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(200)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(300)));
+
+        // Now 4 keyframes have been forced within the last 1000 ms -> storm guard widens to 250 ms.
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(450)));
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(549)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(550)));
+
+        // Once older entries expire outside the 1000 ms window, normal 100 ms spacing resumes.
+        let t_later = t0 + Duration::from_millis(1_400);
+        assert!(throttle.allow_and_record(t_later));
+        assert!(throttle.allow_and_record(t_later + Duration::from_millis(100)));
     }
 }

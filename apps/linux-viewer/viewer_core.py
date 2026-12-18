@@ -77,10 +77,15 @@ class TelemetrySnapshot:
     encoder_hardware_accelerated: Optional[bool] = None
     queue_wait_p50_ms: Optional[float] = None
     network_dropped_frames: Optional[int] = None
+    dependency_dropped_frames: Optional[int] = None
     render_skipped_frames: Optional[int] = None
     keyframe_requests: Optional[int] = None
     quality_mode: Optional[str] = None
+    content_mode: Optional[str] = None
     passthrough_handoff: Optional[bool] = None
+    frame_interval_p95_ms: Optional[float] = None
+    frame_interval_p99_ms: Optional[float] = None
+    stutter_count_100ms: Optional[int] = None
 
     @property
     def kind(self) -> str:
@@ -187,10 +192,15 @@ class TelemetrySnapshot:
             encoder_hardware_accelerated=opt_bool("encoder_hardware_accelerated"),
             queue_wait_p50_ms=opt_float("queue_wait_p50_ms"),
             network_dropped_frames=opt_int("network_dropped_frames"),
+            dependency_dropped_frames=opt_int("dependency_dropped_frames"),
             render_skipped_frames=opt_int("render_skipped_frames"),
             keyframe_requests=opt_int("keyframe_requests"),
             quality_mode=opt_str("quality_mode"),
+            content_mode=opt_str("content_mode"),
             passthrough_handoff=opt_bool("passthrough_handoff"),
+            frame_interval_p95_ms=opt_float("frame_interval_p95_ms"),
+            frame_interval_p99_ms=opt_float("frame_interval_p99_ms"),
+            stutter_count_100ms=opt_int("stutter_count_100ms"),
         )
 
 
@@ -952,9 +962,13 @@ class Localization:
     rtt: str
     dropped_frames: str
     network_dropped_frames: str
+    dependency_dropped_frames: str
     render_skipped_frames: str
     keyframe_requests: str
     quality_mode: str
+    content_mode: str
+    frame_interval: str
+    stutters_100ms: str
     passthrough_handoff: str
     capture_latency: str
     encode_latency: str
@@ -1018,9 +1032,13 @@ _LOCALIZATION_EN = Localization(
     rtt="RTT",
     dropped_frames="Dropped frames",
     network_dropped_frames="network",
+    dependency_dropped_frames="dependency",
     render_skipped_frames="render skipped",
     keyframe_requests="Keyframe requests",
     quality_mode="Quality mode",
+    content_mode="Content mode",
+    frame_interval="Frame interval (p95/p99)",
+    stutters_100ms="Stutters (>100 ms)",
     passthrough_handoff="Passthrough handoff",
     capture_latency="Capture latency (p50)",
     encode_latency="Encode latency (p50)",
@@ -1072,9 +1090,13 @@ _LOCALIZATION_PL = Localization(
     rtt="RTT",
     dropped_frames="Pominięte klatki",
     network_dropped_frames="sieć",
+    dependency_dropped_frames="zależności",
     render_skipped_frames="pominięte w renderze",
     keyframe_requests="Żądania klatek kluczowych",
     quality_mode="Tryb jakości",
+    content_mode="Tryb treści",
+    frame_interval="Interwał klatek (p95/p99)",
+    stutters_100ms="Zacięcia (>100 ms)",
     passthrough_handoff="Przekazanie passthrough",
     capture_latency="Opóźnienie przechwytywania (p50)",
     encode_latency="Opóźnienie kodowania (p50)",
@@ -1151,11 +1173,29 @@ def format_diagnostics_overlay(
     lines.append(f"{loc.render_latency}: {snapshot.render_p50_ms:.2f} ms")
     if snapshot.queue_wait_p50_ms is not None:
         lines.append(f"{loc.queue_wait_latency}: {snapshot.queue_wait_p50_ms:.2f} ms")
+    if (
+        snapshot.frame_interval_p95_ms is not None
+        and snapshot.frame_interval_p99_ms is not None
+    ):
+        lines.append(
+            f"{loc.frame_interval}: "
+            f"{snapshot.frame_interval_p95_ms:.1f} / {snapshot.frame_interval_p99_ms:.1f} ms"
+        )
+    elif snapshot.frame_interval_p95_ms is not None:
+        lines.append(
+            f"{loc.frame_interval}: {snapshot.frame_interval_p95_ms:.1f} ms"
+        )
+    if snapshot.stutter_count_100ms is not None:
+        lines.append(f"{loc.stutters_100ms}: {snapshot.stutter_count_100ms}")
 
     drop_parts: list[str] = []
     if snapshot.network_dropped_frames is not None:
         drop_parts.append(
             f"{loc.network_dropped_frames}: {snapshot.network_dropped_frames}"
+        )
+    if snapshot.dependency_dropped_frames is not None:
+        drop_parts.append(
+            f"{loc.dependency_dropped_frames}: {snapshot.dependency_dropped_frames}"
         )
     if snapshot.render_skipped_frames is not None:
         drop_parts.append(
@@ -1172,6 +1212,8 @@ def format_diagnostics_overlay(
         lines.append(f"{loc.keyframe_requests}: {snapshot.keyframe_requests}")
     if snapshot.quality_mode is not None:
         lines.append(f"{loc.quality_mode}: {snapshot.quality_mode}")
+    if snapshot.content_mode is not None:
+        lines.append(f"{loc.content_mode}: {snapshot.content_mode}")
     if snapshot.passthrough_handoff is not None:
         lines.append(
             f"{loc.passthrough_handoff}: {loc.yes_no(snapshot.passthrough_handoff)}"

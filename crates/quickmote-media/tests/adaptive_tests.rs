@@ -1,8 +1,8 @@
 use quickmote_media::{
     estimate_frame_motion, generate_text_sharpness_test_frame, AdaptationMode,
     AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget, ChromaSubsampling,
-    FrameRateAccounting, FrameRateAccountingSummary, MediaError, NetworkFeedback, PixelFormat,
-    QualityProfile,
+    ContentMode, ContentModeClassifier, FrameRateAccounting, FrameRateAccountingSummary,
+    MediaError, NetworkFeedback, PixelFormat, QualityProfile,
 };
 
 #[test]
@@ -493,4 +493,97 @@ fn chroma_subsampling_defaults_and_strings() {
         ChromaSubsampling::Yuv444Experimental.to_string(),
         "yuv444-experimental"
     );
+}
+
+#[test]
+fn content_mode_defaults_and_string_representations() {
+    assert_eq!(ContentMode::default(), ContentMode::Desktop);
+    assert_eq!(ContentMode::Desktop.as_str(), "desktop");
+    assert_eq!(ContentMode::Desktop.to_string(), "desktop");
+    assert_eq!(ContentMode::Motion.as_str(), "motion");
+    assert_eq!(ContentMode::Motion.to_string(), "motion");
+    assert_eq!(ContentMode::Video.as_str(), "video");
+    assert_eq!(ContentMode::Video.to_string(), "video");
+}
+
+#[test]
+fn content_mode_classifier_transitions_desktop_motion_video_and_back() {
+    let mut classifier = ContentModeClassifier::new();
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+
+    // Static / sparse small-area edits stay Desktop.
+    for _ in 0..8 {
+        assert_eq!(classifier.observe(0.005), ContentMode::Desktop);
+    }
+
+    // Burst motion for 1..=14 frames classifies as Motion.
+    for frame in 1..=14 {
+        assert_eq!(
+            classifier.observe(0.04),
+            ContentMode::Motion,
+            "frame {frame} of motion should classify as Motion"
+        );
+    }
+
+    // 15th consecutive high-motion frame promotes to Video.
+    assert_eq!(classifier.observe(0.015), ContentMode::Video);
+    assert_eq!(classifier.observe(0.25), ContentMode::Video);
+
+    // Brief low-motion pauses (< 6 frames) hold Video without flickering to Desktop.
+    for frame in 1..=5 {
+        assert_eq!(
+            classifier.observe(0.014),
+            ContentMode::Video,
+            "still frame {frame} (< 6) should hold Video"
+        );
+    }
+
+    // 6th consecutive low-motion frame returns to Desktop.
+    assert_eq!(classifier.observe(0.0), ContentMode::Desktop);
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+
+    // Non-finite inputs are treated safely as 0.0 (still).
+    assert_eq!(classifier.observe(0.10), ContentMode::Motion);
+    for _ in 0..5 {
+        assert_eq!(classifier.observe(f64::NAN), ContentMode::Motion);
+    }
+    assert_eq!(classifier.observe(f64::INFINITY), ContentMode::Desktop);
+
+    // Reset restores Desktop immediately.
+    assert_eq!(classifier.observe(0.20), ContentMode::Motion);
+    classifier.reset();
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+}
+
+#[test]
+fn content_mode_classifier_preserves_video_hysteresis_across_brief_still_gaps() {
+    let mut classifier = ContentModeClassifier::new();
+
+    // Reach Video after 15 consecutive motion frames.
+    for _ in 0..15 {
+        classifier.observe(0.05);
+    }
+    assert_eq!(classifier.current_mode(), ContentMode::Video);
+
+    // 1..=5 low-motion frames followed by resumed motion must remain Video (e.g. 24/30fps at 60Hz).
+    for gap_len in 1..=5 {
+        for _ in 0..gap_len {
+            assert_eq!(
+                classifier.observe(0.0),
+                ContentMode::Video,
+                "still gap of {gap_len} frames must hold Video"
+            );
+        }
+        assert_eq!(
+            classifier.observe(0.05),
+            ContentMode::Video,
+            "resumed motion after {gap_len} still frames must stay Video without demoting to Motion"
+        );
+    }
+
+    // 6 consecutive low-motion frames return to Desktop.
+    for _ in 0..5 {
+        assert_eq!(classifier.observe(0.0), ContentMode::Video);
+    }
+    assert_eq!(classifier.observe(0.0), ContentMode::Desktop);
 }

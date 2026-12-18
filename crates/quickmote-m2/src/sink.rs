@@ -103,6 +103,16 @@ pub struct ViewerTelemetry {
     pub quality_mode: Option<String>,
     /// Optional flag indicating compressed `QM2H` passthrough handoff rather than in-client decode+render.
     pub passthrough_handoff: Option<bool>,
+    /// Optional cumulative frames skipped while waiting for an IDR keyframe dependency.
+    pub dependency_dropped_frames: Option<u64>,
+    /// Optional 95th percentile client inter-frame presentation interval in milliseconds.
+    pub frame_interval_p95_ms: Option<f64>,
+    /// Optional 99th percentile client inter-frame presentation interval in milliseconds.
+    pub frame_interval_p99_ms: Option<f64>,
+    /// Optional cumulative count of inter-frame presentation gaps exceeding `100 ms`.
+    pub stutter_count_100ms: Option<u64>,
+    /// Optional automatic content-aware streaming mode (`"desktop"`, `"motion"`, `"video"`).
+    pub content_mode: Option<String>,
 }
 
 impl ViewerTelemetry {
@@ -195,6 +205,29 @@ impl ViewerTelemetry {
         }
         if let Some(passthrough_handoff) = self.passthrough_handoff {
             let _ = write!(out, ",\"passthrough_handoff\":{passthrough_handoff}");
+        }
+        if let Some(dependency_dropped) = self.dependency_dropped_frames {
+            let _ = write!(out, ",\"dependency_dropped_frames\":{dependency_dropped}");
+        }
+        if let Some(p95_ms) = self.frame_interval_p95_ms {
+            let _ = write!(
+                out,
+                ",\"frame_interval_p95_ms\":{}",
+                format_json_f64(p95_ms)
+            );
+        }
+        if let Some(p99_ms) = self.frame_interval_p99_ms {
+            let _ = write!(
+                out,
+                ",\"frame_interval_p99_ms\":{}",
+                format_json_f64(p99_ms)
+            );
+        }
+        if let Some(stutter_count) = self.stutter_count_100ms {
+            let _ = write!(out, ",\"stutter_count_100ms\":{stutter_count}");
+        }
+        if let Some(ref content_mode) = self.content_mode {
+            let _ = write!(out, ",\"content_mode\":{}", json_quote(content_mode));
         }
         out.push('}');
         out

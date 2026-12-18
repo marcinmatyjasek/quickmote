@@ -161,10 +161,15 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertIsNone(snap.encoder_hardware_accelerated)
         self.assertIsNone(snap.queue_wait_p50_ms)
         self.assertIsNone(snap.network_dropped_frames)
+        self.assertIsNone(snap.dependency_dropped_frames)
         self.assertIsNone(snap.render_skipped_frames)
         self.assertIsNone(snap.keyframe_requests)
         self.assertIsNone(snap.quality_mode)
+        self.assertIsNone(snap.content_mode)
         self.assertIsNone(snap.passthrough_handoff)
+        self.assertIsNone(snap.frame_interval_p95_ms)
+        self.assertIsNone(snap.frame_interval_p99_ms)
+        self.assertIsNone(snap.stutter_count_100ms)
 
     def test_decode_telemetry_with_extended_m7_diagnostics_fields(self) -> None:
         extended = {
@@ -173,20 +178,30 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             "encoder_hardware_accelerated": True,
             "queue_wait_p50_ms": 0.45,
             "network_dropped_frames": 2,
+            "dependency_dropped_frames": 5,
             "render_skipped_frames": 3,
             "keyframe_requests": 4,
             "quality_mode": "coding",
+            "content_mode": "video",
             "passthrough_handoff": True,
+            "frame_interval_p95_ms": 17.4,
+            "frame_interval_p99_ms": 23.8,
+            "stutter_count_100ms": 1,
         }
         snap = TelemetrySnapshot.from_dict(extended)
         self.assertEqual(snap.encoder_backend, "videotoolbox-hevc")
         self.assertTrue(snap.encoder_hardware_accelerated)
         self.assertAlmostEqual(snap.queue_wait_p50_ms or 0.0, 0.45, places=3)
         self.assertEqual(snap.network_dropped_frames, 2)
+        self.assertEqual(snap.dependency_dropped_frames, 5)
         self.assertEqual(snap.render_skipped_frames, 3)
         self.assertEqual(snap.keyframe_requests, 4)
         self.assertEqual(snap.quality_mode, "coding")
+        self.assertEqual(snap.content_mode, "video")
         self.assertTrue(snap.passthrough_handoff)
+        self.assertAlmostEqual(snap.frame_interval_p95_ms or 0.0, 17.4, places=3)
+        self.assertAlmostEqual(snap.frame_interval_p99_ms or 0.0, 23.8, places=3)
+        self.assertEqual(snap.stutter_count_100ms, 1)
 
         # Reject invalid types for extended optional fields
         invalid_cases = [
@@ -194,10 +209,16 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             ("encoder_hardware_accelerated", "yes"),
             ("queue_wait_p50_ms", True),
             ("network_dropped_frames", -1),
+            ("dependency_dropped_frames", -2),
+            ("dependency_dropped_frames", True),
             ("render_skipped_frames", False),
             ("keyframe_requests", "4"),
             ("quality_mode", 99),
+            ("content_mode", 42),
             ("passthrough_handoff", 1),
+            ("frame_interval_p95_ms", False),
+            ("frame_interval_p99_ms", "20ms"),
+            ("stutter_count_100ms", -1),
         ]
         for key, bad_val in invalid_cases:
             with self.subTest(key=key, bad_val=bad_val):
@@ -816,10 +837,15 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
                 "encoder_hardware_accelerated": True,
                 "queue_wait_p50_ms": 0.6,
                 "network_dropped_frames": 1,
+                "dependency_dropped_frames": 4,
                 "render_skipped_frames": 2,
                 "keyframe_requests": 3,
                 "quality_mode": "coding",
+                "content_mode": "desktop",
                 "passthrough_handoff": True,
+                "frame_interval_p95_ms": 17.2,
+                "frame_interval_p99_ms": 24.9,
+                "stutter_count_100ms": 2,
             }
         )
 
@@ -830,9 +856,15 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertIn("Encoder: nvenc-cuda (HW)", en_overlay)
         self.assertIn("Decoder: vaapi (HW)", en_overlay)
         self.assertIn("Queue wait (p50): 0.60 ms", en_overlay)
-        self.assertIn("Dropped frames: 1 (network: 1, render skipped: 2)", en_overlay)
+        self.assertIn("Frame interval (p95/p99): 17.2 / 24.9 ms", en_overlay)
+        self.assertIn("Stutters (>100 ms): 2", en_overlay)
+        self.assertIn(
+            "Dropped frames: 1 (network: 1, dependency: 4, render skipped: 2)",
+            en_overlay,
+        )
         self.assertIn("Keyframe requests: 3", en_overlay)
         self.assertIn("Quality mode: coding", en_overlay)
+        self.assertIn("Content mode: desktop", en_overlay)
         self.assertIn("Passthrough handoff: Yes", en_overlay)
         self.assertIn("Network path: tailscale-direct", en_overlay)
 
@@ -843,9 +875,15 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertIn("Enkoder: nvenc-cuda (HW)", pl_overlay)
         self.assertIn("Dekoder: vaapi (HW)", pl_overlay)
         self.assertIn("Oczekiwanie w kolejce (p50): 0.60 ms", pl_overlay)
-        self.assertIn("Pominięte klatki: 1 (sieć: 1, pominięte w renderze: 2)", pl_overlay)
+        self.assertIn("Interwał klatek (p95/p99): 17.2 / 24.9 ms", pl_overlay)
+        self.assertIn("Zacięcia (>100 ms): 2", pl_overlay)
+        self.assertIn(
+            "Pominięte klatki: 1 (sieć: 1, zależności: 4, pominięte w renderze: 2)",
+            pl_overlay,
+        )
         self.assertIn("Żądania klatek kluczowych: 3", pl_overlay)
         self.assertIn("Tryb jakości: coding", pl_overlay)
+        self.assertIn("Tryb treści: desktop", pl_overlay)
         self.assertIn("Przekazanie passthrough: Tak", pl_overlay)
         self.assertIn("Ścieżka sieciowa: tailscale-direct", pl_overlay)
 

@@ -13,7 +13,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use quickmote_m2::runner::{FramePacingTracker, LiveHostAbrState, FRAME_STUTTER_THRESHOLD_US};
 use quickmote_m2::{
     help_text, negotiation_offer_for_codec, parse_args, recommended_bitrate_kbps, CliAction,
     ResolutionScaleChoice, ViewerTelemetry,
@@ -28,8 +30,8 @@ use quickmote_protocol::{
 };
 use quickmote_transport::{
     ClientConnectConfig, ClientVideoSession, HostControlEvent, HostStreamConfig,
-    IncomingPeerConnectionWithState, NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy,
-    VideoStreamParams,
+    HostTransportStats, IncomingPeerConnectionWithState, NetworkPolicy, QuicVideoServer,
+    TransportError, TrustPolicy, VideoStreamParams,
 };
 
 #[test]
@@ -455,6 +457,11 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         keyframe_requests: None,
         quality_mode: None,
         passthrough_handoff: None,
+        dependency_dropped_frames: None,
+        frame_interval_p95_ms: None,
+        frame_interval_p99_ms: None,
+        stutter_count_100ms: None,
+        content_mode: None,
     };
 
     let minimal = telemetry.to_json();
@@ -467,6 +474,11 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "keyframe_requests",
         "quality_mode",
         "passthrough_handoff",
+        "dependency_dropped_frames",
+        "frame_interval_p95_ms",
+        "frame_interval_p99_ms",
+        "stutter_count_100ms",
+        "content_mode",
     ] {
         assert!(
             !minimal.contains(absent),
@@ -482,6 +494,11 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
     telemetry.keyframe_requests = Some(3);
     telemetry.quality_mode = Some("coding".to_string());
     telemetry.passthrough_handoff = Some(true);
+    telemetry.dependency_dropped_frames = Some(2);
+    telemetry.frame_interval_p95_ms = Some(18.5);
+    telemetry.frame_interval_p99_ms = Some(33.25);
+    telemetry.stutter_count_100ms = Some(1);
+    telemetry.content_mode = Some("video".to_string());
 
     let full = telemetry.to_json();
     for expected in [
@@ -493,6 +510,11 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "\"keyframe_requests\":3",
         "\"quality_mode\":\"coding\"",
         "\"passthrough_handoff\":true",
+        "\"dependency_dropped_frames\":2",
+        "\"frame_interval_p95_ms\":18.500",
+        "\"frame_interval_p99_ms\":33.250",
+        "\"stutter_count_100ms\":1",
+        "\"content_mode\":\"video\"",
     ] {
         assert!(full.contains(expected), "missing `{expected}` in {full}");
     }
@@ -513,4 +535,86 @@ fn resolution_scale_percent_and_quality_profile_adaptive_configs_match_policy() 
     assert!(max_quality.max_bitrate_kbps >= coding.max_bitrate_kbps);
     assert!(coding.max_bitrate_kbps >= auto.max_bitrate_kbps);
     assert!(auto.max_bitrate_kbps >= ultra_low_latency.max_bitrate_kbps);
+}
+
+#[test]
+fn frame_pacing_tracker_computes_p95_p99_and_stutter_counts() {
+    let mut tracker = FramePacingTracker::with_max_samples(100);
+    assert_eq!(tracker.percentiles_ms(), (None, None));
+    assert_eq!(tracker.stutter_count_100ms(), 0);
+
+    // 94 frames at 16.6 ms, 4 frames at 33.3 ms, 1 frame at 100.0 ms (not > 100ms),
+    // and 1 stutter frame at 125.0 ms (> 100ms).
+    for _ in 0..94 {
+        tracker.record_interval_us(16_600);
+    }
+    for _ in 0..4 {
+        tracker.record_interval_us(33_300);
+    }
+    tracker.record_interval_us(FRAME_STUTTER_THRESHOLD_US);
+    tracker.record_interval_us(125_000);
+
+    let (p95, p99) = tracker.percentiles_ms();
+    assert_eq!(p95, Some(33.3));
+    assert_eq!(p99, Some(100.0));
+    assert_eq!(tracker.p95_ms(), p95);
+    assert_eq!(tracker.p99_ms(), p99);
+    assert_eq!(tracker.stutter_count_100ms(), 1);
+
+    // Verify Instant-based record_frame computes intervals and increments stutter count.
+    let mut live_tracker = FramePacingTracker::new();
+    let t0 = Instant::now();
+    live_tracker.record_frame(t0);
+    assert_eq!(live_tracker.percentiles_ms(), (None, None));
+    live_tracker.record_frame(t0 + Duration::from_millis(16));
+    live_tracker.record_frame(t0 + Duration::from_millis(140));
+    assert_eq!(live_tracker.stutter_count_100ms(), 1);
+    assert!(live_tracker.p99_ms().is_some_and(|v| v >= 120.0));
+}
+
+#[test]
+fn live_host_abr_gentler_backoff_and_cooldown_prevent_rapid_bitrate_collapse() {
+    let base_stats = HostTransportStats {
+        rtt: Duration::from_millis(10),
+        cwnd_bytes: 512_000,
+        sent_packets: 0,
+        lost_packets: 0,
+        congestion_events: 0,
+        datagram_send_buffer_space: 2 * 1024 * 1024,
+    };
+    let mut abr = LiveHostAbrState::new(32_000, base_stats);
+
+    // Tick 1: severe loss (-22% -> 24_960 kbps).
+    let s1 = HostTransportStats {
+        sent_packets: 100,
+        lost_packets: 10,
+        congestion_events: 2,
+        ..base_stats
+    };
+    let (prev1, next1, _, _) = abr
+        .update(s1, 2)
+        .expect("severe loss triggers -22% backoff");
+    assert_eq!(prev1, 32_000);
+    assert_eq!(next1, 24_960);
+
+    // Tick 2: immediate follow-up congestion tick is suppressed by 1-interval cooldown.
+    let s2 = HostTransportStats {
+        sent_packets: 200,
+        lost_packets: 20,
+        congestion_events: 4,
+        ..base_stats
+    };
+    assert!(abr.update(s2, 4).is_none());
+    assert_eq!(abr.current_bitrate_kbps(), 24_960);
+
+    // Tick 3: mild loss after cooldown triggers -12% backoff (24_960 * 88 / 100 = 21_964).
+    let s3 = HostTransportStats {
+        sent_packets: 300,
+        lost_packets: 22,
+        congestion_events: 5,
+        ..base_stats
+    };
+    let (prev3, next3, _, _) = abr.update(s3, 5).expect("mild loss triggers -12% backoff");
+    assert_eq!(prev3, 24_960);
+    assert_eq!(next3, (24_960 * 88) / 100);
 }
