@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
     classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
-    negotiate_session, ControlMessage, DatagramChannel, DropReason, FeatureFlags, FrameReassembler,
-    FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
-    NegotiationOffer, ReassembledFrame, TrafficClass,
+    negotiate_session, parse_video_datagram, ControlMessage, DatagramChannel, DropReason,
+    FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason,
+    NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame, TrafficClass,
+    FLAG_FEC_PARITY,
 };
 
 use rustls::pki_types::CertificateDer;
@@ -40,6 +41,7 @@ const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
 const WAN_PACING_BURST_FRAGMENTS: usize = 64;
 const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
 const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
+const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 60_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
 
@@ -78,6 +80,23 @@ pub const fn should_pace_video_burst(
         datagram_send_buffer_space < SEND_BUFFER_LOW_WATER_BYTES
             && sent_fragments.is_multiple_of(WAN_PACING_BURST_FRAGMENTS)
     }
+}
+
+/// Returns `true` when [`HostVideoSession::send_video_packet_paced`] should reinforce an IDR
+/// keyframe by transmitting a second pass of its XOR FEC parity datagrams.
+///
+/// - Returns `true` for keyframes on Wi-Fi, elevated-RTT (`rtt >= 15 ms`), or lossy
+///   (`lost_packets > 0`) links so a multi-packet burst drop hitting a parity datagram does not
+///   defeat XOR recovery.
+/// - Returns `false` for delta frames and for clean `< 15 ms` LAN links with zero observed packet
+///   loss, avoiding unnecessary overhead on lossless LAN paths.
+#[must_use]
+pub const fn should_reinforce_keyframe_fec(
+    is_keyframe: bool,
+    rtt: Duration,
+    lost_packets: u64,
+) -> bool {
+    is_keyframe && (rtt.as_millis() >= KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS || lost_packets > 0)
 }
 
 /// Snapshot of live QUIC path and congestion metrics for host adaptive bitrate control.
@@ -770,6 +789,14 @@ impl HostVideoSession {
             .contains(FeatureFlags::CLIPBOARD_TEXT)
     }
 
+    /// Returns `true` when [`FeatureFlags::VIDEO_FEC`] was negotiated for this session.
+    #[must_use]
+    pub const fn fec_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
+    }
+
     /// Accepts the client-initiated bidirectional QUIC clipboard stream configured at
     /// [`TrafficClass::Clipboard`] stream priority (`10`).
     ///
@@ -906,6 +933,11 @@ impl HostVideoSession {
     /// timer-wheel sleep stalls. On multi-hundred-fragment frames, cooperatively yields every
     /// 64 fragments so concurrent control and input tasks remain immediately responsive.
     ///
+    /// When [`FeatureFlags::VIDEO_FEC`] is active and [`should_reinforce_keyframe_fec`] returns
+    /// `true` (keyframes over `>= 15 ms` RTT or lossy paths), appends a second pass of only the
+    /// `FLAG_FEC_PARITY` datagrams after the frame's fragments for wire-compatible burst-loss
+    /// resilience.
+    ///
     /// Returns the number of datagram fragments transmitted.
     ///
     /// # Errors
@@ -918,15 +950,31 @@ impl HostVideoSession {
         packet: &EncodedPacket,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
-        let count = fragments.len();
-        let rtt = self.connection.rtt();
-        for (idx, fragment) in fragments.into_iter().enumerate() {
+        let stats = self.transport_stats();
+        let parity_reinforcements: Vec<Vec<u8>> = if self.fec_enabled()
+            && should_reinforce_keyframe_fec(packet.is_keyframe, stats.rtt, stats.lost_packets)
+        {
+            fragments
+                .iter()
+                .filter(|frag| is_fec_parity_datagram(frag))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_count = fragments.len() + parity_reinforcements.len();
+        let rtt = stats.rtt;
+        for (idx, fragment) in fragments
+            .into_iter()
+            .chain(parity_reinforcements)
+            .enumerate()
+        {
             self.connection
                 .send_datagram_wait(fragment.into())
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < count {
+            if sent < total_count {
                 if should_pace_video_burst(rtt, self.connection.datagram_send_buffer_space(), sent)
                 {
                     tokio::time::sleep(WAN_PACING_INTERVAL).await;
@@ -935,7 +983,7 @@ impl HostVideoSession {
                 }
             }
         }
-        Ok(count)
+        Ok(total_count)
     }
 
     /// Fragments `packet` identically to [`Self::send_video_packet_paced`] (including XOR FEC
@@ -1014,11 +1062,7 @@ impl HostVideoSession {
             })?
             .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
 
-        if self
-            .negotiated
-            .active_features
-            .contains(FeatureFlags::VIDEO_FEC)
-        {
+        if self.fec_enabled() {
             fragment_encoded_packet_with_fec(packet, max_datagram_bytes)
                 .map_err(TransportError::from)
         } else {
@@ -1355,6 +1399,14 @@ impl ClientVideoSession {
         self.negotiated
             .active_features
             .contains(FeatureFlags::CLIPBOARD_TEXT)
+    }
+
+    /// Returns `true` when [`FeatureFlags::VIDEO_FEC`] was negotiated for this session.
+    #[must_use]
+    pub const fn fec_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
     }
 
     /// Opens a dedicated bidirectional QUIC clipboard stream configured at
@@ -1775,6 +1827,10 @@ impl ClientVideoSession {
     fn elapsed_us(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
+}
+
+fn is_fec_parity_datagram(bytes: &[u8]) -> bool {
+    parse_video_datagram(bytes).is_ok_and(|(header, _)| (header.flags & FLAG_FEC_PARITY) != 0)
 }
 
 fn extract_peer_fingerprint(connection: &quinn::Connection) -> Option<CertificateFingerprint> {

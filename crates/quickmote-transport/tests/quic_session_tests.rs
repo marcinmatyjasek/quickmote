@@ -1837,3 +1837,144 @@ async fn session_cancel_is_distinct_from_session_end_and_mid_session_access_deni
     host_cancel_task.await.unwrap();
     client2.close();
 }
+
+#[test]
+fn keyframe_fec_reinforcement_policy_targets_elevated_rtt_and_lossy_links_only() {
+    use quickmote_transport::session::should_reinforce_keyframe_fec;
+
+    // Clean LAN (< 15 ms RTT, 0 lost packets): zero extra overhead for both keyframes and deltas.
+    for rtt_ms in [0, 1, 5, 14] {
+        let rtt = Duration::from_millis(rtt_ms);
+        assert!(
+            !should_reinforce_keyframe_fec(true, rtt, 0),
+            "clean {rtt_ms} ms LAN keyframe should not reinforce FEC"
+        );
+        assert!(
+            !should_reinforce_keyframe_fec(false, rtt, 0),
+            "clean {rtt_ms} ms LAN delta frame should not reinforce FEC"
+        );
+    }
+
+    // Sub-15 ms fractional RTT (14.999 ms) stays below the 15 ms threshold.
+    assert!(!should_reinforce_keyframe_fec(
+        true,
+        Duration::from_micros(14_999),
+        0
+    ));
+
+    // Wi-Fi / elevated RTT (>= 15 ms): reinforce keyframes only, never delta frames.
+    for rtt_ms in [15, 20, 35, 80] {
+        let rtt = Duration::from_millis(rtt_ms);
+        assert!(
+            should_reinforce_keyframe_fec(true, rtt, 0),
+            "{rtt_ms} ms keyframe must reinforce FEC parity"
+        );
+        assert!(
+            !should_reinforce_keyframe_fec(false, rtt, 0),
+            "{rtt_ms} ms delta frame must never reinforce FEC parity"
+        );
+    }
+
+    // Any observed packet loss triggers keyframe reinforcement even on low-RTT links,
+    // while delta frames remain unreinforced.
+    for rtt_ms in [0, 2, 14, 30] {
+        let rtt = Duration::from_millis(rtt_ms);
+        assert!(
+            should_reinforce_keyframe_fec(true, rtt, 1),
+            "lossy {rtt_ms} ms keyframe must reinforce FEC parity"
+        );
+        assert!(
+            !should_reinforce_keyframe_fec(false, rtt, 5),
+            "lossy {rtt_ms} ms delta frame must never reinforce FEC parity"
+        );
+    }
+}
+
+#[test]
+fn duplicate_keyframe_fec_parity_datagrams_reassemble_cleanly_and_survive_parity_burst_loss() {
+    use quickmote_protocol::{
+        fragment_encoded_packet_with_fec, parse_video_datagram, FrameReassembler, FLAG_FEC_PARITY,
+    };
+
+    let keyframe = sample_keyframe_packet(1, 24_000);
+    let fragments = fragment_encoded_packet_with_fec(&keyframe, TAILSCALE_SAFE_DATAGRAM_BYTES)
+        .expect("fragment keyframe with FEC");
+    let parity_only: Vec<Vec<u8>> = fragments
+        .iter()
+        .filter(|frag| {
+            parse_video_datagram(frag)
+                .is_ok_and(|(header, _)| (header.flags & FLAG_FEC_PARITY) != 0)
+        })
+        .cloned()
+        .collect();
+    assert!(
+        !parity_only.is_empty(),
+        "multi-fragment keyframe must include XOR FEC parity datagrams"
+    );
+
+    // Case 1: Full keyframe + second pass of duplicate parity datagrams reassembles cleanly
+    // with zero errors, zero drops, and no spurious keyframe requests.
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    let mut delivered = Vec::new();
+    let mut now_us = 1_000u64;
+    for dgram in fragments.iter().chain(parity_only.iter()) {
+        let out = reassembler
+            .push_datagram(dgram, now_us)
+            .expect("duplicate parity datagram must be accepted cleanly");
+        assert!(
+            out.dropped.is_empty(),
+            "duplicate parity datagrams must not record drops: {:?}",
+            out.dropped
+        );
+        assert!(!out.request_keyframe);
+        delivered.extend(out.ready_frames);
+        now_us += 10;
+    }
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].sequence, keyframe.sequence);
+    assert!(delivered[0].is_keyframe);
+    assert_eq!(delivered[0].payload, keyframe.payload);
+
+    // Case 2: Burst drop hits both data fragment 0 AND the first pass of parity datagram 0;
+    // the reinforced second pass of parity datagrams still recovers the keyframe intact.
+    let mut burst_reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
+    let mut burst_delivered = Vec::new();
+    let mut burst_now_us = 1_000u64;
+    let mut dropped_first_parity_zero = false;
+    for dgram in &fragments {
+        let (header, _) = parse_video_datagram(dgram).expect("valid datagram");
+        if !header.is_fec_parity() && header.frag_idx == 0 {
+            continue;
+        }
+        if header.is_fec_parity() && header.frag_idx == 0 && !dropped_first_parity_zero {
+            dropped_first_parity_zero = true;
+            continue;
+        }
+        let out = burst_reassembler
+            .push_datagram(dgram, burst_now_us)
+            .expect("first pass datagram accepted");
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        burst_delivered.extend(out.ready_frames);
+        burst_now_us += 10;
+    }
+    assert!(dropped_first_parity_zero);
+    assert!(
+        burst_delivered.is_empty(),
+        "keyframe cannot complete before reinforced parity pass arrives"
+    );
+
+    for dgram in &parity_only {
+        let out = burst_reassembler
+            .push_datagram(dgram, burst_now_us)
+            .expect("reinforced parity pass accepted");
+        assert!(out.dropped.is_empty());
+        assert!(!out.request_keyframe);
+        burst_delivered.extend(out.ready_frames);
+        burst_now_us += 10;
+    }
+    assert_eq!(burst_delivered.len(), 1);
+    assert_eq!(burst_delivered[0].sequence, keyframe.sequence);
+    assert!(burst_delivered[0].is_keyframe);
+    assert_eq!(burst_delivered[0].payload, keyframe.payload);
+}

@@ -320,7 +320,7 @@ def candidate_encoders(pref, codec="h264"):
 
 def choose_codec_and_candidates(encoder_pref, width, height):
     needs_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
-    prefer_hevc = os.environ.get("QUICKMOTE_PREFER_HEVC", "0").strip() == "1"
+    prefer_hevc = os.environ.get("QUICKMOTE_PREFER_HEVC", "1").strip() != "0"
     if (needs_hevc or prefer_hevc) and has_element("h265parse"):
         hevc_candidates = candidate_encoders(encoder_pref, codec="hevc")
         if prefer_hevc and not needs_hevc:
@@ -331,9 +331,9 @@ def choose_codec_and_candidates(encoder_pref, width, height):
 
 
 def nvenc_vbv_kbits(bitrate_kbps):
-    # Bound VBV to ~200 ms of bitrate capped at 2400 kbits (~300 KB) so 4K/ultrawide IDR keyframes
-    # stay crisp without overflowing WAN QUIC datagram budgets and triggering loss cascades.
-    return min(2400, max(600, bitrate_kbps // 5))
+    # Bound VBV to ~2 frames at 60 FPS (200..=1200 kbits, ~25..=150 KB) to prevent 135-300 KB
+    # frame bursts on complex high-detail scenes from overflowing Wi-Fi/QUIC buffers.
+    return max(200, min(1200, (bitrate_kbps * 2) // 60))
 
 
 def nvenc_max_bitrate_kbps(bitrate_kbps):
@@ -349,12 +349,12 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
         ["low-latency-hq", "p4", "p3", "hq", "low-latency", "p2", "low-latency-hp"],
     )
     set_prop_if_supported(enc, "zerolatency", True)
-    set_enum_candidates(enc, "rc-mode", ["vbr", "cbr-hq", "cbr-ld-hq", "cbr"])
+    set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr", "vbr"])
     set_prop_if_supported(enc, "bitrate", bitrate_kbps)
     set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
     set_prop_if_supported(enc, "qp-min", 10)
-    set_prop_if_supported(enc, "qp-max", 32)
+    set_prop_if_supported(enc, "qp-max", 44)
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
@@ -363,6 +363,9 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
     set_prop_if_supported(enc, "temporal-aq", False)
     set_prop_if_supported(enc, "aud", False)
     set_prop_if_supported(enc, "repeat-sequence-header", True)
+    if os.environ.get("QUICKMOTE_INTRA_REFRESH", "0").strip() == "1":
+        set_prop_if_supported(enc, "intra-refresh", True)
+        set_prop_if_supported(enc, "intra-refresh-period", gop_size)
 
 
 def configure_nvh265enc(enc, bitrate_kbps, gop_size):
@@ -2216,10 +2219,10 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! {va_elem} rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"

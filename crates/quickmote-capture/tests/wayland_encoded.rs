@@ -229,7 +229,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc_cuda,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc_cuda.contains("videorate"));
@@ -245,7 +245,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc.contains("videorate"));
@@ -551,7 +551,20 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(
         WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"vbv-buffer-size\"")
     );
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("QUICKMOTE_PREFER_HEVC"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains(
+        "set_enum_candidates(enc, \"rc-mode\", [\"cbr-ld-hq\", \"cbr-hq\", \"cbr\", \"vbr\"])"
+    ));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"qp-min\", 10)"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"qp-max\", 44)"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
+        .contains("return max(200, min(1200, (bitrate_kbps * 2) // 60))"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("QUICKMOTE_INTRA_REFRESH"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
+        .contains("set_prop_if_supported(enc, \"intra-refresh\", True)"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
+        .contains("set_prop_if_supported(enc, \"intra-refresh-period\""));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
+        .contains("os.environ.get(\"QUICKMOTE_PREFER_HEVC\", \"1\").strip() != \"0\""));
     assert!(!WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("videorate"));
 
     let mut child = Command::new("python3")
@@ -689,4 +702,139 @@ fn wayland_encoded_bridge_script_passes_python_syntax_and_scaling_invariants() {
     // HEVC flag check must reference stream_codec (not undefined active_codec).
     assert!(script.contains("if stream_codec == \"hevc\":"));
     assert!(!script.contains("active_codec"));
+}
+
+#[test]
+fn embedded_bridge_nvenc_rate_control_vbv_and_hevc_defaults_behavior() {
+    use std::io::Write;
+
+    let harness = r#"
+import ast
+import os
+import sys
+
+src = sys.stdin.read()
+tree = ast.parse(src)
+compile(src, '<bridge>', 'exec')
+
+# Extract pure helper definitions from the embedded bridge script without requiring gi/Gst.
+needed = {
+    'H264_MAX_HARDWARE_DIMENSION',
+    'set_prop_if_supported',
+    'set_enum_candidates',
+    'candidate_encoders',
+    'choose_codec_and_candidates',
+    'nvenc_vbv_kbits',
+    'nvenc_max_bitrate_kbps',
+    'configure_nvh264enc',
+}
+selected = []
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in needed:
+        selected.append(node)
+    elif isinstance(node, ast.Assign):
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id in needed:
+                selected.append(node)
+                break
+
+mod = ast.Module(body=selected, type_ignores=[])
+ns = {'os': os, 'has_element': lambda _name: False}
+exec(compile(mod, '<bridge-helpers>', 'exec'), ns)
+
+# 1. Verify tighter 2-frame VBV bounds (200..=1200 kbits).
+nvenc_vbv_kbits = ns['nvenc_vbv_kbits']
+assert nvenc_vbv_kbits(1_000) == 200
+assert nvenc_vbv_kbits(12_000) == 400
+assert nvenc_vbv_kbits(24_000) == 800
+assert nvenc_vbv_kbits(36_000) == 1200
+assert nvenc_vbv_kbits(100_000) == 1200
+for kbps in (500, 4_000, 8_000, 15_000, 25_000, 50_000, 80_000):
+    vbv = nvenc_vbv_kbits(kbps)
+    assert 200 <= vbv <= 1200, f"unexpected vbv {vbv} for {kbps} kbps"
+
+# 2. Verify configure_nvh264enc prefers cbr-ld-hq, qp-max=44, and optional intra-refresh.
+class FakeEnc:
+    def __init__(self, supported):
+        self.supported = set(supported)
+        self.props = {}
+    def find_property(self, name):
+        return object() if name in self.supported else None
+    def set_property(self, name, val):
+        self.props[name] = val
+
+all_props = {
+    'preset', 'zerolatency', 'rc-mode', 'bitrate', 'max-bitrate',
+    'vbv-buffer-size', 'qp-min', 'qp-max', 'gop-size', 'bframes',
+    'rc-lookahead', 'spatial-aq', 'aq-strength', 'temporal-aq',
+    'aud', 'repeat-sequence-header', 'intra-refresh', 'intra-refresh-period',
+}
+
+os.environ.pop('QUICKMOTE_INTRA_REFRESH', None)
+enc_default = FakeEnc(all_props)
+ns['configure_nvh264enc'](enc_default, 18_000, 120)
+assert enc_default.props['rc-mode'] == 'cbr-ld-hq'
+assert enc_default.props['qp-min'] == 10
+assert enc_default.props['qp-max'] == 44
+assert enc_default.props['vbv-buffer-size'] == 600
+assert 'intra-refresh' not in enc_default.props
+
+os.environ['QUICKMOTE_INTRA_REFRESH'] = '1'
+enc_ir = FakeEnc(all_props)
+ns['configure_nvh264enc'](enc_ir, 18_000, 120)
+assert enc_ir.props['intra-refresh'] is True
+assert enc_ir.props['intra-refresh-period'] == 120
+os.environ.pop('QUICKMOTE_INTRA_REFRESH', None)
+
+# 3. Verify hardware HEVC is preferred by default, with clean fallback to H.264.
+hw_elems = {
+    'h265parse', 'h264parse', 'cudaupload', 'cudaconvertscale',
+    'nvh265enc', 'nvh264enc', 'videoconvert', 'videoscale', 'x264enc', 'x265enc',
+}
+ns['has_element'] = lambda name: name in hw_elems
+os.environ.pop('QUICKMOTE_PREFER_HEVC', None)
+codec, cands = ns['choose_codec_and_candidates']('auto', 1920, 1080)
+assert codec == 'hevc' and 'nvenc-cuda' in cands and 'x264' not in cands
+
+# Explicit x264 preference must stay on H.264 for <= 4096 dimensions.
+codec, cands = ns['choose_codec_and_candidates']('x264', 1920, 1080)
+assert codec == 'h264' and cands == ['x264']
+
+# Explicit QUICKMOTE_PREFER_HEVC=0 forces H.264 for <= 4096 dimensions.
+os.environ['QUICKMOTE_PREFER_HEVC'] = '0'
+codec, cands = ns['choose_codec_and_candidates']('auto', 1920, 1080)
+assert codec == 'h264' and 'nvenc-cuda' in cands
+
+# Ultrawide > 4096 still uses HEVC even when QUICKMOTE_PREFER_HEVC=0.
+codec, cands = ns['choose_codec_and_candidates']('auto', 5120, 1440)
+assert codec == 'hevc' and 'nvenc-cuda' in cands
+
+# Without hardware HEVC plugins, default falls back cleanly to H.264.
+os.environ.pop('QUICKMOTE_PREFER_HEVC', None)
+ns['has_element'] = lambda name: name in {'h265parse', 'h264parse', 'videoconvert', 'videoscale', 'x264enc', 'x265enc'}
+codec, cands = ns['choose_codec_and_candidates']('auto', 1920, 1080)
+assert codec == 'h264' and cands == ['x264']
+"#;
+
+    let mut child = Command::new("python3")
+        .args(["-c", harness])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 for embedded bridge behavior test");
+
+    child
+        .stdin
+        .take()
+        .expect("python3 stdin")
+        .write_all(WAYLAND_ENCODED_BRIDGE_SCRIPT.as_bytes())
+        .expect("write bridge script to python3 stdin");
+
+    let output = child.wait_with_output().expect("wait for python3 harness");
+    assert!(
+        output.status.success(),
+        "embedded bridge behavior harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
