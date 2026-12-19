@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Native Linux GTK4 viewer for Quickmote (Milestone M5).
+"""Native Linux GTK4 viewer for Quickmote (Milestone M5 / Phase 1).
 
-Reads decoded BGRA8 video frames (``QM2F``), telemetry snapshots (``QM2M``), and
-end-of-stream markers (``QM2E``) from ``stdin``, renders them via GTK4
-``Gdk.MemoryTexture`` + ``Gtk.Picture``, and optionally captures pointer, scroll,
-and keyboard events to ``stdout`` using ``QM3P`` and ``QM3I`` framing.
+Reads decoded BGRA8 video frames (``QM2F``), compressed Annex-B H.264/HEVC
+Access Units (``QM2H``), telemetry snapshots (``QM2M``), and end-of-stream
+markers (``QM2E``) from ``stdin``, decodes ``QM2H`` in-process via GStreamer
+hardware decoders into NV12, renders frames via GTK4 ``Gdk.MemoryTextureBuilder``
+/ ``Gdk.MemoryTexture`` + ``Gtk.Picture``, and optionally captures pointer,
+scroll, touchpad, and keyboard events to ``stdout`` using async ``QM3P``/``QM3I``/``QM3T``
+framing with latest-wins pointer coalescing.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import importlib
 import json
 from pathlib import Path
@@ -24,14 +29,19 @@ if _SCRIPT_DIR not in sys.path:
 
 from evdev_touchpad import EvdevTouchpadReader  # noqa: E402
 from viewer_core import (  # noqa: E402
+    DecodedNv12Frame,
+    EncodedVideoFrame,
     EndOfStream,
+    GstDecoderSpec,
     InputPipeEncoder,
     InputPipeError,
+    InputPipeWriter,
     LatestFrameMailbox,
     LocalShortcutMatcher,
     Localization,
     PipeProtocolDecoder,
     PipeProtocolError,
+    RenderableFrame,
     TelemetrySnapshot,
     TouchpadGestureSynthesizer,
     VIEW_MODE_FIT,
@@ -44,9 +54,12 @@ from viewer_core import (  # noqa: E402
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized_viewport,
+    nv12_viewport_crop,
     parse_cli_args,
+    parse_gst_colorimetry,
     run_self_test,
     scroll_deltas_to_120,
+    select_gst_decoder_spec,
     should_auto_fit_height,
     xkb_hardware_keycode_to_evdev,
 )
@@ -111,28 +124,650 @@ def format_diagnostics_text(
     return "\n".join(lines)
 
 
-class InputPipeWriter:
-    """Thread-safe binary writer for stdout ``QM3P`` and ``QM3I`` packets."""
+_GST_CANDIDATE_ELEMENTS: tuple[str, ...] = (
+    "appsrc",
+    "appsink",
+    "capsfilter",
+    "h264parse",
+    "h265parse",
+    "nvh264dec",
+    "nvh265dec",
+    "cudadownload",
+    "vah264dec",
+    "vah265dec",
+    "vulkanh264dec",
+    "vulkanh265dec",
+    "vulkandownload",
+    "avdec_h264",
+    "avdec_h265",
+    "videoconvert",
+)
 
-    def __init__(self, stream: BinaryIO) -> None:
-        self._stream = stream
+
+class _PyGBoxed(ctypes.Structure):
+    _fields_ = [
+        ("ob_refcnt", ctypes.c_ssize_t),
+        ("ob_type", ctypes.c_void_p),
+        ("boxed", ctypes.c_void_p),
+    ]
+
+
+class _GstMetaC(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_int), ("info", ctypes.c_void_p)]
+
+
+class _GstVideoMetaC(ctypes.Structure):
+    _fields_ = [
+        ("meta", _GstMetaC),
+        ("buffer", ctypes.c_void_p),
+        ("flags", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("id", ctypes.c_int),
+        ("width", ctypes.c_uint),
+        ("height", ctypes.c_uint),
+        ("n_planes", ctypes.c_uint),
+        ("offset", ctypes.c_size_t * 4),
+        ("stride", ctypes.c_int * 4),
+    ]
+
+
+_GST_VIDEO_LIB: Any = None
+_GST_VIDEO_LIB_LOADED = False
+_GST_VIDEO_GI: Any = None
+_GST_VIDEO_GI_LOADED = False
+
+
+def _load_gst_video_gi() -> Any:
+    global _GST_VIDEO_GI, _GST_VIDEO_GI_LOADED
+    if _GST_VIDEO_GI_LOADED:
+        return _GST_VIDEO_GI
+    _GST_VIDEO_GI_LOADED = True
+    try:
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import GstVideo  # type: ignore[import-not-found]
+
+        _GST_VIDEO_GI = GstVideo
+    except Exception:
+        _GST_VIDEO_GI = None
+    return _GST_VIDEO_GI
+
+
+def _load_gst_video_lib() -> Any:
+    global _GST_VIDEO_LIB, _GST_VIDEO_LIB_LOADED
+    if _GST_VIDEO_LIB_LOADED:
+        return _GST_VIDEO_LIB
+    _GST_VIDEO_LIB_LOADED = True
+    try:
+        lib_name = ctypes.util.find_library("gstvideo-1.0")
+        if not lib_name:
+            return None
+        lib = ctypes.CDLL(lib_name)
+        lib.gst_buffer_get_video_meta.argtypes = [ctypes.c_void_p]
+        lib.gst_buffer_get_video_meta.restype = ctypes.POINTER(_GstVideoMetaC)
+        _GST_VIDEO_LIB = lib
+    except Exception:
+        _GST_VIDEO_LIB = None
+    return _GST_VIDEO_LIB
+
+
+def _validate_nv12_meta_layout(
+    meta: Any, width: int, height: int, total_bytes: int
+) -> Optional[tuple[int, int, int, int]]:
+    """Validates NV12 plane offsets and strides from GstVideoMeta."""
+    if getattr(meta, "n_planes", 0) < 2:
+        return None
+    y_offset = int(meta.offset[0])
+    y_stride = int(meta.stride[0])
+    uv_stride = int(meta.stride[1])
+    uv_offset = int(meta.offset[1])
+    uv_rows = (height + 1) // 2
+    if (
+        y_offset >= 0
+        and y_stride >= width
+        and uv_stride >= width
+        and uv_offset >= y_offset + y_stride * height
+        and uv_offset + uv_stride * uv_rows <= total_bytes
+    ):
+        return (y_offset, y_stride, uv_stride, uv_offset)
+    return None
+
+
+def _extract_nv12_layout(
+    gst_buffer: Any,
+    width: int,
+    height: int,
+    total_bytes: int,
+    gst_video_module: Any = None,
+    ctypes_lib: Any = None,
+) -> tuple[int, int, int, int]:
+    """Extracts ``(y_offset, y_stride, uv_stride, uv_offset)`` from GstVideoMeta or standard NV12 alignment.
+
+    Prefers ``gi.repository.GstVideo.buffer_get_video_meta`` when available, falling back
+    to a GIL- and pointer-hash-guarded ctypes lookup, and finally to standard NV12 alignment.
+    """
+    gv = _load_gst_video_gi() if gst_video_module is None else gst_video_module
+    if gv is not None and gv is not False:
+        try:
+            get_meta = getattr(gv, "buffer_get_video_meta", None)
+            if callable(get_meta):
+                meta = get_meta(gst_buffer)
+                if meta is not None:
+                    validated = _validate_nv12_meta_layout(
+                        meta, width, height, total_bytes
+                    )
+                    if validated is not None:
+                        return validated
+        except Exception:
+            pass
+    elif getattr(sys, "_is_gil_enabled", lambda: True)():
+        lib = _load_gst_video_lib() if ctypes_lib is None else ctypes_lib
+        if lib is not None:
+            try:
+                buf_ptr = _PyGBoxed.from_address(id(gst_buffer)).boxed
+                if buf_ptr and buf_ptr == hash(gst_buffer):
+                    meta_ptr = lib.gst_buffer_get_video_meta(buf_ptr)
+                    if meta_ptr:
+                        validated = _validate_nv12_meta_layout(
+                            meta_ptr.contents, width, height, total_bytes
+                        )
+                        if validated is not None:
+                            return validated
+            except Exception:
+                pass
+
+    uv_rows = (height + 1) // 2
+    if total_bytes == width * height + width * uv_rows:
+        return (0, width, width, width * height)
+
+    aligned_stride = (width + 3) & ~3
+    uv_offset = aligned_stride * height
+    if uv_offset + aligned_stride * uv_rows <= total_bytes:
+        return (0, aligned_stride, aligned_stride, uv_offset)
+
+    return (0, width, width, width * height)
+
+
+def gdk_supports_nv12(gdk_module: Any) -> bool:
+    """Returns ``True`` when GTK4/GDK supports NV12 textures with CICP color states."""
+    return (
+        hasattr(gdk_module, "MemoryTextureBuilder")
+        and hasattr(getattr(gdk_module, "MemoryFormat", None), "G8_B8R8_420")
+        and hasattr(gdk_module, "CicpParams")
+        and hasattr(gdk_module, "CicpRange")
+    )
+
+
+def build_nv12_color_state(
+    gdk_module: Any,
+    colorimetry: Optional[str],
+    cache: Optional[dict[tuple[int, int, int, bool], Any]] = None,
+) -> Any:
+    """Builds and caches a ``Gdk.ColorState`` matching GStreamer NV12 caps colorimetry."""
+    key = parse_gst_colorimetry(colorimetry)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    primaries, transfer, matrix, is_full_range = key
+    try:
+        cicp = gdk_module.CicpParams.new()
+        cicp.set_color_primaries(primaries)
+        cicp.set_transfer_function(transfer)
+        cicp.set_matrix_coefficients(matrix)
+        cicp.set_range(
+            gdk_module.CicpRange.FULL if is_full_range else gdk_module.CicpRange.NARROW
+        )
+        color_state = cicp.build_color_state()
+    except Exception:
+        fallback_key = (1, 1, 1, False)
+        if cache is not None and fallback_key in cache:
+            color_state = cache[fallback_key]
+        else:
+            cicp = gdk_module.CicpParams.new()
+            cicp.set_color_primaries(1)
+            cicp.set_transfer_function(1)
+            cicp.set_matrix_coefficients(1)
+            cicp.set_range(gdk_module.CicpRange.NARROW)
+            color_state = cicp.build_color_state()
+            if cache is not None:
+                cache[fallback_key] = color_state
+
+    if cache is not None:
+        cache[key] = color_state
+    return color_state
+
+
+def build_nv12_texture(
+    gdk_module: Any,
+    frame: DecodedNv12Frame,
+    gbytes: Any,
+    crop_w: int,
+    crop_h: int,
+    y_off: int,
+    uv_off: int,
+    color_state_cache: Optional[dict[tuple[int, int, int, bool], Any]] = None,
+) -> Any:
+    """Builds a color-managed NV12 ``Gdk.Texture`` using ``Gdk.MemoryTextureBuilder``."""
+    builder = gdk_module.MemoryTextureBuilder.new()
+    builder.set_width(crop_w)
+    builder.set_height(crop_h)
+    builder.set_format(gdk_module.MemoryFormat.G8_B8R8_420)
+    builder.set_bytes(gbytes)
+    builder.set_offset(0, y_off)
+    builder.set_stride_for_plane(0, frame.y_stride)
+    builder.set_offset(1, uv_off)
+    builder.set_stride_for_plane(1, frame.uv_stride)
+    builder.set_color_state(
+        build_nv12_color_state(gdk_module, frame.colorimetry, cache=color_state_cache)
+    )
+    return builder.build()
+
+
+class GstHardwareDecoder:
+    """In-process GStreamer hardware/software decoder for ``QM2H`` Annex-B Access Units.
+
+    Decodes H.264 and HEVC Access Units into ``DecodedNv12Frame`` (or ``VideoFrame`` BGRA8
+    when ``output_format="BGRA"``). Cleanly resets and waits for the next keyframe on
+    codec changes or decode errors without crashing the viewer.
+    """
+
+    def __init__(
+        self,
+        output_format: str = "NV12",
+        gst_module: Any = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._closed = False
-        self.events_sent = 0
+        self._output_format = output_format.upper()
+        self._gst = gst_module
+        self._gst_initialized = False
+        self._pipeline: Any = None
+        self._appsrc: Any = None
+        self._appsink: Any = None
+        self._bus: Any = None
+        self._active_codec: Optional[str] = None
+        self._active_spec: Optional[GstDecoderSpec] = None
+        self._awaiting_keyframe: bool = True
+        self._frames_decoded_on_pipeline: int = 0
+        self._failed_decoders: dict[str, set[str]] = {"h264": set(), "hevc": set()}
 
-    def write_packet(self, packet: bytes) -> bool:
-        """Writes and flushes a framed packet; returns False if the pipe is closed."""
+    @property
+    def active_spec(self) -> Optional[GstDecoderSpec]:
+        with self._lock:
+            return self._active_spec
+
+    @property
+    def active_codec(self) -> Optional[str]:
+        with self._lock:
+            return self._active_codec
+
+    @property
+    def awaiting_keyframe(self) -> bool:
+        with self._lock:
+            return self._awaiting_keyframe
+
+    def _ensure_gst(self) -> Any:
+        if self._gst is None:
+            import gi  # type: ignore[import-not-found]
+
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst  # type: ignore[import-not-found]
+
+            self._gst = Gst
+        if not self._gst_initialized:
+            self._gst.init(None)
+            self._gst_initialized = True
+        return self._gst
+
+    def _discover_available_elements(self, gst: Any) -> set[str]:
+        available: set[str] = set()
+        for name in _GST_CANDIDATE_ELEMENTS:
+            if gst.ElementFactory.find(name) is not None:
+                available.add(name)
+        return available
+
+    def _reset_locked(self) -> None:
+        pipeline = self._pipeline
+        self._pipeline = None
+        self._appsrc = None
+        self._appsink = None
+        self._bus = None
+        self._active_codec = None
+        self._active_spec = None
+        self._awaiting_keyframe = True
+        self._frames_decoded_on_pipeline = 0
+        if pipeline is not None and self._gst is not None:
+            try:
+                pipeline.set_state(self._gst.State.NULL)
+            except Exception:
+                pass
+
+    def reset(self) -> None:
+        """Tears down the active GStreamer pipeline and waits for the next keyframe."""
+        with self._lock:
+            self._reset_locked()
+
+    def close(self) -> None:
+        """Releases all GStreamer resources and prevents further decoding."""
+        with self._lock:
+            self._closed = True
+            self._reset_locked()
+
+    def _start_pipeline(
+        self, codec: str, excluded: Optional[set[str]] = None
+    ) -> bool:
+        try:
+            gst = self._ensure_gst()
+        except Exception:
+            return False
+
+        available = self._discover_available_elements(gst)
+        if "appsink" not in available or "capsfilter" not in available:
+            return False
+
+        failed = self._failed_decoders.setdefault(codec, set())
+        while True:
+            skip = failed if excluded is None else (failed | excluded)
+            spec = select_gst_decoder_spec(codec, available - skip)
+            if spec is None:
+                if excluded is None and failed:
+                    failed.clear()
+                return False
+
+            if self._build_and_play(gst, spec, available):
+                self._active_codec = codec
+                self._active_spec = spec
+                self._frames_decoded_on_pipeline = 0
+                return True
+
+            failed.add(spec.decoder)
+
+    def _build_and_play(
+        self, gst: Any, spec: GstDecoderSpec, available: set[str]
+    ) -> bool:
+        pipeline = gst.Pipeline.new(f"quickmote-dec-{spec.codec}")
+        if pipeline is None:
+            return False
+
+        try:
+            appsrc = gst.ElementFactory.make("appsrc", "src")
+            parser = gst.ElementFactory.make(spec.parser, "parser")
+            decoder = gst.ElementFactory.make(spec.decoder, "decoder")
+            capsfilter = gst.ElementFactory.make("capsfilter", "outcaps")
+            appsink = gst.ElementFactory.make("appsink", "sink")
+            if not all((appsrc, parser, decoder, capsfilter, appsink)):
+                return False
+
+            media_type = "h265" if spec.codec == "hevc" else "h264"
+            in_caps = gst.Caps.from_string(
+                f"video/x-{media_type},stream-format=byte-stream,alignment=au"
+            )
+            appsrc.set_property("format", gst.Format.TIME)
+            appsrc.set_property("is-live", True)
+            appsrc.set_property("do-timestamp", True)
+            appsrc.set_property("caps", in_caps)
+
+            for prop_name, prop_value in spec.decoder_props.items():
+                if decoder.find_property(prop_name) is not None:
+                    decoder.set_property(prop_name, prop_value)
+
+            out_caps = gst.Caps.from_string(
+                f"video/x-raw,format={self._output_format}"
+            )
+            capsfilter.set_property("caps", out_caps)
+
+            appsink.set_property("sync", False)
+            appsink.set_property("drop", True)
+            appsink.set_property("max-buffers", 2)
+
+            chain: list[Any] = [appsrc, parser, decoder]
+            if spec.needs_cuda_download:
+                cuda_dl = gst.ElementFactory.make("cudadownload", "cudadl")
+                if cuda_dl is None:
+                    return False
+                chain.append(cuda_dl)
+            elif spec.needs_vulkan_download:
+                vk_dl = gst.ElementFactory.make("vulkandownload", "vkdl")
+                if vk_dl is None:
+                    return False
+                chain.append(vk_dl)
+
+            if spec.needs_videoconvert or self._output_format != "NV12":
+                if "videoconvert" not in available:
+                    return False
+                vc = gst.ElementFactory.make("videoconvert", "vc")
+                if vc is None:
+                    return False
+                chain.append(vc)
+
+            chain.extend((capsfilter, appsink))
+
+            for el in chain:
+                pipeline.add(el)
+            for prev_el, next_el in zip(chain, chain[1:]):
+                if not prev_el.link(next_el):
+                    pipeline.set_state(gst.State.NULL)
+                    return False
+
+            state_ret = pipeline.set_state(gst.State.PLAYING)
+            if state_ret == gst.StateChangeReturn.FAILURE:
+                pipeline.set_state(gst.State.NULL)
+                return False
+
+            self._pipeline = pipeline
+            self._appsrc = appsrc
+            self._appsink = appsink
+            self._bus = pipeline.get_bus()
+            return True
+        except Exception:
+            try:
+                pipeline.set_state(gst.State.NULL)
+            except Exception:
+                pass
+            return False
+
+    def _poll_bus_status(self) -> tuple[bool, bool]:
+        """Returns ``(has_fatal_message, is_bus_error)`` from the GStreamer bus."""
+        if self._bus is None or self._gst is None:
+            return (False, False)
+        err_msg = self._bus.pop_filtered(self._gst.MessageType.ERROR)
+        if err_msg is not None:
+            return (True, True)
+        eos_msg = self._bus.pop_filtered(self._gst.MessageType.EOS)
+        if eos_msg is not None:
+            return (True, False)
+        return (False, False)
+
+    def _sample_to_frame(
+        self, sample: Any, encoded: EncodedVideoFrame
+    ) -> Optional[RenderableFrame]:
+        caps = sample.get_caps()
+        gst_buffer = sample.get_buffer()
+        if caps is None or gst_buffer is None:
+            return None
+
+        struct0 = caps.get_structure(0)
+        ok_w, width = struct0.get_int("width")
+        ok_h, height = struct0.get_int("height")
+        if not ok_w or not ok_h or width <= 0 or height <= 0:
+            width = encoded.width
+            height = encoded.height
+        colorimetry: Optional[str] = None
+        get_str = getattr(struct0, "get_string", None)
+        if callable(get_str):
+            raw_colorimetry = get_str("colorimetry")
+            if isinstance(raw_colorimetry, str) and raw_colorimetry:
+                colorimetry = raw_colorimetry
+
+        mapped, map_info = gst_buffer.map(self._gst.MapFlags.READ)
+        if not mapped:
+            return None
+        try:
+            raw = bytes(map_info.data)
+        finally:
+            gst_buffer.unmap(map_info)
+
+        if self._output_format == "BGRA":
+            expected = width * height * 4
+            if len(raw) == expected:
+                bgra = raw
+            elif len(raw) > expected:
+                row_bytes = width * 4
+                stride = len(raw) // height
+                if stride >= row_bytes:
+                    bgra = b"".join(
+                        raw[row * stride : row * stride + row_bytes]
+                        for row in range(height)
+                    )
+                else:
+                    return None
+            else:
+                return None
+            return VideoFrame(
+                sequence=encoded.sequence,
+                width=width,
+                height=height,
+                capture_to_decode_us=encoded.capture_us + encoded.encode_us,
+                bgra=bgra,
+            )
+
+        y_offset, y_stride, uv_stride, uv_offset = _extract_nv12_layout(
+            gst_buffer, width, height, len(raw)
+        )
+        return DecodedNv12Frame(
+            sequence=encoded.sequence,
+            width=width,
+            height=height,
+            y_stride=y_stride,
+            uv_stride=uv_stride,
+            uv_offset=uv_offset,
+            data=raw,
+            y_offset=y_offset,
+            colorimetry=colorimetry,
+        )
+
+    def decode(self, frame: EncodedVideoFrame) -> Optional[RenderableFrame]:
+        """Pushes one ``EncodedVideoFrame`` and returns the latest decoded frame if ready."""
         with self._lock:
             if self._closed:
-                return False
-            try:
-                self._stream.write(packet)
-                self._stream.flush()
-                self.events_sent += 1
-                return True
-            except (BrokenPipeError, OSError):
-                self._closed = True
-                return False
+                return None
+            codec = frame.codec
+            if self._active_codec is not None and self._active_codec != codec:
+                self._reset_locked()
+
+            if self._awaiting_keyframe:
+                if not frame.is_keyframe:
+                    return None
+                if self._pipeline is None and not self._start_pipeline(codec):
+                    return None
+
+            if self._pipeline is None or self._appsrc is None or self._appsink is None:
+                self._awaiting_keyframe = True
+                return None
+
+            return self._push_and_pull(
+                frame, allow_fallback=frame.is_keyframe, tried_decoders=set()
+            )
+
+    def _push_and_pull(
+        self,
+        frame: EncodedVideoFrame,
+        allow_fallback: bool,
+        tried_decoders: Optional[set[str]] = None,
+    ) -> Optional[RenderableFrame]:
+        gst = self._gst
+        assert gst is not None
+        assert self._appsrc is not None
+        assert self._appsink is not None
+
+        if tried_decoders is None:
+            tried_decoders = set()
+
+        buf = gst.Buffer.new_wrapped(frame.payload)
+        flow = self._appsrc.emit("push-buffer", buf)
+        bus_fatal, is_bus_error = self._poll_bus_status()
+        if flow != gst.FlowReturn.OK or bus_fatal:
+            return self._handle_decode_failure(
+                frame,
+                allow_fallback,
+                permanent_failure=is_bus_error,
+                tried_decoders=tried_decoders,
+            )
+
+        timeout_ns = (
+            500_000_000
+            if (self._frames_decoded_on_pipeline == 0 or frame.is_keyframe)
+            else 50_000_000
+        )
+        sample = self._appsink.emit("try-pull-sample", timeout_ns)
+        bus_fatal, is_bus_error = self._poll_bus_status()
+        if bus_fatal:
+            return self._handle_decode_failure(
+                frame,
+                allow_fallback,
+                permanent_failure=is_bus_error,
+                tried_decoders=tried_decoders,
+            )
+
+        if sample is None:
+            if self._frames_decoded_on_pipeline == 0 and allow_fallback:
+                return self._handle_decode_failure(
+                    frame,
+                    allow_fallback=True,
+                    permanent_failure=False,
+                    tried_decoders=tried_decoders,
+                )
+            return None
+
+        # Drain any queued frames so the viewer always presents the newest decoded image.
+        while True:
+            newer = self._appsink.emit("try-pull-sample", 0)
+            if newer is None:
+                break
+            sample = newer
+
+        decoded = self._sample_to_frame(sample, frame)
+        if decoded is None:
+            self._reset_locked()
+            return None
+
+        self._awaiting_keyframe = False
+        self._frames_decoded_on_pipeline += 1
+        return decoded
+
+    def _handle_decode_failure(
+        self,
+        frame: EncodedVideoFrame,
+        allow_fallback: bool,
+        permanent_failure: bool = False,
+        tried_decoders: Optional[set[str]] = None,
+    ) -> Optional[RenderableFrame]:
+        if tried_decoders is None:
+            tried_decoders = set()
+        can_fallback = (
+            allow_fallback
+            and self._frames_decoded_on_pipeline == 0
+            and self._active_spec is not None
+        )
+        if self._active_spec is not None:
+            tried_decoders.add(self._active_spec.decoder)
+            if can_fallback and permanent_failure:
+                self._failed_decoders.setdefault(frame.codec, set()).add(
+                    self._active_spec.decoder
+                )
+        self._reset_locked()
+        if can_fallback:
+            if self._start_pipeline(frame.codec, excluded=tried_decoders):
+                return self._push_and_pull(
+                    frame, allow_fallback=True, tried_decoders=tried_decoders
+                )
+            failed = self._failed_decoders.setdefault(frame.codec, set())
+            if self._gst is not None:
+                available = self._discover_available_elements(self._gst)
+                if select_gst_decoder_spec(frame.codec, available - failed) is None:
+                    failed.clear()
+        return None
 
 
 def load_gtk_or_report(
@@ -168,6 +803,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
     mailbox = LatestFrameMailbox()
     touchpad_synth = TouchpadGestureSynthesizer()
     input_writer = InputPipeWriter(sys.stdout.buffer) if config.enable_input else None
+    nv12_supported = gdk_supports_nv12(Gdk)
 
     class QuickmoteLinuxViewerApp:
         """Native GTK4 viewer window with overlay toolbar, HUD, and QM3 input capture."""
@@ -193,7 +829,12 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             self._video_width = 0
             self._video_height = 0
+            self._last_frame: Optional[RenderableFrame] = None
             self._last_frame_gbytes: Any = None
+            self._nv12_color_states: dict[tuple[int, int, int, bool], Any] = {}
+            self._gst_decoder: Optional[GstHardwareDecoder] = None
+            self._gst_decoder_lock = threading.Lock()
+            self._shutdown_requested = False
             self._viewport = ViewportState(mode=VIEW_MODE_FIT, pan_x=0.5)
             self._user_chose_view_mode = False
             self._auto_view_mode_evaluated = False
@@ -226,6 +867,13 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 if self._evdev_touchpad is not None:
                     self._evdev_touchpad.stop()
                     self._evdev_touchpad = None
+                with self._gst_decoder_lock:
+                    self._shutdown_requested = True
+                    decoder = self._gst_decoder
+                if decoder is not None:
+                    decoder.close()
+                if input_writer is not None:
+                    input_writer.close(timeout=1.0)
 
         def _install_css(self) -> None:
             css = b"""
@@ -443,6 +1091,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
         def _stdin_reader_loop(self) -> None:
             stream = sys.stdin.buffer
+            gst_decoder: Optional[GstHardwareDecoder] = None
             try:
                 while True:
                     packet = PipeProtocolDecoder.read_next_packet(stream)
@@ -453,16 +1102,33 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                     if isinstance(packet, VideoFrame):
                         mailbox.put_frame(packet)
                         self._schedule_drain()
+                    elif isinstance(packet, EncodedVideoFrame):
+                        if gst_decoder is None:
+                            with self._gst_decoder_lock:
+                                if self._shutdown_requested:
+                                    return
+                                gst_decoder = GstHardwareDecoder(
+                                    output_format="NV12" if nv12_supported else "BGRA"
+                                )
+                                self._gst_decoder = gst_decoder
+                        decoded = gst_decoder.decode(packet)
+                        if decoded is not None:
+                            mailbox.put_frame(decoded)
+                            self._schedule_drain()
                     elif isinstance(packet, TelemetrySnapshot):
                         mailbox.put_telemetry(packet)
                         self._schedule_drain()
             except (PipeProtocolError, OSError) as exc:
                 mailbox.mark_error(str(exc))
                 self._schedule_drain()
+            finally:
+                if gst_decoder is not None:
+                    gst_decoder.close()
 
         def _render_current_frame(self) -> None:
             if (
                 self._picture is None
+                or self._last_frame is None
                 or self._last_frame_gbytes is None
                 or self._video_width <= 0
                 or self._video_height <= 0
@@ -473,6 +1139,25 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             src_x, src_y, src_w, src_h = self._viewport.compute_crop(
                 view_w, view_h, self._video_width, self._video_height
             )
+            if isinstance(self._last_frame, DecodedNv12Frame):
+                if not nv12_supported:
+                    return
+                crop_w, crop_h, y_off, uv_off = nv12_viewport_crop(
+                    self._last_frame, src_x, src_y, src_w, src_h
+                )
+                texture = build_nv12_texture(
+                    Gdk,
+                    self._last_frame,
+                    self._last_frame_gbytes,
+                    crop_w,
+                    crop_h,
+                    y_off,
+                    uv_off,
+                    color_state_cache=self._nv12_color_states,
+                )
+                self._picture.set_paintable(texture)
+                return
+
             if (
                 src_x == 0
                 and src_y == 0
@@ -518,7 +1203,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             if frame is not None and self._picture is not None:
                 self._video_width = frame.width
                 self._video_height = frame.height
-                self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
+                self._last_frame = frame
+                if isinstance(frame, DecodedNv12Frame):
+                    self._last_frame_gbytes = GLib.Bytes.new(frame.data)
+                else:
+                    self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
                 self._rendered_frames += 1
 
                 if not self._auto_view_mode_evaluated and not self._user_chose_view_mode:

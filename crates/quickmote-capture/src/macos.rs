@@ -1,20 +1,24 @@
-//! macOS `ScreenCaptureKit` host capture bridge (`QMMC` wire protocol and [`FrameSource`] seam).
+//! macOS `ScreenCaptureKit` host capture bridge (`QMMC` raw and `QMEH` direct VideoToolbox
+//! encoded wire protocols, [`FrameSource`], and [`EncodedFrameSource`] seams).
 //!
 //! Spawns the native Swift `QuickmoteMacCapture` helper binary, negotiates startup state over
-//! newline-delimited `stderr` control messages (`READY ...` / `ERROR ...`), and streams raw
-//! tightly packed BGRA8 or NV12 frames framed with the 41-byte big-endian `QMMC` header over
+//! newline-delimited `stderr` control messages (`READY ...` / `READY_ENCODED ...` / `ERROR ...`),
+//! and streams either raw tightly packed BGRA8/NV12 frames (`QMMC`, 41-byte big-endian header) or
+//! direct VideoToolbox H.264/HEVC Annex-B Access Units (`QMEH`, 28-byte little-endian header) over
 //! `stdout`.
 
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 #[cfg(target_os = "macos")]
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,6 +26,10 @@ use std::time::{Duration, Instant};
 use crate::frame::CaptureSourceKind;
 use crate::frame::{
     CaptureError, CapturePixelFormat, CaptureSourceInfo, CapturedFrame, FrameSource,
+};
+use crate::wayland_encoded::{
+    classify_unexpected_bridge_eof_with_name, read_next_qmeh_frame, BitrateTrigger,
+    DirectEncoderKind, DirectVideoCodec, EncodedCaptureFrame, EncodedFrameSource,
 };
 
 /// Four-byte wire magic identifying a Quickmote macOS capture frame (`"QMMC"`).
@@ -44,6 +52,8 @@ pub const QMMC_HEADER_BYTES: usize = 41;
 pub const QMMC_MAX_PAYLOAD_BYTES: u32 = 64 * 1024 * 1024;
 
 const DEFAULT_START_TIMEOUT_SECS: u64 = 15;
+#[cfg(target_os = "macos")]
+const STDOUT_READER_CAPACITY_BYTES: usize = 256 * 1024;
 
 /// Metadata negotiated from the `QuickmoteMacCapture` `READY` control line on `stderr`.
 #[derive(Debug, Clone, PartialEq)]
@@ -334,43 +344,227 @@ pub fn parse_macos_capture_control_line(line: &str) -> Result<MacOsCaptureReady,
     }
 
     if let Some(rest) = trimmed.strip_prefix("ERROR ") {
-        let rest = rest.trim();
-        let (code, detail) = if let Some(after_code) = rest.strip_prefix("code=") {
-            if let Some((code_token, tail)) = after_code.split_once(char::is_whitespace) {
-                let tail = tail.trim();
-                let detail = tail
-                    .strip_prefix("detail=")
-                    .or_else(|| tail.strip_prefix("msg="))
-                    .unwrap_or(tail)
-                    .trim();
-                (code_token, detail)
-            } else {
-                (after_code, "unspecified macOS capture error")
-            }
-        } else {
-            ("backend_unavailable", rest)
-        };
-
-        let detail = if detail.is_empty() {
-            "unspecified macOS capture error".to_owned()
-        } else {
-            detail.to_owned()
-        };
-
-        return Err(match code {
-            "permission_denied" => CaptureError::PermissionDenied(detail),
-            "session_locked" => CaptureError::SessionLocked(detail),
-            "no_display" => CaptureError::HeadlessNoVirtualOutput(detail),
-            "backend_unavailable" => CaptureError::BackendUnavailable(detail),
-            "invalid_config" => CaptureError::InvalidConfig(detail),
-            other => {
-                CaptureError::BackendUnavailable(format!("unknown error code `{other}`: {detail}"))
-            }
-        });
+        return Err(parse_macos_error_detail(rest));
     }
 
     Err(CaptureError::BackendUnavailable(format!(
         "unexpected QuickmoteMacCapture control line: {trimmed}"
+    )))
+}
+
+fn parse_macos_error_detail(rest: &str) -> CaptureError {
+    let rest = rest.trim();
+    let (code, detail) = if let Some(after_code) = rest.strip_prefix("code=") {
+        if let Some((code_token, tail)) = after_code.split_once(char::is_whitespace) {
+            let tail = tail.trim();
+            let detail = tail
+                .strip_prefix("detail=")
+                .or_else(|| tail.strip_prefix("msg="))
+                .unwrap_or(tail)
+                .trim();
+            (code_token, detail)
+        } else {
+            (after_code, "unspecified macOS capture error")
+        }
+    } else {
+        ("backend_unavailable", rest)
+    };
+
+    let detail = if detail.is_empty() {
+        "unspecified macOS capture error".to_owned()
+    } else {
+        detail.to_owned()
+    };
+
+    match code {
+        "permission_denied" => CaptureError::PermissionDenied(detail),
+        "session_locked" => CaptureError::SessionLocked(detail),
+        "no_display" => CaptureError::HeadlessNoVirtualOutput(detail),
+        "backend_unavailable" => CaptureError::BackendUnavailable(detail),
+        "invalid_config" => CaptureError::InvalidConfig(detail),
+        other => {
+            CaptureError::BackendUnavailable(format!("unknown error code `{other}`: {detail}"))
+        }
+    }
+}
+
+/// Metadata negotiated from the `QuickmoteMacCapture --encode` `READY_ENCODED` control line on
+/// `stderr`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacOsEncodedReady {
+    /// Active encoded stream width in pixels.
+    pub width: u32,
+    /// Active encoded stream height in pixels.
+    pub height: u32,
+    /// Negotiated target frame rate in frames per second.
+    pub fps: u32,
+    /// Active VideoToolbox video codec (`H264` or `Hevc`).
+    pub codec: DirectVideoCodec,
+    /// Selected macOS `CGDirectDisplayID`.
+    pub display_id: u32,
+    /// Total number of displays reported by `SCShareableContent`.
+    pub display_count: usize,
+    /// Backing scale factor of the selected display (e.g. `1.0` or `2.0`).
+    pub scale_factor: f64,
+    /// Whether Apple VideoToolbox selected hardware acceleration (`true`) or software fallback
+    /// (`false`).
+    pub hardware_accelerated: bool,
+}
+
+/// Configuration for connecting a [`MacOsEncodedCaptureSource`] to
+/// `QuickmoteMacCapture --encode`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacOsEncodedConfig {
+    /// Requested output width (`0` selects the target display's native width).
+    pub width: u32,
+    /// Requested output height (`0` selects the target display's native height).
+    pub height: u32,
+    /// Percentage scale applied to the display's native resolution (`0` defaults to `100`, valid
+    /// `50..=100`).
+    pub scale_percent: u32,
+    /// Target frame rate in frames per second (must be non-zero).
+    pub fps: u32,
+    /// Optional preferred video codec (`None` passes `--codec auto` so the helper defaults to
+    /// hardware HEVC).
+    pub codec: Option<DirectVideoCodec>,
+    /// Target VideoToolbox bitrate in kilobits per second (must be non-zero).
+    pub bitrate_kbps: u32,
+    /// Maximum keyframe interval (GOP size) in frames (must be non-zero).
+    pub gop_size: u32,
+    /// Optional explicit `CGDirectDisplayID` to capture (`None` selects primary display).
+    pub display_id: Option<u32>,
+    /// Optional hard limit on total frames emitted before returning [`CaptureError::EndOfStream`].
+    pub max_frames: Option<u64>,
+    /// Optional explicit path to the `QuickmoteMacCapture` executable.
+    pub capture_bin: Option<PathBuf>,
+    /// Handshake startup timeout in seconds (`0` defaults to 15 seconds).
+    pub start_timeout_secs: u64,
+    /// Whether to embed the macOS host cursor inside captured video frames (`false` passes
+    /// `--hide-cursor` for 0 ms client-side local cursor rendering).
+    pub show_cursor: bool,
+}
+
+impl Default for MacOsEncodedConfig {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            scale_percent: 100,
+            fps: 60,
+            codec: None,
+            bitrate_kbps: 15_000,
+            gop_size: 120,
+            display_id: None,
+            max_frames: None,
+            capture_bin: None,
+            start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
+            show_cursor: true,
+        }
+    }
+}
+
+/// Parses a single `stderr` control handshake line emitted by `QuickmoteMacCapture --encode`.
+///
+/// Expected formats:
+/// - `READY_ENCODED width=<u32> height=<u32> fps=<u32> codec=<h264|hevc> display_id=<u32> displays=<usize> scale=<f64> hw=<true|false>`
+/// - `ERROR code=<permission_denied|session_locked|no_display|backend_unavailable|invalid_config> detail=<message>`
+pub fn parse_macos_encoded_ready_line(line: &str) -> Result<MacOsEncodedReady, CaptureError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(CaptureError::BackendUnavailable(
+            "QuickmoteMacCapture --encode exited without emitting READY_ENCODED or ERROR control line"
+                .into(),
+        ));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("READY_ENCODED ") {
+        let mut width = None;
+        let mut height = None;
+        let mut fps = None;
+        let mut codec = None;
+        let mut display_id = None;
+        let mut display_count = None;
+        let mut scale_factor = None;
+        let mut hardware_accelerated = None;
+
+        for token in rest.split_whitespace() {
+            let Some((key, val)) = token.split_once('=') else {
+                continue;
+            };
+            match key {
+                "width" => width = val.parse::<u32>().ok(),
+                "height" => height = val.parse::<u32>().ok(),
+                "fps" => fps = val.parse::<u32>().ok(),
+                "codec" => {
+                    codec = match val {
+                        "h264" | "avc" => Some(DirectVideoCodec::H264),
+                        "hevc" | "h265" => Some(DirectVideoCodec::Hevc),
+                        _ => None,
+                    };
+                }
+                "display_id" => display_id = val.parse::<u32>().ok(),
+                "displays" => display_count = val.parse::<usize>().ok(),
+                "scale" => scale_factor = val.parse::<f64>().ok(),
+                "hw" => {
+                    hardware_accelerated = match val {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        let width = width
+            .filter(|&w| w >= 2 && w.is_multiple_of(2))
+            .ok_or_else(|| {
+                CaptureError::BackendUnavailable(format!("invalid width in: {trimmed}"))
+            })?;
+        let height = height
+            .filter(|&h| h >= 2 && h.is_multiple_of(2))
+            .ok_or_else(|| {
+                CaptureError::BackendUnavailable(format!("invalid height in: {trimmed}"))
+            })?;
+        let fps = fps.filter(|&f| f > 0).ok_or_else(|| {
+            CaptureError::BackendUnavailable(format!("invalid fps in: {trimmed}"))
+        })?;
+        let codec = codec.ok_or_else(|| {
+            CaptureError::BackendUnavailable(format!("invalid codec in: {trimmed}"))
+        })?;
+        let display_id = display_id.ok_or_else(|| {
+            CaptureError::BackendUnavailable(format!("missing display_id in: {trimmed}"))
+        })?;
+        let display_count = display_count.ok_or_else(|| {
+            CaptureError::BackendUnavailable(format!("missing displays count in: {trimmed}"))
+        })?;
+        let scale_factor = scale_factor
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .ok_or_else(|| {
+                CaptureError::BackendUnavailable(format!("invalid scale in: {trimmed}"))
+            })?;
+        let hardware_accelerated = hardware_accelerated.ok_or_else(|| {
+            CaptureError::BackendUnavailable(format!("missing or invalid hw flag in: {trimmed}"))
+        })?;
+
+        return Ok(MacOsEncodedReady {
+            width,
+            height,
+            fps,
+            codec,
+            display_id,
+            display_count,
+            scale_factor,
+            hardware_accelerated,
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("ERROR ") {
+        return Err(parse_macos_error_detail(rest));
+    }
+
+    Err(CaptureError::BackendUnavailable(format!(
+        "unexpected QuickmoteMacCapture --encode control line: {trimmed}"
     )))
 }
 
@@ -589,7 +783,10 @@ impl MacOsScreenCaptureSource {
                 max_frames: config.max_frames,
                 frames_emitted: 0,
                 stopped: false,
-                reader: Some(Box::new(BufReader::new(stdout))),
+                reader: Some(Box::new(BufReader::with_capacity(
+                    STDOUT_READER_CAPACITY_BYTES,
+                    stdout,
+                ))),
                 child: Some(child),
                 _stdin_keepalive: stdin_keepalive,
                 stderr_thread: Some(stderr_thread),
@@ -724,5 +921,662 @@ impl FrameSource for MacOsScreenCaptureSource {
 impl Drop for MacOsScreenCaptureSource {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Live macOS `ScreenCaptureKit` -> `VideoToolbox` direct encoded source (`QMEH` wire protocol)
+/// implementing [`EncodedFrameSource`].
+///
+/// Spawns `QuickmoteMacCapture --encode` (or reads from an injected [`Read`] stream in unit tests)
+/// so `ScreenCaptureKit` `IOSurface`-backed `CVPixelBuffer` frames are fed directly into
+/// `VTCompressionSessionEncodeFrame` with zero CPU pixel copies, streaming Annex-B H.264/HEVC
+/// Access Units framed with the 28-byte little-endian `QMEH` header over `stdout` and accepting
+/// live `KEYFRAME` / `BITRATE <kbps>` / `STOP` control commands over `stdin`.
+pub struct MacOsEncodedCaptureSource {
+    info: CaptureSourceInfo,
+    ready: Option<MacOsEncodedReady>,
+    codec: DirectVideoCodec,
+    hardware_accelerated: bool,
+    current_bitrate_kbps: Arc<AtomicU32>,
+    max_frames: Option<u64>,
+    frames_emitted: u64,
+    stopped: bool,
+    start_instant: Instant,
+    reader: Option<Box<dyn Read + Send>>,
+    stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    child: Option<Child>,
+    stderr_thread: Option<JoinHandle<String>>,
+}
+
+impl MacOsEncodedCaptureSource {
+    /// Connects to a live macOS `ScreenCaptureKit` -> `VideoToolbox` session by spawning
+    /// `QuickmoteMacCapture --encode`.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CaptureError::UnsupportedPlatform`] on non-macOS hosts.
+    /// - On macOS, returns [`CaptureError::InvalidConfig`], [`CaptureError::PermissionDenied`],
+    ///   [`CaptureError::SessionLocked`], [`CaptureError::HeadlessNoVirtualOutput`],
+    ///   [`CaptureError::BackendUnavailable`], or [`CaptureError::Io`].
+    pub fn connect(config: MacOsEncodedConfig) -> Result<Self, CaptureError> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            Err(CaptureError::UnsupportedPlatform(
+                "macOS ScreenCaptureKit VideoToolbox encoded capture is only supported on macOS"
+                    .into(),
+            ))
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            validate_macos_encoded_config(&config)?;
+            let bin_path = resolve_macos_capture_binary(config.capture_bin.as_deref())?;
+
+            let mut cmd = Command::new(&bin_path);
+            cmd.args([
+                "--encode",
+                "--width",
+                &config.width.to_string(),
+                "--height",
+                &config.height.to_string(),
+                "--fps",
+                &config.fps.to_string(),
+                "--codec",
+                config.codec.map_or("auto", DirectVideoCodec::as_str),
+                "--bitrate-kbps",
+                &config.bitrate_kbps.to_string(),
+                "--gop-size",
+                &config.gop_size.to_string(),
+            ]);
+            if let Some(display_id) = config.display_id {
+                cmd.args(["--display-id", &display_id.to_string()]);
+            }
+            let effective_scale_percent = if config.scale_percent == 0 {
+                100
+            } else {
+                config.scale_percent
+            };
+            if effective_scale_percent < 100 {
+                cmd.args(["--scale-percent", &effective_scale_percent.to_string()]);
+            }
+            if let Some(max_frames) = config.max_frames {
+                cmd.args(["--frames", &max_frames.to_string()]);
+            }
+            if !config.show_cursor {
+                cmd.arg("--hide-cursor");
+            }
+
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = cmd.spawn().map_err(|err| {
+                CaptureError::BackendUnavailable(format!(
+                    "failed to spawn QuickmoteMacCapture --encode ({}): {err}",
+                    bin_path.display()
+                ))
+            })?;
+
+            let stdin = child.stdin.take().ok_or_else(|| {
+                CaptureError::Io(
+                    "failed to acquire stdin pipe from QuickmoteMacCapture --encode".into(),
+                )
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                CaptureError::Io(
+                    "failed to acquire stdout pipe from QuickmoteMacCapture --encode".into(),
+                )
+            })?;
+            let stderr = child.stderr.take().ok_or_else(|| {
+                CaptureError::Io(
+                    "failed to acquire stderr pipe from QuickmoteMacCapture --encode".into(),
+                )
+            })?;
+
+            let (ready_tx, ready_rx): (mpsc::Sender<String>, Receiver<String>) = mpsc::channel();
+            let stderr_thread = thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut all_logs = String::new();
+                let mut sent_control = false;
+                let mut line = String::new();
+
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !sent_control
+                                && (trimmed.starts_with("READY_ENCODED ")
+                                    || trimmed.starts_with("ERROR "))
+                            {
+                                let _ = ready_tx.send(trimmed.to_owned());
+                                sent_control = true;
+                            } else if !trimmed.is_empty() {
+                                all_logs.push_str(trimmed);
+                                all_logs.push('\n');
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                if !sent_control {
+                    let fallback = all_logs.lines().last().unwrap_or("").trim().to_owned();
+                    let _ = ready_tx.send(fallback);
+                }
+
+                all_logs
+            });
+
+            let timeout_secs = if config.start_timeout_secs == 0 {
+                DEFAULT_START_TIMEOUT_SECS
+            } else {
+                config.start_timeout_secs
+            };
+            let wait_limit = Duration::from_secs(timeout_secs);
+
+            let control_line = match ready_rx.recv_timeout(wait_limit) {
+                Ok(line) => line,
+                Err(_) => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    return Err(CaptureError::BackendUnavailable(format!(
+                        "timed out waiting for QuickmoteMacCapture READY_ENCODED handshake after {}s",
+                        wait_limit.as_secs()
+                    )));
+                }
+            };
+
+            let ready = match parse_macos_encoded_ready_line(&control_line) {
+                Ok(ready) => ready,
+                Err(err) => {
+                    drop(stdin);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_thread.join();
+                    return Err(err);
+                }
+            };
+
+            let info = CaptureSourceInfo {
+                kind: CaptureSourceKind::MacOsScreenCaptureKit,
+                width: ready.width,
+                height: ready.height,
+                fps: ready.fps,
+                pixel_format: CapturePixelFormat::Nv12,
+                display_id: format!(
+                    "macos-display-{}:videotoolbox-{} ({}x{}@{:.1}x)",
+                    ready.display_id,
+                    ready.codec.as_str(),
+                    ready.width,
+                    ready.height,
+                    ready.scale_factor
+                ),
+                used_restore_token: false,
+                display_picker_shown: false,
+            };
+
+            let codec = ready.codec;
+            let hardware_accelerated = ready.hardware_accelerated;
+
+            Ok(Self {
+                info,
+                ready: Some(ready),
+                codec,
+                hardware_accelerated,
+                current_bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
+                max_frames: config.max_frames,
+                frames_emitted: 0,
+                stopped: false,
+                start_instant: Instant::now(),
+                reader: Some(Box::new(BufReader::with_capacity(
+                    STDOUT_READER_CAPACITY_BYTES,
+                    stdout,
+                ))),
+                stdin: Arc::new(Mutex::new(Some(Box::new(stdin)))),
+                child: Some(child),
+                stderr_thread: Some(stderr_thread),
+            })
+        }
+    }
+
+    /// Creates a [`MacOsEncodedCaptureSource`] backed by an arbitrary [`Read`] stream of `QMEH`
+    /// packets and an optional [`Write`] control channel without spawning an external process.
+    /// Intended for deterministic testing.
+    #[must_use]
+    pub fn from_reader(
+        info: CaptureSourceInfo,
+        codec: DirectVideoCodec,
+        initial_bitrate_kbps: u32,
+        reader: Box<dyn Read + Send>,
+        control_writer: Option<Box<dyn Write + Send>>,
+    ) -> Self {
+        Self {
+            info,
+            ready: None,
+            codec,
+            hardware_accelerated: true,
+            current_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate_kbps)),
+            max_frames: None,
+            frames_emitted: 0,
+            stopped: false,
+            start_instant: Instant::now(),
+            reader: Some(reader),
+            stdin: Arc::new(Mutex::new(control_writer)),
+            child: None,
+            stderr_thread: None,
+        }
+    }
+
+    /// Returns the parsed `READY_ENCODED` handshake metadata when connected to a live helper
+    /// process.
+    #[must_use]
+    pub fn ready_metadata(&self) -> Option<&MacOsEncodedReady> {
+        self.ready.as_ref()
+    }
+
+    /// Returns `true` when Apple VideoToolbox selected the hardware media engine.
+    #[must_use]
+    pub const fn is_hardware_accelerated(&self) -> bool {
+        self.hardware_accelerated
+    }
+
+    /// Updates the live VideoToolbox target bitrate (in kilobits per second) by sending
+    /// `"BITRATE <kbps>\n"` over the helper's `stdin` control pipe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CaptureError::InvalidConfig`] when `bitrate_kbps == 0`,
+    /// [`CaptureError::EndOfStream`] when the source has stopped or its control channel is closed,
+    /// or [`CaptureError::Io`] on write failures.
+    pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), CaptureError> {
+        if self.stopped {
+            return Err(CaptureError::EndOfStream);
+        }
+        write_bitrate_command(&self.stdin, &self.current_bitrate_kbps, bitrate_kbps)
+    }
+
+    fn shutdown_child(&mut self) {
+        if let Some(mut stdin) = self
+            .stdin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = stdin.write_all(b"STOP\n");
+            let _ = stdin.flush();
+        }
+        drop(self.reader.take());
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn write_keyframe_command(
+    stdin_shared: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+) -> Result<(), CaptureError> {
+    let mut guard = stdin_shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(stdin) = guard.as_mut() else {
+        return Err(CaptureError::EndOfStream);
+    };
+    stdin.write_all(b"KEYFRAME\n").map_err(|err| {
+        CaptureError::Io(format!(
+            "failed sending KEYFRAME command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })?;
+    stdin.flush().map_err(|err| {
+        CaptureError::Io(format!(
+            "failed flushing KEYFRAME command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })
+}
+
+fn write_bitrate_command(
+    stdin_shared: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    current_bitrate: &Arc<AtomicU32>,
+    bitrate_kbps: u32,
+) -> Result<(), CaptureError> {
+    if bitrate_kbps == 0 {
+        return Err(CaptureError::InvalidConfig(
+            "live bitrate_kbps must be greater than zero".into(),
+        ));
+    }
+    let mut guard = stdin_shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(stdin) = guard.as_mut() else {
+        return Err(CaptureError::EndOfStream);
+    };
+    let cmd = format!("BITRATE {bitrate_kbps}\n");
+    stdin.write_all(cmd.as_bytes()).map_err(|err| {
+        CaptureError::Io(format!(
+            "failed sending BITRATE command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })?;
+    stdin.flush().map_err(|err| {
+        CaptureError::Io(format!(
+            "failed flushing BITRATE command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })?;
+    current_bitrate.store(bitrate_kbps, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_encoded_config(config: &MacOsEncodedConfig) -> Result<(), CaptureError> {
+    if config.fps == 0 {
+        return Err(CaptureError::InvalidConfig(
+            "macOS encoded capture fps must be greater than zero".into(),
+        ));
+    }
+    if config.bitrate_kbps == 0 {
+        return Err(CaptureError::InvalidConfig(
+            "macOS encoded capture bitrate_kbps must be greater than zero".into(),
+        ));
+    }
+    if config.gop_size == 0 {
+        return Err(CaptureError::InvalidConfig(
+            "macOS encoded capture gop_size must be greater than zero".into(),
+        ));
+    }
+    let effective_scale_percent = if config.scale_percent == 0 {
+        100
+    } else {
+        config.scale_percent
+    };
+    if !(50..=100).contains(&effective_scale_percent) {
+        return Err(CaptureError::InvalidConfig(format!(
+            "macOS encoded capture scale_percent {effective_scale_percent} must be between 50 and 100"
+        )));
+    }
+    if config.width > 0
+        && config.height > 0
+        && CapturePixelFormat::Nv12
+            .bytes_per_frame(config.width, config.height)
+            .is_none()
+    {
+        return Err(CaptureError::InvalidConfig(format!(
+            "requested encoded dimensions {}x{} must be even and at least 2x2",
+            config.width, config.height
+        )));
+    }
+    Ok(())
+}
+
+impl EncodedFrameSource for MacOsEncodedCaptureSource {
+    fn info(&self) -> &CaptureSourceInfo {
+        &self.info
+    }
+
+    fn encoder_kind(&self) -> DirectEncoderKind {
+        if self.hardware_accelerated {
+            DirectEncoderKind::VideoToolbox
+        } else {
+            DirectEncoderKind::X264
+        }
+    }
+
+    fn codec(&self) -> DirectVideoCodec {
+        self.codec
+    }
+
+    fn initial_bitrate_kbps(&self) -> Option<u32> {
+        Some(self.current_bitrate_kbps.load(Ordering::Relaxed))
+    }
+
+    fn next_encoded_frame(&mut self) -> Result<EncodedCaptureFrame, CaptureError> {
+        if self.stopped {
+            return Err(CaptureError::EndOfStream);
+        }
+        if let Some(limit) = self.max_frames {
+            if self.frames_emitted >= limit {
+                self.stop();
+                return Err(CaptureError::EndOfStream);
+            }
+        }
+
+        let Some(reader) = self.reader.as_mut() else {
+            self.stopped = true;
+            return Err(CaptureError::EndOfStream);
+        };
+
+        let sequence = self.frames_emitted;
+        match read_next_qmeh_frame(reader, sequence, u64::MAX) {
+            Ok(mut frame) => {
+                let capture_us = frame.capture_duration_us();
+                let encode_us = frame.encode_duration_us();
+                let elapsed_us =
+                    u64::try_from(self.start_instant.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let encode_done_us = elapsed_us.max(capture_us.saturating_add(encode_us));
+                let encode_start_us = encode_done_us.saturating_sub(encode_us);
+                let capture_done_us = encode_start_us;
+                let capture_start_us = capture_done_us.saturating_sub(capture_us);
+
+                frame.capture_start_us = capture_start_us;
+                frame.capture_done_us = capture_done_us;
+                frame.encode_start_us = encode_start_us;
+                frame.encode_done_us = encode_done_us;
+
+                self.frames_emitted = self.frames_emitted.saturating_add(1);
+                Ok(frame)
+            }
+            Err(CaptureError::EndOfStream) => {
+                self.stopped = true;
+                drop(
+                    self.stdin
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+                drop(self.reader.take());
+                if let Some(mut child) = self.child.take() {
+                    let exit_code = child.wait().ok().and_then(|status| status.code());
+                    let detail = self
+                        .stderr_thread
+                        .take()
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    Err(classify_unexpected_bridge_eof_with_name(
+                        "macOS encoded bridge",
+                        exit_code,
+                        &detail,
+                    ))
+                } else {
+                    Err(CaptureError::EndOfStream)
+                }
+            }
+            Err(err) => {
+                self.stopped = true;
+                drop(
+                    self.stdin
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+                drop(self.reader.take());
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let detail = self
+                    .stderr_thread
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let extra = detail
+                    .lines()
+                    .filter(|line| !line.starts_with("READY_ENCODED "))
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                if extra.is_empty() {
+                    Err(err)
+                } else {
+                    Err(CaptureError::Io(format!("{err} ({extra})")))
+                }
+            }
+        }
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), CaptureError> {
+        if self.stopped {
+            return Err(CaptureError::EndOfStream);
+        }
+        write_keyframe_command(&self.stdin)
+    }
+
+    fn keyframe_trigger(&self) -> Option<Arc<dyn Fn() -> Result<(), CaptureError> + Send + Sync>> {
+        let stdin_shared = Arc::clone(&self.stdin);
+        Some(Arc::new(move || write_keyframe_command(&stdin_shared)))
+    }
+
+    fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
+        let stdin_shared = Arc::clone(&self.stdin);
+        let current_bitrate = Arc::clone(&self.current_bitrate_kbps);
+        Some(Arc::new(move |bitrate_kbps: u32| {
+            write_bitrate_command(&stdin_shared, &current_bitrate, bitrate_kbps)
+        }))
+    }
+
+    fn stop_trigger(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let stdin_shared = Arc::clone(&self.stdin);
+        Some(Arc::new(move || {
+            if let Some(mut stdin) = stdin_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let _ = stdin.write_all(b"STOP\n");
+                let _ = stdin.flush();
+            }
+        }))
+    }
+
+    fn stop(&mut self) {
+        if !self.stopped {
+            self.stopped = true;
+            self.shutdown_child();
+        }
+    }
+}
+
+impl Drop for MacOsEncodedCaptureSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::frame::CaptureSourceKind;
+
+    #[test]
+    fn macos_encoded_source_reports_videotoolbox_encoder_kind_when_hardware_accelerated() {
+        let info = CaptureSourceInfo {
+            kind: CaptureSourceKind::MacOsScreenCaptureKit,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            pixel_format: CapturePixelFormat::Nv12,
+            display_id: "macos-display-1".to_string(),
+            used_restore_token: false,
+            display_picker_shown: false,
+        };
+        let src = MacOsEncodedCaptureSource::from_reader(
+            info,
+            DirectVideoCodec::Hevc,
+            12_000,
+            Box::new(Cursor::new(Vec::<u8>::new())),
+            None,
+        );
+        assert_eq!(src.encoder_kind(), DirectEncoderKind::VideoToolbox);
+        assert!(src.encoder_kind().is_hardware());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_encoded_source_error_path_kills_child_before_joining_stderr_thread() {
+        use std::process::{Command, Stdio};
+
+        // Spawn a long-lived child holding stderr open; if next_encoded_frame joins stderr_thread
+        // before killing the child, this test would block for 30s.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep child");
+        let mut stderr = child.stderr.take().expect("stderr pipe");
+        let stderr_thread = thread::spawn(move || {
+            let mut out = String::new();
+            let _ = stderr.read_to_string(&mut out);
+            out
+        });
+
+        let info = CaptureSourceInfo {
+            kind: CaptureSourceKind::MacOsScreenCaptureKit,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            pixel_format: CapturePixelFormat::Nv12,
+            display_id: "macos-display-1".to_string(),
+            used_restore_token: false,
+            display_picker_shown: false,
+        };
+        // Truncated QMEH header triggers the `Err(err)` path in `next_encoded_frame`.
+        let mut src = MacOsEncodedCaptureSource {
+            info,
+            ready: None,
+            codec: DirectVideoCodec::Hevc,
+            hardware_accelerated: true,
+            current_bitrate_kbps: Arc::new(AtomicU32::new(12_000)),
+            max_frames: None,
+            frames_emitted: 0,
+            stopped: false,
+            start_instant: Instant::now(),
+            reader: Some(Box::new(Cursor::new(b"QME".to_vec()))),
+            stdin: Arc::new(Mutex::new(None)),
+            child: Some(child),
+            stderr_thread: Some(stderr_thread),
+        };
+
+        let started = Instant::now();
+        let err = src
+            .next_encoded_frame()
+            .expect_err("truncated header must return error");
+        assert!(matches!(err, CaptureError::Io(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "error path must kill child before joining stderr_thread (elapsed={:?})",
+            started.elapsed()
+        );
     }
 }

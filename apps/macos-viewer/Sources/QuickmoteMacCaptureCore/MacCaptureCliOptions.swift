@@ -60,6 +60,27 @@ public enum MacCapturePixelFormat: String, Equatable, Sendable {
     }
 }
 
+/// Video codec preference for `--encode` direct VideoToolbox streaming mode.
+public enum MacCaptureVideoCodec: String, Equatable, Sendable {
+    case auto = "auto"
+    case hevc = "hevc"
+    case h264 = "h264"
+
+    /// Parses a CLI codec argument (`auto`, `hevc`, `h265`, `h264`, or `avc`).
+    public init?(cliValue: String) {
+        switch cliValue.lowercased() {
+        case "auto":
+            self = .auto
+        case "hevc", "h265":
+            self = .hevc
+        case "h264", "avc":
+            self = .h264
+        default:
+            return nil
+        }
+    }
+}
+
 /// Errors produced when parsing `QuickmoteMacCapture` CLI arguments.
 public enum MacCaptureCliParseError: Error, Equatable, CustomStringConvertible {
     case unknownOption(String)
@@ -91,6 +112,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var displayId: UInt32?
     public var frames: UInt64
     public var hideCursor: Bool
+    public var encode: Bool
+    public var codec: MacCaptureVideoCodec
+    public var bitrateKbps: UInt32
+    public var gopSize: UInt32
     public var probeJson: Bool
     public var probeFrames: UInt32
     public var selfTest: Bool
@@ -105,6 +130,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         displayId: UInt32? = nil,
         frames: UInt64 = 0,
         hideCursor: Bool = false,
+        encode: Bool = false,
+        codec: MacCaptureVideoCodec = .hevc,
+        bitrateKbps: UInt32 = 15_000,
+        gopSize: UInt32 = 120,
         probeJson: Bool = false,
         probeFrames: UInt32 = 3,
         selfTest: Bool = false,
@@ -118,6 +147,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.displayId = displayId
         self.frames = frames
         self.hideCursor = hideCursor
+        self.encode = encode
+        self.codec = codec
+        self.bitrateKbps = bitrateKbps
+        self.gopSize = gopSize
         self.probeJson = probeJson
         self.probeFrames = probeFrames
         self.selfTest = selfTest
@@ -132,10 +165,14 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --height <u32>                Output frame height (0 = native display height, default: 0)
       --scale-percent <u32>         Scale native display resolution (50..100, default: 100)
       --fps <u32>                   Target frame rate (default: 60)
-      --pixel-format <nv12|bgra8>   Output pixel layout (default: nv12)
+      --pixel-format <nv12|bgra8>   Output pixel layout for raw QMMC mode (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
+      --encode                      Encode directly with VideoToolbox and stream QMEH packets
+      --codec <auto|hevc|h264>      Video codec for --encode mode (default: hevc)
+      --bitrate-kbps <u32>          Target bitrate in kbps for --encode mode (default: 15000)
+      --gop-size <u32>              Maximum keyframe interval in frames for --encode mode (default: 120)
       --probe-json                  Inspect macOS permissions/displays and emit sanitized JSON
       --probe-frames <u32>          Frames to capture during --probe-json (default: 3)
       --self-test                   Run deterministic offline self-test and exit
@@ -233,6 +270,33 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.unknownOption(token)
                 }
                 options.hideCursor = true
+
+            case "--encode":
+                guard inlineValue == nil else {
+                    throw MacCaptureCliParseError.unknownOption(token)
+                }
+                options.encode = true
+
+            case "--codec":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = MacCaptureVideoCodec(cliValue: raw) else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.codec = parsed
+
+            case "--bitrate-kbps":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = UInt32(raw), parsed > 0 else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.bitrateKbps = parsed
+
+            case "--gop-size":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = UInt32(raw), parsed > 0 else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.gopSize = parsed
 
             case "--probe-json":
                 guard inlineValue == nil else {

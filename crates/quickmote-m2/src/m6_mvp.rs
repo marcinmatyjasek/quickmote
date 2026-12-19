@@ -24,8 +24,8 @@ use quickmote_input::{
     LinuxToMacInputTranslator, MacKeyInput,
 };
 use quickmote_media::{
-    probe_ffmpeg_encoders, Codec, DecodedFrame, EncoderBackendKind, EncoderConfig, FrameTimestamps,
-    PixelFormat, RawFrame, VideoDimensions,
+    probe_ffmpeg_encoders, probe_ffmpeg_hwaccels, Codec, DecodedFrame, DecoderBackendKind,
+    EncoderBackendKind, EncoderConfig, FrameTimestamps, PixelFormat, RawFrame, VideoDimensions,
 };
 use quickmote_mvp::{
     default_config_dir, derive_confirmation_code, evaluate_performance_targets,
@@ -3300,14 +3300,55 @@ fn probe_encoder_capabilities() -> Vec<String> {
     caps
 }
 
-fn probe_decoder_capabilities() -> Vec<String> {
+/// Combines probed FFmpeg hardware accelerators and Linux GStreamer hardware decoder labels into
+/// a deduplicated diagnostics capability list, filtering out [`DecoderBackendKind::Fake`] and
+/// always retaining `"software-h264"` as the universal fallback.
+#[must_use]
+pub fn collect_decoder_capabilities_from_probes(
+    is_macos: bool,
+    ffmpeg_hwaccels: &[DecoderBackendKind],
+    gst_hw_decoders: &[String],
+) -> Vec<String> {
     let mut caps = Vec::new();
-    #[cfg(target_os = "macos")]
-    {
+    if is_macos {
         caps.push("videotoolbox-inproc".to_string());
     }
-    caps.push("software-h264".to_string());
+    for kind in ffmpeg_hwaccels {
+        if *kind == DecoderBackendKind::Fake {
+            continue;
+        }
+        let label = kind.as_str().to_string();
+        if !caps.contains(&label) {
+            caps.push(label);
+        }
+    }
+    for label in gst_hw_decoders {
+        if !label.is_empty() && !caps.contains(label) {
+            caps.push(label.clone());
+        }
+    }
+    if !caps.iter().any(|c| c == "software-h264") {
+        caps.push("software-h264".to_string());
+    }
     caps
+}
+
+/// Probes available local video decoder capabilities for `diagnostics` output, combining FFmpeg
+/// hardware accelerators, macOS in-process VideoToolbox, Linux GStreamer hardware decoders, and
+/// the software H.264 fallback.
+#[must_use]
+pub fn probe_decoder_capabilities() -> Vec<String> {
+    let ffmpeg_hwaccels = probe_ffmpeg_hwaccels();
+    #[cfg(target_os = "linux")]
+    let gst_hw_decoders = crate::sink::probe_linux_gst_hw_decoders();
+    #[cfg(not(target_os = "linux"))]
+    let gst_hw_decoders: Vec<String> = Vec::new();
+
+    collect_decoder_capabilities_from_probes(
+        cfg!(target_os = "macos"),
+        &ffmpeg_hwaccels,
+        &gst_hw_decoders,
+    )
 }
 
 fn measure_current_binary_size_mb() -> Result<f64, M2Error> {

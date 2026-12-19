@@ -1435,3 +1435,60 @@ fn resolve_paired_device_address_falls_back_to_tailscale_peer_discovery() {
     assert_eq!(resolved.ip().to_string(), ts_ip);
     assert_eq!(resolved.port(), 4433);
 }
+
+#[test]
+fn collect_decoder_capabilities_from_probes_includes_hw_ffmpeg_and_gst_alongside_software() {
+    use quickmote_m2::m6_mvp::{
+        collect_decoder_capabilities_from_probes, probe_decoder_capabilities,
+    };
+    use quickmote_media::DecoderBackendKind;
+
+    // Linux host with VA-API, NVENC/CUDA, and GStreamer hardware decoders; Fake must be filtered out
+    let linux_caps = collect_decoder_capabilities_from_probes(
+        false,
+        &[
+            DecoderBackendKind::VaApi,
+            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::Fake,
+            DecoderBackendKind::VaApi,
+        ],
+        &[
+            "gst-nvdec".to_string(),
+            "gst-vaapi".to_string(),
+            "gst-vulkan".to_string(),
+            "gst-vaapi".to_string(),
+        ],
+    );
+    assert_eq!(
+        linux_caps,
+        vec![
+            "vaapi".to_string(),
+            "nvenc".to_string(),
+            "gst-nvdec".to_string(),
+            "gst-vaapi".to_string(),
+            "gst-vulkan".to_string(),
+            "software-h264".to_string(),
+        ]
+    );
+
+    // macOS host includes videotoolbox-inproc plus probed accelerators and software-h264
+    let mac_caps =
+        collect_decoder_capabilities_from_probes(true, &[DecoderBackendKind::VideoToolbox], &[]);
+    assert_eq!(
+        mac_caps,
+        vec![
+            "videotoolbox-inproc".to_string(),
+            "videotoolbox".to_string(),
+            "software-h264".to_string(),
+        ]
+    );
+
+    // Host with no hardware decoders still retains software-h264 fallback
+    let sw_only = collect_decoder_capabilities_from_probes(false, &[DecoderBackendKind::Fake], &[]);
+    assert_eq!(sw_only, vec!["software-h264".to_string()]);
+
+    // Live probe always includes software-h264 and never includes fake
+    let live_caps = probe_decoder_capabilities();
+    assert!(live_caps.iter().any(|c| c == "software-h264"));
+    assert!(!live_caps.iter().any(|c| c == "fake"));
+}

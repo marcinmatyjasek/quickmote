@@ -1,21 +1,24 @@
 """Pure Python 3 standard-library core for Quickmote's native Linux GTK4 viewer.
 
-Implements binary stdin video/telemetry framing (``QM2F``/``QM2M``/``QM2E``),
-stdout remote input framing (``QM3P``/``QM3I``), coordinate/keycode/modifier
-conversions, EN/PL localization, local shortcuts, CLI argument parsing, and an
-offline self-test suite with zero GTK dependency.
+Implements binary stdin video/telemetry framing (``QM2F``/``QM2H``/``QM2M``/``QM2E``),
+stdout remote input framing (``QM3P``/``QM3I``/``QM3T``), async input pipe writing,
+GStreamer hardware decoder selection, coordinate/keycode/modifier conversions,
+EN/PL localization, local shortcuts, CLI argument parsing, and an offline
+self-test suite with zero GTK/GStreamer dependency.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import io
 import json
 import math
 import struct
 import threading
-from typing import Any, BinaryIO, Mapping, Optional, Sequence, Union
+import time
+from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
 
 
 # ---------------------------------------------------------------------------
@@ -24,16 +27,21 @@ from typing import Any, BinaryIO, Mapping, Optional, Sequence, Union
 
 PIPE_HEADER_BYTES = 8
 PIPE_MAGIC_FRAME = b"QM2F"
+PIPE_MAGIC_H264 = b"QM2H"
 PIPE_MAGIC_TELEMETRY = b"QM2M"
 PIPE_MAGIC_END_OF_STREAM = b"QM2E"
 
 PIPE_FRAME_SUBHEADER_BYTES = 24
+PIPE_H264_SUBHEADER_BYTES = 36
+PIPE_H264_FLAG_KEYFRAME = 0x01
+PIPE_H264_FLAG_HEVC = 0x02
 PIPE_MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 67_108_864 (64 MiB)
+PIPE_MAX_H264_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16_777_216 (16 MiB)
 PIPE_MAX_JSON_PAYLOAD_BYTES = 1 * 1024 * 1024  # 1_048_576 (1 MiB)
 
 
 class PipeProtocolError(ValueError):
-    """Raised when an incoming QM2F/QM2M/QM2E pipe packet is malformed."""
+    """Raised when an incoming QM2F/QM2H/QM2M/QM2E pipe packet is malformed."""
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,50 @@ class VideoFrame:
     @property
     def kind(self) -> str:
         return "frame"
+
+
+@dataclass(frozen=True)
+class EncodedVideoFrame:
+    """Compressed Annex-B H.264 or HEVC Access Unit received over ``QM2H``."""
+
+    sequence: int
+    width: int
+    height: int
+    is_keyframe: bool
+    is_hevc: bool
+    capture_us: int
+    encode_us: int
+    payload: bytes
+
+    @property
+    def kind(self) -> str:
+        return "encoded_frame"
+
+    @property
+    def codec(self) -> str:
+        return "hevc" if self.is_hevc else "h264"
+
+
+@dataclass(frozen=True)
+class DecodedNv12Frame:
+    """Decoded semi-planar NV12 video frame ready for zero-copy GTK4 presentation."""
+
+    sequence: int
+    width: int
+    height: int
+    y_stride: int
+    uv_stride: int
+    uv_offset: int
+    data: bytes
+    y_offset: int = 0
+    colorimetry: Optional[str] = None
+
+    @property
+    def kind(self) -> str:
+        return "nv12_frame"
+
+
+RenderableFrame = Union[VideoFrame, DecodedNv12Frame]
 
 
 @dataclass(frozen=True)
@@ -221,7 +273,7 @@ class EndOfStream:
         return "end_of_stream"
 
 
-PipePacket = Union[VideoFrame, TelemetrySnapshot, EndOfStream]
+PipePacket = Union[VideoFrame, EncodedVideoFrame, TelemetrySnapshot, EndOfStream]
 
 
 def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
@@ -235,6 +287,17 @@ def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
             raise PipeProtocolError(
                 f"QM2F payload length ({payload_len}) exceeds limit "
                 f"({PIPE_MAX_FRAME_PAYLOAD_BYTES} bytes)"
+            )
+    elif magic == PIPE_MAGIC_H264:
+        if payload_len <= PIPE_H264_SUBHEADER_BYTES:
+            raise PipeProtocolError(
+                f"QM2H payload length ({payload_len}) must exceed "
+                f"{PIPE_H264_SUBHEADER_BYTES}-byte subheader"
+            )
+        if payload_len > PIPE_MAX_H264_PAYLOAD_BYTES:
+            raise PipeProtocolError(
+                f"QM2H payload length ({payload_len}) exceeds limit "
+                f"({PIPE_MAX_H264_PAYLOAD_BYTES} bytes)"
             )
     elif magic == PIPE_MAGIC_TELEMETRY:
         if payload_len == 0:
@@ -277,6 +340,28 @@ def _decode_pipe_payload(magic: bytes, payload: bytes) -> PipePacket:
             height=height,
             capture_to_decode_us=capture_to_decode_us,
             bgra=bytes(payload[PIPE_FRAME_SUBHEADER_BYTES:]),
+        )
+
+    if magic == PIPE_MAGIC_H264:
+        if len(payload) <= PIPE_H264_SUBHEADER_BYTES:
+            raise PipeProtocolError("Truncated or empty QM2H Access Unit payload")
+        sequence, width, height, flags, capture_us, encode_us = struct.unpack_from(
+            "!QIIIQQ", payload, 0
+        )
+        if width == 0 or height == 0:
+            raise PipeProtocolError(
+                f"QM2H frame dimensions must be non-zero, got {width}x{height}"
+            )
+        au_payload = bytes(payload[PIPE_H264_SUBHEADER_BYTES:])
+        return EncodedVideoFrame(
+            sequence=sequence,
+            width=width,
+            height=height,
+            is_keyframe=bool(flags & PIPE_H264_FLAG_KEYFRAME),
+            is_hevc=bool(flags & PIPE_H264_FLAG_HEVC),
+            capture_us=capture_us,
+            encode_us=encode_us,
+            payload=au_payload,
         )
 
     if magic == PIPE_MAGIC_TELEMETRY:
@@ -837,6 +922,322 @@ def bgra_viewport_slice_bounds(
     return (start, max(0, end - start), stride)
 
 
+def nv12_viewport_crop(
+    frame: DecodedNv12Frame, src_x: int, src_y: int, src_w: int, src_h: int
+) -> tuple[int, int, int, int]:
+    """Computes even-aligned ``(crop_w, crop_h, y_offset, uv_offset)`` for zero-copy NV12 crop."""
+    if (
+        src_x == 0
+        and src_y == 0
+        and src_w == frame.width
+        and src_h == frame.height
+    ) or frame.width < 2 or frame.height < 2:
+        return (frame.width, frame.height, frame.y_offset, frame.uv_offset)
+
+    x = max(0, min(frame.width - 2, src_x)) & ~1
+    y = max(0, min(frame.height - 2, src_y)) & ~1
+    w = max(2, min(frame.width - x, src_w)) & ~1
+    h = max(2, min(frame.height - y, src_h)) & ~1
+    y_offset = frame.y_offset + y * frame.y_stride + x
+    uv_offset = frame.uv_offset + (y // 2) * frame.uv_stride + x
+    return (w, h, y_offset, uv_offset)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib GStreamer colorimetry -> CICP tuple mapper (for Gdk.CicpParams)
+# ---------------------------------------------------------------------------
+
+_GST_COLORIMETRY_PRESETS: dict[str, tuple[int, int, int, bool]] = {
+    "bt709": (1, 1, 1, False),
+    "bt709-full": (1, 1, 1, True),
+    "bt601": (6, 6, 6, False),
+    "bt601-full": (6, 6, 6, True),
+    "smpte170m": (6, 6, 6, False),
+    "smpte170m-full": (6, 6, 6, True),
+    "smpte240m": (7, 6, 6, False),
+    "bt2020": (9, 14, 9, False),
+    "bt2020-10": (9, 14, 9, False),
+    "bt2020-12": (9, 15, 9, False),
+    "srgb": (1, 13, 1, True),
+}
+
+# GStreamer GstVideoColorMatrix enum -> CICP matrix_coefficients (GTK4 supported set)
+_GST_MATRIX_TO_CICP: dict[int, int] = {
+    3: 1,  # GST_VIDEO_COLOR_MATRIX_BT709 -> BT.709
+    4: 6,  # GST_VIDEO_COLOR_MATRIX_BT601 -> SMPTE 170M / BT.601
+    5: 6,  # GST_VIDEO_COLOR_MATRIX_SMPTE240M -> closest GTK4-supported BT.601 matrix
+    6: 9,  # GST_VIDEO_COLOR_MATRIX_BT2020 -> BT.2020 NCL
+}
+
+# GStreamer GstVideoTransferFunction enum -> CICP transfer_function (GTK4 supported set)
+_GST_TRANSFER_TO_CICP: dict[int, int] = {
+    1: 8,   # GAMMA10 -> linear
+    4: 4,   # GAMMA22 -> gamma 2.2
+    5: 1,   # BT709 -> BT.709
+    6: 6,   # SMPTE240M -> closest GTK4-supported SMPTE 170M transfer
+    7: 13,  # SRGB -> sRGB
+    8: 5,   # GAMMA28 -> gamma 2.8
+    11: 15, # BT2020_12 -> BT.2020 12-bit
+    13: 14, # BT2020_10 -> BT.2020 10-bit
+    14: 16, # SMPTE2084 -> PQ
+    15: 18, # ARIB_STD_B67 -> HLG
+    16: 6,  # BT601 -> SMPTE 170M / BT.601
+}
+
+# GStreamer GstVideoColorPrimaries enum -> CICP color_primaries (GTK4 supported set)
+_GST_PRIMARIES_TO_CICP: dict[int, int] = {
+    1: 1,   # BT709
+    3: 5,   # BT470BG
+    4: 6,   # SMPTE170M
+    5: 7,   # SMPTE240M
+    7: 9,   # BT2020
+    11: 12, # SMPTEEG432 (Display P3)
+}
+
+
+def parse_gst_colorimetry(
+    colorimetry_str: Optional[str],
+) -> tuple[int, int, int, bool]:
+    """Maps a GStreamer caps ``colorimetry`` string to ``(primaries, transfer, matrix, is_full_range)``.
+
+    Defaults to BT.709 narrow ``(1, 1, 1, False)`` when ``colorimetry_str`` is absent,
+    empty, or unrecognized. Supports named presets (``bt709``, ``bt601``, ``smpte170m``,
+    ``bt2020``, ``srgb``, and ``*-full`` variants) as well as GStreamer's 4-field
+    ``range:matrix:transfer:primaries`` numeric representation.
+    """
+    if not colorimetry_str or not isinstance(colorimetry_str, str):
+        return (1, 1, 1, False)
+
+    norm = colorimetry_str.strip().lower()
+    if not norm:
+        return (1, 1, 1, False)
+
+    preset = _GST_COLORIMETRY_PRESETS.get(norm)
+    if preset is not None:
+        return preset
+
+    parts = norm.split(":")
+    if len(parts) == 4:
+        try:
+            gst_range, gst_matrix, gst_transfer, gst_primaries = (
+                int(p) for p in parts
+            )
+        except ValueError:
+            return (1, 1, 1, False)
+
+        # GST_VIDEO_COLOR_RANGE_0_255 == 1 (full); GST_VIDEO_COLOR_RANGE_16_235 == 2 (narrow)
+        is_full_range = gst_range == 1
+        matrix = _GST_MATRIX_TO_CICP.get(gst_matrix, 1)
+        transfer = _GST_TRANSFER_TO_CICP.get(gst_transfer, 1)
+        primaries = _GST_PRIMARIES_TO_CICP.get(gst_primaries, 1)
+        return (primaries, transfer, matrix, is_full_range)
+
+    return (1, 1, 1, False)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib GStreamer hardware decoder pipeline selector (zero GI import)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GstDecoderSpec:
+    """Selected GStreamer video decoder pipeline specification."""
+
+    codec: str
+    parser: str
+    decoder: str
+    backend_name: str
+    hardware_accelerated: bool
+    needs_cuda_download: bool
+    needs_vulkan_download: bool
+    needs_videoconvert: bool
+    decoder_props: dict[str, Any]
+
+
+_NVDEC_PROPS: dict[str, Any] = {
+    "max-display-delay": 0,
+    "discard-corrupted-frames": True,
+    "max-errors": -1,
+}
+
+_LIBAV_PROPS: dict[str, Any] = {
+    "max-threads": 1,
+}
+
+
+def select_gst_decoder_spec(
+    codec: str, available_elements: Iterable[str]
+) -> Optional[GstDecoderSpec]:
+    """Selects the highest-priority GStreamer H.264/HEVC decoder from ``available_elements``.
+
+    Preference order:
+    ``nvh264dec``/``nvh265dec`` -> ``vah264dec``/``vah265dec`` ->
+    ``vulkanh264dec``/``vulkanh265dec`` -> ``avdec_h264``/``avdec_h265``.
+    Returns ``None`` if ``appsrc``, the codec parser, or any supported decoder is missing.
+    """
+    codec_norm = codec.strip().lower()
+    if codec_norm == "h265":
+        codec_norm = "hevc"
+    if codec_norm not in ("h264", "hevc"):
+        return None
+
+    avail = set(available_elements)
+    parser = "h264parse" if codec_norm == "h264" else "h265parse"
+    if "appsrc" not in avail or parser not in avail:
+        return None
+
+    if codec_norm == "h264":
+        candidates: list[tuple[str, str, bool, dict[str, Any], bool]] = [
+            ("nvh264dec", "nvdec", True, dict(_NVDEC_PROPS), False),
+            ("vah264dec", "vaapi", True, {}, False),
+            ("vulkanh264dec", "vulkan", True, {}, False),
+            ("avdec_h264", "libav", False, dict(_LIBAV_PROPS), True),
+        ]
+    else:
+        candidates = [
+            ("nvh265dec", "nvdec", True, dict(_NVDEC_PROPS), False),
+            ("vah265dec", "vaapi", True, {}, False),
+            ("vulkanh265dec", "vulkan", True, {}, False),
+            ("avdec_h265", "libav", False, dict(_LIBAV_PROPS), True),
+        ]
+
+    for decoder, backend_name, hw_accel, props, needs_vc in candidates:
+        if decoder in avail:
+            return GstDecoderSpec(
+                codec=codec_norm,
+                parser=parser,
+                decoder=decoder,
+                backend_name=backend_name,
+                hardware_accelerated=hw_accel,
+                needs_cuda_download=(
+                    decoder in ("nvh264dec", "nvh265dec") and "cudadownload" in avail
+                ),
+                needs_vulkan_download=(
+                    decoder in ("vulkanh264dec", "vulkanh265dec")
+                    and "vulkandownload" in avail
+                ),
+                needs_videoconvert=needs_vc,
+                decoder_props=props,
+            )
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Async non-blocking stdout input pipe writer with latest-wins QM3P coalescing
+# ---------------------------------------------------------------------------
+
+
+class InputPipeWriter:
+    """Async background-thread writer for stdout ``QM3P``/``QM3I``/``QM3T`` packets.
+
+    Coalesces consecutive ``QM3P`` pointer packets (latest-wins) while preserving
+    strict ordering ahead of discrete ``QM3I`` and ``QM3T`` packets, and never
+    blocks the caller thread on pipe I/O.
+    """
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self._cond = threading.Condition(threading.Lock())
+        self._queue: deque[bytes] = deque()
+        self._writing = False
+        self._stop_requested = False
+        self._closed = False
+        self._events_sent = 0
+        self._coalesced_pointers = 0
+        self._thread = threading.Thread(
+            target=self._writer_loop,
+            name="quickmote-input-writer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def events_sent(self) -> int:
+        with self._cond:
+            return self._events_sent
+
+    @property
+    def coalesced_pointers(self) -> int:
+        with self._cond:
+            return self._coalesced_pointers
+
+    @property
+    def is_closed(self) -> bool:
+        with self._cond:
+            return self._closed
+
+    def write_packet(self, packet: bytes) -> bool:
+        """Enqueues a framed packet without blocking; returns ``False`` if closed."""
+        with self._cond:
+            if self._closed or self._stop_requested:
+                return False
+            if (
+                packet[:4] == PIPE_MAGIC_INPUT_POINTER
+                and self._queue
+                and self._queue[-1][:4] == PIPE_MAGIC_INPUT_POINTER
+            ):
+                self._queue[-1] = packet
+                self._coalesced_pointers += 1
+            else:
+                self._queue.append(packet)
+            self._cond.notify()
+            return True
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Waits until all queued packets have been written or the pipe closes."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while (self._queue or self._writing) and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Flushes queued packets and stops the background writer thread."""
+        with self._cond:
+            self._stop_requested = True
+            self._cond.notify_all()
+        self._thread.join(timeout=max(0.0, timeout))
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._stop_requested:
+                    self._cond.wait()
+                if not self._queue and self._stop_requested:
+                    self._closed = True
+                    self._cond.notify_all()
+                    return
+                batch = list(self._queue)
+                self._queue.clear()
+                self._writing = True
+
+            payload = batch[0] if len(batch) == 1 else b"".join(batch)
+            try:
+                self._stream.write(payload)
+                self._stream.flush()
+            except (BrokenPipeError, OSError):
+                with self._cond:
+                    self._closed = True
+                    self._writing = False
+                    self._queue.clear()
+                    self._cond.notify_all()
+                return
+
+            with self._cond:
+                self._events_sent += len(batch)
+                self._writing = False
+                if not self._queue:
+                    self._cond.notify_all()
+
+
 def map_view_to_normalized_viewport(
     view_x: float,
     view_y: float,
@@ -1395,7 +1796,7 @@ class LatestFrameMailbox:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._frame: Optional[VideoFrame] = None
+        self._frame: Optional[RenderableFrame] = None
         self._telemetry: Optional[TelemetrySnapshot] = None
         self._ended: bool = False
         self._error: Optional[str] = None
@@ -1406,7 +1807,7 @@ class LatestFrameMailbox:
         with self._lock:
             return self._dropped_ui_frames
 
-    def put_frame(self, frame: VideoFrame) -> None:
+    def put_frame(self, frame: RenderableFrame) -> None:
         with self._lock:
             if self._frame is not None:
                 self._dropped_ui_frames += 1
@@ -1427,7 +1828,7 @@ class LatestFrameMailbox:
     def take_pending(
         self,
     ) -> tuple[
-        Optional[VideoFrame], Optional[TelemetrySnapshot], bool, Optional[str]
+        Optional[RenderableFrame], Optional[TelemetrySnapshot], bool, Optional[str]
     ]:
         with self._lock:
             frame = self._frame
@@ -1499,6 +1900,58 @@ def run_self_test() -> dict[str, Any]:
     assert PipeProtocolDecoder.read_next_packet(stream) is None
     checks.append("pipe_protocol_qm2f_qm2m_qm2e")
 
+    # 1b. QM2H compressed H.264/HEVC round-trip & GStreamer decoder spec selection
+    h264_au = b"\x00\x00\x00\x01\x67\x64\x00\x1f\x00\x00\x00\x01\x65\x88\x84"
+    hevc_au = b"\x00\x00\x00\x01\x40\x01\x0c\x01\x00\x00\x00\x01\x26\x01\xaf"
+    qm2h_h264_body = (
+        struct.pack("!QIIIQQ", 101, 1920, 1080, PIPE_H264_FLAG_KEYFRAME, 1200, 2300)
+        + h264_au
+    )
+    qm2h_hevc_body = (
+        struct.pack(
+            "!QIIIQQ",
+            102,
+            5120,
+            1440,
+            PIPE_H264_FLAG_KEYFRAME | PIPE_H264_FLAG_HEVC,
+            1500,
+            3100,
+        )
+        + hevc_au
+    )
+    qm2h_wire = (
+        PIPE_MAGIC_H264
+        + struct.pack("!I", len(qm2h_h264_body))
+        + qm2h_h264_body
+        + PIPE_MAGIC_H264
+        + struct.pack("!I", len(qm2h_hevc_body))
+        + qm2h_hevc_body
+    )
+    dec_h = PipeProtocolDecoder()
+    decoded_h: list[PipePacket] = []
+    for i in range(0, len(qm2h_wire), 11):
+        decoded_h.extend(dec_h.push(qm2h_wire[i : i + 11]))
+    assert len(decoded_h) == 2
+    assert isinstance(decoded_h[0], EncodedVideoFrame)
+    assert decoded_h[0].is_keyframe and not decoded_h[0].is_hevc
+    assert decoded_h[0].payload == h264_au
+    assert isinstance(decoded_h[1], EncodedVideoFrame)
+    assert decoded_h[1].is_keyframe and decoded_h[1].is_hevc
+    assert decoded_h[1].payload == hevc_au
+    h_stream = io.BytesIO(qm2h_wire)
+    assert PipeProtocolDecoder.read_next_packet(h_stream) == decoded_h[0]
+    assert PipeProtocolDecoder.read_next_packet(h_stream) == decoded_h[1]
+    assert PipeProtocolDecoder.read_next_packet(h_stream) is None
+    spec_nv = select_gst_decoder_spec(
+        "hevc", {"appsrc", "h265parse", "nvh265dec", "cudadownload", "avdec_h265"}
+    )
+    assert spec_nv is not None and spec_nv.decoder == "nvh265dec"
+    assert spec_nv.needs_cuda_download and spec_nv.decoder_props["max-display-delay"] == 0
+    assert parse_gst_colorimetry(None) == (1, 1, 1, False)
+    assert parse_gst_colorimetry("bt601") == (6, 6, 6, False)
+    assert parse_gst_colorimetry("1:3:5:1") == (1, 1, 1, True)
+    checks.append("pipe_protocol_qm2h_and_gst_selector")
+
     # 2. Input pipe encoding (QM3P + QM3I with Polish diacritics)
     ptr = InputPipeEncoder.encode_pointer(32768, 16384, 1000)
     assert len(ptr) == 20 and ptr[:4] == PIPE_MAGIC_INPUT_POINTER
@@ -1553,10 +2006,18 @@ def run_self_test() -> dict[str, Any]:
     assert matcher.match(MODIFIER_CTRL, 46) is None
     mailbox = LatestFrameMailbox()
     mailbox.put_frame(decoded_inc[0])
-    mailbox.put_frame(decoded_inc[0])
+    nv12_sample = DecodedNv12Frame(2, 4, 4, 4, 4, 16, bytes(24))
+    mailbox.put_frame(nv12_sample)
     assert mailbox.dropped_ui_frames == 1
-    assert mailbox.take_pending()[0] == decoded_inc[0]
-    checks.append("shortcuts_and_mailbox")
+    assert mailbox.take_pending()[0] == nv12_sample
+    buf_out = io.BytesIO()
+    async_writer = InputPipeWriter(buf_out)
+    assert async_writer.write_packet(ptr)
+    assert async_writer.write_packet(btn)
+    assert async_writer.flush(timeout=2.0)
+    async_writer.close(timeout=2.0)
+    assert buf_out.getvalue() == ptr + btn
+    checks.append("shortcuts_mailbox_and_async_input_writer")
 
     return {
         "status": "ok",

@@ -15,6 +15,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertFalse(options.probeJson)
         XCTAssertEqual(options.probeFrames, 3)
         XCTAssertFalse(options.selfTest)
+        XCTAssertFalse(options.encode)
+        XCTAssertEqual(options.codec, .hevc)
+        XCTAssertEqual(options.bitrateKbps, 15_000)
+        XCTAssertEqual(options.gopSize, 120)
     }
 
     func testParsesAllSupportedFlags() throws {
@@ -26,6 +30,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             "--pixel-format", "bgra8",
             "--display-id", "69733248",
             "--frames", "120",
+            "--encode",
+            "--codec", "h264",
+            "--bitrate-kbps", "22000",
+            "--gop-size", "90",
             "--probe-json",
             "--probe-frames", "5",
             "--self-test",
@@ -38,6 +46,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertEqual(options.pixelFormat, .bgra8)
         XCTAssertEqual(options.displayId, 69_733_248)
         XCTAssertEqual(options.frames, 120)
+        XCTAssertTrue(options.encode)
+        XCTAssertEqual(options.codec, .h264)
+        XCTAssertEqual(options.bitrateKbps, 22_000)
+        XCTAssertEqual(options.gopSize, 90)
         XCTAssertTrue(options.probeJson)
         XCTAssertEqual(options.probeFrames, 5)
         XCTAssertTrue(options.selfTest)
@@ -52,6 +64,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             "--pixel-format=nv12",
             "--display-id=1",
             "--frames=10",
+            "--encode",
+            "--codec=auto",
+            "--bitrate-kbps=18500",
+            "--gop-size=60",
             "--probe-frames=2",
         ])
 
@@ -62,6 +78,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertEqual(options.pixelFormat, .nv12)
         XCTAssertEqual(options.displayId, 1)
         XCTAssertEqual(options.frames, 10)
+        XCTAssertTrue(options.encode)
+        XCTAssertEqual(options.codec, .auto)
+        XCTAssertEqual(options.bitrateKbps, 18_500)
+        XCTAssertEqual(options.gopSize, 60)
         XCTAssertEqual(options.probeFrames, 2)
     }
 
@@ -96,6 +116,31 @@ final class MacCaptureCliOptionsTests: XCTestCase {
                     .invalidValue(option: "--scale-percent", value: invalidScale)
                 )
             }
+        }
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--codec", "vp9"])) { error in
+            XCTAssertEqual(
+                error as? MacCaptureCliParseError,
+                .invalidValue(option: "--codec", value: "vp9")
+            )
+        }
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--bitrate-kbps", "0"])) { error in
+            XCTAssertEqual(
+                error as? MacCaptureCliParseError,
+                .invalidValue(option: "--bitrate-kbps", value: "0")
+            )
+        }
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--gop-size", "0"])) { error in
+            XCTAssertEqual(
+                error as? MacCaptureCliParseError,
+                .invalidValue(option: "--gop-size", value: "0")
+            )
+        }
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--encode=true"])) { error in
+            XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--encode=true"))
         }
     }
 }

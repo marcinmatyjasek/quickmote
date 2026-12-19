@@ -1,14 +1,17 @@
 //! Integration tests for macOS ScreenCaptureKit `QMMC` framing, control-line parsing,
 //! binary resolution, and [`MacOsScreenCaptureSource`].
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use quickmote_capture::{
-    encode_qmmc_frame, parse_macos_capture_control_line, read_next_qmmc_frame,
-    resolve_macos_capture_binary, CaptureError, CapturePixelFormat, CaptureSourceInfo,
-    CaptureSourceKind, CapturedFrame, FrameSource, MacOsCaptureConfig, MacOsScreenCaptureSource,
-    QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
+    encode_qmmc_frame, parse_macos_capture_control_line, parse_macos_encoded_ready_line,
+    read_next_qmmc_frame, resolve_macos_capture_binary, CaptureError, CapturePixelFormat,
+    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectVideoCodec, EncodedFrameSource,
+    FrameSource, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
+    MacOsScreenCaptureSource, ENCODED_FRAME_FLAG_HEVC, ENCODED_FRAME_FLAG_KEYFRAME,
+    ENCODED_FRAME_MAGIC, QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
 };
 
 #[test]
@@ -403,4 +406,257 @@ fn connect_streams_live_frame_from_built_swift_helper_when_available() {
         }
         Err(other) => panic!("unexpected macOS live capture error: {other}"),
     }
+}
+
+/// Thread-safe in-memory [`Write`] sink for verifying control commands written to `stdin`.
+#[derive(Clone, Default)]
+struct SharedVecWriter {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl SharedVecWriter {
+    fn contents_utf8(&self) -> String {
+        let guard = self.buf.lock().unwrap();
+        String::from_utf8(guard.clone()).expect("control commands must be valid UTF-8")
+    }
+}
+
+impl Write for SharedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.buf.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn build_qmeh_packet(flags: u32, capture_us: u64, encode_us: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(28 + payload.len());
+    out.extend_from_slice(ENCODED_FRAME_MAGIC);
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&capture_us.to_le_bytes());
+    out.extend_from_slice(&encode_us.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn parses_ready_encoded_and_error_control_lines() {
+    let hevc = parse_macos_encoded_ready_line(
+        "READY_ENCODED width=5120 height=1440 fps=60 codec=hevc display_id=3 displays=2 scale=2.0 hw=true",
+    )
+    .expect("valid READY_ENCODED HEVC line");
+    assert_eq!(hevc.width, 5120);
+    assert_eq!(hevc.height, 1440);
+    assert_eq!(hevc.fps, 60);
+    assert_eq!(hevc.codec, DirectVideoCodec::Hevc);
+    assert_eq!(hevc.display_id, 3);
+    assert_eq!(hevc.display_count, 2);
+    assert!((hevc.scale_factor - 2.0).abs() < f64::EPSILON);
+    assert!(hevc.hardware_accelerated);
+
+    let h264_sw = parse_macos_encoded_ready_line(
+        "READY_ENCODED width=1920 height=1080 fps=30 codec=h264 display_id=1 displays=1 scale=1.0 hw=false",
+    )
+    .expect("valid READY_ENCODED H.264 line");
+    assert_eq!(h264_sw.width, 1920);
+    assert_eq!(h264_sw.height, 1080);
+    assert_eq!(h264_sw.fps, 30);
+    assert_eq!(h264_sw.codec, DirectVideoCodec::H264);
+    assert_eq!(h264_sw.display_id, 1);
+    assert_eq!(h264_sw.display_count, 1);
+    assert!((h264_sw.scale_factor - 1.0).abs() < f64::EPSILON);
+    assert!(!h264_sw.hardware_accelerated);
+
+    // Rejects odd dimensions, unknown codec, missing hw flag, and wrong prefix
+    assert!(parse_macos_encoded_ready_line(
+        "READY_ENCODED width=1921 height=1080 fps=60 codec=hevc display_id=1 displays=1 scale=1.0 hw=true"
+    )
+    .is_err());
+    assert!(parse_macos_encoded_ready_line(
+        "READY_ENCODED width=1920 height=1080 fps=60 codec=vp9 display_id=1 displays=1 scale=1.0 hw=true"
+    )
+    .is_err());
+    assert!(parse_macos_encoded_ready_line(
+        "READY_ENCODED width=1920 height=1080 fps=60 codec=hevc display_id=1 displays=1 scale=1.0"
+    )
+    .is_err());
+    assert!(parse_macos_encoded_ready_line(
+        "READY width=1920 height=1080 fps=60 pixel_format=nv12 display_id=1 displays=1 scale=1.0"
+    )
+    .is_err());
+
+    // Structured ERROR lines map to typed CaptureError variants
+    assert!(matches!(
+        parse_macos_encoded_ready_line(
+            "ERROR code=permission_denied detail=Screen Recording permission not granted"
+        ),
+        Err(CaptureError::PermissionDenied(msg)) if msg.contains("Screen Recording")
+    ));
+    assert!(matches!(
+        parse_macos_encoded_ready_line(
+            "ERROR code=session_locked detail=screen is locked"
+        ),
+        Err(CaptureError::SessionLocked(msg)) if msg.contains("locked")
+    ));
+    assert!(matches!(
+        parse_macos_encoded_ready_line("ERROR code=no_display detail=no displays"),
+        Err(CaptureError::HeadlessNoVirtualOutput(msg)) if msg.contains("no displays")
+    ));
+    assert!(matches!(
+        parse_macos_encoded_ready_line(
+            "ERROR code=backend_unavailable detail=VideoToolbox failed"
+        ),
+        Err(CaptureError::BackendUnavailable(msg)) if msg.contains("VideoToolbox")
+    ));
+    assert!(matches!(
+        parse_macos_encoded_ready_line("ERROR code=invalid_config detail=bad bitrate"),
+        Err(CaptureError::InvalidConfig(msg)) if msg.contains("bad bitrate")
+    ));
+}
+
+#[test]
+fn macos_encoded_source_reads_h264_and_hevc_qmeh_packets_and_forwards_control_commands() {
+    // 1. HEVC stream: keyframe (flags = KEYFRAME | HEVC) followed by delta (flags = HEVC)
+    let hevc_kf_payload = vec![
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01,
+    ];
+    let hevc_delta_payload = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xAA, 0xBB];
+
+    let mut hevc_wire = build_qmeh_packet(
+        ENCODED_FRAME_FLAG_KEYFRAME | ENCODED_FRAME_FLAG_HEVC,
+        1_200,
+        2_300,
+        &hevc_kf_payload,
+    );
+    hevc_wire.extend_from_slice(&build_qmeh_packet(
+        ENCODED_FRAME_FLAG_HEVC,
+        800,
+        1_400,
+        &hevc_delta_payload,
+    ));
+
+    let info = CaptureSourceInfo {
+        kind: CaptureSourceKind::MacOsScreenCaptureKit,
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Nv12,
+        display_id: "macos-display-1:videotoolbox-hevc (2560x1440@2.0x)".into(),
+        used_restore_token: false,
+        display_picker_shown: false,
+    };
+    let writer = SharedVecWriter::default();
+
+    let mut source = MacOsEncodedCaptureSource::from_reader(
+        info.clone(),
+        DirectVideoCodec::Hevc,
+        15_000,
+        Box::new(Cursor::new(hevc_wire)),
+        Some(Box::new(writer.clone())),
+    );
+
+    assert_eq!(source.info(), &info);
+    assert_eq!(source.codec(), DirectVideoCodec::Hevc);
+    assert_eq!(source.initial_bitrate_kbps(), Some(15_000));
+    assert!(source.encoder_kind().is_hardware());
+
+    let f0 = source.next_encoded_frame().expect("HEVC keyframe");
+    assert_eq!(f0.sequence, 0);
+    assert!(f0.is_keyframe);
+    assert_eq!(f0.capture_duration_us(), 1_200);
+    assert_eq!(f0.encode_duration_us(), 2_300);
+    assert_eq!(f0.payload, hevc_kf_payload);
+
+    // Trigger keyframe & bitrate changes via both direct methods and thread-safe triggers
+    source.request_keyframe().expect("request_keyframe");
+    source.set_bitrate_kbps(12_000).expect("set_bitrate_kbps");
+    assert_eq!(
+        source.set_bitrate_kbps(0),
+        Err(CaptureError::InvalidConfig(
+            "live bitrate_kbps must be greater than zero".into()
+        ))
+    );
+
+    let kf_trigger = source.keyframe_trigger().expect("keyframe_trigger present");
+    kf_trigger().expect("keyframe_trigger invocation");
+
+    let br_trigger = source.bitrate_trigger().expect("bitrate_trigger present");
+    br_trigger(20_000).expect("bitrate_trigger invocation");
+    assert!(matches!(br_trigger(0), Err(CaptureError::InvalidConfig(_))));
+    assert_eq!(source.initial_bitrate_kbps(), Some(20_000));
+
+    let f1 = source.next_encoded_frame().expect("HEVC delta frame");
+    assert_eq!(f1.sequence, 1);
+    assert!(!f1.is_keyframe);
+    assert_eq!(f1.capture_duration_us(), 800);
+    assert_eq!(f1.encode_duration_us(), 1_400);
+    assert_eq!(f1.payload, hevc_delta_payload);
+
+    let stop_trigger = source.stop_trigger().expect("stop_trigger present");
+    stop_trigger();
+    source.stop();
+    assert_eq!(source.next_encoded_frame(), Err(CaptureError::EndOfStream));
+    assert_eq!(source.request_keyframe(), Err(CaptureError::EndOfStream));
+    assert_eq!(kf_trigger(), Err(CaptureError::EndOfStream));
+    assert_eq!(br_trigger(10_000), Err(CaptureError::EndOfStream));
+
+    assert_eq!(
+        writer.contents_utf8(),
+        "KEYFRAME\nBITRATE 12000\nKEYFRAME\nBITRATE 20000\nSTOP\n"
+    );
+
+    // 2. H.264 stream: keyframe (flags = KEYFRAME) followed by delta (flags = 0) and clean EOF
+    let h264_kf = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    ];
+    let h264_delta = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A];
+    let mut h264_wire = build_qmeh_packet(ENCODED_FRAME_FLAG_KEYFRAME, 500, 1_100, &h264_kf);
+    h264_wire.extend_from_slice(&build_qmeh_packet(0, 400, 900, &h264_delta));
+
+    let mut h264_source = MacOsEncodedCaptureSource::from_reader(
+        info,
+        DirectVideoCodec::H264,
+        8_000,
+        Box::new(Cursor::new(h264_wire)),
+        None,
+    );
+    assert_eq!(h264_source.codec(), DirectVideoCodec::H264);
+    assert_eq!(h264_source.initial_bitrate_kbps(), Some(8_000));
+
+    let h0 = h264_source.next_encoded_frame().expect("H.264 keyframe");
+    assert_eq!(h0.sequence, 0);
+    assert!(h0.is_keyframe);
+    assert_eq!(h0.payload, h264_kf);
+
+    let h1 = h264_source.next_encoded_frame().expect("H.264 delta");
+    assert_eq!(h1.sequence, 1);
+    assert!(!h1.is_keyframe);
+    assert_eq!(h1.payload, h264_delta);
+
+    assert_eq!(
+        h264_source.next_encoded_frame(),
+        Err(CaptureError::EndOfStream)
+    );
+    h264_source.stop();
+    assert_eq!(
+        h264_source.next_encoded_frame(),
+        Err(CaptureError::EndOfStream)
+    );
+}
+
+#[test]
+fn macos_encoded_connect_validates_config_or_platform() {
+    let bad = MacOsEncodedConfig {
+        fps: 0,
+        ..MacOsEncodedConfig::default()
+    };
+    let result = MacOsEncodedCaptureSource::connect(bad);
+    #[cfg(target_os = "macos")]
+    assert!(matches!(result, Err(CaptureError::InvalidConfig(_))));
+    #[cfg(not(target_os = "macos"))]
+    assert!(matches!(result, Err(CaptureError::UnsupportedPlatform(_))));
 }

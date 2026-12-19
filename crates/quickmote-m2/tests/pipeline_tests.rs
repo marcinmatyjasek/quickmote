@@ -1188,6 +1188,7 @@ async fn host_encoded_stream_streams_h264_and_handles_direct_keyframe_trigger() 
             max_frames: 0,
             warnings: Vec::new(),
             quality_profile: quickmote_media::QualityProfile::Auto,
+            initial_bitrate_kbps: None,
         },
         Box::new(quickmote_input::NoopInputInjector::new()),
         None,

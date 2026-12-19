@@ -11,28 +11,36 @@
 //! - FFmpeg decoder CLI generation for both H.264 and HEVC streams (Linux client HEVC support).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use quickmote_m2::runner::{FramePacingTracker, LiveHostAbrState, FRAME_STUTTER_THRESHOLD_US};
+use quickmote_capture::{CapturePixelFormat, SyntheticFrameSource, SyntheticSourceConfig};
+use quickmote_input::NoopInputInjector;
+use quickmote_m2::runner::{
+    resolve_host_abr_initial_bitrate_kbps, run_client_stream, run_host_stream_with_input,
+    select_linux_passthrough_decoder_backend, should_use_encoded_passthrough, FramePacingTracker,
+    HostStreamRunParams, LiveHostAbrState, FRAME_STUTTER_THRESHOLD_US,
+};
 use quickmote_m2::{
     help_text, negotiation_offer_for_codec, parse_args, recommended_bitrate_kbps, CliAction,
-    ResolutionScaleChoice, ViewerTelemetry,
+    DecoderChoice, FrameSink, M2Error, RenderSinkChoice, ResolutionScaleChoice, ViewerTelemetry,
 };
 use quickmote_media::{
-    build_ffmpeg_decoder_args_for_codec, Codec, DecoderBackendKind, DecoderConfig,
-    DecoderSelectionPolicy, EncoderBackendKind, PixelFormat, QualityProfile, VideoDimensions,
+    build_ffmpeg_decoder_args_for_codec, Codec, DecodedFrame, DecoderBackendKind, DecoderConfig,
+    DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig, FakeVideoEncoder,
+    MediaError, PixelFormat, QualityProfile, RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
 };
 use quickmote_protocol::{
     decode_control_message, encode_control_message, ControlMessage, FeatureFlags,
     FrameReassemblerConfig, KeyframeRequestReason,
 };
 use quickmote_transport::{
-    ClientConnectConfig, ClientVideoSession, HostControlEvent, HostStreamConfig,
+    ClientConnectConfig, ClientRecvEvent, ClientVideoSession, HostControlEvent, HostStreamConfig,
     HostTransportStats, IncomingPeerConnectionWithState, NetworkPolicy, QuicVideoServer,
     TransportError, TrustPolicy, VideoStreamParams,
 };
+use tokio::sync::{oneshot, watch, Notify};
 
 #[test]
 fn recommended_bitrate_scales_with_resolution_fps_and_codec() {
@@ -670,4 +678,583 @@ fn live_host_abr_gentler_backoff_and_cooldown_prevent_rapid_bitrate_collapse() {
     let (prev3, next3, _, _) = abr.update(s3, 5).expect("mild loss triggers -12% backoff");
     assert_eq!(prev3, 24_960);
     assert_eq!(next3, (24_960 * 88) / 100);
+}
+
+#[test]
+fn host_stream_run_params_explicit_initial_bitrate_anchors_live_abr_cap() {
+    let base_stats = HostTransportStats {
+        rtt: Duration::from_millis(8),
+        cwnd_bytes: 512_000,
+        sent_packets: 0,
+        lost_packets: 0,
+        congestion_events: 0,
+        datagram_send_buffer_space: 2 * 1024 * 1024,
+    };
+
+    // High-resolution 5120x1440@60 HEVC normally recommends >= 40_000 kbps, but an explicit
+    // --bitrate-kbps cap of 6_000 kbps must anchor LiveHostAbrState so ABR never exceeds it.
+    let explicit_params = HostStreamRunParams {
+        video: VideoStreamParams {
+            width: 5120,
+            height: 1440,
+            fps: 60,
+            encoder_backend: EncoderBackendKind::VideoToolbox,
+            hardware_accelerated: true,
+        },
+        max_frames: 0,
+        warnings: Vec::new(),
+        quality_profile: QualityProfile::MaximumQuality,
+        initial_bitrate_kbps: Some(6_000),
+    };
+    let resolved_explicit = resolve_host_abr_initial_bitrate_kbps(&explicit_params, Codec::Hevc);
+    assert_eq!(resolved_explicit, 6_000);
+
+    let mut abr = LiveHostAbrState::new(resolved_explicit, base_stats);
+    assert_eq!(abr.current_bitrate_kbps(), 6_000);
+    // Clean intervals must not ramp above the explicit 6_000 kbps cap.
+    for tick in 1..=6u64 {
+        let stats = HostTransportStats {
+            sent_packets: tick * 100,
+            ..base_stats
+        };
+        assert!(abr.update(stats, 0).is_none());
+        assert_eq!(abr.current_bitrate_kbps(), 6_000);
+    }
+
+    // Without an explicit bitrate cap, resolution + quality profile scaling applies.
+    let auto_params = HostStreamRunParams {
+        initial_bitrate_kbps: None,
+        ..explicit_params
+    };
+    let resolved_auto = resolve_host_abr_initial_bitrate_kbps(&auto_params, Codec::Hevc);
+    assert!(
+        resolved_auto >= 40_000,
+        "auto bitrate for 5120x1440@60 HEVC should be >= 40_000 kbps, got {resolved_auto}"
+    );
+}
+
+#[test]
+fn encoded_passthrough_policy_supports_macos_and_linux_gst_viewers() {
+    // macOS native viewer and StdioPipe passthrough with Auto / VideoToolbox
+    assert!(should_use_encoded_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Auto,
+        true,
+        false,
+    ));
+    assert!(should_use_encoded_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::VideoToolbox,
+        true,
+        false,
+    ));
+    assert!(should_use_encoded_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::Auto,
+        true,
+        false,
+    ));
+    assert!(should_use_encoded_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::VideoToolbox,
+        true,
+        false,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Software,
+        true,
+        false,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::MacOsWindow,
+        DecoderChoice::Fake,
+        true,
+        false,
+    ));
+
+    // Linux GTK4 viewer passthrough when GStreamer decoder elements are available
+    assert!(should_use_encoded_passthrough(
+        RenderSinkChoice::LinuxWindow,
+        DecoderChoice::Auto,
+        false,
+        true,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::LinuxWindow,
+        DecoderChoice::Auto,
+        false,
+        false,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::LinuxWindow,
+        DecoderChoice::Software,
+        false,
+        true,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::LinuxWindow,
+        DecoderChoice::Fake,
+        false,
+        true,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::LinuxWindow,
+        DecoderChoice::VideoToolbox,
+        false,
+        true,
+    ));
+
+    // Headless never uses encoded passthrough on either OS
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::Headless,
+        DecoderChoice::Auto,
+        true,
+        true,
+    ));
+    assert!(!should_use_encoded_passthrough(
+        RenderSinkChoice::Headless,
+        DecoderChoice::Auto,
+        false,
+        true,
+    ));
+}
+
+#[test]
+fn linux_passthrough_decoder_backend_maps_gst_hw_caps_truthfully() {
+    let nvdec = select_linux_passthrough_decoder_backend(&["gst-nvdec".to_string()]);
+    assert_eq!(nvdec, DecoderBackendKind::Nvenc);
+    assert!(nvdec.is_hardware());
+
+    let nvdec_over_vaapi = select_linux_passthrough_decoder_backend(&[
+        "gst-vaapi".to_string(),
+        "gst-nvdec".to_string(),
+    ]);
+    assert_eq!(nvdec_over_vaapi, DecoderBackendKind::Nvenc);
+
+    let vaapi = select_linux_passthrough_decoder_backend(&["gst-vaapi".to_string()]);
+    assert_eq!(vaapi, DecoderBackendKind::VaApi);
+    assert!(vaapi.is_hardware());
+
+    let vulkan = select_linux_passthrough_decoder_backend(&["gst-vulkan".to_string()]);
+    assert_eq!(vulkan, DecoderBackendKind::VaApi);
+    assert!(vulkan.is_hardware());
+
+    let sw = select_linux_passthrough_decoder_backend(&[]);
+    assert_eq!(sw, DecoderBackendKind::SoftwareH264);
+    assert!(!sw.is_hardware());
+}
+
+struct CountingVideoEncoder {
+    inner: FakeVideoEncoder,
+    keyframe_requests: Arc<AtomicU64>,
+    bitrate_updates: Arc<Mutex<Vec<u32>>>,
+}
+
+impl VideoEncoder for CountingVideoEncoder {
+    fn backend(&self) -> EncoderBackendKind {
+        self.inner.backend()
+    }
+
+    fn codec(&self) -> Codec {
+        self.inner.codec()
+    }
+
+    fn encode(&mut self, frame: &RawFrame) -> Result<Vec<EncodedPacket>, MediaError> {
+        self.inner.encode(frame)
+    }
+
+    fn finish(&mut self) -> Result<Vec<EncodedPacket>, MediaError> {
+        self.inner.finish()
+    }
+
+    fn request_keyframe(&mut self) -> Result<(), MediaError> {
+        self.keyframe_requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.request_keyframe()
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), MediaError> {
+        if let Ok(mut guard) = self.bitrate_updates.lock() {
+            guard.push(bitrate_kbps);
+        }
+        self.inner.set_bitrate_kbps(bitrate_kbps)
+    }
+}
+
+#[tokio::test]
+async fn raw_host_stream_services_ping_concurrently_and_throttles_keyframes() {
+    let dims = VideoDimensions::new(160, 90).expect("valid dimensions");
+    let offer = negotiation_offer_for_codec(false, false, Codec::H264);
+    let video = VideoStreamParams {
+        width: 160,
+        height: 90,
+        fps: 30,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback QUIC server");
+    let addr = server.local_addr().expect("server addr");
+    let fp = server.fingerprint();
+
+    let (host_session, mut client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 160,
+                preferred_height: 90,
+                preferred_fps: 30,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("loopback handshake succeeds");
+
+    let source = SyntheticFrameSource::new(SyntheticSourceConfig {
+        width: 160,
+        height: 90,
+        fps: 30,
+        pixel_format: CapturePixelFormat::Bgra8,
+        max_frames: None,
+        pace_realtime: true,
+    })
+    .expect("synthetic source");
+
+    let kf_counter = Arc::new(AtomicU64::new(0));
+    let bitrate_updates = Arc::new(Mutex::new(Vec::new()));
+    let encoder = CountingVideoEncoder {
+        inner: FakeVideoEncoder::new(EncoderConfig {
+            dimensions: dims,
+            fps: 30,
+            bitrate_kbps: 2_000,
+            keyframe_interval: 120,
+            input_format: PixelFormat::Bgra8,
+            vaapi_device: None,
+        })
+        .expect("fake encoder"),
+        keyframe_requests: Arc::clone(&kf_counter),
+        bitrate_updates: Arc::clone(&bitrate_updates),
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let host_task = tokio::spawn(async move {
+        run_host_stream_with_input(
+            host_session,
+            Box::new(source),
+            Box::new(encoder),
+            HostStreamRunParams {
+                video,
+                max_frames: 0,
+                warnings: Vec::new(),
+                quality_profile: QualityProfile::Auto,
+                initial_bitrate_kbps: None,
+            },
+            Box::new(NoopInputInjector::new()),
+            Some(shutdown_rx),
+        )
+        .await
+    });
+
+    // Receive an initial video frame to verify live streaming is running.
+    let first_evt = tokio::time::timeout(Duration::from_secs(2), client_session.recv_next_frame())
+        .await
+        .expect("initial frame timeout")
+        .expect("initial frame recv");
+    assert!(matches!(first_evt, ClientRecvEvent::Frame { .. }));
+
+    // Mid-stream Ping must be serviced promptly by the detached concurrent control task.
+    let ping_rtt = tokio::time::timeout(Duration::from_millis(500), client_session.ping_rtt(77))
+        .await
+        .expect("mid-stream ping must not stall behind video send")
+        .expect("ping succeeds");
+    assert!(ping_rtt < Duration::from_millis(500));
+
+    // Burst 5 ClientBackpressure keyframe requests rapidly; KeyframeThrottle must prevent an IDR storm.
+    for seq in 0..5u64 {
+        client_session
+            .send_keyframe_request(KeyframeRequestReason::ClientBackpressure, Some(seq))
+            .await
+            .expect("send ClientBackpressure keyframe request");
+    }
+
+    // Drain frames for ~140 ms (past KeyframeThrottle's 100 ms normal spacing, well under old 500 ms).
+    let settle_until = Instant::now() + Duration::from_millis(140);
+    while Instant::now() < settle_until {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(25), client_session.recv_next_frame()).await;
+    }
+
+    // Send one PacketLoss keyframe request after 140 ms: KeyframeThrottle (100 ms normal) must allow
+    // a second forced keyframe without waiting for the legacy 500 ms flat interval.
+    client_session
+        .send_keyframe_request(KeyframeRequestReason::PacketLoss, Some(10))
+        .await
+        .expect("send PacketLoss keyframe request");
+
+    let wait_second = Instant::now() + Duration::from_millis(120);
+    while Instant::now() < wait_second {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(25), client_session.recv_next_frame()).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = client_session.send_session_end("client closed").await;
+    let host_report = tokio::time::timeout(Duration::from_secs(3), host_task)
+        .await
+        .expect("host task join timeout")
+        .expect("host task panic")
+        .expect("raw host stream succeeds");
+
+    client_session.close();
+    server.close();
+
+    assert!(host_report.frames_sent > 0);
+    assert!(
+        host_report.keyframe_requests_handled >= 6,
+        "expected >= 6 control keyframe requests handled, got {}",
+        host_report.keyframe_requests_handled
+    );
+    let forced_keyframes = kf_counter.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&forced_keyframes),
+        "expected KeyframeThrottle to allow snappy 100ms recovery while blocking storm (2..=3 forced IDRs), got {forced_keyframes}"
+    );
+}
+
+struct AsyncDelayedVideoDecoder {
+    dimensions: VideoDimensions,
+    delay: Duration,
+    pending: Option<(Instant, DecodedFrame)>,
+}
+
+impl AsyncDelayedVideoDecoder {
+    fn new(dimensions: VideoDimensions, delay: Duration) -> Self {
+        Self {
+            dimensions,
+            delay,
+            pending: None,
+        }
+    }
+}
+
+impl VideoDecoder for AsyncDelayedVideoDecoder {
+    fn backend(&self) -> DecoderBackendKind {
+        DecoderBackendKind::Fake
+    }
+
+    fn decode(&mut self, packet: &EncodedPacket) -> Result<Vec<DecodedFrame>, MediaError> {
+        let frame_bytes = PixelFormat::Bgra8
+            .bytes_per_frame(self.dimensions.width, self.dimensions.height)
+            .expect("valid bgra frame size");
+        let frame = DecodedFrame {
+            sequence: packet.sequence,
+            dimensions: self.dimensions,
+            pixel_format: PixelFormat::Bgra8,
+            backend: DecoderBackendKind::Fake,
+            is_keyframe: packet.is_keyframe,
+            capture_start_us: packet.capture_start_us,
+            capture_done_us: packet.capture_done_us,
+            encode_start_us: packet.encode_start_us,
+            encode_done_us: packet.encode_done_us,
+            decode_start_us: packet.encode_done_us,
+            decode_done_us: packet.encode_done_us.saturating_add(500),
+            data: vec![0x80; frame_bytes],
+        };
+        // Simulate async FFmpeg output: decode() returns empty immediately and the decoded frame
+        // becomes available via try_recv_decoded() after `self.delay`.
+        self.pending = Some((Instant::now() + self.delay, frame));
+        Ok(Vec::new())
+    }
+
+    fn try_recv_decoded(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        if let Some((ready_at, _)) = self.pending.as_ref() {
+            if Instant::now() >= *ready_at {
+                if let Some((_, frame)) = self.pending.take() {
+                    return Ok(vec![frame]);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn has_pending_frames(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn flush(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        Ok(self.pending.take().map_or_else(Vec::new, |(_, f)| vec![f]))
+    }
+}
+
+struct NotifyingSink {
+    presented_count: Arc<AtomicU64>,
+    presented_notify: Arc<Notify>,
+}
+
+impl FrameSink for NotifyingSink {
+    fn name(&self) -> &'static str {
+        "notifying-test-sink"
+    }
+
+    fn present(&mut self, _frame: &DecodedFrame) -> Result<Duration, M2Error> {
+        self.presented_count.fetch_add(1, Ordering::SeqCst);
+        self.presented_notify.notify_waiters();
+        Ok(Duration::from_micros(100))
+    }
+
+    fn publish_telemetry(&mut self, _telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), M2Error> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn client_stream_drains_async_decoder_pending_frames_before_next_packet() {
+    let dims = VideoDimensions::new(64, 64).expect("valid dimensions");
+    let offer = negotiation_offer_for_codec(false, false, Codec::H264);
+    let video = VideoStreamParams {
+        width: 64,
+        height: 64,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::Fake,
+        hardware_accelerated: false,
+    };
+
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback QUIC server");
+    let addr = server.local_addr().expect("server addr");
+    let fp = server.fingerprint();
+
+    let (mut host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 64,
+                preferred_height: 64,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("loopback handshake succeeds");
+
+    let (release_host_tx, release_host_rx) = oneshot::channel::<()>();
+
+    // Host sends ONE single keyframe and then holds the stream open (simulating a static desktop
+    // where ScreenCaptureKit does not emit packet 1 until the screen changes).
+    let host_task = tokio::spawn(async move {
+        let mut fake_enc = FakeVideoEncoder::new(EncoderConfig {
+            dimensions: dims,
+            fps: 60,
+            bitrate_kbps: 1_000,
+            keyframe_interval: 60,
+            input_format: PixelFormat::Bgra8,
+            vaapi_device: None,
+        })
+        .expect("fake encoder");
+        let frame_bytes = PixelFormat::Bgra8
+            .bytes_per_frame(dims.width, dims.height)
+            .expect("valid bgra frame size");
+        let raw = RawFrame {
+            sequence: 0,
+            dimensions: dims,
+            pixel_format: PixelFormat::Bgra8,
+            timestamps: quickmote_media::FrameTimestamps {
+                capture_start_us: 100,
+                capture_done_us: 200,
+            },
+            data: vec![0x42; frame_bytes],
+        };
+        let packets = fake_enc.encode(&raw).expect("encode keyframe");
+        let _ = host_session.send_video_packet_paced(&packets[0]).await;
+
+        // Service the client's initial ping_rtt while keeping the stream open and idle.
+        let mut release_rx = release_host_rx;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            tokio::select! {
+                _ = &mut release_rx => break,
+                () = tokio::time::sleep_until(deadline) => break,
+                ctrl = host_session.handle_control_once() => {
+                    if matches!(ctrl, Ok(HostControlEvent::SessionEnded { .. }) | Err(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = host_session.send_session_end("stream complete").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        host_session.close();
+    });
+
+    let presented_count = Arc::new(AtomicU64::new(0));
+    let presented_notify = Arc::new(Notify::new());
+    let sink = NotifyingSink {
+        presented_count: Arc::clone(&presented_count),
+        presented_notify: Arc::clone(&presented_notify),
+    };
+    let decoder = AsyncDelayedVideoDecoder::new(dims, Duration::from_millis(25));
+
+    let client_task = tokio::spawn(async move {
+        run_client_stream(
+            client_session,
+            Box::new(decoder),
+            Box::new(sink),
+            "client",
+            0,
+            Vec::new(),
+            None,
+        )
+        .await
+    });
+
+    // The single frame MUST be drained via try_recv_decoded() and presented promptly (~25-50 ms)
+    // BEFORE the host sends packet 1 or SessionEnd!
+    let drained_before_end = tokio::time::timeout(Duration::from_millis(400), async {
+        while presented_count.load(Ordering::SeqCst) == 0 {
+            presented_notify.notified().await;
+        }
+    })
+    .await;
+
+    let _ = release_host_tx.send(());
+    let report = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("client task timeout")
+        .expect("client task join")
+        .expect("client stream succeeds");
+    let _ = host_task.await;
+    server.close();
+
+    assert!(
+        drained_before_end.is_ok(),
+        "async decoder pending frame must be presented promptly before next packet or stream end"
+    );
+    assert_eq!(report.metrics.frames_rendered, 1);
 }

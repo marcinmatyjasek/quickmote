@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::h264::{contains_keyframe, parse_annex_b_nals};
 use crate::types::{
@@ -338,10 +338,14 @@ pub fn build_ffmpeg_decoder_args_for_codec(
     }
 
     args.extend([
+        "-thread_type".to_string(),
+        "slice".to_string(),
         "-f".to_string(),
         codec.as_str().to_string(),
         "-i".to_string(),
         "pipe:0".to_string(),
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
@@ -371,6 +375,26 @@ pub trait VideoDecoder: Send {
     ///
     /// Returns an error if the packet codec/payload is invalid or the underlying decoder fails.
     fn decode(&mut self, packet: &EncodedPacket) -> Result<Vec<DecodedFrame>, MediaError>;
+
+    /// Polls for any decoded frames that completed asynchronously since the previous
+    /// [`decode`](Self::decode) call without blocking.
+    ///
+    /// Synchronous decoders emit frames directly from [`decode`](Self::decode) and inherit this
+    /// default empty implementation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying decoder encounters an I/O or process failure while
+    /// reading decoded output.
+    fn try_recv_decoded(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns `true` when encoded packets have been submitted whose decoded frames have not yet
+    /// been drained.
+    fn has_pending_frames(&self) -> bool {
+        false
+    }
 
     /// Flushes any buffered frames from the decoder and returns all remaining decoded frames.
     ///
@@ -515,6 +539,19 @@ impl VideoDecoder for FakeVideoDecoder {
     }
 }
 
+/// Minimal Annex-B H.264 Access Unit Delimiter (NAL type 9, `primary_pic_type = 7`).
+///
+/// Appending an AUD after each access unit written to `ffmpeg -f h264 -i pipe:0` lets FFmpeg's
+/// `h264_parser` close the current access unit immediately instead of waiting for packet N+1 on
+/// static screens.
+const H264_ANNEX_B_AUD: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
+
+/// Minimal Annex-B HEVC Access Unit Delimiter (NAL type 35, `pic_type = 2`).
+///
+/// Appending an AUD after each access unit written to `ffmpeg -f hevc -i pipe:0` lets FFmpeg's
+/// `hevc_parser` close the current access unit immediately instead of waiting for packet N+1.
+const HEVC_ANNEX_B_AUD: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+
 /// Minimal single-slice 320x180 yuv420p Baseline (Level 3.0) Annex-B H.264 IDR keyframe
 /// (SPS + PPS + single IDR slice) used for runtime FFmpeg hardware decoder probing across
 /// VideoToolbox, VA-API, NVDEC/CUDA, and software H.264 without requiring an H.264 encoder.
@@ -536,6 +573,21 @@ const PROBE_H264_IDR_320X180: &[u8] = &[
     0xD7, 0x5D, 0x75, 0xD7, 0x5D, 0x75, 0xD7, 0x5D, 0x75, 0xD7, 0x5E,
 ];
 
+/// Minimal single-slice 320x180 yuv420p Main (Level 2.0) Annex-B HEVC IDR keyframe
+/// (VPS + SPS + PPS + single IDR_N_LP slice) used for runtime FFmpeg hardware HEVC decoder
+/// probing across VideoToolbox, VA-API, NVDEC/CUDA, and software HEVC.
+const PROBE_HEVC_IDR_320X180: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+    0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3C, 0x95, 0x98, 0x09, 0x00, 0x00, 0x00, 0x01,
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x3C, 0xA0, 0x0A, 0x08, 0x0B, 0x9F, 0x79, 0x65, 0x66, 0x92, 0x4C, 0xAF, 0x01, 0x68, 0x08,
+    0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x00, 0xC8, 0x40, 0x00, 0x00, 0x00, 0x01, 0x44,
+    0x01, 0xC1, 0x71, 0xA3, 0x12, 0x00, 0x00, 0x01, 0x28, 0x01, 0xAF, 0x0B, 0x59, 0x3A, 0x20, 0xFA,
+    0xA3, 0xFF, 0xE9, 0x32, 0x5F, 0xA4, 0xF9, 0x0B, 0xBA, 0x6D, 0x9C, 0x06, 0x11, 0x4B, 0xAB, 0xCC,
+    0xFC, 0x07, 0xF8, 0xF7, 0x5F, 0x53, 0xC0, 0x93, 0x00, 0x00, 0x03, 0x00, 0x6E, 0x80, 0x00, 0x5D,
+    0x80, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x32, 0xE0,
+];
+
 /// Runs a lightweight single-frame H.264 decode probe through `ffmpeg` to verify that `backend`
 /// can initialize its hardware device and emit a decoded frame at runtime on the current host.
 ///
@@ -549,12 +601,39 @@ const PROBE_H264_IDR_320X180: &[u8] = &[
 /// [`MediaError::EncoderProcess`] / [`MediaError::Io`] if `ffmpeg` fails to initialize or decode
 /// the probe keyframe.
 pub fn probe_ffmpeg_decoder_usable(backend: DecoderBackendKind) -> Result<(), MediaError> {
+    probe_ffmpeg_decoder_usable_for_codec(backend, Codec::H264)
+}
+
+/// Runs a lightweight single-frame decode probe through `ffmpeg` for `codec` ([`Codec::H264`] or
+/// [`Codec::Hevc`]) to verify that `backend` can initialize its decoder and emit a decoded frame
+/// at runtime on the current host.
+///
+/// # Errors
+///
+/// Returns [`MediaError::NoSuitableBackend`] if `backend` is [`DecoderBackendKind::Fake`],
+/// [`MediaError::InvalidConfig`] if `codec` is not supported by the FFmpeg decoder probe, or
+/// [`MediaError::EncoderProcess`] / [`MediaError::Io`] if `ffmpeg` fails to initialize or decode
+/// the probe keyframe.
+pub fn probe_ffmpeg_decoder_usable_for_codec(
+    backend: DecoderBackendKind,
+    codec: Codec,
+) -> Result<(), MediaError> {
     if backend == DecoderBackendKind::Fake {
         return Err(MediaError::NoSuitableBackend {
             policy: "ffmpeg-decoder-probe".to_string(),
             reason: "fake decoder does not use ffmpeg".to_string(),
         });
     }
+
+    let probe_payload = match codec {
+        Codec::H264 => PROBE_H264_IDR_320X180,
+        Codec::Hevc => PROBE_HEVC_IDR_320X180,
+        Codec::Av1 => {
+            return Err(MediaError::InvalidConfig {
+                reason: "ffmpeg decoder probe supports h264 and hevc codecs only".to_string(),
+            });
+        }
+    };
 
     let dimensions = VideoDimensions::new(320, 180)?;
     let probe_config = DecoderConfig {
@@ -564,23 +643,25 @@ pub fn probe_ffmpeg_decoder_usable(backend: DecoderBackendKind) -> Result<(), Me
     };
     let probe_packet = EncodedPacket {
         sequence: 0,
-        codec: Codec::H264,
+        codec,
         backend: EncoderBackendKind::SoftwareX264,
         is_keyframe: true,
         capture_start_us: 0,
         capture_done_us: 0,
         encode_start_us: 0,
         encode_done_us: 0,
-        payload: PROBE_H264_IDR_320X180.to_vec(),
+        payload: probe_payload.to_vec(),
     };
 
-    let mut decoder = FfmpegH264Decoder::with_backend(backend, probe_config)?;
+    let mut decoder = FfmpegH264Decoder::with_backend_and_codec(backend, probe_config, codec)?;
     let mut frames = decoder.decode(&probe_packet)?;
     frames.extend(decoder.flush()?);
 
     if frames.is_empty() {
         return Err(MediaError::EncoderProcess {
-            message: format!("ffmpeg decoder ({backend}) probe produced no decoded frames"),
+            message: format!(
+                "ffmpeg decoder ({backend}, {codec}) probe produced no decoded frames"
+            ),
         });
     }
 
@@ -621,6 +702,10 @@ struct StampedDecodedFrame {
     data: Vec<u8>,
     done_instant: Instant,
 }
+
+/// Maximum age for an unfulfilled `pending_packets` entry before assuming FFmpeg silently dropped
+/// a corrupt packet, preventing permanent 100 Hz idle polling when no decoded frame ever arrives.
+const PENDING_PACKET_STALE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Hardware or software H.264 decoder backed by a streaming `ffmpeg` child process.
 ///
@@ -697,7 +782,7 @@ impl FfmpegH264Decoder {
                 };
                 let selected = select_decoder_backend(config.policy, &available_hw)?;
                 if selected.is_hardware() {
-                    probe_ffmpeg_decoder_usable(selected)?;
+                    probe_ffmpeg_decoder_usable_for_codec(selected, codec)?;
                 }
                 Self::with_backend_and_codec(selected, config, codec)
             }
@@ -707,7 +792,7 @@ impl FfmpegH264Decoder {
                     if !available_hw.contains(&candidate) {
                         continue;
                     }
-                    if probe_ffmpeg_decoder_usable(candidate).is_ok() {
+                    if probe_ffmpeg_decoder_usable_for_codec(candidate, codec).is_ok() {
                         if let Ok(decoder) =
                             Self::with_backend_and_codec(candidate, config.clone(), codec)
                         {
@@ -788,45 +873,52 @@ impl FfmpegH264Decoder {
             })?;
 
         let (frame_tx, frame_rx) = mpsc::channel();
-        let stdout_thread = thread::spawn(move || loop {
-            let mut frame_buf = vec![0u8; bytes_per_frame];
-            let mut filled = 0usize;
-            let mut eof = false;
+        let stdout_thread = thread::spawn(move || {
+            // Reusable 64 KiB read scratch avoids zero-initializing `bytes_per_frame`
+            // (up to ~29.5 MB for 5120x1440 BGRA) on every decoded frame without `unsafe`.
+            let mut scratch = vec![0u8; 64 * 1024];
+            loop {
+                let mut frame_buf = Vec::with_capacity(bytes_per_frame);
+                let mut eof = false;
 
-            while filled < bytes_per_frame {
-                match stdout.read(&mut frame_buf[filled..]) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        filled += n;
-                    }
-                    Err(err) => {
-                        let _ = frame_tx.send(Err(err.to_string()));
-                        return;
+                while frame_buf.len() < bytes_per_frame {
+                    let remaining = bytes_per_frame - frame_buf.len();
+                    let to_read = remaining.min(scratch.len());
+                    match stdout.read(&mut scratch[..to_read]) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            frame_buf.extend_from_slice(&scratch[..n]);
+                        }
+                        Err(err) => {
+                            let _ = frame_tx.send(Err(err.to_string()));
+                            return;
+                        }
                     }
                 }
-            }
 
-            if eof {
-                if filled > 0 {
-                    let _ = frame_tx.send(Err(format!(
-                        "truncated raw frame from ffmpeg decoder stdout: got {filled} of {bytes_per_frame} bytes"
-                    )));
+                if eof {
+                    if !frame_buf.is_empty() {
+                        let filled = frame_buf.len();
+                        let _ = frame_tx.send(Err(format!(
+                            "truncated raw frame from ffmpeg decoder stdout: got {filled} of {bytes_per_frame} bytes"
+                        )));
+                    }
+                    break;
                 }
-                break;
-            }
 
-            let done_instant = Instant::now();
-            if frame_tx
-                .send(Ok(StampedDecodedFrame {
-                    data: frame_buf,
-                    done_instant,
-                }))
-                .is_err()
-            {
-                return;
+                let done_instant = Instant::now();
+                if frame_tx
+                    .send(Ok(StampedDecodedFrame {
+                        data: frame_buf,
+                        done_instant,
+                    }))
+                    .is_err()
+                {
+                    return;
+                }
             }
         });
 
@@ -867,6 +959,10 @@ impl FfmpegH264Decoder {
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
+        }
+        if frames.is_empty() {
+            self.pending_packets
+                .retain(|pkt| pkt.decode_start_instant.elapsed() <= PENDING_PACKET_STALE_TIMEOUT);
         }
         Ok(frames)
     }
@@ -1018,8 +1114,15 @@ impl VideoDecoder for FfmpegH264Decoder {
             });
         };
 
+        let trailing_aud: &[u8] = match self.codec {
+            Codec::H264 => &H264_ANNEX_B_AUD,
+            Codec::Hevc => &HEVC_ANNEX_B_AUD,
+            Codec::Av1 => &[],
+        };
+
         if let Err(err) = stdin
             .write_all(&packet.payload)
+            .and_then(|()| stdin.write_all(trailing_aud))
             .and_then(|()| stdin.flush())
         {
             return Err(self.collect_stdin_write_failure(&err, packet.sequence));
@@ -1029,6 +1132,14 @@ impl VideoDecoder for FfmpegH264Decoder {
         self.last_submitted = Some(pending);
 
         self.drain_ready_frames()
+    }
+
+    fn try_recv_decoded(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
+        self.drain_ready_frames()
+    }
+
+    fn has_pending_frames(&self) -> bool {
+        !self.pending_packets.is_empty()
     }
 
     fn flush(&mut self) -> Result<Vec<DecodedFrame>, MediaError> {
@@ -1091,5 +1202,71 @@ impl Drop for FfmpegH264Decoder {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_ready_frames_prunes_stale_pending_packets_after_two_seconds() {
+        let (_tx, rx) = mpsc::channel();
+        let now = Instant::now();
+        let stale_instant = now
+            .checked_sub(std::time::Duration::from_secs(3))
+            .expect("monotonic clock can subtract 3s");
+        let fresh_instant = now;
+
+        let mut decoder = FfmpegH264Decoder {
+            backend: DecoderBackendKind::SoftwareH264,
+            codec: Codec::H264,
+            config: DecoderConfig {
+                dimensions: VideoDimensions::new(64, 64).expect("valid dims"),
+                output_format: PixelFormat::Bgra8,
+                policy: DecoderSelectionPolicy::SoftwareOnly,
+            },
+            base_instant: stale_instant,
+            child: None,
+            stdin: None,
+            frame_rx: rx,
+            stdout_thread: None,
+            stderr_thread: None,
+            pending_packets: VecDeque::from([
+                PendingPacket {
+                    sequence: 1,
+                    is_keyframe: true,
+                    capture_start_us: 0,
+                    capture_done_us: 0,
+                    encode_start_us: 0,
+                    encode_done_us: 0,
+                    decode_start_instant: stale_instant,
+                },
+                PendingPacket {
+                    sequence: 2,
+                    is_keyframe: false,
+                    capture_start_us: 0,
+                    capture_done_us: 0,
+                    encode_start_us: 0,
+                    encode_done_us: 0,
+                    decode_start_instant: fresh_instant,
+                },
+            ]),
+            last_submitted: None,
+            seen_keyframe: true,
+            finished: false,
+        };
+
+        let frames = decoder.drain_ready_frames().expect("drain succeeds");
+        assert!(frames.is_empty());
+        assert_eq!(decoder.pending_packets.len(), 1);
+        assert_eq!(decoder.pending_packets[0].sequence, 2);
+        assert!(decoder.has_pending_frames());
+
+        // Once the remaining entry is also stale, has_pending_frames() becomes false.
+        decoder.pending_packets[0].decode_start_instant = stale_instant;
+        let frames2 = decoder.drain_ready_frames().expect("second drain succeeds");
+        assert!(frames2.is_empty());
+        assert!(!decoder.has_pending_frames());
     }
 }

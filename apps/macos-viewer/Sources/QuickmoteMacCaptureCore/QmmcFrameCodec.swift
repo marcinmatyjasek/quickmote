@@ -176,6 +176,29 @@ public enum QmmcFrameCodec {
         "READY width=\(width) height=\(height) fps=\(fps) pixel_format=\(pixelFormat.rawValue) display_id=\(displayId) displays=\(displays) scale=\(scale)"
     }
 
+    /// Formats the startup `READY_ENCODED` control line sent to `stderr` in `--encode` mode.
+    public static func formatReadyEncodedLine(
+        width: UInt32,
+        height: UInt32,
+        fps: UInt32,
+        codec: String,
+        displayId: UInt32,
+        displays: Int,
+        scale: Double,
+        hardwareAccelerated: Bool
+    ) -> String {
+        QmehFrameCodec.formatReadyEncodedLine(
+            width: width,
+            height: height,
+            fps: fps,
+            codec: codec,
+            displayId: displayId,
+            displays: displays,
+            scale: scale,
+            hardwareAccelerated: hardwareAccelerated
+        )
+    }
+
     /// Formats a single-line startup `ERROR` control line sent to `stderr`.
     public static func formatErrorLine(code: QmmcErrorCode, detail: String) -> String {
         let sanitized = detail
@@ -207,5 +230,255 @@ public enum QmmcFrameCodec {
         let high = UInt64(readBigEndianUInt32(data, offset: offset))
         let low = UInt64(readBigEndianUInt32(data, offset: offset + 4))
         return (high << 32) | low
+    }
+}
+
+/// Errors encountered when encoding, decoding, or converting `QMEH` encoded video packets.
+public enum QmehCodecError: Error, Equatable, CustomStringConvertible {
+    case truncatedHeader(actual: Int)
+    case invalidMagic
+    case emptyPayload
+    case payloadTooLarge(UInt32)
+    case truncatedPayload(expected: Int, actual: Int)
+    case truncatedNalLengthPrefix(offset: Int, remaining: Int)
+    case zeroLengthNalUnit(offset: Int)
+    case truncatedNalUnit(offset: Int, declared: Int, remaining: Int)
+
+    public var description: String {
+        switch self {
+        case .truncatedHeader(let actual):
+            return "truncated QMEH header: expected \(QmehFrameCodec.headerByteCount) bytes, got \(actual)"
+        case .invalidMagic:
+            return "invalid QMEH packet magic"
+        case .emptyPayload:
+            return "QMEH encoded frame payload must not be empty"
+        case .payloadTooLarge(let size):
+            return "QMEH payload length \(size) exceeds maximum \(QmehFrameCodec.maxPayloadBytes)"
+        case .truncatedPayload(let expected, let actual):
+            return "truncated QMEH payload: expected \(expected) bytes, got \(actual)"
+        case .truncatedNalLengthPrefix(let offset, let remaining):
+            return "truncated AVCC/HVCC NAL length prefix at offset \(offset) (\(remaining) bytes remaining)"
+        case .zeroLengthNalUnit(let offset):
+            return "invalid zero-length AVCC/HVCC NAL unit at offset \(offset)"
+        case .truncatedNalUnit(let offset, let declared, let remaining):
+            return "truncated AVCC/HVCC NAL unit at offset \(offset): declared \(declared) bytes, \(remaining) remaining"
+        }
+    }
+}
+
+/// A single encoded H.264 or HEVC Annex-B Access Unit transported over the `QMEH` stdout wire
+/// protocol (matching `crates/quickmote-capture/src/wayland_encoded.rs` byte-for-byte).
+public struct QmehFramePacket: Equatable, Sendable {
+    public let isKeyframe: Bool
+    public let isHevc: Bool
+    public let captureUs: UInt64
+    public let encodeUs: UInt64
+    public let payload: Data
+
+    public init(
+        isKeyframe: Bool,
+        isHevc: Bool,
+        captureUs: UInt64,
+        encodeUs: UInt64,
+        payload: Data
+    ) {
+        self.isKeyframe = isKeyframe
+        self.isHevc = isHevc
+        self.captureUs = captureUs
+        self.encodeUs = encodeUs
+        self.payload = payload
+    }
+}
+
+/// Encoder/decoder for the 28-byte little-endian `QMEH` binary wire protocol, `READY_ENCODED`
+/// control line formatting, and AVCC/HVCC-to-Annex-B NAL conversion.
+public enum QmehFrameCodec {
+    /// Four-byte ASCII magic (`"QMEH"`).
+    public static let magic: [UInt8] = [0x51, 0x4D, 0x45, 0x48]
+
+    /// Fixed little-endian header length in bytes (`4B magic + 4B flags + 8B capture_us + 8B encode_us + 4B payload_len`).
+    public static let headerByteCount: Int = 28
+
+    /// Flag bit indicating a keyframe (IDR / IRAP / non-delta unit).
+    public static let flagKeyframe: UInt32 = 0x01
+
+    /// Flag bit indicating an HEVC (H.265) Annex-B Access Unit instead of H.264.
+    public static let flagHevc: UInt32 = 0x02
+
+    /// Maximum permitted encoded Access Unit payload length (16 MiB).
+    public static let maxPayloadBytes: UInt32 = 16 * 1024 * 1024
+
+    /// Four-byte Annex-B NAL unit start code (`00 00 00 01`).
+    public static let annexBStartCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+    /// Encodes a [`QmehFramePacket`] into the exact 28-byte little-endian `QMEH` wire format.
+    public static func encode(_ packet: QmehFramePacket) throws -> Data {
+        guard !packet.payload.isEmpty else {
+            throw QmehCodecError.emptyPayload
+        }
+        guard packet.payload.count <= Int(maxPayloadBytes) else {
+            throw QmehCodecError.payloadTooLarge(UInt32(clamping: packet.payload.count))
+        }
+
+        var flags: UInt32 = 0
+        if packet.isKeyframe {
+            flags |= flagKeyframe
+        }
+        if packet.isHevc {
+            flags |= flagHevc
+        }
+
+        var buffer = Data()
+        buffer.reserveCapacity(headerByteCount + packet.payload.count)
+        buffer.append(contentsOf: magic)
+        appendLittleEndian(flags, to: &buffer)
+        appendLittleEndian(packet.captureUs, to: &buffer)
+        appendLittleEndian(packet.encodeUs, to: &buffer)
+        appendLittleEndian(UInt32(packet.payload.count), to: &buffer)
+        buffer.append(packet.payload)
+        return buffer
+    }
+
+    /// Decodes a single `QMEH` packet from the start of `bytes`.
+    public static func decode(_ bytes: Data) throws -> (packet: QmehFramePacket, consumed: Int) {
+        guard bytes.count >= headerByteCount else {
+            throw QmehCodecError.truncatedHeader(actual: bytes.count)
+        }
+
+        let start = bytes.startIndex
+        guard bytes[start] == magic[0],
+              bytes[start + 1] == magic[1],
+              bytes[start + 2] == magic[2],
+              bytes[start + 3] == magic[3]
+        else {
+            throw QmehCodecError.invalidMagic
+        }
+
+        let flags = readLittleEndianUInt32(bytes, offset: 4)
+        let captureUs = readLittleEndianUInt64(bytes, offset: 8)
+        let encodeUs = readLittleEndianUInt64(bytes, offset: 16)
+        let payloadLen = readLittleEndianUInt32(bytes, offset: 24)
+
+        guard payloadLen > 0 else {
+            throw QmehCodecError.emptyPayload
+        }
+        guard payloadLen <= maxPayloadBytes else {
+            throw QmehCodecError.payloadTooLarge(payloadLen)
+        }
+
+        let payloadCount = Int(payloadLen)
+        let totalBytes = headerByteCount + payloadCount
+        guard bytes.count >= totalBytes else {
+            throw QmehCodecError.truncatedPayload(
+                expected: payloadCount,
+                actual: bytes.count - headerByteCount
+            )
+        }
+
+        let payload = Data(bytes[(start + headerByteCount)..<(start + totalBytes)])
+        let packet = QmehFramePacket(
+            isKeyframe: (flags & flagKeyframe) != 0,
+            isHevc: (flags & flagHevc) != 0,
+            captureUs: captureUs,
+            encodeUs: encodeUs,
+            payload: payload
+        )
+        return (packet, totalBytes)
+    }
+
+    /// Formats the startup `READY_ENCODED` control line sent to `stderr` in `--encode` mode.
+    public static func formatReadyEncodedLine(
+        width: UInt32,
+        height: UInt32,
+        fps: UInt32,
+        codec: String,
+        displayId: UInt32,
+        displays: Int,
+        scale: Double,
+        hardwareAccelerated: Bool
+    ) -> String {
+        let hwStr = hardwareAccelerated ? "true" : "false"
+        return "READY_ENCODED width=\(width) height=\(height) fps=\(fps) codec=\(codec) display_id=\(displayId) displays=\(displays) scale=\(scale) hw=\(hwStr)"
+    }
+
+    /// Converts 4-byte big-endian length-prefixed AVCC/HVCC NAL units into an Annex-B byte stream
+    /// (`00 00 00 01` start codes), prepending any non-empty parameter sets (VPS/SPS/PPS) first.
+    public static func convertLengthPrefixedToAnnexB(
+        _ lengthPrefixed: Data,
+        parameterSets: [Data] = []
+    ) throws -> Data {
+        var extraBytes = 0
+        for ps in parameterSets where !ps.isEmpty {
+            extraBytes += annexBStartCode.count + ps.count
+        }
+        var output = Data()
+        output.reserveCapacity(lengthPrefixed.count + extraBytes)
+
+        for ps in parameterSets where !ps.isEmpty {
+            output.append(contentsOf: annexBStartCode)
+            output.append(ps)
+        }
+
+        let start = lengthPrefixed.startIndex
+        let total = lengthPrefixed.count
+        var offset = 0
+
+        while offset < total {
+            let remaining = total - offset
+            guard remaining >= 4 else {
+                throw QmehCodecError.truncatedNalLengthPrefix(offset: offset, remaining: remaining)
+            }
+            let idx = start + offset
+            let nalLen = Int(
+                (UInt32(lengthPrefixed[idx]) << 24)
+                    | (UInt32(lengthPrefixed[idx + 1]) << 16)
+                    | (UInt32(lengthPrefixed[idx + 2]) << 8)
+                    | UInt32(lengthPrefixed[idx + 3])
+            )
+            offset += 4
+
+            guard nalLen > 0 else {
+                throw QmehCodecError.zeroLengthNalUnit(offset: offset)
+            }
+            let payloadRemaining = total - offset
+            guard nalLen <= payloadRemaining else {
+                throw QmehCodecError.truncatedNalUnit(
+                    offset: offset,
+                    declared: nalLen,
+                    remaining: payloadRemaining
+                )
+            }
+
+            output.append(contentsOf: annexBStartCode)
+            let nalStart = start + offset
+            output.append(lengthPrefixed[nalStart..<(nalStart + nalLen)])
+            offset += nalLen
+        }
+
+        return output
+    }
+
+    private static func appendLittleEndian(_ value: UInt32, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendLittleEndian(_ value: UInt64, to data: inout Data) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+    }
+
+    private static func readLittleEndianUInt32(_ data: Data, offset: Int) -> UInt32 {
+        let idx = data.startIndex + offset
+        return UInt32(data[idx])
+            | (UInt32(data[idx + 1]) << 8)
+            | (UInt32(data[idx + 2]) << 16)
+            | (UInt32(data[idx + 3]) << 24)
+    }
+
+    private static func readLittleEndianUInt64(_ data: Data, offset: Int) -> UInt64 {
+        let low = UInt64(readLittleEndianUInt32(data, offset: offset))
+        let high = UInt64(readLittleEndianUInt32(data, offset: offset + 4))
+        return low | (high << 32)
     }
 }

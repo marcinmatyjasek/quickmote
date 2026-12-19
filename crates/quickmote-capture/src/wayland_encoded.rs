@@ -1790,10 +1790,27 @@ fn read_next_qmeh_frame_with_clock<R: Read, F: FnOnce() -> u64>(
 /// silently masking the failure as a clean [`CaptureError::EndOfStream`].
 #[must_use]
 pub fn classify_unexpected_bridge_eof(exit_code: Option<i32>, stderr_log: &str) -> CaptureError {
+    classify_unexpected_bridge_eof_with_name("Wayland encoded bridge", exit_code, stderr_log)
+}
+
+/// Classifies an unexpected stdout EOF from a named direct encoded capture bridge subprocess.
+///
+/// If the subprocess exited with a non-zero exit code or emitted a `GST_ERROR` / `ERROR ` line on
+/// `stderr`, returns [`CaptureError::Io`] prefixed with `bridge_name` and carrying the sanitized
+/// diagnostic tail rather than silently masking the failure as a clean
+/// [`CaptureError::EndOfStream`].
+#[must_use]
+pub fn classify_unexpected_bridge_eof_with_name(
+    bridge_name: &str,
+    exit_code: Option<i32>,
+    stderr_log: &str,
+) -> CaptureError {
     let relevant: Vec<&str> = stderr_log
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("READY "))
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("READY ") && !line.starts_with("READY_ENCODED ")
+        })
         .collect();
     let has_error_marker = relevant
         .iter()
@@ -1814,11 +1831,11 @@ pub fn classify_unexpected_bridge_eof(exit_code: Option<i32>, stderr_log: &str) 
         let code_str = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
         if tail.is_empty() {
             CaptureError::Io(format!(
-                "Wayland encoded bridge exited unexpectedly (exit_code={code_str})"
+                "{bridge_name} exited unexpectedly (exit_code={code_str})"
             ))
         } else {
             CaptureError::Io(format!(
-                "Wayland encoded bridge exited unexpectedly (exit_code={code_str}): {tail}"
+                "{bridge_name} exited unexpectedly (exit_code={code_str}): {tail}"
             ))
         }
     } else {
@@ -1878,16 +1895,18 @@ impl fmt::Display for DirectEncoderPreference {
     }
 }
 
-/// Concrete GStreamer H.264 encoder pipeline selected for direct PipeWire capture.
+/// Concrete direct capture-and-encode hardware or software encoder kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectEncoderKind {
     /// NVIDIA NVENC fed via `cudaupload` and `cudaconvertscale` (or `cudaconvert ! cudascale`) in `memory:CUDAMemory`.
     NvencCuda,
     /// NVIDIA NVENC fed via `videoconvert ! videoscale` with zero-copy `BGRx`/`BGRA`/`NV12` passthrough when dimensions match.
     Nvenc,
-    /// VA-API hardware H.264 encoder (`vah264enc` / `vaapih264enc`).
+    /// VA-API hardware H.264/HEVC encoder (`vah264enc` / `vaapih264enc` / `vah265enc` / `vaapih265enc`).
     VaApi,
-    /// Software `x264enc` tuned for zero latency.
+    /// Apple VideoToolbox hardware H.264/HEVC encoder driven directly from `ScreenCaptureKit`.
+    VideoToolbox,
+    /// Software `x264enc`/`x265enc` (or CPU fallback) tuned for zero latency.
     X264,
 }
 
@@ -1899,6 +1918,7 @@ impl DirectEncoderKind {
             Self::NvencCuda => "nvenc-cuda",
             Self::Nvenc => "nvenc",
             Self::VaApi => "vaapi",
+            Self::VideoToolbox => "videotoolbox",
             Self::X264 => "x264",
         }
     }
@@ -1907,7 +1927,7 @@ impl DirectEncoderKind {
     #[must_use]
     pub const fn is_hardware(self) -> bool {
         match self {
-            Self::NvencCuda | Self::Nvenc | Self::VaApi => true,
+            Self::NvencCuda | Self::Nvenc | Self::VaApi | Self::VideoToolbox => true,
             Self::X264 => false,
         }
     }
@@ -1917,6 +1937,7 @@ impl DirectEncoderKind {
             "nvenc-cuda" => Some(Self::NvencCuda),
             "nvenc" => Some(Self::Nvenc),
             "vaapi" => Some(Self::VaApi),
+            "videotoolbox" => Some(Self::VideoToolbox),
             "x264" => Some(Self::X264),
             _ => None,
         }
@@ -2228,6 +2249,11 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! {va_elem} rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
         ),
+        DirectEncoderKind::VideoToolbox => {
+            return Err(CaptureError::InvalidConfig(
+                "videotoolbox is not a GStreamer Wayland direct encoder".into(),
+            ));
+        }
         DirectEncoderKind::X264 => match codec {
             DirectVideoCodec::H264 => format!(
                 "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
@@ -2750,15 +2776,15 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
                         .take(),
                 );
                 drop(self.stdout.take());
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 let detail = self
                     .stderr_thread
                     .take()
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
-                if let Some(mut child) = self.child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
                 let extra = detail
                     .lines()
                     .filter(|line| !line.starts_with("READY "))
@@ -2878,5 +2904,46 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 impl Drop for WaylandEncodedH264Source {
     fn drop(&mut self) {
         self.shutdown_child();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_encoder_kind_videotoolbox_metadata_and_bridge_name_eof_errors() {
+        assert_eq!(DirectEncoderKind::VideoToolbox.as_str(), "videotoolbox");
+        assert!(DirectEncoderKind::VideoToolbox.is_hardware());
+        assert_eq!(
+            DirectEncoderKind::from_wire_str("videotoolbox"),
+            Some(DirectEncoderKind::VideoToolbox)
+        );
+        assert!(matches!(
+            build_direct_gst_pipeline_desc_for_codec(
+                1,
+                None,
+                1920,
+                1080,
+                8_000,
+                60,
+                DirectEncoderKind::VideoToolbox,
+                DirectVideoCodec::H264,
+            ),
+            Err(CaptureError::InvalidConfig(_))
+        ));
+
+        let mac_err = classify_unexpected_bridge_eof_with_name(
+            "macOS encoded bridge",
+            Some(1),
+            "READY_ENCODED width=1920\nERROR code=backend_unavailable msg=vt failed\n",
+        );
+        let msg = mac_err.to_string();
+        assert!(
+            msg.contains("macOS encoded bridge exited unexpectedly"),
+            "expected macOS bridge name in error: {msg}"
+        );
+        assert!(!msg.contains("READY_ENCODED"));
+        assert!(msg.contains("vt failed"));
     }
 }

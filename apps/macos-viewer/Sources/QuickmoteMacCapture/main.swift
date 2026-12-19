@@ -46,6 +46,8 @@ var finalExitCode: Int32 = 1
 Task {
     if options.probeJson {
         finalExitCode = await runProbeJson(probeFrames: options.probeFrames)
+    } else if options.encode {
+        finalExitCode = await runLiveEncodedStreaming(options: options)
     } else {
         finalExitCode = await runLiveStreaming(options: options)
     }
