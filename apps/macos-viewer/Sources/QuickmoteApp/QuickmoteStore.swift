@@ -57,14 +57,15 @@ final class QuickmoteStore: ObservableObject {
             }
         }
     }
-    @Published var hostNotice: String?
+    @Published var hostNotice: HostNotice?
     @Published var activeSessionIds: Set<String> = []
     @Published var isRefreshing: Bool = false
     @Published var errorMessage: String?
     @Published var cliBinaryPath: String?
     @Published var viewerBinaryPath: String?
     @Published var permissions: MacPermissionsSnapshot = .unknown
-    @Published var gesturePermissionBannerDismissed: Bool = false
+    @Published private(set) var missingGesturePermission: GesturePermission?
+    @Published var dismissedGesturePermission: GesturePermission?
 
     private let resolver = BinaryPathResolver()
     private var hostProcess: Process?
@@ -98,15 +99,24 @@ final class QuickmoteStore: ObservableObject {
             inputMonitoringGranted: CGPreflightListenEventAccess(),
             screenRecordingGranted: CGPreflightScreenCaptureAccess()
         )
+        if let notice = hostNotice, notice.refreshed(from: permissions, to: updated) == nil {
+            hostNotice = nil
+        }
         permissions = updated
-        if updated.accessibilityGranted {
-            gesturePermissionBannerDismissed = false
+        for viewer in activeViewers.values {
+            viewer.refreshGestureCapture()
+        }
+    }
+
+    private func updateGesturePermission() {
+        let missing = activeViewers.values.compactMap(\.missingGesturePermission).first
+        if missingGesturePermission != missing {
+            missingGesturePermission = missing
+            dismissedGesturePermission = nil
         }
     }
 
     func requestAccessibilityPermission() {
-        let promptOptions = ["AXTrustedCheckOptionPrompt" as CFString: kCFBooleanTrue as Any] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(promptOptions)
         if let url = URL(string: MacPermissionSettingsURL.accessibility) {
             NSWorkspace.shared.open(url)
         }
@@ -114,7 +124,6 @@ final class QuickmoteStore: ObservableObject {
     }
 
     func requestInputMonitoringPermission() {
-        _ = CGRequestListenEventAccess()
         if let url = URL(string: MacPermissionSettingsURL.inputMonitoring) {
             NSWorkspace.shared.open(url)
         }
@@ -365,9 +374,9 @@ final class QuickmoteStore: ObservableObject {
                 let fp = hostState.fingerprint ?? status?.fingerprint ?? ""
                 hostState = .listening(address: addr, fingerprint: fp)
             case .rejected(let reason):
-                hostNotice = reason
+                hostNotice = HostNotice(rejectionReason: reason)
             case .paired(let peer):
-                hostNotice = "\(strings.hostPairedNotice): \(peer)"
+                hostNotice = .message("\(strings.hostPairedNotice): \(peer)")
                 refreshAll()
             }
         } else {
@@ -425,7 +434,7 @@ final class QuickmoteStore: ObservableObject {
         let viewerOptions = ViewerCliOptions(
             language: viewerLanguage,
             windowTitle: device.name,
-            hudVisible: true,
+            hudVisible: false,
             enableInput: true,
             inputModeLabel: settings.inputMode.rawValue,
             touchpadPassthrough: true,
@@ -436,6 +445,9 @@ final class QuickmoteStore: ObservableObject {
             videoReadHandle: videoPipe.fileHandleForReading,
             inputWriteHandle: inputPipe.fileHandleForWriting
         )
+        viewerController.onGesturePermissionChanged = { [weak self] in
+            self?.updateGesturePermission()
+        }
         viewerController.onWindowClosed = { [weak self] in
             self?.disconnect(deviceId: deviceId)
         }

@@ -24,8 +24,8 @@ use quickmote_input::{
     LinuxToMacInputTranslator, MacKeyInput,
 };
 use quickmote_media::{
-    probe_ffmpeg_encoders, Codec, EncoderBackendKind, EncoderConfig, FrameTimestamps, PixelFormat,
-    RawFrame, VideoDimensions,
+    probe_ffmpeg_encoders, Codec, DecodedFrame, EncoderBackendKind, EncoderConfig, FrameTimestamps,
+    PixelFormat, RawFrame, VideoDimensions,
 };
 use quickmote_mvp::{
     default_config_dir, derive_confirmation_code, evaluate_performance_targets,
@@ -2697,52 +2697,50 @@ async fn measure_time_to_usable_and_loopback(
     let stream_start = Instant::now();
     let negotiated_codec = client.negotiated().codec;
     let host_encoder_backend = client.video_params().encoder_backend;
+    // Match the loopback benchmark's capture format. The headless consumer needs no
+    // BGRA conversion, which can dominate the first VideoToolbox decode on macOS.
     let mut decoder = build_decoder_with_format_and_codec(
         DecoderChoice::Auto,
         dimensions,
-        PixelFormat::Bgra8,
+        input_format,
         negotiated_codec,
     )?;
 
-    let mut time_to_usable_ms: Option<f64> = None;
+    let mut first_decode_at = None;
+    let mut last_decode_at = stream_start;
     let mut frames_decoded = 0u64;
     let mut frames_dropped = 0u64;
-    let mut last_decode_at: Option<Instant> = None;
+    let mut record_frames = |decoded: &[DecodedFrame]| -> Result<(), M2Error> {
+        for frame in decoded {
+            frame.validate()?;
+            let now = Instant::now();
+            first_decode_at.get_or_insert(now);
+            last_decode_at = now;
+            frames_decoded = frames_decoded.saturating_add(1);
+        }
+        Ok(())
+    };
 
     while let ClientRecvEvent::Frame { frame, dropped, .. } = client.recv_next_frame().await? {
         frames_dropped = frames_dropped.saturating_add(dropped.len() as u64);
         let packet = frame.into_encoded_packet(negotiated_codec, host_encoder_backend);
-        let decoded = decoder.decode(&packet)?;
-        if !decoded.is_empty() {
-            let now = Instant::now();
-            if time_to_usable_ms.is_none() {
-                time_to_usable_ms = Some(connect_start.elapsed().as_secs_f64() * 1000.0);
-            }
-            last_decode_at = Some(now);
-            frames_decoded = frames_decoded.saturating_add(decoded.len() as u64);
-        }
+        record_frames(&decoder.decode(&packet)?)?;
     }
-    if let Ok(flushed) = decoder.flush() {
-        if !flushed.is_empty() {
-            if time_to_usable_ms.is_none() {
-                time_to_usable_ms = Some(connect_start.elapsed().as_secs_f64() * 1000.0);
-            }
-            last_decode_at = Some(Instant::now());
-            frames_decoded = frames_decoded.saturating_add(flushed.len() as u64);
-        }
-    }
+    record_frames(&decoder.flush()?)?;
     client.close();
 
     let frames_sent = host_task
         .await
         .map_err(|err| M2Error::Cli(format!("verify-mvp host task panicked: {err}")))??;
 
-    let ttu_ms =
-        time_to_usable_ms.unwrap_or_else(|| connect_start.elapsed().as_secs_f64() * 1000.0);
+    let first = first_decode_at.ok_or_else(|| {
+        M2Error::Cli("verify-mvp loopback ended without a decoded frame".to_string())
+    })?;
+    let ttu_ms = first.duration_since(connect_start).as_secs_f64() * 1000.0;
     let stream_secs = last_decode_at
-        .map(|last| last.saturating_duration_since(stream_start).as_secs_f64())
-        .filter(|secs| *secs > 0.0)
-        .unwrap_or_else(|| connect_start.elapsed().as_secs_f64().max(0.001));
+        .duration_since(stream_start)
+        .as_secs_f64()
+        .max(0.001);
     let achieved_fps = frames_decoded as f64 / stream_secs;
     let total_expected = frames_sent.max(frames_decoded + frames_dropped).max(1);
     let dropped_pct = (frames_dropped as f64 / total_expected as f64) * 100.0;

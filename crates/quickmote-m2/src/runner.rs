@@ -80,6 +80,9 @@ const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
 const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 6;
+// Cold decoder and window setup can outlast the opening burst. Share one deadline
+// across the burst so a slow sink cannot renew its startup allowance on every frame.
+const CLIENT_CONSUMER_STARTUP_BUDGET: Duration = Duration::from_millis(200);
 // A retransmission can release several frames in decode order at once. Give the
 // consumer a fraction of a 60 Hz frame to free a slot before breaking the chain.
 const CLIENT_DELTA_SEND_TIMEOUT: Duration = Duration::from_millis(4);
@@ -2260,7 +2263,9 @@ pub struct FramePacingTracker {
     intervals_us: VecDeque<u64>,
     max_samples: usize,
     last_frame_at: Option<Instant>,
+    last_source: Option<(u64, u64)>,
     stutter_count_100ms: u64,
+    source_pause_count_100ms: u64,
 }
 
 impl Default for FramePacingTracker {
@@ -2285,20 +2290,52 @@ impl FramePacingTracker {
             intervals_us: VecDeque::with_capacity(cap),
             max_samples: cap,
             last_frame_at: None,
+            last_source: None,
             stutter_count_100ms: 0,
+            source_pause_count_100ms: 0,
         }
     }
 
     /// Records a presented frame timestamp, updating the rolling interval buffer and stutter count
     /// when a previous frame timestamp exists.
     pub fn record_frame(&mut self, presented_at: Instant) {
-        if let Some(prev) = self.last_frame_at {
-            let interval_us =
-                u64::try_from(presented_at.saturating_duration_since(prev).as_micros())
-                    .unwrap_or(u64::MAX);
-            self.record_interval_us(interval_us);
+        self.record_presentation(presented_at, None);
+    }
+
+    /// Records a client presentation with a host capture completion timestamp. A long
+    /// gap already present at capture can reflect a damage-driven desktop
+    /// or a stalled host. Neither case proves that the desktop was idle.
+    pub fn record_sourced_frame(
+        &mut self,
+        presented_at: Instant,
+        sequence: u64,
+        capture_done_us: u64,
+    ) {
+        self.record_presentation(presented_at, Some((sequence, capture_done_us)));
+    }
+
+    fn record_presentation(&mut self, presented_at: Instant, source: Option<(u64, u64)>) {
+        let previous_source = std::mem::replace(&mut self.last_source, source);
+        let Some(prev) = self.last_frame_at.replace(presented_at) else {
+            return;
+        };
+        let interval_us = u64::try_from(presented_at.saturating_duration_since(prev).as_micros())
+            .unwrap_or(u64::MAX);
+        self.record_interval_us(interval_us);
+
+        // Only compare elapsed times within each clock. Keep unexplained
+        // gaps, missing sequences, and substantial extra delay as stalls.
+        const SOURCE_GAP_TOLERANCE_US: u64 = 25_000;
+        if let (Some((prev_seq, prev_us)), Some((seq, us))) = (previous_source, source) {
+            let host_gap = us.saturating_sub(prev_us);
+            if interval_us > FRAME_STUTTER_THRESHOLD_US
+                && host_gap > FRAME_STUTTER_THRESHOLD_US
+                && prev_seq.checked_add(1) == Some(seq)
+                && host_gap.abs_diff(interval_us) <= SOURCE_GAP_TOLERANCE_US
+            {
+                self.source_pause_count_100ms = self.source_pause_count_100ms.saturating_add(1);
+            }
         }
-        self.last_frame_at = Some(presented_at);
     }
 
     /// Records an explicit inter-frame presentation interval in microseconds.
@@ -2348,6 +2385,12 @@ impl FramePacingTracker {
     pub const fn stutter_count_100ms(&self) -> u64 {
         self.stutter_count_100ms
     }
+
+    /// Subset of the cumulative long gaps also observed at the source.
+    #[must_use]
+    pub const fn source_pause_count_100ms(&self) -> u64 {
+        self.source_pause_count_100ms
+    }
 }
 
 fn estimate_packet_motion_score(
@@ -2376,7 +2419,6 @@ fn run_client_consumer_worker(
     let mut queue_wait_tracker = QueueWaitTracker::new();
     let mut frame_pacing = FramePacingTracker::new();
     let mut content_mode_classifier = ContentModeClassifier::default();
-    let mut last_frame_presented_at: Option<Instant> = None;
     let passthrough_handoff = matches!(
         ctx.decode_stage,
         ClientDecodeStage::EncodedPassthrough { .. }
@@ -2386,7 +2428,7 @@ fn run_client_consumer_worker(
     let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
                                        rendered: u64,
                                        rates: &mut RollingRateWindow,
-                                       queue_wait_p50_ms: Option<f64>,
+                                       queue_wait: &QueueWaitTracker,
                                        pacing: &FramePacingTracker,
                                        content_mode: ContentMode|
      -> Result<(), M2Error> {
@@ -2398,7 +2440,6 @@ fn run_client_consumer_worker(
             let elapsed_us = u64::try_from(ctx.started.elapsed().as_micros()).unwrap_or(u64::MAX);
             let summary = lock_metrics(&ctx.metrics).summarize(elapsed_us);
             let (live_fps, live_bitrate_kbps) = rates.rates(now);
-            let (p95_ms, p99_ms) = pacing.percentiles_ms();
             let mut telemetry = build_viewer_telemetry(
                 &ctx.video_params,
                 ctx.codec,
@@ -2412,9 +2453,9 @@ fn run_client_consumer_worker(
                         .as_ref()
                         .map(|counter| counter.load(Ordering::Relaxed)),
                 ),
-                queue_wait_p50_ms,
+                queue_wait.p50_ms(),
                 passthrough_handoff,
-                (p95_ms, p99_ms, pacing.stutter_count_100ms()),
+                pacing,
                 content_mode,
                 (
                     ctx.nack_requests_sent.load(Ordering::Relaxed),
@@ -2467,8 +2508,8 @@ fn run_client_consumer_worker(
                             guard.record_frame_rendered(render_us);
                         }
                         let presented_at = Instant::now();
-                        let inter_frame_interval = last_frame_presented_at
-                            .replace(presented_at)
+                        let inter_frame_interval = frame_pacing
+                            .last_frame_at
                             .map(|prev| presented_at.saturating_duration_since(prev));
                         content_mode_classifier.observe(estimate_packet_motion_score(
                             packet.is_keyframe,
@@ -2476,14 +2517,18 @@ fn run_client_consumer_worker(
                             inter_frame_interval,
                         ));
                         rolling_rates.record(presented_at, packet_bytes);
-                        frame_pacing.record_frame(presented_at);
+                        frame_pacing.record_sourced_frame(
+                            presented_at,
+                            decoded.sequence,
+                            decoded.capture_done_us,
+                        );
                         packet_bytes = 0;
                         rendered_count = rendered_count.saturating_add(1);
                         if let Err(err) = maybe_publish_telemetry(
                             &mut *ctx.sink,
                             rendered_count,
                             &mut rolling_rates,
-                            queue_wait_tracker.p50_ms(),
+                            &queue_wait_tracker,
                             &frame_pacing,
                             content_mode_classifier.current_mode(),
                         ) {
@@ -2522,8 +2567,8 @@ fn run_client_consumer_worker(
                         guard.record_frame_rendered(render_us);
                     }
                     let presented_at = Instant::now();
-                    let inter_frame_interval = last_frame_presented_at
-                        .replace(presented_at)
+                    let inter_frame_interval = frame_pacing
+                        .last_frame_at
                         .map(|prev| presented_at.saturating_duration_since(prev));
                     content_mode_classifier.observe(estimate_packet_motion_score(
                         packet.is_keyframe,
@@ -2531,13 +2576,17 @@ fn run_client_consumer_worker(
                         inter_frame_interval,
                     ));
                     rolling_rates.record(presented_at, packet.payload.len() as u64);
-                    frame_pacing.record_frame(presented_at);
+                    frame_pacing.record_sourced_frame(
+                        presented_at,
+                        packet.sequence,
+                        packet.capture_done_us,
+                    );
                     rendered_count = rendered_count.saturating_add(1);
                     if let Err(err) = maybe_publish_telemetry(
                         &mut *ctx.sink,
                         rendered_count,
                         &mut rolling_rates,
-                        queue_wait_tracker.p50_ms(),
+                        &queue_wait_tracker,
                         &frame_pacing,
                         content_mode_classifier.current_mode(),
                     ) {
@@ -2589,7 +2638,11 @@ fn run_client_consumer_worker(
                             guard.record_frame_decoded(&decoded);
                             guard.record_frame_rendered(render_us);
                         }
-                        frame_pacing.record_frame(Instant::now());
+                        frame_pacing.record_sourced_frame(
+                            Instant::now(),
+                            decoded.sequence,
+                            decoded.capture_done_us,
+                        );
                         rendered_count = rendered_count.saturating_add(1);
                     }
                 }
@@ -2616,7 +2669,6 @@ fn run_client_consumer_worker(
                 _ => "Stream ended".to_string(),
             }
         };
-        let (p95_ms, p99_ms) = frame_pacing.percentiles_ms();
         let final_telemetry = build_viewer_telemetry(
             &ctx.video_params,
             ctx.codec,
@@ -2632,7 +2684,7 @@ fn run_client_consumer_worker(
             ),
             queue_wait_tracker.p50_ms(),
             passthrough_handoff,
-            (p95_ms, p99_ms, frame_pacing.stutter_count_100ms()),
+            &frame_pacing,
             content_mode_classifier.current_mode(),
             (
                 ctx.nack_requests_sent.load(Ordering::Relaxed),
@@ -2736,6 +2788,7 @@ async fn run_client_stream_inner(
     };
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
 
+    let mut first_packet_at = None;
     let mut awaiting_consumer_keyframe = false;
     let mut last_forwarded_seq: Option<u64> = None;
     let mut recv_error: Option<M2Error> = None;
@@ -2789,6 +2842,7 @@ async fn run_client_stream_inner(
 
                         let packet = frame.into_encoded_packet(codec, video_params.encoder_backend);
                         if drop_when_full {
+                            let opening = first_packet_at.get_or_insert_with(Instant::now);
                             let pkt_seq = packet.sequence;
                             let pkt_is_keyframe = packet.is_keyframe;
                             if awaiting_consumer_keyframe && !pkt_is_keyframe {
@@ -2815,7 +2869,9 @@ async fn run_client_stream_inner(
                                         } else {
                                             CLIENT_DELTA_SEND_TIMEOUT
                                         };
-                                        match tx.send_timeout(queued, timeout).await {
+                                        let startup_remaining = CLIENT_CONSUMER_STARTUP_BUDGET
+                                            .saturating_sub(opening.elapsed());
+                                        match tx.send_timeout(queued, timeout.max(startup_remaining)).await {
                                             Ok(()) => {
                                                 awaiting_consumer_keyframe = false;
                                                 last_forwarded_seq = Some(pkt_seq);
@@ -2952,12 +3008,12 @@ fn build_viewer_telemetry(
     input_meta: (Option<bool>, Option<u64>),
     queue_wait_p50_ms: Option<f64>,
     passthrough_handoff: bool,
-    pacing: (Option<f64>, Option<f64>, u64),
+    pacing: &FramePacingTracker,
     content_mode: ContentMode,
     recovery_stats: (u64, u64, u64),
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
-    let (frame_interval_p95_ms, frame_interval_p99_ms, stutter_count_100ms) = pacing;
+    let (frame_interval_p95_ms, frame_interval_p99_ms) = pacing.percentiles_ms();
     let (nack_requests_sent, nack_recovered_frames, fec_recovered_frames) = recovery_stats;
     ViewerTelemetry {
         width: video.width,
@@ -2989,7 +3045,8 @@ fn build_viewer_telemetry(
         dependency_dropped_frames: Some(summary.frames_dropped_dependency),
         frame_interval_p95_ms,
         frame_interval_p99_ms,
-        stutter_count_100ms: Some(stutter_count_100ms),
+        stutter_count_100ms: Some(pacing.stutter_count_100ms()),
+        source_pause_count_100ms: Some(pacing.source_pause_count_100ms()),
         content_mode: Some(content_mode.as_str().to_string()),
         nack_requests_sent: Some(nack_requests_sent),
         nack_recovered_frames: Some(nack_recovered_frames),

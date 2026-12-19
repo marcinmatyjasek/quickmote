@@ -170,6 +170,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
         self.assertIsNone(snap.frame_interval_p95_ms)
         self.assertIsNone(snap.frame_interval_p99_ms)
         self.assertIsNone(snap.stutter_count_100ms)
+        self.assertIsNone(snap.source_pause_count_100ms)
         self.assertIsNone(snap.nack_requests_sent)
         self.assertIsNone(snap.nack_recovered_frames)
         self.assertIsNone(snap.fec_recovered_frames)
@@ -228,6 +229,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
             ("frame_interval_p95_ms", False),
             ("frame_interval_p99_ms", "20ms"),
             ("stutter_count_100ms", -1),
+            ("source_pause_count_100ms", -1),
             ("nack_requests_sent", -1),
             ("nack_requests_sent", True),
             ("nack_recovered_frames", -1),
@@ -907,6 +909,14 @@ class TestLinuxViewerCliAndHelpers(unittest.TestCase):
         self.assertIn("Tryb treści: desktop", pl_overlay)
         self.assertIn("Przekazanie passthrough: Tak", pl_overlay)
         self.assertIn("Ścieżka sieciowa: tailscale-direct", pl_overlay)
+
+        split = TelemetrySnapshot.from_dict(
+            {**SAMPLE_TELEMETRY_DICT, "stutter_count_100ms": 1907, "source_pause_count_100ms": 1905}
+        )
+        self.assertIn("Delivery stalls / source gaps (>100 ms): 2 / 1905",
+                      format_diagnostics_overlay(split, "en"))
+        self.assertIn("Zacięcia transmisji / przerwy źródła (>100 ms): 2 / 1905",
+                      format_diagnostics_overlay(split, "pl"))
 
         # Snapshot with NACK sent + FEC but without nack_recovered_frames keeps legacy label
         without_nack_ok = TelemetrySnapshot.from_dict(

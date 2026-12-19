@@ -25,18 +25,22 @@ use crate::clipboard::{
 use crate::error::TransportError;
 use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
-use crate::pacing::VideoPacer;
+use crate::pacing::{nack_grace_us, VideoPacer};
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
-    write_control_message, ControlStreamReader, TransportTimeouts, TAILSCALE_SAFE_DATAGRAM_BYTES,
+    write_control_message, ControlStreamReader, TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL,
+    TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
-use crate::tailscale::{validate_socket_addr, NetworkPolicy};
+use crate::tailscale::{is_tailscale_ip, validate_socket_addr, NetworkPolicy};
 use crate::tls::{
     build_client_crypto_config_with_identity, build_server_crypto_config_with_client_auth,
     CertificateFingerprint, ClientAuthPolicy, EphemeralIdentity, TrustPolicy,
 };
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
+// Short idle gaps between interactions can delay the next input by several frames.
+// Quinn only needs to probe when ordinary traffic is not keeping the path active.
+const INTERACTIVE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
 const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
@@ -47,7 +51,6 @@ const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
 const RETRANSMIT_CACHE_CAPACITY: usize = 16;
-const CLIENT_NACK_GAP_AGE_US: u64 = 10_000;
 
 /// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
 /// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links.
@@ -1169,8 +1172,9 @@ impl HostVideoSession {
     /// Uses Quinn's backpressure-aware `send_datagram_wait` and BBR pacer. On large frames,
     /// yields at least every 64 fragments so control and input tasks can run.
     ///
-    /// After QUIC reports burst loss, spreads sends over part of one frame interval even if
-    /// the local send queue is empty. Clean paths gradually return to native pacing.
+    /// Spaces opening bursts on paths with at least 4 ms RTT, then probes larger bursts.
+    /// After QUIC reports clustered loss, leaves room for repairs even when the local send
+    /// queue is empty. Clean paths gradually return to native pacing.
     ///
     /// When [`FeatureFlags::VIDEO_FEC`] is active and [`should_reinforce_keyframe_fec`] returns
     /// `true` (keyframes over `>= 15 ms` RTT or lossy paths), appends a second pass of only the
@@ -1208,7 +1212,7 @@ impl HostVideoSession {
             .video_pacer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_frame(Instant::now(), stats.lost_packets, total_count);
+            .begin_frame(Instant::now(), stats.lost_packets, total_count, rtt);
         for (idx, fragment) in fragments
             .into_iter()
             .chain(parity_reinforcements)
@@ -1421,6 +1425,10 @@ impl HostVideoSession {
 }
 
 /// Active client-side QUIC session receiving and reassembling video datagrams from a Quickmote host.
+///
+/// Clients offering input control to a Tailscale peer use a 50 ms idle probe in place of
+/// the default 5 s keep-alive. Disabled and non-default keep-alives and the configured
+/// disconnect timeout are preserved. The offer precedes host permission negotiation.
 pub struct ClientVideoSession {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -1509,6 +1517,7 @@ impl ClientVideoSession {
     ) -> Result<Self, TransportError> {
         validate_socket_addr(remote, config.network_policy)?;
 
+        let timeouts = video_client_timeouts(remote.ip(), config.offer.features, timeouts);
         let client_crypto =
             build_client_crypto_config_with_identity(config.trust_policy, client_identity)?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
@@ -1925,7 +1934,7 @@ impl ClientVideoSession {
             let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
             match self.reassembler.next_nack_delay_with_rtt_us(
                 now_us,
-                CLIENT_NACK_GAP_AGE_US,
+                nack_grace_us(rtt_us),
                 rtt_us,
             ) {
                 Some(delay_us) => {
@@ -1969,7 +1978,7 @@ impl ClientVideoSession {
                                 .unwrap_or(25_000);
                             let nacks = self.reassembler.collect_nacks_with_rtt(
                                 recv_now_us,
-                                CLIENT_NACK_GAP_AGE_US,
+                                nack_grace_us(rtt_us),
                                 rtt_us,
                             );
                             for NackRequest {
@@ -2088,7 +2097,7 @@ impl ClientVideoSession {
                     let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
                     let nacks = self.reassembler.collect_nacks_with_rtt(
                         nack_now_us,
-                        CLIENT_NACK_GAP_AGE_US,
+                        nack_grace_us(rtt_us),
                         rtt_us,
                     );
                     for NackRequest {
@@ -2341,6 +2350,20 @@ pub async fn pair_over_quic(
     }
 }
 
+fn video_client_timeouts(
+    peer: IpAddr,
+    features: FeatureFlags,
+    mut timeouts: TransportTimeouts,
+) -> TransportTimeouts {
+    if features.contains(FeatureFlags::INPUT_CONTROL)
+        && is_tailscale_ip(peer)
+        && timeouts.keep_alive_interval == Some(DEFAULT_KEEP_ALIVE_INTERVAL)
+    {
+        timeouts.keep_alive_interval = Some(INTERACTIVE_KEEP_ALIVE_INTERVAL);
+    }
+    timeouts
+}
+
 const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
     match remote.ip() {
         IpAddr::V4(v4) => {
@@ -2356,6 +2379,35 @@ const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
             } else {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_interactive_tailscale_clients_shorten_default_idle_pings() {
+        let peer = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let view = FeatureFlags::VIDEO_HEVC;
+        let input = view.union(FeatureFlags::INPUT_CONTROL);
+        let defaults = TransportTimeouts::with_idle_timeout_secs(8);
+        let interactive = video_client_timeouts(peer, input, defaults);
+        assert_eq!(
+            interactive.keep_alive_interval,
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(interactive.max_idle_timeout, defaults.max_idle_timeout);
+        assert_eq!(video_client_timeouts(peer, view, defaults), defaults);
+        assert_eq!(video_client_timeouts(local, input, defaults), defaults);
+        for keep_alive_interval in [None, Some(Duration::from_secs(2))] {
+            let custom = TransportTimeouts {
+                keep_alive_interval,
+                ..defaults
+            };
+            assert_eq!(video_client_timeouts(peer, input, custom), custom);
         }
     }
 }

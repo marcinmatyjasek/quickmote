@@ -51,7 +51,6 @@ final class ViewerState: ObservableObject {
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
     @Published var gestureInterception: GestureInterceptionState = .unavailable
-    @Published var gestureBannerDismissed: Bool = false
     @Published var touchpadPassthroughEnabled: Bool
     @Published var showLocalCursor: Bool
 
@@ -66,9 +65,8 @@ final class ViewerState: ObservableObject {
     var onRequestClose: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
     var onTrackpadTouches: (([RawTrackpadTouch]) -> Void)?
-    var onInputCaptureDeactivated: (() -> Void)?
-    var onRequestAccessibilityPermission: (() -> Void)?
-    var onOpenInputMonitoringSettings: (() -> Void)?
+    var onInputCaptureChanged: (() -> Void)?
+    var onRetryGestureCapture: (() -> Void)?
 
     private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()
@@ -89,6 +87,20 @@ final class ViewerState: ObservableObject {
 
     var strings: LocalizedStrings {
         LocalizedStrings.forLanguage(language)
+    }
+
+    var gestureStatus: String {
+        guard inputEnabled else { return strings.inputDisabled }
+        guard inputCaptureActive else { return strings.inputReleased }
+        let filter: String
+        switch gestureInterception {
+        case .hidTap: filter = strings.gesturesExclusiveHid
+        case .sessionTap: filter = strings.gesturesExclusiveSession
+        case .needsPermission(.accessibility): filter = strings.gesturesSharedNeedsAccessibility
+        case .needsPermission(.inputMonitoring): filter = strings.gesturesSharedNeedsMonitoring
+        case .unavailable: filter = strings.gesturesUnavailable
+        }
+        return (touchpadPassthroughEnabled ? "Multitouch" : strings.gesturesShortcuts) + " · " + filter
     }
 
     var effectiveWindowTitle: String {
@@ -136,11 +148,11 @@ final class ViewerState: ObservableObject {
         guard inputEnabled else { return }
         if inputCaptureActive {
             inputCaptureActive = false
-            onInputCaptureDeactivated?()
             emitReleaseAll()
         } else {
             inputCaptureActive = true
         }
+        onInputCaptureChanged?()
     }
 
     func requestToggleFullscreen() {

@@ -37,15 +37,21 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     private var swallowedShortcutKeyCodes: Set<UInt16> = []
     private var gestureTranslator = TrackpadGestureTranslator()
     private var touchpadTracker = TouchpadContactTracker()
+    private var swipeRecognizer = TrackpadSwipeRecognizer()
+    private var lastRawSwipeNs: UInt64 = 0
     private var lastMultitouchActiveNs: UInt64 = 0
     private var touchpadEventTap: CFMachPort?
     private var touchpadEventTapSource: CFRunLoopSource?
     private var touchpadTapRetryTimer: Timer?
-    private var loggedTapUnavailable = false
     private var didCleanup = false
 
     /// Invoked once when the viewer window closes.
     public var onWindowClosed: (() -> Void)?
+    public var onGesturePermissionChanged: (() -> Void)?
+
+    public var missingGesturePermission: GesturePermission? {
+        state.gestureInterception.missingPermission
+    }
 
     public init(
         options: ViewerCliOptions,
@@ -82,26 +88,19 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         touchpadPassthrough: Bool,
         showLocalCursor: Bool
     ) {
+        if !inputEnabled || state.touchpadPassthroughEnabled != touchpadPassthrough {
+            cancelActiveTouchpad()
+        }
         state.inputEnabled = inputEnabled
         if !inputEnabled {
             state.inputCaptureActive = false
         }
         state.touchpadPassthroughEnabled = touchpadPassthrough
         state.showLocalCursor = showLocalCursor
-        if inputEnabled && touchpadEventTap == nil {
-            installTouchpadEventTap()
-            scheduleTouchpadTapRetryIfNeeded()
-        }
+        refreshGestureCapture()
     }
 
-    /// Creates and presents the viewer window, installs input/gesture taps, and starts reading video frames.
-    public func show() {
-        if let existing = window {
-            existing.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
-        }
-
+    static func makeWindow(state: ViewerState) -> NSWindow {
         let contentView = ViewerWindowView(state: state)
         let hostingView = NSHostingView(rootView: contentView)
 
@@ -116,8 +115,21 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         window.backgroundColor = .black
         window.acceptsMouseMovedEvents = true
         window.contentView = hostingView
-        window.delegate = self
         window.isReleasedWhenClosed = false
+        window.addTitlebarAccessoryViewController(SessionTitlebar.accessory(for: state))
+        return window
+    }
+
+    /// Creates and presents the viewer window, installs input/gesture taps, and starts reading video frames.
+    public func show() {
+        if let existing = window {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = Self.makeWindow(state: state)
+        window.delegate = self
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
@@ -131,19 +143,17 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         state.onTrackpadTouches = { [weak self] touches in
             self?.handleTrackpadTouches(touches)
         }
-        state.onInputCaptureDeactivated = { [weak self] in
-            self?.cancelActiveTouchpad()
+        state.onInputCaptureChanged = { [weak self] in
+            self?.refreshGestureCapture()
         }
-        state.onRequestAccessibilityPermission = { [weak self] in
-            self?.requestAccessibilityPermission()
-        }
-        state.onOpenInputMonitoringSettings = { [weak self] in
-            self?.openInputMonitoringSettings()
+        state.onRetryGestureCapture = { [weak self] in
+            self?.refreshGestureCapture()
         }
 
-        titleCancellable = state.$language.sink { [weak self] _ in
-            guard let self else { return }
-            self.window?.title = self.state.effectiveWindowTitle
+        if state.customTitle?.isEmpty != false {
+            titleCancellable = state.$language.sink { [weak window] language in
+                window?.title = LocalizedStrings.forLanguage(language).windowTitle
+            }
         }
         resolutionCancellable = state.$currentResolution.sink { [weak self] resolution in
             guard let self, let resolution else { return }
@@ -151,10 +161,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         }
 
         installKeyboardMonitor()
-        if state.inputEnabled {
-            installTouchpadEventTap()
-            scheduleTouchpadTapRetryIfNeeded()
-        }
+        refreshGestureCapture()
         NSApp.activate(ignoringOtherApps: true)
         state.startPipeReader()
     }
@@ -172,7 +179,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         guard !didCleanup else { return }
         didCleanup = true
         releaseTrackedKeys()
-        removeTouchpadEventTap()
+        refreshGestureCapture()
         state.stopPipeReader()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -185,9 +192,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
-        if state.inputEnabled && touchpadEventTap == nil {
-            installTouchpadEventTap()
-        }
+        refreshGestureCapture()
     }
 
     public func windowDidResignKey(_ notification: Notification) {
@@ -258,6 +263,8 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     }
 
     private func cancelActiveTouchpad() {
+        swipeRecognizer = TrackpadSwipeRecognizer()
+        lastRawSwipeNs = 0
         TrackpadTouchIdentityMapper.shared.reset()
         if let lift = touchpadTracker.cancel() {
             lastMultitouchActiveNs = DispatchTime.now().uptimeNanoseconds
@@ -265,8 +272,16 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func handleTrackpadTouches(_ touches: [RawTrackpadTouch]) {
-        guard state.inputEnabled, state.inputCaptureActive, state.touchpadPassthroughEnabled else {
+    func handleTrackpadTouches(_ touches: [RawTrackpadTouch]) {
+        guard state.inputEnabled, state.inputCaptureActive else { return }
+        guard state.touchpadPassthroughEnabled else {
+            if let swipe = swipeRecognizer.update(touches) {
+                lastRawSwipeNs = DispatchTime.now().uptimeNanoseconds
+                emitGestureActions(gestureTranslator.handleSwipe(
+                    deltaX: swipe.dx, deltaY: swipe.dy,
+                    optionHeld: NSEvent.modifierFlags.contains(.option)
+                ))
+            }
             return
         }
         let wasActive = touchpadTracker.isMultitouchActive
@@ -278,121 +293,93 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func requestAccessibilityPermission() {
-        let promptOptions = ["AXTrustedCheckOptionPrompt" as CFString: kCFBooleanTrue as Any] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(promptOptions)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+    /// Recheck without requesting privileges. Returning from System Settings, a capture toggle
+    /// and the retry timer all take the same path, including recovery from a dead port.
+    public func refreshGestureCapture() {
+        let previous = state.gestureInterception
+        let next: GestureInterceptionState
+        let wantsCapture = !didCleanup && window != nil && state.inputEnabled && state.inputCaptureActive
+        if wantsCapture {
+            next = .probe(
+                accessibilityGranted: AXIsProcessTrusted(),
+                inputMonitoringGranted: CGPreflightListenEventAccess()
+            ) {
+                if let tap = touchpadEventTap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) {
+                    return previous
+                }
+                removeTouchpadEventTap()
+                return installTouchpadEventTap()
+            }
+        } else {
+            next = .unavailable
         }
-        if state.inputEnabled {
-            installTouchpadEventTap()
-            scheduleTouchpadTapRetryIfNeeded()
+        if !wantsCapture || (previous.isBlockingMacOsGestures && !next.isBlockingMacOsGestures) {
+            cancelActiveTouchpad()
         }
-    }
-
-    private func openInputMonitoringSettings() {
-        _ = CGRequestListenEventAccess()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-            NSWorkspace.shared.open(url)
+        if !next.isBlockingMacOsGestures {
+            removeTouchpadEventTap()
         }
-        if state.inputEnabled {
-            installTouchpadEventTap()
-            scheduleTouchpadTapRetryIfNeeded()
+        if previous != next {
+            state.gestureInterception = next
+            onGesturePermissionChanged?()
         }
-    }
-
-    private func scheduleTouchpadTapRetryIfNeeded() {
-        guard state.inputEnabled, touchpadEventTap == nil else {
+        if !wantsCapture || next.isBlockingMacOsGestures {
             touchpadTapRetryTimer?.invalidate()
             touchpadTapRetryTimer = nil
-            return
-        }
-        guard touchpadTapRetryTimer == nil else { return }
-        touchpadTapRetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if !self.state.inputEnabled || self.touchpadEventTap != nil {
-                    self.touchpadTapRetryTimer?.invalidate()
-                    self.touchpadTapRetryTimer = nil
-                    return
+        } else if touchpadTapRetryTimer == nil {
+            touchpadTapRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // Do not repeatedly attempt a privileged operation while access is missing.
+                    if self.missingGesturePermission == .inputMonitoring && !CGPreflightListenEventAccess()
+                        && AXIsProcessTrusted() { return }
+                    self.refreshGestureCapture()
                 }
-                self.installTouchpadEventTap()
             }
         }
     }
 
-    private func installTouchpadEventTap() {
-        guard touchpadEventTap == nil else { return }
-
-        let userInfo = Unmanaged.passUnretained(self).toOpaque()
-        let eventMask = CGEventMask(TouchpadEventTapPolicy.gestureEventMask)
-        // Prefer .cghidEventTap so Quickmote intercepts Dock/Mission Control/Spaces gestures
-        // BEFORE macOS WindowServer processes them; fall back to .cgSessionEventTap if unavailable.
-        var tapLevel: GestureInterceptionState = .unavailable
-        let createdTap: CFMachPort?
-        if let hidTap = CGEvent.tapCreate(
-            tap: .cghidEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: eventMask,
-            callback: Self.touchpadEventTapCallback,
-            userInfo: userInfo
-        ) {
-            createdTap = hidTap
-            tapLevel = .hidTap
-        } else if let sessionTap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: eventMask,
-            callback: Self.touchpadEventTapCallback,
-            userInfo: userInfo
-        ) {
-            createdTap = sessionTap
-            tapLevel = .sessionTap
-        } else {
-            createdTap = nil
-        }
-
-        guard let tap = createdTap else {
-            state.gestureInterception = .unavailable
-            if !loggedTapUnavailable {
-                loggedTapUnavailable = true
-                let axTrusted = AXIsProcessTrusted()
-                let listenAccess = CGPreflightListenEventAccess()
-                let bundleId = Bundle.main.bundleIdentifier ?? "unbound"
-                let note = "touchpad: CGEventTap unavailable (axTrusted=\(axTrusted), inputMonitoring=\(listenAccess), bundleId=\(bundleId); grant Accessibility / Input Monitoring to Quickmote to block macOS 3/4-finger system gestures)\n"
-                FileHandle.standardError.write(Data(note.utf8))
+    private func installTouchpadEventTap() -> GestureInterceptionState? {
+        let levels: [(CGEventTapLocation, GestureInterceptionState)] = [
+            (.cghidEventTap, .hidTap), (.cgSessionEventTap, .sessionTap),
+        ]
+        for (location, level) in levels {
+            guard let tap = CGEvent.tapCreate(
+                tap: location,
+                place: .headInsertEventTap,
+                options: .defaultTap,
+                eventsOfInterest: CGEventMask(TouchpadEventTapPolicy.gestureEventMask),
+                callback: Self.touchpadEventTapCallback,
+                userInfo: Unmanaged.passUnretained(self).toOpaque()
+            ) else { continue }
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+                CFMachPortInvalidate(tap)
+                continue
             }
-            return
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            guard CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) else {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+                CFMachPortInvalidate(tap)
+                continue
+            }
+            touchpadEventTap = tap
+            touchpadEventTapSource = source
+            return level
         }
-
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
-        touchpadEventTap = tap
-        touchpadEventTapSource = source
-        touchpadTapRetryTimer?.invalidate()
-        touchpadTapRetryTimer = nil
-        state.gestureInterception = tapLevel
-        state.gestureBannerDismissed = false
+        return nil
     }
 
     private func removeTouchpadEventTap() {
-        touchpadTapRetryTimer?.invalidate()
-        touchpadTapRetryTimer = nil
-        if let tap = touchpadEventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
         if let source = touchpadEventTapSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             touchpadEventTapSource = nil
         }
         if let tap = touchpadEventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
             touchpadEventTap = nil
         }
-        state.gestureInterception = .unavailable
     }
 
     /// Synchronous main-run-loop bridge for `CGEventTapCallBack` arguments into `@MainActor`.
@@ -415,8 +402,10 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
 
     private func handleTouchpadEventTap(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = touchpadEventTap {
-                CGEvent.tapEnable(tap: tap, enable: true)
+            // Defer invalidating the port until this callback has returned.
+            Task { @MainActor [weak self] in
+                self?.cancelActiveTouchpad()
+                self?.refreshGestureCapture()
             }
             return false
         }
@@ -451,7 +440,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
                 subtypeRaw: subtypeRaw,
                 indirectTouchCount: indirectTouches.count,
                 touchingCount: touchingIndirect.count,
-                isMultitouchActive: touchpadTracker.isMultitouchActive,
+                isMultitouchActive: touchpadTracker.isMultitouchActive || swipeRecognizer.isTracking,
                 windowIsKey: targetWindow.isKeyWindow,
                 inputEnabled: state.inputEnabled,
                 inputCaptureActive: state.inputCaptureActive,
@@ -530,6 +519,11 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         case .smartMagnify:
             actions = gestureTranslator.handleSmartMagnify()
         case .swipe:
+            // A high-level event may trail the same raw swipe, including just after lift.
+            if swipeRecognizer.isTracking || (lastRawSwipeNs != 0 &&
+                DispatchTime.now().uptimeNanoseconds &- lastRawSwipeNs <= Self.touchpadScrollSuppressionTailNs) {
+                return nil
+            }
             let optionHeld = event.modifierFlags.contains(.option)
             actions = gestureTranslator.handleSwipe(
                 deltaX: Double(event.deltaX),

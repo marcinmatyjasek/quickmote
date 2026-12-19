@@ -176,26 +176,36 @@ async function main() {
   const waylandEncRes = runCommand("cargo", ["test", "-p", "quickmote-capture", "--test", "wayland_encoded"], rootDir);
   const reassemblyRes = runCommand("cargo", ["test", "-p", "quickmote-protocol", "--test", "reassembly_tests", "--", "--show-output"], rootDir);
   const quicSessRes = runCommand("cargo", ["test", "-p", "quickmote-transport", "--lib", "--test", "quic_session_tests", "--", "--show-output"], rootDir);
-  const burstRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "--test", "pipeline_tests", "client_stream_"], rootDir);
+  const burstRes = runCommand("cargo", ["test", "-p", "quickmote-m2", "--test", "pipeline_tests", "client_"], rootDir);
   const replay = reassemblyRes.stdout.split("\n").find((line) => line.startsWith("Motion replay ("));
   const pacedMotion = quicSessRes.stdout.split("\n").find((line) => line.startsWith("Motion after loss ("));
-  const pacingPassed = Boolean(pacedMotion) && quicSessRes.ok
+  const opening = quicSessRes.stdout.split("\n").find((line) => line.startsWith("Opening burst ("));
+  const repair = quicSessRes.stdout.split("\n").find((line) => line.startsWith("Fragment repair ("));
+  const pacingPassed = Boolean(pacedMotion) && Boolean(opening) && quicSessRes.ok
+    && quicSessRes.stdout.includes("first_large_keyframe_survives_a_shallow_link_before_loss_feedback ... ok")
+    && quicSessRes.stdout.includes("pacing_probes_gradually_and_reserves_room_for_repairs_after_clustered_loss ... ok")
     && quicSessRes.stdout.includes("motion_after_burst_loss_keeps_frames_in_order_on_a_shallow_link ... ok")
     && quicSessRes.stdout.includes("clean_links_small_frames_and_recovered_paths_skip_extra_pacing ... ok")
     && quicSessRes.stdout.includes("repeated_small_losses_trigger_pacing_but_isolated_loss_does_not ... ok")
     && quicSessRes.stdout.includes("burst_deadlines_stay_inside_one_frame_at_high_refresh_rates ... ok");
-  const recoveryPassed = Boolean(replay) && reassemblyRes.ok && quicSessRes.ok && burstRes.ok
+  const recoveryPassed = Boolean(replay) && Boolean(repair) && reassemblyRes.ok && quicSessRes.ok && burstRes.ok
+    && quicSessRes.stdout.includes("low_rtt_hole_recovers_before_next_frame_without_nacking_reordering ... ok")
     && reassemblyRes.stdout.includes("test single_datagram_loss_during_motion_does_not_stall_until_next_keyframe ... ok")
     && quicSessRes.stdout.includes("test idle_nack_timer_recovers_a_completely_lost_delta_from_the_host_cache ... ok")
     && burstRes.stdout.includes("test client_stream_preserves_dependencies_across_a_short_burst ... ok");
-  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && recoveryPassed && pacingPassed) {
+  const startupPassed = burstRes.ok
+    && burstRes.stdout.includes("client_stream_preserves_opening_chain_while_decoder_starts ... ok")
+    && burstRes.stdout.includes("client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip ... ok");
+  const idlePolicyPassed = quicSessRes.ok
+    && quicSessRes.stdout.includes("only_interactive_tailscale_clients_shorten_default_idle_pings ... ok");
+  if (abrRes.ok && netRes.ok && hostAbrRes.ok && kfThrottleRes.ok && waylandEncRes.ok && recoveryPassed && pacingPassed && startupPassed && idlePolicyPassed) {
     pushScenario(
       "stream-quality-abr-and-network-profiles",
       "Real-time streaming stability: pre-encoder leaky queue, dynamic QUIC pacing, keyframe storm guard, ABR & network profiles",
       "crates/quickmote-transport/tests/network_profile_tests.rs",
       1,
       true,
-      65,
+      67,
     );
     rows.push([
       "Real-time stability, pacing & ABR",
@@ -211,7 +221,7 @@ async function main() {
     findings.push({
       severity: "error",
       rule: "stream-quality/abr-and-network-profiles",
-      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr || "Missing motion replay, burst pacing or QUIC recovery evidence"}`,
+      message: `Real-time stability/ABR/pacing tests failed: ${combinedErr || "Missing motion replay, burst pacing, startup, idle policy or QUIC recovery evidence"}`,
       location: { file: "crates/quickmote-m2/src/runner.rs", line: 2880 },
     });
     pushScenario(
@@ -227,14 +237,28 @@ async function main() {
 
   const stability = scenarios.find((entry) => entry.scenario === "stream-quality-abr-and-network-profiles");
   stability.executedAssertions.push({
+    title: "expect(clientStream.coldStartAndSustainedBackpressure).toEqual(true)",
+    matcher: "toEqual",
+    expected: "true",
+    target: "clientStream.coldStartAndSustainedBackpressure",
+    passed: startupPassed,
+    weak: false,
+    step: "Render all 14 frames after a 90 ms cold start without requesting a keyframe and still drop stale frames under sustained backpressure",
+    criterionIds: ["goal-14"],
+    file: "crates/quickmote-m2/tests/pipeline_tests.rs",
+    line: 1,
+  });
+  rows.push(["Cold decoder startup and sustained pressure", startupPassed ? "PASS" : "FAIL", "Local QUIC and delayed sink"]);
+  rows.push(["Interactive keep-alive policy", idlePolicyPassed ? "PASS" : "FAIL", "Configuration only, no live latency claim"]);
+  stability.executedAssertions.push({
     title: "expect(motionReplay.orderedFramesAfterBurstLoss).toEqual(true)",
     matcher: "toEqual",
     expected: "true",
     target: "motionReplay.orderedFramesAfterBurstLoss",
     passed: pacingPassed,
     weak: false,
-    step: "Verify 120 ordered frames with zero drops and gaps below 100 ms after burst loss on a simulated 25 ms path, and a return to native pacing after recovery",
-    criterionIds: ["goal-8"],
+    step: "Compare opening burst losses, reserve space for repairs and verify 120 ordered frames with zero drops and gaps below 100 ms after burst loss on a simulated 25 ms path, and a return to native pacing after recovery",
+    criterionIds: ["goal-8", "goal-10"],
     file: "crates/quickmote-transport/src/pacing.rs",
     line: 1,
   });
@@ -250,8 +274,8 @@ async function main() {
     target: "motionReplay.orderedRecoveryWithoutStutter",
     passed: recoveryPassed,
     weak: false,
-    step: "Verify ordered recovery with zero dependency drops and gaps below 100 ms, QUIC cache retransmission and bounded queue bursts",
-    criterionIds: ["goal-6", "goal-7"],
+    step: "Compare low RTT repair timing against a 10 ms grace period and verify ordered recovery with zero dependency drops and gaps below 100 ms, QUIC cache retransmission and bounded queue bursts",
+    criterionIds: ["goal-6", "goal-7", "goal-9"],
     file: "crates/quickmote-protocol/tests/reassembly_tests.rs",
     line: 1,
   });
@@ -260,6 +284,9 @@ async function main() {
     recoveryPassed ? "PASS" : "FAIL",
     replay || "Motion replay metrics missing",
   ]);
+
+  rows.push(["Opening burst replay", pacingPassed ? "PASS" : "FAIL", opening || "Missing startup replay"]);
+  rows.push(["Low RTT repair replay", recoveryPassed ? "PASS" : "FAIL", repair || "Missing repair replay"]);
 
   // 3. Ubuntu GTK4 GUI command builder (verifies no hardcoded 720p/12Mbps)
   const pyRes = runCommand(
@@ -306,25 +333,64 @@ async function main() {
       ["test", "--package-path", "apps/macos-viewer"],
       rootDir,
     );
-    if (swiftRes.ok) {
+    const swiftTestPassed = (suite, name) => swiftRes.ok && swiftRes.stdout.split("\n").some(
+      (line) => line.includes(suite) && line.includes(name) && line.includes("passed"),
+    );
+    const viewerWindowPassed = [
+      "testRemoteDesktopReceivesTopEdgeClicks",
+      "testSessionControlsStayInTheNativeTitlebar",
+    ].every((name) => swiftTestPassed("ViewerWindowTests", name));
+    const gesturesPassed = [
+      ["TouchpadEventTapPolicyTests", "testGestureAccessRecoversAfterGrantAndReportsOnlyMissingAccess"],
+      ["TouchpadEventTapPolicyTests", "testUnrelatedEventsAlwaysPassAndFourFingerContactsReachHost"],
+      ["TouchpadEventTapPolicyTests", "testFallbackSwipePreservesPinchAndRejectsJitterAndFingerChanges"],
+      ["ViewerWindowTests", "testGestureDiagnosticsSeparateHostSupportFromMacAccess"],
+      ["ViewerWindowTests", "testGesturePipeForwardsContactsAndOneSwipeWithoutNativeSupport"],
+    ].every(([suite, name]) => swiftTestPassed(suite, name));
+    if (viewerWindowPassed && gesturesPassed) {
       pushScenario(
         "stream-quality-macos-gui-builder",
-        "macOS GUI hostServe, Settings, and Diagnostics HUD TelemetrySnapshot suite",
+        "macOS GUI hostServe, settings, diagnostics and native viewer window",
         "apps/macos-viewer/Sources/QuickmoteAppCore/CliCommandBuilder.swift",
         233,
         true,
-        127,
+        swiftRes.stdout.split("\n").filter((line) => line.startsWith("Test Case ") && line.includes(" passed ")).length,
       );
+      scenarios.at(-1).executedAssertions.push({
+        title: "expect(viewerWindow.topEdgeReachesVideo).toEqual(true)",
+        matcher: "toEqual",
+        expected: "true",
+        target: "viewerWindow.topEdgeReachesVideo",
+        passed: viewerWindowPassed,
+        weak: false,
+        step: "Verify native title bar controls outside the video in English and Polish and top-edge mouse delivery with diagnostics on and off at three sizes",
+        criterionIds: ["goal-16"],
+        file: "apps/macos-viewer/Tests/QuickmoteViewerTests/ViewerWindowTests.swift",
+        line: 1,
+      }, {
+        title: "expect(viewer.gestureAccessAndInputDelivery).toEqual(true)",
+        matcher: "toEqual",
+        expected: "true",
+        target: "viewer.gestureAccessAndInputDelivery",
+        passed: gesturesPassed,
+        weak: false,
+        step: "Simulate permission changes and filter failures, verify localized status and send three and four contacts, a lift and a fallback swipe through the viewer input pipe",
+        criterionIds: ["goal-17"],
+        file: "apps/macos-viewer/Tests/QuickmoteViewerTests/ViewerWindowTests.swift",
+        line: 8,
+      });
       rows.push([
         "macOS GUI & Viewer XCTest suite",
         "PASS",
-        "All macOS Swift tests passed (native resolution hostServe, quality/resolution settings, extended Diagnostics HUD)",
+        "Swift tests passed, including title bar placement, top-edge clicks, gesture access states and input pipe delivery",
       ]);
     } else {
       findings.push({
         severity: "error",
         rule: "stream-quality/macos-gui-builder",
-        message: `macOS CliCommandBuilderTests failed: ${(swiftRes.stderr || swiftRes.stdout).slice(0, 800)}`,
+        message: swiftRes.ok
+          ? "Missing passing Swift tests for title bar placement, remote top-edge clicks or gesture access and delivery"
+          : `macOS Swift tests failed: ${(swiftRes.stdout + swiftRes.stderr).slice(-800)}`,
         location: {
           file: "apps/macos-viewer/Sources/QuickmoteAppCore/CliCommandBuilder.swift",
           line: 233,
@@ -346,6 +412,36 @@ async function main() {
       "UNVERIFIED",
       `Skipped swift test on non-macOS host (${process.platform})`,
     ]);
+  }
+
+  const sourceGapsPassed = rustQuality.ok && pyRes.ok && burstRes.ok
+    && rustQuality.stdout.includes("frame_pacing_separates_source_pauses_from_delivery_stalls ... ok")
+    && rustQuality.stdout.includes("extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present ... ok")
+    && burstRes.stdout.includes("client_passthrough_stream_emits_qm2h_without_decoding_over_quic ... ok")
+    && (process.platform !== "darwin" || scenarios.some((entry) =>
+      entry.scenario === "stream-quality-macos-gui-builder" && entry.status === "PASS"));
+  const telemetryScenario = scenarios.find((entry) => entry.scenario === "stream-quality-rust-real-path");
+  telemetryScenario.executedAssertions.push({
+    title: "expect(telemetry.separatesSourceAndDeliveryGaps).toEqual(true)",
+    matcher: "toEqual",
+    expected: "true",
+    target: "telemetry.separatesSourceAndDeliveryGaps",
+    passed: sourceGapsPassed,
+    weak: false,
+    step: "Verify consecutive capture and presentation gaps, passthrough telemetry, localized counters and legacy viewer compatibility on available platforms",
+    criterionIds: ["goal-11"],
+    file: "crates/quickmote-m2/tests/stream_quality_tests.rs",
+    line: 1,
+  });
+  if (!sourceGapsPassed) {
+    telemetryScenario.status = "FAIL";
+    telemetryScenario.attempts = ["FAIL"];
+    findings.push({
+      severity: "error",
+      rule: "stream-quality/source-gaps",
+      message: "Missing or failing source pause, passthrough or viewer telemetry coverage",
+      location: { file: "crates/quickmote-m2/tests/stream_quality_tests.rs", line: 1 },
+    });
   }
 
   // 5. Honest cross-host boundary record (single-host runs never claim live two-machine proof)

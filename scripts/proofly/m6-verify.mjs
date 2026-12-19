@@ -458,13 +458,18 @@ async function main() {
       resEvals.some((ev) => ev?.status === "UNVERIFIED") &&
       Array.isArray(verifyReport?.unverified_items) &&
       verifyReport.unverified_items.length > 0;
+    const usableFrameOk =
+      typeof pr?.time_to_usable_ms === "number" &&
+      pr.time_to_usable_ms > 0 &&
+      pr.time_to_usable_ms < 1000.0 &&
+      typeof pr.achieved_fps === "number" &&
+      pr.achieved_fps > 0;
     const livePerfOk =
       verifyReport !== null &&
       verifyClean &&
       verifyReport.mode === "verify-mvp" &&
       verifyReport?.bidirectional_readiness?.all_passed === true &&
-      typeof pr?.time_to_usable_ms === "number" &&
-      pr.time_to_usable_ms < 1000.0 &&
+      usableFrameOk &&
       typeof pr?.dropped_frame_pct === "number" &&
       pr.dropped_frame_pct < 1.0 &&
       typeof pr?.click_p50_ms === "number" &&
@@ -500,6 +505,16 @@ async function main() {
         passed: m6CliRun.ok && resRun.ok,
         file: "crates/quickmote-m2/tests/m6_mvp_tests.rs",
         line: 1,
+      }),
+      makeAssertion({
+        criterionId: "goal-12",
+        step: "[#goal-12] Confirm the MVP integration suite passes and verify-mvp decodes a usable frame within 1000 ms",
+        target: "verifyMvp.decodedWithinOneSecond",
+        matcher: "toEqual",
+        expected: "true",
+        passed: m6CliRun.ok && verifyRun.ok && usableFrameOk,
+        file: "crates/quickmote-m2/tests/m6_mvp_tests.rs",
+        line: 1048,
       }),
       makeAssertion({
         criterionId: "goal-4",

@@ -1,14 +1,9 @@
 import QuickmoteViewerCore
 import SwiftUI
 
-/// Main viewer UI combining the live CALayer video surface, auto-hiding top toolbar,
-/// and toggleable EN/PL diagnostics HUD overlay.
+/// Keep the video surface independent of the window controls and diagnostics size.
 struct ViewerWindowView: View {
     @ObservedObject var state: ViewerState
-
-    @State private var toolbarVisible = true
-    @State private var hoveringToolbar = false
-    @State private var hideTask: Task<Void, Never>?
 
     var body: some View {
         let strings = state.strings
@@ -19,11 +14,9 @@ struct ViewerWindowView: View {
             // Live video canvas
             VideoSurfaceView(
                 inputEnabled: state.inputEnabled && state.inputCaptureActive,
-                touchpadPassthrough: state.touchpadPassthroughEnabled,
                 hideLocalCursor: !state.showLocalCursor
                     && state.inputEnabled
                     && state.inputCaptureActive
-                    && !hoveringToolbar
                     && state.hasActiveFrame,
                 videoResolution: state.currentResolution,
                 onAttachView: { view in
@@ -53,229 +46,27 @@ struct ViewerWindowView: View {
             if !state.hasActiveFrame {
                 placeholderView(strings: strings)
             }
-
-            // Diagnostics HUD overlay (top-left)
-            if state.hudVisible {
-                VStack {
-                    HStack {
-                        DiagnosticsHudCard(
-                            strings: strings,
-                            telemetry: state.telemetry,
-                            resolution: state.currentResolution,
-                            renderStats: state.renderStats,
-                            localDecodeStats: state.localDecodeStats,
-                            coalescedFrames: state.coalescedFrames,
-                            streamPhase: state.streamPhase,
-                            inputEnabled: state.inputEnabled,
-                            inputCaptureActive: state.inputCaptureActive,
-                            inputEventsEmitted: state.inputEventsEmitted,
-                            inputModeLabel: state.inputModeLabel,
-                            gestureInterception: state.gestureInterception
-                        )
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .padding(.top, hudTopPadding)
-                .padding(.leading, 16)
-                .animation(.easeInOut(duration: 0.18), value: hudTopPadding)
-            }
-
-            // Auto-hiding top toolbar + optional macOS gesture-permission banner
-            VStack(spacing: 0) {
-                topToolbar(strings: strings)
-                    .opacity(shouldShowToolbar ? 1.0 : 0.0)
-                    .allowsHitTesting(shouldShowToolbar)
-                    .animation(.easeInOut(duration: 0.2), value: shouldShowToolbar)
-                    .onHover { inside in
-                        hoveringToolbar = inside
-                        if inside {
-                            revealToolbarTemporarily()
-                        } else {
-                            scheduleToolbarHide()
-                        }
-                    }
-
-                if shouldShowGestureBanner {
-                    gesturePermissionBanner(strings: strings)
-                }
-
-                // Thin top reveal strip when toolbar is hidden
-                Color.clear
-                    .frame(height: 24)
-                    .contentShape(Rectangle())
-                    .onHover { inside in
-                        if inside {
-                            revealToolbarTemporarily()
-                        }
-                    }
-
-                Spacer()
-            }
         }
         .frame(minWidth: 640, minHeight: 360)
-        .onHover { inside in
-            if inside {
-                revealToolbarTemporarily()
+        .overlay(alignment: .topLeading) {
+            if state.hudVisible {
+                DiagnosticsHudCard(
+                    strings: strings,
+                    telemetry: state.telemetry,
+                    resolution: state.currentResolution,
+                    renderStats: state.renderStats,
+                    localDecodeStats: state.localDecodeStats,
+                    coalescedFrames: state.coalescedFrames,
+                    streamPhase: state.streamPhase,
+                    inputEnabled: state.inputEnabled,
+                    inputCaptureActive: state.inputCaptureActive,
+                    inputEventsEmitted: state.inputEventsEmitted,
+                    inputModeLabel: state.inputModeLabel,
+                    gestureStatus: state.gestureStatus
+                )
+                .padding(16)
+                .allowsHitTesting(false)
             }
-        }
-        .onAppear {
-            scheduleToolbarHide()
-        }
-        .onDisappear {
-            hideTask?.cancel()
-        }
-    }
-
-    private var shouldShowGestureBanner: Bool {
-        state.inputEnabled
-            && !state.gestureInterception.isBlockingMacOsGestures
-            && !state.gestureBannerDismissed
-    }
-
-    private var hudTopPadding: CGFloat {
-        let base: CGFloat = shouldShowToolbar ? 56 : 16
-        return shouldShowGestureBanner ? base + 56 : base
-    }
-
-    private var shouldShowToolbar: Bool {
-        if hoveringToolbar || !state.hasActiveFrame || shouldShowGestureBanner {
-            return true
-        }
-        if case .ended = state.streamPhase {
-            return true
-        }
-        if case .error = state.streamPhase {
-            return true
-        }
-        return toolbarVisible
-    }
-
-    @ViewBuilder
-    private func gesturePermissionBanner(strings: LocalizedStrings) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "hand.draw.fill")
-                .foregroundColor(.orange)
-            Text(strings.gesturePermissionBannerText)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.white)
-                .lineLimit(2)
-
-            Spacer(minLength: 8)
-
-            Button(strings.grantAccessibilityButton) {
-                state.onRequestAccessibilityPermission?()
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-            .controlSize(.small)
-
-            Button(strings.inputMonitoringButton) {
-                state.onOpenInputMonitoringSettings?()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                state.gestureBannerDismissed = true
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.75))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.24))
-        .background(.ultraThinMaterial)
-        .overlay(
-            Rectangle()
-                .frame(height: 1)
-                .foregroundColor(.orange.opacity(0.45)),
-            alignment: .bottom
-        )
-    }
-
-    @ViewBuilder
-    private func topToolbar(strings: LocalizedStrings) -> some View {
-        HStack(spacing: 12) {
-            statusBadge(strings: strings)
-
-            Spacer()
-
-            if state.inputEnabled {
-                Button(action: { state.toggleInputCapture() }) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(state.inputCaptureActive ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(state.inputCaptureActive ? strings.releaseKeyboard : strings.captureKeyboard)
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            Button(action: { state.toggleLanguage() }) {
-                Text(state.language == .en ? "EN" : "PL")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button(action: { state.toggleHud() }) {
-                Text(state.hudVisible ? strings.hideDiagnostics : strings.showDiagnostics)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button(action: { state.requestClose() }) {
-                Text(strings.close)
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red.opacity(0.85))
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
-        .overlay(
-            Rectangle()
-                .frame(height: 1)
-                .foregroundColor(.white.opacity(0.12)),
-            alignment: .bottom
-        )
-    }
-
-    @ViewBuilder
-    private func statusBadge(strings: LocalizedStrings) -> some View {
-        let (dotColor, label): (Color, String) = {
-            switch state.streamPhase {
-            case .waiting:
-                return (.orange, strings.waitingForVideoStream)
-            case .streaming:
-                return (.green, state.telemetry?.statusText ?? state.effectiveWindowTitle)
-            case .ended:
-                return (.gray, strings.streamEnded)
-            case .error(let msg):
-                return (.red, "\(strings.streamError): \(msg)")
-            }
-        }()
-
-        HStack(spacing: 8) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-            Text(label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.white)
-                .lineLimit(1)
         }
     }
 
@@ -315,21 +106,6 @@ struct ViewerWindowView: View {
         }
         .padding(24)
     }
-
-    private func revealToolbarTemporarily() {
-        toolbarVisible = true
-        scheduleToolbarHide()
-    }
-
-    private func scheduleToolbarHide() {
-        hideTask?.cancel()
-        hideTask = Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if !Task.isCancelled && !hoveringToolbar {
-                toolbarVisible = false
-            }
-        }
-    }
 }
 
 /// Translucent diagnostics HUD displaying structured stream, pipeline, and input metrics in EN/PL.
@@ -345,7 +121,7 @@ private struct DiagnosticsHudCard: View {
     let inputCaptureActive: Bool
     let inputEventsEmitted: UInt64
     let inputModeLabel: String
-    let gestureInterception: GestureInterceptionState
+    let gestureStatus: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -384,14 +160,19 @@ private struct DiagnosticsHudCard: View {
             if let frameInterval = formattedFrameInterval {
                 metricRow(strings.frameIntervalLabel, frameInterval)
             }
-            if let stutters = formattedStutters100Ms {
+            if let stalls = telemetry?.deliveryStallCount100Ms, let pauses = telemetry?.sourcePauseCount100Ms {
+                metricRow(strings.deliveryAndSourceGapsLabel, "\(stalls) / \(pauses)")
+                if let stats = renderStats {
+                    metricRow(strings.allDisplayGapsLabel, "\(stats.stutterCount100Ms)")
+                }
+            } else if let stutters = formattedStutters100Ms {
                 metricRow(strings.stutters100MsLabel, stutters)
             }
             metricRow(strings.renderedFrames, "\(renderStats?.renderedFrameCount ?? 0)")
 
             sectionHeader(strings.sectionTransport)
             metricRow(strings.connectionLabel, formattedConnection)
-            metricRow(strings.droppedFrames, formattedDroppedFrames)
+            metricRow(strings.droppedFrames, formattedDroppedFrames, valueLines: 2)
             if let keyframes = telemetry?.keyframeRequests, keyframes > 0 {
                 metricRow(strings.keyframeRequestsLabel, "\(keyframes)")
             }
@@ -400,7 +181,7 @@ private struct DiagnosticsHudCard: View {
             }
             metricRow(strings.inputControl, formattedInputControl)
             if inputEnabled {
-                metricRow(strings.trackpadGesturesLabel, formattedGestureInterception)
+                metricRow(strings.trackpadGesturesLabel, gestureStatus, valueLines: 2)
             }
             if let clickP50 = telemetry?.clickToDisplayP50Ms {
                 metricRow(strings.clickToDisplayLatency, formattedMs(clickP50))
@@ -441,7 +222,7 @@ private struct DiagnosticsHudCard: View {
         }
     }
 
-    private func metricRow(_ label: String, _ value: String) -> some View {
+    private func metricRow(_ label: String, _ value: String, valueLines: Int = 1) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.system(size: 11))
@@ -450,7 +231,8 @@ private struct DiagnosticsHudCard: View {
             Text(value)
                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundColor(.white)
-                .lineLimit(1)
+                .lineLimit(valueLines)
+                .multilineTextAlignment(.trailing)
         }
     }
 
@@ -466,23 +248,12 @@ private struct DiagnosticsHudCard: View {
         return "\(stateLabel) (\(inputModeLabel))"
     }
 
-    private var formattedGestureInterception: String {
-        switch gestureInterception {
-        case .hidTap:
-            return strings.gesturesExclusiveHid
-        case .sessionTap:
-            return strings.gesturesExclusiveSession
-        case .unavailable:
-            return strings.gesturesSharedNeedsAccessibility
-        }
-    }
-
     private var formattedStatus: String {
         switch streamPhase {
         case .waiting:
             return telemetry?.statusText ?? strings.waitingForVideoStream
         case .streaming:
-            return telemetry?.statusText ?? "Streaming"
+            return strings.streaming
         case .ended:
             return strings.streamEnded
         case .error(let msg):

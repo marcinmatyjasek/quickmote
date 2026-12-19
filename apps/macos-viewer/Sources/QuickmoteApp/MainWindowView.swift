@@ -35,11 +35,31 @@ struct MainWindowView: View {
                     store.errorMessage = nil
                 }
             } else if let notice = store.hostNotice {
-                bannerView(text: notice, isWarning: true) {
-                    store.hostNotice = nil
+                switch notice {
+                case .screenRecordingDenied:
+                    permissionBannerView(
+                        text: s.hostScreenRecordingDenied,
+                        label: s.openPrivacySettings,
+                        icon: "display",
+                        openSettings: store.openScreenRecordingSettings
+                    ) {
+                        store.hostNotice = nil
+                    }
+                case .message(let text):
+                    bannerView(text: text, isWarning: true) {
+                        store.hostNotice = nil
+                    }
                 }
-            } else if store.permissions.needsGesturePermissionBanner && !store.gesturePermissionBannerDismissed {
-                gesturePermissionBannerView
+            } else if let missing = store.missingGesturePermission, store.dismissedGesturePermission != missing {
+                let accessibility = missing == .accessibility
+                permissionBannerView(
+                    text: accessibility ? s.gesturePermissionBanner : s.gestureMonitoringBanner,
+                    label: accessibility ? s.openAccessibilitySettings : s.openInputMonitoringSettings,
+                    icon: accessibility ? "figure.stand" : "keyboard",
+                    openSettings: accessibility ? store.requestAccessibilityPermission : store.requestInputMonitoringPermission
+                ) {
+                    store.dismissedGesturePermission = missing
+                }
             }
 
             HStack(spacing: 0) {
@@ -222,42 +242,35 @@ struct MainWindowView: View {
         }
     }
 
-    private func isScreenRecordingPermissionError(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        return lower.contains("permission_denied") || lower.contains("screen recording")
-    }
-
-    private func openScreenRecordingSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private var gesturePermissionBannerView: some View {
+    private func permissionBannerView(
+        text: String,
+        label: String,
+        icon: String,
+        openSettings: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "hand.draw.fill")
+            Image(systemName: icon)
                 .foregroundColor(.orange)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(s.gesturePermissionBanner)
+                Text(text)
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
-                    Button {
-                        store.requestAccessibilityPermission()
-                    } label: {
-                        Label(s.openAccessibilitySettings, systemImage: "figure.stand")
+                    Button(action: openSettings) {
+                        Label(label, systemImage: icon)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
 
                     Button {
-                        store.requestInputMonitoringPermission()
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                     } label: {
-                        Label(s.openInputMonitoringSettings, systemImage: "keyboard")
+                        Label(s.showRunningApp, systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -265,9 +278,7 @@ struct MainWindowView: View {
             }
 
             Spacer(minLength: 8)
-            Button {
-                store.gesturePermissionBannerDismissed = true
-            } label: {
+            Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption)
             }
@@ -285,22 +296,10 @@ struct MainWindowView: View {
                 .foregroundColor(isWarning ? .orange : .red)
                 .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(text)
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-
-                if !isWarning && isScreenRecordingPermissionError(text) {
-                    Button {
-                        openScreenRecordingSettings()
-                    } label: {
-                        Label(s.openPrivacySettings, systemImage: "lock.shield")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
+            Text(text)
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
 
             Spacer(minLength: 8)
             Button {

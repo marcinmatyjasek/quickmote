@@ -111,6 +111,8 @@ pub struct ViewerTelemetry {
     pub frame_interval_p99_ms: Option<f64>,
     /// Optional cumulative count of inter-frame presentation gaps exceeding `100 ms`.
     pub stutter_count_100ms: Option<u64>,
+    /// Subset of long gaps also present between consecutive host capture timestamps.
+    pub source_pause_count_100ms: Option<u64>,
     /// Optional automatic content-aware streaming mode (`"desktop"`, `"motion"`, `"video"`).
     pub content_mode: Option<String>,
     /// Optional cumulative selective retransmission (`Nack`) requests sent to the host.
@@ -231,6 +233,9 @@ impl ViewerTelemetry {
         }
         if let Some(stutter_count) = self.stutter_count_100ms {
             let _ = write!(out, ",\"stutter_count_100ms\":{stutter_count}");
+        }
+        if let Some(source_pauses) = self.source_pause_count_100ms {
+            let _ = write!(out, ",\"source_pause_count_100ms\":{source_pauses}");
         }
         if let Some(ref content_mode) = self.content_mode {
             let _ = write!(out, ",\"content_mode\":{}", json_quote(content_mode));

@@ -4,8 +4,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SWIFT_PKG_DIR="${REPO_ROOT}/apps/macos-viewer"
-DIST_DIR="${REPO_ROOT}/dist"
-APP_BUNDLE="${DIST_DIR}/Quickmote.app"
+DIST_DIR="${QUICKMOTE_DIST_DIR:-${REPO_ROOT}/dist}"
+mkdir -p "${DIST_DIR}"
+STAGING_DIR="$(mktemp -d "${DIST_DIR}/.quickmote-build.XXXXXXXX")"
+cleanup_build() {
+    if [[ -d "${STAGING_DIR}/previous.app" && ! -e "${DIST_DIR}/Quickmote.app" ]]; then
+        mv "${STAGING_DIR}/previous.app" "${DIST_DIR}/Quickmote.app" || return 1
+    fi
+    rm -rf "${STAGING_DIR}"
+}
+trap cleanup_build EXIT
+APP_BUNDLE="${STAGING_DIR}/Quickmote.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
@@ -35,8 +44,7 @@ for required_bin in \
     fi
 done
 
-echo "==> Assembling ${APP_BUNDLE}..."
-rm -rf "${APP_BUNDLE}"
+echo "==> Assembling Quickmote.app..."
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp "${SWIFT_BIN_DIR}/Quickmote" "${MACOS_DIR}/Quickmote"
@@ -190,15 +198,44 @@ PLIST_EOF
 
 echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
-if command -v codesign >/dev/null 2>&1; then
-    echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-    codesign --force --sign - -i "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-m2"
-    codesign --force --sign - -i "io.quickmote.app.viewer" "${MACOS_DIR}/QuickmoteViewer"
-    codesign --force --sign - -i "io.quickmote.app.capture" "${MACOS_DIR}/QuickmoteMacCapture"
-    codesign --force --sign - -i "io.quickmote.app" "${APP_BUNDLE}"
+identity="${QUICKMOTE_CODESIGN_IDENTITY:-}"
+if [[ -z "${identity}" ]]; then
+    # A stable designated requirement lets macOS recognize subsequent local builds.
+    # Never choose arbitrarily between different developers or teams.
+    identity="$(/usr/bin/security find-identity -v -p codesigning | awk '
+        /"Apple Development:/ && length($2) == 40 { identities[$2] = 1 }
+        END { for (id in identities) { count++; selected = id }
+              if (count == 1) print selected }
+    ')"
+    if [[ -z "${identity}" ]]; then
+        if [[ -d "${DIST_DIR}/Quickmote.app" ]] && codesign -dv "${DIST_DIR}/Quickmote.app" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]'; then
+            echo "Cannot select a unique Apple Development identity. Set QUICKMOTE_CODESIGN_IDENTITY to preserve the installed app's signature." >&2
+            exit 1
+        fi
+        identity="-"
+    fi
+fi
+if [[ "${identity}" == "-" ]]; then
+    echo "Warning: ad-hoc builds can lose macOS privacy permissions after each rebuild. Set QUICKMOTE_CODESIGN_IDENTITY to a development certificate." >&2
+else
+    echo "==> Signing Quickmote and its helpers with a local code signing identity..."
 fi
 
+sign_component() {
+    codesign --force --timestamp=none --sign "${identity}" -i "$1" "$2"
+}
+sign_component "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-m2"
+sign_component "io.quickmote.app.viewer" "${MACOS_DIR}/QuickmoteViewer"
+sign_component "io.quickmote.app.capture" "${MACOS_DIR}/QuickmoteMacCapture"
+sign_component "io.quickmote.app" "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
+
+# Keep the previous bundle intact if building, signing or verification fails.
+if [[ -e "${DIST_DIR}/Quickmote.app" ]]; then
+    mv "${DIST_DIR}/Quickmote.app" "${STAGING_DIR}/previous.app"
+fi
+mv "${APP_BUNDLE}" "${DIST_DIR}/Quickmote.app"
 echo ""
-echo "Built macOS desktop bundle: ${APP_BUNDLE}"
+echo "Built macOS desktop bundle: ${DIST_DIR}/Quickmote.app"
 echo "Launch with:"
-echo "  open dist/Quickmote.app"
+printf '  open %q\n' "${DIST_DIR}/Quickmote.app"

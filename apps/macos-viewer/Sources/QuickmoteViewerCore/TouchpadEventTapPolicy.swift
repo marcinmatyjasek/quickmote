@@ -1,10 +1,16 @@
 import Foundation
 
+public enum GesturePermission: Equatable, Sendable {
+    case accessibility
+    case inputMonitoring
+}
+
 /// Active macOS `CGEventTap` state used to block local macOS system gestures (Mission Control,
 /// Spaces, App Exposé, Show Desktop, Launchpad, Quick Look) while controlling a remote desktop.
 public enum GestureInterceptionState: Equatable, Sendable {
-    /// No `CGEventTap` is installed (typically because Accessibility / Input Monitoring has not been granted).
+    /// Capture is inactive or the tap failed even though access was granted.
     case unavailable
+    case needsPermission(GesturePermission)
     /// Session-level `CGEventTap` (`.cgSessionEventTap`) is active and swallowing macOS system gestures.
     case sessionTap
     /// HID-level `CGEventTap` (`.cghidEventTap`) is active and swallowing macOS system gestures before WindowServer.
@@ -13,11 +19,28 @@ public enum GestureInterceptionState: Equatable, Sendable {
     /// Returns `true` when macOS system gestures are actively blocked while the viewer is focused.
     public var isBlockingMacOsGestures: Bool {
         switch self {
-        case .unavailable:
+        case .unavailable, .needsPermission:
             return false
         case .sessionTap, .hidTap:
             return true
         }
+    }
+
+    public var missingPermission: GesturePermission? {
+        if case .needsPermission(let permission) = self { return permission }
+        return nil
+    }
+
+    /// Only attempt a filtering tap with Accessibility. A working filter is sufficient even
+    /// when macOS reports that the separate listen-only permission is absent.
+    public static func probe(
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: @autoclosure () -> Bool,
+        enabledTap: () -> GestureInterceptionState?
+    ) -> GestureInterceptionState {
+        guard accessibilityGranted else { return .needsPermission(.accessibility) }
+        if let tap = enabledTap(), tap.isBlockingMacOsGestures { return tap }
+        return inputMonitoringGranted() ? .unavailable : .needsPermission(.inputMonitoring)
     }
 }
 
@@ -111,8 +134,8 @@ public enum TouchpadEventTapPolicy {
             return .passThrough
         }
 
-        if input.eventTypeRaw == smartMagnifyEventTypeRaw {
-            // Handled and consumed by the local NSEvent monitor (translates to Ctrl+0).
+        guard input.eventTypeRaw < 64, gestureEventMask & (1 << input.eventTypeRaw) != 0 else {
+            // This includes smart magnify, which the local monitor translates to Ctrl+0.
             return .passThrough
         }
 
@@ -138,11 +161,9 @@ public enum TouchpadEventTapPolicy {
             return .consumeOnly
         }
 
-        guard input.touchpadPassthroughEnabled else {
-            return .passThrough
-        }
-
-        if input.touchingCount >= 2 || input.isMultitouchActive {
+        // Preserve the local two-finger scroll/pinch path when only shortcuts are negotiated.
+        let minimumContacts = input.touchpadPassthroughEnabled ? 2 : 3
+        if input.touchingCount >= minimumContacts || input.isMultitouchActive {
             return .forwardTouchesAndConsume
         }
 

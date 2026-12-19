@@ -70,6 +70,7 @@ fn sample_telemetry() -> ViewerTelemetry {
         frame_interval_p95_ms: None,
         frame_interval_p99_ms: None,
         stutter_count_100ms: None,
+        source_pause_count_100ms: None,
         content_mode: None,
         nack_requests_sent: None,
         nack_recovered_frames: None,
@@ -124,6 +125,7 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
     assert!(!json.contains("frame_interval_p95_ms"));
     assert!(!json.contains("frame_interval_p99_ms"));
     assert!(!json.contains("stutter_count_100ms"));
+    assert!(!json.contains("source_pause_count_100ms"));
     assert!(!json.contains("content_mode"));
     assert!(!json.contains("nack_requests_sent"));
     assert!(!json.contains("nack_recovered_frames"));
@@ -144,6 +146,7 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
     telemetry.frame_interval_p95_ms = Some(17.25);
     telemetry.frame_interval_p99_ms = Some(24.5);
     telemetry.stutter_count_100ms = Some(1);
+    telemetry.source_pause_count_100ms = Some(1);
     telemetry.content_mode = Some("motion".to_string());
     telemetry.nack_requests_sent = Some(5);
     telemetry.nack_recovered_frames = Some(3);
@@ -165,6 +168,7 @@ fn viewer_telemetry_to_json_matches_swift_schema_and_handles_non_finite() {
         "\"frame_interval_p95_ms\":17.250",
         "\"frame_interval_p99_ms\":24.500",
         "\"stutter_count_100ms\":1",
+        "\"source_pause_count_100ms\":1",
         "\"content_mode\":\"motion\"",
         "\"nack_requests_sent\":5",
         "\"nack_recovered_frames\":3",

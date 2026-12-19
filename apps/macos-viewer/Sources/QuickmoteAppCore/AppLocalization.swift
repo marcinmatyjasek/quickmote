@@ -18,6 +18,7 @@ public struct AppStrings: Equatable, Sendable {
     public let hostClientConnected: String
     public let hostErrorPrefix: String
     public let hostPairedNotice: String
+    public let hostScreenRecordingDenied: String
     public let openPrivacySettings: String
     public let openAccessibilitySettings: String
     public let openInputMonitoringSettings: String
@@ -31,6 +32,8 @@ public struct AppStrings: Equatable, Sendable {
     public let permissionGrantedBadge: String
     public let permissionMissingBadge: String
     public let gesturePermissionBanner: String
+    public let gestureMonitoringBanner: String
+    public let showRunningApp: String
     public let addressLabel: String
     public let fingerprintLabel: String
     public let notAvailable: String
@@ -205,6 +208,7 @@ public struct AppStrings: Equatable, Sendable {
         hostClientConnected: "Client connected",
         hostErrorPrefix: "Host error",
         hostPairedNotice: "Paired new client",
+        hostScreenRecordingDenied: "macOS blocked sharing this Mac’s screen. Enable Screen Recording for the copy of Quickmote shown in Finder, then reconnect from the other device. Reopen Quickmote if macOS asks.",
         openPrivacySettings: "Open Screen Recording Settings",
         openAccessibilitySettings: "Open Accessibility Settings",
         openInputMonitoringSettings: "Open Input Monitoring Settings",
@@ -212,12 +216,14 @@ public struct AppStrings: Equatable, Sendable {
         accessibilityPermissionLabel: "Accessibility",
         accessibilityPermissionDesc: "Blocks local macOS Mission Control / Spaces gestures during remote sessions and enables macOS host input.",
         inputMonitoringPermissionLabel: "Input Monitoring",
-        inputMonitoringPermissionDesc: "Enables HID-level trackpad gesture capture before macOS WindowServer.",
+        inputMonitoringPermissionDesc: "Only needed if gesture capture still fails after granting Accessibility.",
         screenRecordingPermissionLabel: "Screen Recording",
         screenRecordingPermissionDesc: "Required when accepting incoming remote desktop connections on this Mac.",
         permissionGrantedBadge: "Granted",
         permissionMissingBadge: "Required",
-        gesturePermissionBanner: "Grant Accessibility (and Input Monitoring) to Quickmote so 3/4-finger trackpad gestures only act on Linux instead of triggering macOS Mission Control / Spaces simultaneously.",
+        gesturePermissionBanner: "This copy of Quickmote lacks Accessibility access. If the switch is already on, remove the old entry and add the app shown in Finder.",
+        gestureMonitoringBanner: "Gesture capture is unavailable. Enable Input Monitoring for this copy of Quickmote.",
+        showRunningApp: "Show app in Finder",
         addressLabel: "Address",
         fingerprintLabel: "Fingerprint",
         notAvailable: "Not available",
@@ -372,6 +378,7 @@ public struct AppStrings: Equatable, Sendable {
         hostClientConnected: "Klient połączony",
         hostErrorPrefix: "Błąd hosta",
         hostPairedNotice: "Sparowano nowego klienta",
+        hostScreenRecordingDenied: "macOS zablokował udostępnianie ekranu tego Maca. Włącz „Nagrywanie ekranu” dla kopii Quickmote wskazanej w Finderze. Jeśli macOS o to poprosi, otwórz Quickmote ponownie. Połącz się jeszcze raz z drugiego urządzenia.",
         openPrivacySettings: "Otwórz ustawienia nagrywania ekranu",
         openAccessibilitySettings: "Otwórz ustawienia Dostępności",
         openInputMonitoringSettings: "Otwórz Monitorowanie wprowadzania",
@@ -379,12 +386,14 @@ public struct AppStrings: Equatable, Sendable {
         accessibilityPermissionLabel: "Dostępność (Accessibility)",
         accessibilityPermissionDesc: "Blokuje lokalne gesty macOS (Mission Control / Spaces) podczas zdalnej sesji i włącza sterowanie hostem macOS.",
         inputMonitoringPermissionLabel: "Monitorowanie wprowadzania",
-        inputMonitoringPermissionDesc: "Włącza przechwytywanie gestów gładzika na poziomie HID przed WindowServer macOS.",
+        inputMonitoringPermissionDesc: "Potrzebne tylko wtedy, gdy przechwytywanie gestów nie działa po włączeniu Dostępności.",
         screenRecordingPermissionLabel: "Nagrywanie ekranu",
         screenRecordingPermissionDesc: "Wymagane przy akceptowaniu połączeń przychodzących na tym Macu.",
         permissionGrantedBadge: "Nadane",
         permissionMissingBadge: "Wymagane",
-        gesturePermissionBanner: "Nadaj Quickmote uprawnienie Dostępność (i Monitorowanie wprowadzania), aby gesty gładzika (3/4 palce) działały wyłącznie na Linuxie, bez jednoczesnego uruchamiania gestów macOS.",
+        gesturePermissionBanner: "macOS nie przyznał tej kopii Quickmote dostępu w sekcji Dostępność. Jeśli przełącznik jest już włączony, usuń stary wpis i dodaj aplikację wskazaną w Finderze.",
+        gestureMonitoringBanner: "Filtr gestów nie działa. Włącz Monitorowanie wprowadzania dla tej kopii Quickmote.",
+        showRunningApp: "Pokaż aplikację w Finderze",
         addressLabel: "Adres",
         fingerprintLabel: "Odcisk klucza",
         notAvailable: "Niedostępne",

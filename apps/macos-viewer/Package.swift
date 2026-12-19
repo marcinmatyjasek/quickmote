@@ -50,7 +50,7 @@ let package = Package(
         ),
         .testTarget(
             name: "QuickmoteViewerTests",
-            dependencies: ["QuickmoteViewerCore"],
+            dependencies: ["QuickmoteViewerCore", "QuickmoteViewerUI"],
             path: "Tests/QuickmoteViewerTests"
         ),
         .target(

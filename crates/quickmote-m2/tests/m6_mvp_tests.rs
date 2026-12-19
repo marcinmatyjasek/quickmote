@@ -1045,7 +1045,13 @@ async fn verify_mvp_runs_live_quic_trust_reconnect_clipboard_bidirectional_and_r
     assert!(report.reconnect_and_restore.all_passed());
     assert!(report.clipboard_sync.all_passed());
     assert!(report.bidirectional_readiness.all_passed());
-    assert!(report.performance_and_resources.time_to_usable_ms < 1000.0);
+    let perf = &report.performance_and_resources;
+    assert!(perf.achieved_fps > 0.0, "no decoded loopback frames");
+    assert!(
+        perf.time_to_usable_ms > 0.0 && perf.time_to_usable_ms < 1000.0,
+        "expected the first decoded frame within 1000 ms, got {:.2} ms",
+        perf.time_to_usable_ms
+    );
     assert!(report.performance_and_resources.binary_size_mb < 50.0);
     assert_eq!(report.performance_and_resources.click_timeouts, 0);
     assert!(

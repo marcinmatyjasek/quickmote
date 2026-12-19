@@ -301,6 +301,43 @@ final class CliCommandBuilderTests: XCTestCase {
         )
     }
 
+    func testHostScreenRecordingDenialOffersRecoveryOnlyForLocalCapture() throws {
+        let reason = "session ended: capture error: capture permission denied: Screen Recording permission is not granted"
+        let event = try XCTUnwrap(HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT rejected reason=\(reason)"))
+        guard case .rejected(let detail) = event else { return XCTFail("Expected a rejected host session") }
+        let notice = HostNotice(rejectionReason: detail)
+        XCTAssertEqual(notice, .screenRecordingDenied)
+        XCTAssertNil(HostEventParser.parse(line: "Client session ended: \(reason)"))
+        for other in ["permission_denied", "peer revoked by host", "capture permission denied: session locked",
+                      "input error: permission_denied", "remote peer requires Screen Recording"] {
+            XCTAssertEqual(HostNotice(rejectionReason: other), .message(other))
+        }
+        for language in AppLanguage.allCases {
+            let strings = AppStrings.forLanguage(language)
+            XCTAssertTrue(strings.hostScreenRecordingDenied.contains(strings.screenRecordingPermissionLabel))
+            XCTAssertFalse(strings.openPrivacySettings.isEmpty)
+            XCTAssertFalse(strings.showRunningApp.isEmpty)
+        }
+        XCTAssertNotEqual(AppStrings.english.hostScreenRecordingDenied, AppStrings.polish.hostScreenRecordingDenied)
+    }
+
+    func testHostScreenRecordingNoticeClearsOnGrantButPreservesOtherWarnings() {
+        let denied = MacPermissionsSnapshot.unknown
+        let accessibility = MacPermissionsSnapshot(
+            accessibilityGranted: true, inputMonitoringGranted: true, screenRecordingGranted: false
+        )
+        let granted = MacPermissionsSnapshot(
+            accessibilityGranted: true, inputMonitoringGranted: true, screenRecordingGranted: true
+        )
+        let notice = HostNotice.screenRecordingDenied
+        XCTAssertEqual(notice.refreshed(from: denied, to: accessibility), notice)
+        XCTAssertNil(notice.refreshed(from: accessibility, to: granted))
+        // A helper denial can be real even when the parent already had access.
+        XCTAssertEqual(notice.refreshed(from: granted, to: granted), notice)
+        let other = HostNotice.message("peer revoked by host")
+        XCTAssertEqual(other.refreshed(from: denied, to: granted), other)
+    }
+
     func testHostEventParserParsesAllEventsAndIgnoresNoise() {
         XCTAssertEqual(
             HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT ready port=4433 fingerprint=aa:bb:cc"),

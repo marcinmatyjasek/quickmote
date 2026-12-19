@@ -32,6 +32,17 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 
 ## Commands
 
+### Local macOS app and trackpad access
+
+```sh
+scripts/build-macos-app.sh
+open dist/Quickmote.app
+```
+
+The build signs the app and its helpers locally with the only valid Apple Development identity when exactly one is available. To choose a certificate explicitly, set `QUICKMOTE_CODESIGN_IDENTITY` to its signing identity. Reuse the same identity for subsequent builds. Without a unique identity, a fresh build uses ad-hoc signing and warns that macOS may forget privacy grants after updates. Set the value to `-` for an explicit ad-hoc build. Use `QUICKMOTE_DIST_DIR` to stage a separate build while the current app is running.
+
+After changing signing identity, open **System Settings → Privacy & Security → Accessibility**. If an old Quickmote entry is already enabled and the running app still lacks access, remove that entry and add the running copy using **Show app in Finder**. Only enable Input Monitoring if the viewer reports it is missing. Return to Quickmote to retry. Diagnostics (Control+Option+D) distinguish native multitouch from translated shortcuts and show the Mac filter status. On hosts without native touchpad support, a three- or four-finger horizontal swipe switches GNOME workspaces and a vertical swipe toggles the overview.
+
 ### M0 Capability Probe & M1 Benchmarks
 
 ```sh
@@ -51,6 +62,9 @@ cargo run --release -p quickmote-m2 -- m4-matrix-bench --encoder videotoolbox --
 
 # Replay 360 synthetic motion frames over local QUIC with 25 ms RTT, 40 Mbps and a 16-packet queue
 cargo run --release -p quickmote-transport --example motion_link -- 40 16 360
+
+# Simulate 8 ms RTT and drop two fragments every tenth frame to time selective recovery
+cargo run --release -p quickmote-transport --example motion_link -- 80 128 360 8 1
 
 # RustDesk comparison template, Python helper self-test & head-to-head evaluator
 cargo run -p quickmote-m2 -- compare-rustdesk --template

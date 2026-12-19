@@ -129,6 +129,7 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertNil(legacy.frameIntervalP95Ms)
         XCTAssertNil(legacy.frameIntervalP99Ms)
         XCTAssertNil(legacy.stutterCount100Ms)
+        XCTAssertNil(legacy.deliveryStallCount100Ms)
         XCTAssertNil(legacy.nackRequestsSent)
         XCTAssertNil(legacy.nackRecoveredFrames)
         XCTAssertNil(legacy.fecRecoveredFrames)
@@ -163,6 +164,7 @@ final class TelemetrySnapshotTests: XCTestCase {
           "frame_interval_p95_ms": 17.8,
           "frame_interval_p99_ms": 24.5,
           "stutter_count_100ms": 2,
+          "source_pause_count_100ms": 1,
           "quality_mode": "coding",
           "content_mode": "motion",
           "passthrough_handoff": true,
@@ -183,6 +185,10 @@ final class TelemetrySnapshotTests: XCTestCase {
         XCTAssertEqual(extended.frameIntervalP95Ms, 17.8)
         XCTAssertEqual(extended.frameIntervalP99Ms, 24.5)
         XCTAssertEqual(extended.stutterCount100Ms, 2)
+        XCTAssertEqual(extended.sourcePauseCount100Ms, 1)
+        XCTAssertEqual(extended.deliveryStallCount100Ms, 1)
+        XCTAssertNil(TelemetrySnapshot(stutterCount100Ms: 2).deliveryStallCount100Ms)
+        XCTAssertNil(TelemetrySnapshot(stutterCount100Ms: 2, sourcePauseCount100Ms: 3).deliveryStallCount100Ms)
         XCTAssertEqual(extended.qualityMode, "coding")
         XCTAssertEqual(extended.contentMode, "motion")
         XCTAssertEqual(extended.passthroughHandoff, true)

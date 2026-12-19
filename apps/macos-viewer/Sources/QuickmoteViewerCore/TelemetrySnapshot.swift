@@ -33,9 +33,19 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
     public var frameIntervalP95Ms: Double?
     public var frameIntervalP99Ms: Double?
     public var stutterCount100Ms: UInt64?
+    public var sourcePauseCount100Ms: UInt64?
     public var nackRequestsSent: UInt64?
     public var nackRecoveredFrames: UInt64?
     public var fecRecoveredFrames: UInt64?
+
+    /// The Rust client counts source pauses as a subset of its delivery gaps.
+    /// Never subtract source pauses from independently sampled local render counts.
+    public var deliveryStallCount100Ms: UInt64? {
+        guard let total = stutterCount100Ms, let source = sourcePauseCount100Ms, source <= total else {
+            return nil
+        }
+        return total - source
+    }
 
     public enum CodingKeys: String, CodingKey {
         case width
@@ -69,6 +79,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         case frameIntervalP95Ms = "frame_interval_p95_ms"
         case frameIntervalP99Ms = "frame_interval_p99_ms"
         case stutterCount100Ms = "stutter_count_100ms"
+        case sourcePauseCount100Ms = "source_pause_count_100ms"
         case nackRequestsSent = "nack_requests_sent"
         case nackRecoveredFrames = "nack_recovered_frames"
         case fecRecoveredFrames = "fec_recovered_frames"
@@ -106,6 +117,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         frameIntervalP95Ms: Double? = nil,
         frameIntervalP99Ms: Double? = nil,
         stutterCount100Ms: UInt64? = nil,
+        sourcePauseCount100Ms: UInt64? = nil,
         nackRequestsSent: UInt64? = nil,
         nackRecoveredFrames: UInt64? = nil,
         fecRecoveredFrames: UInt64? = nil
@@ -141,6 +153,7 @@ public struct TelemetrySnapshot: Codable, Equatable, Sendable {
         self.frameIntervalP95Ms = frameIntervalP95Ms
         self.frameIntervalP99Ms = frameIntervalP99Ms
         self.stutterCount100Ms = stutterCount100Ms
+        self.sourcePauseCount100Ms = sourcePauseCount100Ms
         self.nackRequestsSent = nackRequestsSent
         self.nackRecoveredFrames = nackRecoveredFrames
         self.fecRecoveredFrames = fecRecoveredFrames

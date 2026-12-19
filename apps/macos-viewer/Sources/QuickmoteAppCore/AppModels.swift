@@ -513,6 +513,26 @@ public enum HostEvent: Equatable, Sendable {
     case paired(peer: String)
 }
 
+/// Only a local host rejection can request changes to this Mac's privacy settings.
+public enum HostNotice: Equatable, Sendable {
+    case message(String)
+    case screenRecordingDenied
+
+    public init(rejectionReason: String) {
+        // The CLI wraps the capture helper's denial in a session error.
+        let denial = "capture permission denied: screen recording permission is not granted"
+        let reason = rejectionReason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self = reason.hasSuffix(denial) ? .screenRecordingDenied : .message(rejectionReason)
+    }
+
+    public func refreshed(from previous: MacPermissionsSnapshot, to current: MacPermissionsSnapshot) -> Self? {
+        if self == .screenRecordingDenied && !previous.screenRecordingGranted && current.screenRecordingGranted {
+            return nil
+        }
+        return self
+    }
+}
+
 /// Persistent user preferences for the Quickmote macOS desktop application.
 public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage

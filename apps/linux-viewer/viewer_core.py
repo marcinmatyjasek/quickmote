@@ -86,6 +86,7 @@ class TelemetrySnapshot:
     frame_interval_p95_ms: Optional[float] = None
     frame_interval_p99_ms: Optional[float] = None
     stutter_count_100ms: Optional[int] = None
+    source_pause_count_100ms: Optional[int] = None
     nack_requests_sent: Optional[int] = None
     nack_recovered_frames: Optional[int] = None
     fec_recovered_frames: Optional[int] = None
@@ -204,6 +205,7 @@ class TelemetrySnapshot:
             frame_interval_p95_ms=opt_float("frame_interval_p95_ms"),
             frame_interval_p99_ms=opt_float("frame_interval_p99_ms"),
             stutter_count_100ms=opt_int("stutter_count_100ms"),
+            source_pause_count_100ms=opt_int("source_pause_count_100ms"),
             nack_requests_sent=opt_int("nack_requests_sent"),
             nack_recovered_frames=opt_int("nack_recovered_frames"),
             fec_recovered_frames=opt_int("fec_recovered_frames"),
@@ -977,6 +979,7 @@ class Localization:
     content_mode: str
     frame_interval: str
     stutters_100ms: str
+    delivery_and_source_gaps: str
     passthrough_handoff: str
     capture_latency: str
     encode_latency: str
@@ -1049,6 +1052,7 @@ _LOCALIZATION_EN = Localization(
     content_mode="Content mode",
     frame_interval="Frame interval (p95/p99)",
     stutters_100ms="Stutters (>100 ms)",
+    delivery_and_source_gaps="Delivery stalls / source gaps (>100 ms)",
     passthrough_handoff="Passthrough handoff",
     capture_latency="Capture latency (p50)",
     encode_latency="Encode latency (p50)",
@@ -1109,6 +1113,7 @@ _LOCALIZATION_PL = Localization(
     content_mode="Tryb treści",
     frame_interval="Interwał klatek (p95/p99)",
     stutters_100ms="Zacięcia (>100 ms)",
+    delivery_and_source_gaps="Zacięcia transmisji / przerwy źródła (>100 ms)",
     passthrough_handoff="Przekazanie passthrough",
     capture_latency="Opóźnienie przechwytywania (p50)",
     encode_latency="Opóźnienie kodowania (p50)",
@@ -1197,8 +1202,13 @@ def format_diagnostics_overlay(
         lines.append(
             f"{loc.frame_interval}: {snapshot.frame_interval_p95_ms:.1f} ms"
         )
-    if snapshot.stutter_count_100ms is not None:
-        lines.append(f"{loc.stutters_100ms}: {snapshot.stutter_count_100ms}")
+    total_gaps = snapshot.stutter_count_100ms
+    source_gaps = snapshot.source_pause_count_100ms
+    if total_gaps is not None:
+        if source_gaps is not None and source_gaps <= total_gaps:
+            lines.append(f"{loc.delivery_and_source_gaps}: {total_gaps - source_gaps} / {source_gaps}")
+        else:
+            lines.append(f"{loc.stutters_100ms}: {total_gaps}")
 
     drop_parts: list[str] = []
     if snapshot.network_dropped_frames is not None:

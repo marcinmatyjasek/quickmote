@@ -2,6 +2,66 @@ import XCTest
 @testable import QuickmoteViewerCore
 
 final class TouchpadEventTapPolicyTests: XCTestCase {
+    func testGestureAccessRecoversAfterGrantAndReportsOnlyMissingAccess() {
+        var attempts = 0
+        var installed: GestureInterceptionState?
+        func check(_ accessibility: Bool, _ monitoring: Bool) -> GestureInterceptionState {
+            GestureInterceptionState.probe(
+                accessibilityGranted: accessibility, inputMonitoringGranted: monitoring
+            ) {
+                attempts += 1
+                return installed
+            }
+        }
+
+        XCTAssertEqual(check(false, false), .needsPermission(.accessibility))
+        XCTAssertEqual(check(false, true), .needsPermission(.accessibility))
+        XCTAssertEqual(attempts, 0)
+        XCTAssertEqual(check(true, false), .needsPermission(.inputMonitoring))
+        XCTAssertEqual(check(true, true), .unavailable)
+        XCTAssertNil(check(true, true).missingPermission)
+        installed = .sessionTap
+        XCTAssertEqual(check(true, false), .sessionTap)
+        XCTAssertNil(check(true, false).missingPermission)
+        installed = .hidTap
+        XCTAssertEqual(check(true, true), .hidTap)
+        installed = nil
+        XCTAssertFalse(check(true, true).isBlockingMacOsGestures)
+        XCTAssertEqual(check(false, true).missingPermission, .accessibility)
+    }
+
+    func testUnrelatedEventsAlwaysPassAndFourFingerContactsReachHost() {
+        for raw in [UInt32(1), 5, 10, 22, 34, 64] {
+            XCTAssertEqual(TouchpadEventTapPolicy.decide(activeInput(eventTypeRaw: raw)), .passThrough)
+        }
+        XCTAssertEqual(
+            TouchpadEventTapPolicy.decide(activeInput(indirectTouchCount: 4, touchingCount: 4)),
+            .forwardTouchesAndConsume
+        )
+    }
+
+    func testFallbackSwipePreservesPinchAndRejectsJitterAndFingerChanges() {
+        for count in 1...4 {
+            let input = activeInput(
+                indirectTouchCount: count, touchingCount: count, touchpadPassthroughEnabled: false
+            )
+            XCTAssertEqual(TouchpadEventTapPolicy.decide(input), count < 3 ? .passThrough : .forwardTouchesAndConsume)
+        }
+        var recognizer = TrackpadSwipeRecognizer()
+        func fingers(_ xs: [Double]) -> [RawTrackpadTouch] {
+            xs.enumerated().map { RawTrackpadTouch(id: $0.offset, normalizedX: $0.element, normalizedY: 0.3) }
+        }
+        XCTAssertNil(recognizer.update(fingers([0.3, 0.4, 0.5])))
+        XCTAssertNil(recognizer.update(fingers([0.32, 0.43, 0.53])))
+        XCTAssertNil(recognizer.update(fingers([0.1, 0.4, 0.9])))
+        XCTAssertNil(recognizer.update(fingers([0.6, 0.7, 0.8, 0.9])))
+        let reversed = fingers([0.4, 0.5, 0.6, 0.7]).reversed()
+        XCTAssertLessThan(recognizer.update(Array(reversed))?.dx ?? 0, 0)
+        XCTAssertNil(recognizer.update(fingers([0.1, 0.2, 0.3, 0.4])))
+        XCTAssertNil(recognizer.update([]))
+        XCTAssertFalse(recognizer.isTracking)
+    }
+
     private func activeInput(
         eventTypeRaw: UInt32 = TouchpadEventTapPolicy.gestureEventTypeRaw,
         hasNSEvent: Bool = true,

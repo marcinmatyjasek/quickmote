@@ -461,6 +461,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         frame_interval_p95_ms: None,
         frame_interval_p99_ms: None,
         stutter_count_100ms: None,
+        source_pause_count_100ms: None,
         content_mode: None,
         nack_requests_sent: None,
         nack_recovered_frames: None,
@@ -481,6 +482,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "frame_interval_p95_ms",
         "frame_interval_p99_ms",
         "stutter_count_100ms",
+        "source_pause_count_100ms",
         "content_mode",
         "nack_requests_sent",
         "nack_recovered_frames",
@@ -504,6 +506,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
     telemetry.frame_interval_p95_ms = Some(18.5);
     telemetry.frame_interval_p99_ms = Some(33.25);
     telemetry.stutter_count_100ms = Some(1);
+    telemetry.source_pause_count_100ms = Some(1);
     telemetry.content_mode = Some("video".to_string());
     telemetry.nack_requests_sent = Some(4);
     telemetry.nack_recovered_frames = Some(2);
@@ -523,6 +526,7 @@ fn extended_viewer_telemetry_serializes_optional_diagnostics_only_when_present()
         "\"frame_interval_p95_ms\":18.500",
         "\"frame_interval_p99_ms\":33.250",
         "\"stutter_count_100ms\":1",
+        "\"source_pause_count_100ms\":1",
         "\"content_mode\":\"video\"",
         "\"nack_requests_sent\":4",
         "\"nack_recovered_frames\":2",
@@ -582,6 +586,43 @@ fn frame_pacing_tracker_computes_p95_p99_and_stutter_counts() {
     live_tracker.record_frame(t0 + Duration::from_millis(140));
     assert_eq!(live_tracker.stutter_count_100ms(), 1);
     assert!(live_tracker.p99_ms().is_some_and(|v| v >= 120.0));
+}
+
+#[test]
+fn frame_pacing_separates_source_pauses_from_delivery_stalls() {
+    let mut pacing = FramePacingTracker::with_max_samples(3);
+    let t0 = Instant::now();
+    // Independent clock origins. Only compare adjacent deltas on each clock.
+    let mut record = |ms, seq, source_ms: u64| {
+        pacing.record_sourced_frame(t0 + Duration::from_millis(ms), seq, source_ms * 1000);
+    };
+    record(0, 0, 80_000);
+    record(201, 1, 80_200); // An unchanged desktop emitted nothing for 200 ms.
+    record(405, 2, 80_400);
+    record(535, 3, 80_416); // Late delivery despite an active source.
+    record(735, 5, 80_616); // A frame was lost, even though the two gaps match.
+    record(935, 6, 80_000); // A host clock reset is not evidence of idleness.
+    record(1_295, 7, 80_200); // A real stall on top of a source pause.
+    record(1_395, 8, 80_300); // Exactly 100 ms is not a stall.
+    record(1_411, 9, 80_316);
+    record(1_427, 10, 80_332);
+    // Keep the original inclusive count for old viewers, even after wraparound.
+    assert_eq!(pacing.stutter_count_100ms(), 6);
+    assert_eq!(pacing.source_pause_count_100ms(), 2);
+    assert_eq!(pacing.p99_ms(), Some(100.0));
+
+    // Reproduce a session with many sparse desktop updates, then smooth video.
+    let mut session = FramePacingTracker::new();
+    let mut us = 0;
+    for seq in 0..30_076 {
+        if seq > 0 {
+            us += if seq <= 1_905 { 200_000 } else { 16_667 };
+        }
+        session.record_sourced_frame(t0 + Duration::from_micros(us), seq, us);
+    }
+    assert_eq!(session.stutter_count_100ms(), 1_905);
+    assert_eq!(session.source_pause_count_100ms(), 1_905);
+    assert_eq!(session.p99_ms(), Some(16.667));
 }
 
 #[test]

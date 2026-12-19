@@ -104,6 +104,8 @@ Milestone M3 extends `quickmote-protocol`, `quickmote-transport`, `quickmote-m2`
    ```
    Verify pointer movement, left/right click, trackpad scroll, Polish typing (`ą ć ę ł ń ó ś ź ż`), `Cmd+C`/`Cmd+V` -> `Ctrl+C`/`Ctrl+V`, terminal `Ctrl+C`/`Ctrl+D`/`Ctrl+L`, and local shortcuts (`Ctrl+Option+D` HUD, `Ctrl+Option+Esc` release keyboard capture, `Ctrl+Option+F` fullscreen, `Ctrl+Option+L` EN/PL, `Ctrl+Option+Q` end session).
 
+   Click the top row of the remote desktop in a window and in full screen. The macOS title bar holds the connection status, keyboard capture button and diagnostics button. The ellipsis menu contains language, full screen, trackpad permissions when needed, and End Session. In full screen, reveal the native title bar to use these controls. Quickmote.app starts sessions with diagnostics hidden. When enabled, the diagnostics overlay passes clicks through to the remote desktop.
+
 ### B. Live Click-to-Display Latency Benchmark over Tailscale (`UNVERIFIED`)
 
 1. **On `<ubuntu-host>`, open the fullscreen click-to-color-flip target window:**
