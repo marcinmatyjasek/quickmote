@@ -1239,7 +1239,7 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
     }
 
-    func handleEncodedSample(
+    fileprivate func handleEncodedSample(
         status: OSStatus,
         infoFlags: VTEncodeInfoFlags,
         sampleBuffer: CMSampleBuffer?,
