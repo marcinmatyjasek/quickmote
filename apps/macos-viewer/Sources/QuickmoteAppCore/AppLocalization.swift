@@ -10,7 +10,7 @@ public struct AppStrings: Equatable, Sendable {
     public let tabDiagnostics: String
     public let tabSettings: String
 
-    // Host status header
+    // Host status and access
     public let acceptIncomingConnections: String
     public let hostStopped: String
     public let hostStarting: String
@@ -41,7 +41,15 @@ public struct AppStrings: Equatable, Sendable {
     public let copiedFeedback: String
     public let refreshAction: String
 
-    // Devices view
+    // Desktop navigation and device list
+    public let thisComputer: String
+    public let incomingAccess: String
+    public let pairingCode: String
+    public let allDevices: String
+    public let noMatches: String
+    public let resetFilter: String
+    public let moreActions: String
+    public let copyAddress: String
     public let searchPlaceholder: String
     public let favoritesSection: String
     public let otherDevicesSection: String
@@ -230,19 +238,27 @@ public struct AppStrings: Equatable, Sendable {
         copyAction: "Copy",
         copiedFeedback: "Copied",
         refreshAction: "Refresh",
-        searchPlaceholder: "Search devices by name or address…",
+        thisComputer: "This computer",
+        incomingAccess: "Incoming access",
+        pairingCode: "Pairing code",
+        allDevices: "All",
+        noMatches: "No matching devices",
+        resetFilter: "Clear filters",
+        moreActions: "Device actions",
+        copyAddress: "Copy address",
+        searchPlaceholder: "Search by name, address or ID",
         favoritesSection: "Favorites",
         otherDevicesSection: "Other Devices",
         connect: "Connect",
         disconnect: "Disconnect",
         connecting: "Connecting…",
-        connectedBadge: "Active",
+        connectedBadge: "Connected",
         pairDeviceQr: "Pair Device (QR)",
         pairButton: "Pair",
         pairWithDeviceTitle: "Pair with Device",
         pairWithCodeTab: "Pair with Code",
         manualAddTab: "Manual",
-        pairWithCodeInstructions: "On the host device, enable Incoming Connections and open Pair (QR), then enter the 8-character code or paste the QR URI below.",
+        pairWithCodeInstructions: "On the other computer, turn on Incoming access and open Pairing code. Enter its code or paste the QR link below.",
         pairingCodeFieldLabel: "Pairing Code",
         pairingCodePlaceholder: "e.g. ABCD-2345",
         optionalLabel: "optional",
@@ -261,7 +277,7 @@ public struct AppStrings: Equatable, Sendable {
         manualBadge: "Manual",
         favoriteToggleTooltip: "Toggle Favorite",
         emptyDevicesTitle: "No devices yet",
-        emptyDevicesSubtitle: "Pair a computer via QR code or add a paired device manually to get started.",
+        emptyDevicesSubtitle: "Add a computer using its pairing code, or share this computer’s code to allow access.",
         revokeConfirmTitle: "Revoke device access?",
         revokeConfirmMessage: "This device will immediately lose access until paired again.",
         cancel: "Cancel",
@@ -290,7 +306,7 @@ public struct AppStrings: Equatable, Sendable {
         pairingAcceptedBanner: "Client authorized and added to trust store",
         confirmationCodeLabel: "Confirmation code",
         hostAddressUsedLabel: "Advertised host address",
-        addDeviceSheetTitle: "Add / Pair Remote Device",
+        addDeviceSheetTitle: "Add Device",
         pasteQrUriLabel: "Quick Fill from Pairing QR URI",
         pasteQrUriPlaceholder: "Paste quickmote://pair?host=... URI",
         parseQrUriButton: "Auto-Fill",
@@ -310,7 +326,7 @@ public struct AppStrings: Equatable, Sendable {
         processRssLabel: "CLI Process RSS",
         binarySizeLabel: "Binary Size",
         pairedDevicesCountLabel: "Active Paired Devices",
-        activeSessionsCountLabel: "Active Sessions",
+        activeSessionsCountLabel: "Active sessions",
         tailscalePeersLabel: "Total Peers",
         tailscaleOnlineLabel: "Online",
         tailscaleDirectLabel: "Direct",
@@ -322,7 +338,7 @@ public struct AppStrings: Equatable, Sendable {
         deviceIdLabel: "Device ID",
         settingsTitle: "Preferences",
         languageLabel: "Interface Language",
-        hostSectionTitle: "Incoming Host",
+        hostSectionTitle: "Incoming connections",
         hostPortLabel: "Listening Port",
         hostFpsLabel: "Target Frame Rate",
         cursorModeLabel: "Cursor Rendering",
@@ -342,7 +358,7 @@ public struct AppStrings: Equatable, Sendable {
         maxBitrateLabel: "Max Bitrate Cap (kbps)",
         maxBitrateAutoPlaceholder: "Auto",
         maxBitrateHelp: "Leave empty for automatic resolution-aware bitrate scaling.",
-        clientSectionTitle: "Remote Viewer Client",
+        clientSectionTitle: "Remote desktop",
         inputModeLabel: "Keyboard Mapping",
         inputAutoTranslate: "Auto-translate shortcuts (Cmd ↔ Ctrl)",
         inputPhysical: "Physical 1:1 keycodes",
@@ -400,19 +416,27 @@ public struct AppStrings: Equatable, Sendable {
         copyAction: "Kopiuj",
         copiedFeedback: "Skopiowano",
         refreshAction: "Odśwież",
-        searchPlaceholder: "Szukaj urządzeń po nazwie lub adresie…",
+        thisComputer: "Ten komputer",
+        incomingAccess: "Zdalny dostęp",
+        pairingCode: "Kod parowania",
+        allDevices: "Wszystkie",
+        noMatches: "Brak pasujących urządzeń",
+        resetFilter: "Wyczyść filtry",
+        moreActions: "Opcje urządzenia",
+        copyAddress: "Kopiuj adres",
+        searchPlaceholder: "Szukaj po nazwie, adresie lub ID",
         favoritesSection: "Ulubione",
         otherDevicesSection: "Inne urządzenia",
         connect: "Połącz",
         disconnect: "Rozłącz",
         connecting: "Łączenie…",
-        connectedBadge: "Aktywne",
+        connectedBadge: "Połączono",
         pairDeviceQr: "Paruj urządzenie (QR)",
         pairButton: "Paruj",
         pairWithDeviceTitle: "Paruj z urządzeniem",
         pairWithCodeTab: "Paruj kodem",
         manualAddTab: "Ręcznie",
-        pairWithCodeInstructions: "Na urządzeniu hosta włącz Akceptuj połączenia przychodzące i kliknij Paruj (QR), a następnie wpisz 8-znakowy kod lub wklej URI QR poniżej.",
+        pairWithCodeInstructions: "Na drugim komputerze włącz Zdalny dostęp i otwórz Kod parowania. Wpisz kod lub wklej link z kodu QR.",
         pairingCodeFieldLabel: "Kod parowania",
         pairingCodePlaceholder: "np. ABCD-2345",
         optionalLabel: "opcjonalnie",
@@ -431,7 +455,7 @@ public struct AppStrings: Equatable, Sendable {
         manualBadge: "Ręczne",
         favoriteToggleTooltip: "Przełącz ulubione",
         emptyDevicesTitle: "Brak urządzeń",
-        emptyDevicesSubtitle: "Sparuj komputer kodem QR lub dodaj sparowane urządzenie ręcznie, aby rozpocząć.",
+        emptyDevicesSubtitle: "Dodaj komputer za pomocą jego kodu parowania lub udostępnij kod tego komputera, aby zezwolić na dostęp.",
         revokeConfirmTitle: "Cofnąć dostęp urządzenia?",
         revokeConfirmMessage: "To urządzenie natychmiast straci dostęp do czasu ponownego parowania.",
         cancel: "Anuluj",
@@ -460,7 +484,7 @@ public struct AppStrings: Equatable, Sendable {
         pairingAcceptedBanner: "Klient został autoryzowany i dodany do zaufanych",
         confirmationCodeLabel: "Kod potwierdzenia",
         hostAddressUsedLabel: "Rozgłaszany adres hosta",
-        addDeviceSheetTitle: "Dodaj / Paruj zdalne urządzenie",
+        addDeviceSheetTitle: "Dodaj urządzenie",
         pasteQrUriLabel: "Szybkie uzupełnienie z URI parowania QR",
         pasteQrUriPlaceholder: "Wklej URI quickmote://pair?host=...",
         parseQrUriButton: "Uzupełnij",
@@ -492,7 +516,7 @@ public struct AppStrings: Equatable, Sendable {
         deviceIdLabel: "ID urządzenia",
         settingsTitle: "Preferencje",
         languageLabel: "Język interfejsu",
-        hostSectionTitle: "Host przychodzący",
+        hostSectionTitle: "Połączenia przychodzące",
         hostPortLabel: "Port nasłuchiwania",
         hostFpsLabel: "Docelowe FPS",
         cursorModeLabel: "Renderowanie kursora",
@@ -512,7 +536,7 @@ public struct AppStrings: Equatable, Sendable {
         maxBitrateLabel: "Limit przepływności (kbps)",
         maxBitrateAutoPlaceholder: "Auto",
         maxBitrateHelp: "Pozostaw puste dla automatycznego skalowania przepływności do rozdzielczości.",
-        clientSectionTitle: "Klient podglądu zdalnego",
+        clientSectionTitle: "Pulpit zdalny",
         inputModeLabel: "Mapowanie klawiatury",
         inputAutoTranslate: "Automatyczne skróty (Cmd ↔ Ctrl)",
         inputPhysical: "Fizyczne kody klawiszy 1:1",

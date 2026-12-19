@@ -149,6 +149,24 @@ class TestDeviceParsers(unittest.TestCase):
         self.assertEqual(favs_rel, [])
         self.assertEqual([d.device_id for d in others_rel], ["id-2"])
 
+    def test_device_filters_preserve_live_sessions_and_search_fields(self) -> None:
+        live = DeviceEntry(
+            "test", "Łódź", "192.0.2.1:4433", True, True, False, "relayed", "view", True, False
+        )
+        online = DeviceEntry(
+            "online", "Laptop", None, False, False, True, "direct", None, False, False
+        )
+        entries = [online, live]
+        self.assertEqual(split_and_filter_devices(entries, online_only=True), ([], [online]))
+        self.assertEqual(
+            split_and_filter_devices(entries, online_only=True, active_ids={"test"}),
+            ([live], [online]),
+        )
+        for needle in (" łÓDŹ ", "TEST", "192.0.2.", "RELAYED", "VIEW"):
+            self.assertEqual(split_and_filter_devices(entries, needle), ([live], []))
+        self.assertEqual(split_and_filter_devices(entries, "missing"), ([], []))
+        self.assertEqual(split_and_filter_devices(entries, "  "), ([live], [online]))
+
 
 class TestStatusPairAndDiagnosticsParsers(unittest.TestCase):
     """Tests for StatusSnapshot, PairChallengeView, PairAcceptResult, and DiagnosticsSnapshot."""

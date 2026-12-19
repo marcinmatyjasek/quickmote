@@ -79,13 +79,14 @@ struct PermissionsSheetView: View {
                         Text(s.save)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(DesktopButton(.primary))
                 .keyboardShortcut(.defaultAction)
                 .disabled(isSaving)
             }
             .padding(14)
         }
         .frame(width: 440, height: 320)
+        .background(Desktop.canvas)
     }
 
     private func permissionRow(

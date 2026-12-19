@@ -11,18 +11,6 @@ struct DiagnosticsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text(s.diagnosticsTitle)
-                        .font(.title2.weight(.semibold))
-                    Spacer()
-                    Button {
-                        store.refreshAll()
-                    } label: {
-                        Label(s.refreshAction, systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
-                }
-
                 // Identity card
                 diagCard(title: s.localIdentityCardTitle, icon: "key.fill") {
                     keyValueRow(s.deviceIdLabel, store.status?.deviceId ?? s.notAvailable, mono: true)
@@ -138,7 +126,8 @@ struct DiagnosticsView: View {
                     }
                 }
             }
-            .padding(18)
+            .padding(.horizontal, 28)
+            .padding(.bottom, 24)
         }
     }
 
@@ -154,12 +143,7 @@ struct DiagnosticsView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.07), lineWidth: 1)
-        )
+        .desktopPanel()
     }
 
     private func permissionStatusRow(
@@ -214,7 +198,7 @@ struct DiagnosticsView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
         } else {
-            HStack(spacing: 6) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84))], alignment: .leading) {
                 ForEach(items, id: \.self) { item in
                     Text(item)
                         .font(.system(size: 11, design: .monospaced))

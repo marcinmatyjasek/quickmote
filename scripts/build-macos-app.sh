@@ -47,6 +47,7 @@ done
 echo "==> Assembling Quickmote.app..."
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
+cp -R "${SWIFT_BIN_DIR}/QuickmoteDesktop_QuickmoteDesktop.bundle" "${RESOURCES_DIR}/"
 cp "${SWIFT_BIN_DIR}/Quickmote" "${MACOS_DIR}/Quickmote"
 cp "${RUST_CLI_BIN}" "${MACOS_DIR}/quickmote-m2"
 cp "${SWIFT_BIN_DIR}/QuickmoteViewer" "${MACOS_DIR}/QuickmoteViewer"
@@ -67,11 +68,11 @@ generate_app_icon() {
     local iconset_dir="${tmp_dir}/AppIcon.iconset"
     mkdir -p "${iconset_dir}"
 
-    swift - "${iconset_dir}" <<'SWIFT_EOF'
+    swift - "${iconset_dir}" "${REPO_ROOT}/apps/desktop/Artwork/Quickmote.svg" <<'SWIFT_EOF'
 import AppKit
 import Foundation
 
-guard CommandLine.arguments.count > 1 else { exit(1) }
+guard let logo = NSImage(contentsOfFile: CommandLine.arguments[2]) else { exit(1) }
 let outDir = CommandLine.arguments[1]
 
 func renderIcon(px: Int, filename: String) throws {
@@ -80,36 +81,7 @@ func renderIcon(px: Int, filename: String) throws {
     image.lockFocus()
 
     let rect = NSRect(origin: .zero, size: size)
-    let radius = CGFloat(px) * 0.22
-    let bgPath = NSBezierPath(roundedRect: rect.insetBy(dx: CGFloat(px) * 0.04, dy: CGFloat(px) * 0.04), xRadius: radius, yRadius: radius)
-
-    let gradient = NSGradient(
-        starting: NSColor(calibratedRed: 0.09, green: 0.44, blue: 0.94, alpha: 1.0),
-        ending: NSColor(calibratedRed: 0.05, green: 0.20, blue: 0.56, alpha: 1.0)
-    )
-    gradient?.draw(in: bgPath, angle: -55)
-
-    // Minimal geometric monitor + lightning accent
-    let pad = CGFloat(px) * 0.22
-    let screenRect = NSRect(x: pad, y: CGFloat(px) * 0.34, width: CGFloat(px) - pad * 2, height: CGFloat(px) * 0.42)
-    let screenPath = NSBezierPath(roundedRect: screenRect, xRadius: CGFloat(px) * 0.05, yRadius: CGFloat(px) * 0.05)
-    NSColor.white.withAlphaComponent(0.95).setStroke()
-    screenPath.lineWidth = max(2.0, CGFloat(px) * 0.045)
-    screenPath.stroke()
-
-    let standPath = NSBezierPath()
-    standPath.move(to: NSPoint(x: CGFloat(px) * 0.36, y: CGFloat(px) * 0.22))
-    standPath.line(to: NSPoint(x: CGFloat(px) * 0.64, y: CGFloat(px) * 0.22))
-    standPath.lineWidth = max(2.0, CGFloat(px) * 0.045)
-    standPath.lineCapStyle = .round
-    standPath.stroke()
-
-    let neckPath = NSBezierPath()
-    neckPath.move(to: NSPoint(x: CGFloat(px) * 0.50, y: CGFloat(px) * 0.22))
-    neckPath.line(to: NSPoint(x: CGFloat(px) * 0.50, y: CGFloat(px) * 0.34))
-    neckPath.lineWidth = max(2.0, CGFloat(px) * 0.045)
-    neckPath.stroke()
-
+    logo.draw(in: rect.insetBy(dx: CGFloat(px) * 0.06, dy: CGFloat(px) * 0.06))
     image.unlockFocus()
 
     guard let tiff = image.tiffRepresentation,

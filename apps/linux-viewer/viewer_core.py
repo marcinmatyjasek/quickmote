@@ -1354,6 +1354,8 @@ class Localization:
 
     language: str
     window_title: str
+    session_controls: str
+    connected: str
     waiting_for_video_stream: str
     stream_ended: str
     stream_error: str
@@ -1427,6 +1429,8 @@ class Localization:
 _LOCALIZATION_EN = Localization(
     language="en",
     window_title="Quickmote Viewer",
+    session_controls="Session controls",
+    connected="Connected",
     waiting_for_video_stream="Waiting for video stream...",
     stream_ended="Video stream ended",
     stream_error="Stream error",
@@ -1488,6 +1492,8 @@ _LOCALIZATION_EN = Localization(
 _LOCALIZATION_PL = Localization(
     language="pl",
     window_title="Podgląd Quickmote",
+    session_controls="Opcje sesji",
+    connected="Połączono",
     waiting_for_video_stream="Oczekiwanie na strumień wideo...",
     stream_ended="Strumień wideo zakończony",
     stream_error="Błąd strumienia",

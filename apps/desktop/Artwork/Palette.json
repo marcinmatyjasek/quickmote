@@ -1,0 +1,18 @@
+{
+  "canvas": ["#FAFBFD", "#14171E"],
+  "sidebar": ["#F1F4F9", "#1A1E27"],
+  "surface": ["#FFFFFF", "#212630"],
+  "line": ["#DFE4ED", "#343B48"],
+  "ink": ["#182235", "#F2F5FB"],
+  "muted": ["#5E6B80", "#A9B6CB"],
+  "hover": ["#E9EDF5", "#2B3240"],
+  "selected": ["#DCE8FF", "#253E66"],
+  "accent": ["#2057D5", "#94BBFF"],
+  "primary": ["#245EE5", "#275FDC"],
+  "soft": ["#ECF2FF", "#283D60"],
+  "green": ["#127750", "#65DDAE"],
+  "dot": ["#18AE78", "#45CB99"],
+  "star": ["#E8A015", "#F6BE48"],
+  "danger": ["#BE3546", "#FF9DA5"],
+  "dangerSoft": ["#FFF0F1", "#462B34"]
+}

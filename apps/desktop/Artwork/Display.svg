@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="46" height="38" viewBox="0 0 48 40">
+  <defs>
+    <linearGradient id="glass" x2="0.9" y2="1">
+      <stop stop-color="#b5ecff"/><stop offset="1" stop-color="#489aff"/>
+    </linearGradient>
+    <linearGradient id="wave" x2="1" y2="0.6">
+      <stop stop-color="#217bff"/><stop offset="1" stop-color="#2540d3"/>
+    </linearGradient>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#8494ac"/><stop offset="1" stop-color="#c1ccdc"/>
+    </linearGradient>
+  </defs>
+  <path d="M20 30h8l1 6h-10z" fill="url(#metal)"/>
+  <rect x="14" y="35" width="20" height="2" rx="1" fill="#97a6bc"/>
+  <rect x="1" y="3" width="46" height="29" rx="3.6" fill="#26354f" stroke="#91a2bc" stroke-width=".6"/>
+  <rect x="3" y="5" width="42" height="25" rx="1.8" fill="url(#glass)"/>
+  <path d="M3 19C21 19 21 5 38 5h5q2 0 2 2v21q0 2-2 2H5q-2 0-2-2z" fill="#509cff"/>
+  <path d="M3 26C24 23 24 7 45 12v16q0 2-2 2H5q-2 0-2-2z" fill="url(#wave)"/>
+  <path d="M14 30C28 25 31 16 45 16v12q0 2-2 2z" fill="#173ba6"/>
+</svg>

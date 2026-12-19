@@ -97,16 +97,15 @@ struct PairingSheetView: View {
                                             )
                                         }
                                         .buttonStyle(.bordered)
-
-                                        Button {
-                                            generateCode()
-                                        } label: {
-                                            Label(s.regenerateCodeButton, systemImage: "arrow.clockwise")
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .disabled(isGenerating)
                                     }
                                     .padding(.top, 4)
+                                    Button {
+                                        generateCode()
+                                    } label: {
+                                        Label(s.regenerateCodeButton, systemImage: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(isGenerating)
                                 } else {
                                     ProgressView()
                                         .controlSize(.small)
@@ -116,8 +115,7 @@ struct PairingSheetView: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .cornerRadius(10)
+                    .desktopPanel()
 
                     // Section 2: Authorize Connecting Client (--accept-code)
                     VStack(alignment: .leading, spacing: 10) {
@@ -193,13 +191,13 @@ struct PairingSheetView: View {
                     }
                     .padding(14)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .cornerRadius(10)
+                    .desktopPanel()
                 }
                 .padding(16)
             }
         }
         .frame(width: 640, height: 540)
+        .background(Desktop.canvas)
         .onAppear {
             // Ensure the QUIC host listener is active on port 4433 so the remote device can
             // complete 1-step code pairing immediately after entering the displayed code.

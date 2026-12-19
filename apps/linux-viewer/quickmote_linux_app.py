@@ -17,7 +17,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 from typing import Any, Callable, Optional, Sequence, TextIO
 
 # Ensure sibling app_core.py is importable regardless of working directory.
@@ -36,7 +35,6 @@ from app_core import (  # noqa: E402
     HostEvent,
     PairAcceptResult,
     PairChallengeView,
-    PairRemoteResult,
     StatusSnapshot,
     VALID_QUALITY_PROFILES,
     VALID_RESOLUTION_SCALES,
@@ -60,6 +58,8 @@ from app_core import (  # noqa: E402
     split_and_filter_devices,
 )
 
+
+ARTWORK = Path(_SCRIPT_DIR).parent / "desktop" / "Artwork"
 
 GTK_INSTALL_HINT = (
     "GTK4 Python bindings (PyGObject) are not available in this environment.\n"
@@ -106,11 +106,12 @@ def _extract_error_message(proc: subprocess.CompletedProcess[str]) -> str:
     return f"Command exited with status {proc.returncode}"
 
 
-def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
+def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
         return loaded
     Gtk, Gdk, GLib, Gio = loaded
+    from gi.repository import Pango
 
     settings = load_settings(config_dir=cli_cfg.config_dir, portable=cli_cfg.portable)
     if cli_cfg.portable:
@@ -161,37 +162,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             self._sessions_lock = threading.Lock()
             self._active_sessions: dict[str, subprocess.Popen[str]] = {}
 
-            # Top-level UI references
-            self._window: Any = None
-            self._host_switch: Any = None
-            self._host_switch_label: Any = None
-            self._host_badge_label: Any = None
-            self._pair_btn: Any = None
-            self._lang_btn: Any = None
-            self._refresh_btn: Any = None
-            self._stack: Any = None
-            self._banner_box: Any = None
-            self._banner_label: Any = None
-            self._banner_dismiss_btn: Any = None
-            self._status_bar_label: Any = None
-            self._identity_bar_label: Any = None
-
-            # Devices page references
-            self._search_entry: Any = None
-            self._add_device_btn: Any = None
-            self._favorites_heading: Any = None
-            self._favorites_list: Any = None
-            self._others_heading: Any = None
-            self._others_list: Any = None
-
-            # Diagnostics page references
-            self._diag_heading: Any = None
-            self._diag_box: Any = None
-
-            # Settings page references
-            self._settings_heading: Any = None
-            self._settings_container: Any = None
-            self._settings_feedback_label: Any = None
+            self._local_address: Optional[str] = None
+            self._listening_address: Optional[str] = None
+            self._host_fp: Optional[str] = None
 
         def run(self) -> int:
             try:
@@ -207,98 +180,30 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             return self._loc.t(key, **kwargs)
 
         def _install_css(self) -> None:
-            css = """
-            .qm-title {
-                font-weight: 700;
-                font-size: 15px;
-            }
-            .qm-section-title {
-                font-weight: 700;
-                font-size: 13px;
-                opacity: 0.8;
-                margin-top: 8px;
-                margin-bottom: 4px;
-            }
-            .qm-card {
-                border-radius: 10px;
-                padding: 10px 14px;
-                background-color: alpha(currentColor, 0.04);
-                border: 1px solid alpha(currentColor, 0.12);
-            }
-            .qm-badge {
-                border-radius: 999px;
-                padding: 2px 9px;
-                font-size: 11px;
-                font-weight: 600;
-            }
-            .badge-muted {
-                background-color: alpha(currentColor, 0.10);
-            }
-            .badge-ok {
-                background-color: rgba(46, 160, 67, 0.22);
-                color: #2ea043;
-            }
-            .badge-info {
-                background-color: rgba(56, 139, 253, 0.22);
-                color: #388bfd;
-            }
-            .badge-warn {
-                background-color: rgba(210, 153, 34, 0.22);
-                color: #d29922;
-            }
-            .badge-err {
-                background-color: rgba(248, 81, 73, 0.22);
-                color: #f85149;
-            }
-            .qm-dot-online {
-                color: #2ea043;
-                font-size: 14px;
-            }
-            .qm-dot-offline {
-                opacity: 0.35;
-                font-size: 14px;
-            }
-            .qm-mono {
-                font-family: monospace;
-            }
-            .qm-code-large {
-                font-family: monospace;
-                font-size: 26px;
-                font-weight: 700;
-                letter-spacing: 3px;
-                padding: 8px 14px;
-                border-radius: 8px;
-                background-color: alpha(currentColor, 0.07);
-            }
-            .qm-status-bar {
-                padding: 6px 14px;
-                border-top: 1px solid alpha(currentColor, 0.12);
-                font-size: 12px;
-                opacity: 0.85;
-            }
-            .qm-dim {
-                opacity: 0.72;
-                font-size: 12px;
-            }
-            .qm-banner {
-                padding: 10px 14px;
-                border-bottom: 1px solid alpha(currentColor, 0.14);
-                font-size: 13px;
-            }
-            .qm-banner-info {
-                background-color: rgba(46, 160, 67, 0.15);
-                color: #2ea043;
-            }
-            .qm-banner-error {
-                background-color: rgba(248, 81, 73, 0.16);
-                color: #f85149;
-            }
-            """
+            palette = json.loads((ARTWORK / "Palette.json").read_text(encoding="utf-8"))
+            rules = Path(__file__).with_name("desktop.css").read_text(encoding="utf-8")
             provider = Gtk.CssProvider()
-            if hasattr(provider, "load_from_string"):
-                provider.load_from_string(css)
-            else:
-                provider.load_from_data(css.encode("utf-8"))
+            settings = Gtk.Settings.get_default()
+
+            def update(*_args: Any) -> None:
+                # GTK 4.10 exposes the foreground directly. Older GTK uses StyleContext.
+                if hasattr(self._window, "get_color"):
+                    dark = self._window.get_color().green > 0.5
+                else:
+                    dark = self._window.get_style_context().get_color().green > 0.5
+                colors = "".join(
+                    f"@define-color qm_{name} {pair[int(dark)]};\n"
+                    for name, pair in palette.items()
+                )
+                css = colors + rules
+                if hasattr(provider, "load_from_string"):
+                    provider.load_from_string(css)
+                else:
+                    provider.load_from_data(css.encode("utf-8"))
+
+            update()
+            settings.connect("notify::gtk-theme-name", update)
+            settings.connect("notify::gtk-application-prefer-dark-theme", update)
             display = Gdk.Display.get_default()
             if display is not None:
                 Gtk.StyleContext.add_provider_for_display(
@@ -315,8 +220,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 self._set_status_bar(self._t("dialog_pair_copied"))
 
         def _set_status_bar(self, message: str) -> None:
-            if self._status_bar_label is not None:
-                self._status_bar_label.set_label(message)
+            self._status_bar_label.set_label(message)
+            self._status_bar_label.set_tooltip_text(message)
+            self._status_bar_label.set_visible(message != self._t("status_bar_ready"))
 
         def _show_banner(self, message: str, is_error: bool = False) -> None:
             if self._banner_box is None or self._banner_label is None:
@@ -324,14 +230,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 return
             self._banner_box.remove_css_class("qm-banner-error")
             self._banner_box.remove_css_class("qm-banner-info")
-            self._banner_box.add_css_class(
-                "qm-banner-error" if is_error else "qm-banner-info"
-            )
+            self._banner_box.add_css_class("qm-banner-error" if is_error else "qm-banner-info")
             self._banner_label.set_label(message)
             self._banner_box.set_visible(True)
-            first_line = message.splitlines()[0] if message else ""
-            if first_line:
-                self._set_status_bar(first_line)
 
         def _clear_banner(self) -> None:
             if self._banner_box is not None:
@@ -343,323 +244,293 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             self._host_state_key = key
             self._host_state_kwargs = dict(kwargs)
             self._host_badge_css = css_class
-            if self._host_badge_label is None:
-                return
-            for cls in ("badge-muted", "badge-ok", "badge-info", "badge-warn", "badge-err"):
-                self._host_badge_label.remove_css_class(cls)
-            self._host_badge_label.add_css_class(css_class)
-            self._host_badge_label.set_label(self._t(key, **kwargs))
-
-        # ------------------------------------------------------------------
-        # Main window construction
-        # ------------------------------------------------------------------
+            self._host_dot.set_css_classes(["qm-dot", css_class])
+            text = self._t(key, **kwargs)
+            self._host_badge_label.set_label(text)
+            self._host_badge_label.set_tooltip_text(text)
+            if key in ("host_status_off", "host_status_error"):
+                self._listening_address = self._host_fp = None
+                self._render_identity_bar()
 
         def _on_activate(self, _app: Any) -> None:
-            self._install_css()
-
             window = Gtk.ApplicationWindow(application=self._app)
             window.set_title(self._t("app_title"))
             window.set_default_size(980, 680)
+            window.set_size_request(860, 600)
             window.connect("close-request", self._on_close_request)
             self._window = window
+            self._install_css()
 
-            # Header bar
-            header = Gtk.HeaderBar()
-            window.set_titlebar(header)
+            root = Gtk.Box(css_classes=["qm-root"])
+            window.set_child(root)
+            self._stack = Gtk.Stack(hexpand=True, vexpand=True)
+            self._stack.set_hhomogeneous(False)
+            self._stack.set_vhomogeneous(False)
+            root.append(self._build_sidebar())
+            detail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
+            root.append(detail)
 
-            start_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            title_lbl = Gtk.Label(label=self._t("app_title"))
-            title_lbl.add_css_class("qm-title")
-            start_box.append(title_lbl)
+            self._banner_box = Gtk.Box(spacing=10, visible=False, css_classes=["qm-banner"])
+            self._banner_label = Gtk.Label(xalign=0, hexpand=True, wrap=True, selectable=True)
+            self._banner_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            self._banner_dismiss_btn = Gtk.Button(valign=Gtk.Align.START)
+            self._banner_dismiss_btn.connect("clicked", lambda _: self._clear_banner())
+            self._banner_box.append(self._banner_label)
+            self._banner_box.append(self._banner_dismiss_btn)
+            detail.append(self._banner_box)
 
-            sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
-            start_box.append(sep)
+            header = Gtk.Box(
+                spacing=12, margin_start=28, margin_end=28, margin_top=26, margin_bottom=20
+            )
+            self._heading = Gtk.Label(xalign=0, hexpand=True, css_classes=["qm-heading"])
+            header.append(self._heading)
+            self._refresh_btn = Gtk.Button(
+                icon_name="view-refresh-symbolic",
+                valign=Gtk.Align.CENTER,
+                width_request=32,
+                css_classes=["qm-action", "qm-icon"],
+            )
+            self._refresh_btn.connect("clicked", lambda _: self._refresh_all())
+            header.append(self._refresh_btn)
+            self._add_device_btn = Gtk.Button(css_classes=["qm-action", "qm-primary"])
+            self._add_label = self._button_content(self._add_device_btn, "list-add-symbolic")
+            self._add_device_btn.connect("clicked", lambda _: self._open_add_device_dialog())
+            header.append(self._add_device_btn)
+            detail.append(header)
 
-            host_lbl = Gtk.Label(label=self._t("header_incoming_host"))
-            start_box.append(host_lbl)
-            self._host_switch_label = host_lbl
-
-            host_switch = Gtk.Switch()
-            host_switch.set_valign(Gtk.Align.CENTER)
-            host_switch.connect("state-set", self._on_host_switch_toggled)
-            start_box.append(host_switch)
-            self._host_switch = host_switch
-
-            host_badge = Gtk.Label(label=self._t("host_status_off"))
-            host_badge.add_css_class("qm-badge")
-            host_badge.add_css_class("badge-muted")
-            host_badge.set_valign(Gtk.Align.CENTER)
-            start_box.append(host_badge)
-            self._host_badge_label = host_badge
-
-            header.pack_start(start_box)
-
-            # View stack + header stack switcher
-            stack = Gtk.Stack()
-            stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-            stack.set_vexpand(True)
-            stack.set_hexpand(True)
-            self._stack = stack
-
-            switcher = Gtk.StackSwitcher()
-            switcher.set_stack(stack)
-            header.set_title_widget(switcher)
-
-            # End controls: Pair, EN/PL toggle, Refresh
-            refresh_btn = Gtk.Button(label=self._t("btn_refresh"))
-            refresh_btn.connect("clicked", lambda _b: self._refresh_all())
-            header.pack_end(refresh_btn)
-            self._refresh_btn = refresh_btn
-
-            lang_btn = Gtk.Button(label="PL" if self._loc.lang == "en" else "EN")
-            lang_btn.connect("clicked", lambda _b: self._toggle_language())
-            header.pack_end(lang_btn)
-            self._lang_btn = lang_btn
-
-            pair_btn = Gtk.Button(label=self._t("btn_pair"))
-            pair_btn.connect("clicked", lambda _b: self._open_pairing_dialog())
-            header.pack_end(pair_btn)
-            self._pair_btn = pair_btn
-
-            # Root layout: notification banner + stack + bottom status bar
-            root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-            window.set_child(root_box)
-
-            banner_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            banner_box.add_css_class("qm-banner")
-            banner_box.set_visible(False)
-
-            banner_lbl = Gtk.Label(label="")
-            banner_lbl.set_xalign(0.0)
-            banner_lbl.set_hexpand(True)
-            banner_lbl.set_wrap(True)
-            banner_lbl.set_selectable(True)
-            banner_box.append(banner_lbl)
-            self._banner_label = banner_lbl
-
-            banner_dismiss_btn = Gtk.Button(label=self._t("banner_dismiss"))
-            banner_dismiss_btn.set_valign(Gtk.Align.START)
-            banner_dismiss_btn.connect("clicked", lambda _b: self._clear_banner())
-            banner_box.append(banner_dismiss_btn)
-            self._banner_dismiss_btn = banner_dismiss_btn
-
-            root_box.append(banner_box)
-            self._banner_box = banner_box
-
-            devices_page = self._build_devices_page()
-            diagnostics_page = self._build_diagnostics_page()
-            settings_page = self._build_settings_page()
-
-            stack.add_titled(devices_page, "devices", self._t("tab_devices"))
-            stack.add_titled(diagnostics_page, "diagnostics", self._t("tab_diagnostics"))
-            stack.add_titled(settings_page, "settings", self._t("tab_settings"))
-            root_box.append(stack)
-
-            # Status bar
-            status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            status_bar.add_css_class("qm-status-bar")
-            status_lbl = Gtk.Label(label=self._t("status_bar_ready"))
-            status_lbl.set_xalign(0.0)
-            status_lbl.set_hexpand(True)
-            status_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
-            status_bar.append(status_lbl)
-            self._status_bar_label = status_lbl
-
-            ident_lbl = Gtk.Label(label="")
-            ident_lbl.set_xalign(1.0)
-            ident_lbl.add_css_class("qm-mono")
-            status_bar.append(ident_lbl)
-            self._identity_bar_label = ident_lbl
-            root_box.append(status_bar)
-
+            self._stack.add_named(self._build_devices_page(), "devices")
+            self._stack.add_named(self._build_info_page("diagnostics"), "diagnostics")
+            self._stack.add_named(self._build_info_page("settings"), "settings")
+            self._stack.connect("notify::visible-child-name", self._update_header)
+            detail.append(self._stack)
+            self._status_bar_label = Gtk.Label(
+                xalign=0,
+                visible=False,
+                ellipsize=Pango.EllipsizeMode.END,
+                css_classes=["qm-status-bar"],
+            )
+            detail.append(self._status_bar_label)
+            self._apply_language(self._loc.lang)
             window.present()
+            self._refresh_all()
 
-            if self._builder is None:
-                self._set_status_bar(self._t("status_bar_binary_missing"))
-            else:
-                self._refresh_all()
+        def _update_header(self, *_args: Any) -> None:
+            tab = self._stack.get_visible_child_name()
+            self._heading.set_label(self._t("tab_" + tab))
+            self._nav[tab][0].set_active(True)
+            self._add_device_btn.set_visible(tab == "devices")
+            self._refresh_btn.set_visible(tab != "settings")
+
+        def _button_content(self, button: Any, icon: str) -> Any:
+            content = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            content.append(Gtk.Image(icon_name=icon))
+            label = Gtk.Label()
+            content.append(label)
+            button.set_child(content)
+            return label
+
+        def _picture(self, name: str, width: int, height: int) -> Any:
+            if name in ("Display", "Offline"):
+                return Gtk.Image(file=str(ARTWORK / (name + ".svg")), pixel_size=width)
+            picture = Gtk.Picture.new_for_filename(str(ARTWORK / (name + ".svg")))
+            picture.set_size_request(width, height)
+            picture.set_halign(Gtk.Align.CENTER)
+            picture.set_valign(Gtk.Align.CENTER)
+            return picture
+
+        def _choice(self, labels: tuple[str, str], width: int, height: int) -> tuple[Any, Any, Any]:
+            box = Gtk.Box(
+                homogeneous=True,
+                width_request=width,
+                height_request=height,
+                css_classes=["qm-choice"],
+            )
+            first, second = (Gtk.ToggleButton(label=text) for text in labels)
+            second.set_group(first)
+            first.set_active(True)
+            box.append(first)
+            box.append(second)
+            return box, first, second
+
+        def _build_sidebar(self) -> Any:
+            side = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=4,
+                hexpand=False,
+                css_classes=["qm-sidebar"],
+            )
+            logo = Gtk.Box(spacing=10, css_classes=["qm-logo"])
+            logo.append(self._picture("Quickmote", 34, 34))
+            logo.append(Gtk.Label(label=self._t("app_title")))
+            side.append(logo)
+
+            self._nav = {}
+            for name, icon in (
+                ("devices", "video-display-symbolic"),
+                ("diagnostics", "power-profile-performance-symbolic"),
+                ("settings", "emblem-system-symbolic"),
+            ):
+                button = Gtk.ToggleButton(css_classes=["qm-nav"])
+                if self._nav:
+                    button.set_group(self._nav["devices"][0])
+                content = Gtk.Box(spacing=11)
+                content.append(Gtk.Image(icon_name=icon, width_request=20))
+                title = Gtk.Label(xalign=0, hexpand=True)
+                content.append(title)
+                if name == "devices":
+                    self._count = Gtk.Label(css_classes=["qm-small"])
+                    content.append(self._count)
+                button.set_child(content)
+                button.connect(
+                    "clicked", lambda _, tab=name: self._stack.set_visible_child_name(tab)
+                )
+                side.append(button)
+                self._nav[name] = (button, title)
+
+            side.append(Gtk.Box(vexpand=True))
+            panel = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=12, css_classes=["qm-card"]
+            )
+            self._local_title = Gtk.Label(xalign=0, css_classes=["qm-strong"])
+            panel.append(self._local_title)
+            access = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            row = Gtk.Box(spacing=6)
+            self._host_switch_label = Gtk.Label(xalign=0, hexpand=True)
+            row.append(self._host_switch_label)
+            self._host_switch = Gtk.Switch(
+                valign=Gtk.Align.CENTER, sensitive=self._builder is not None
+            )
+            self._host_switch_label.set_mnemonic_widget(self._host_switch)
+            self._host_switch.connect("state-set", self._on_host_switch_toggled)
+            row.append(self._host_switch)
+            access.append(row)
+            status = Gtk.Box(spacing=6)
+            self._host_dot = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["qm-dot"])
+            status.append(self._host_dot)
+            self._host_badge_label = Gtk.Label(
+                xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["qm-dim"]
+            )
+            status.append(self._host_badge_label)
+            access.append(status)
+            panel.append(access)
+            panel.append(Gtk.Separator())
+            self._identity_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel.append(self._identity_box)
+            pair = Gtk.Button(css_classes=["qm-action", "qm-secondary"])
+            self._pair_label = self._button_content(pair, "dialog-password-symbolic")
+            pair.connect("clicked", lambda _: self._open_pairing_dialog())
+            panel.append(pair)
+            side.append(panel)
+
+            footer = Gtk.Box(spacing=6, margin_start=6, margin_end=6, margin_top=16)
+            network = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+            row = Gtk.Box(spacing=6)
+            self._network_dot = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["qm-dot"])
+            row.append(self._network_dot)
+            row.append(Gtk.Label(label="Tailscale"))
+            network.append(row)
+            self._network_status = Gtk.Label(xalign=0, css_classes=["qm-dim"])
+            network.append(self._network_status)
+            footer.append(network)
+            choice, self._en, self._pl = self._choice(("EN", "PL"), 84, 30)
+            choice.set_valign(Gtk.Align.CENTER)
+            self._en.connect("clicked", lambda _: self._apply_language("en", persist=True))
+            self._pl.connect("clicked", lambda _: self._apply_language("pl", persist=True))
+            footer.append(choice)
+            side.append(footer)
+            return side
 
         def _build_devices_page(self) -> Any:
-            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            page.set_margin_top(14)
-            page.set_margin_bottom(14)
-            page.set_margin_start(16)
-            page.set_margin_end(16)
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            bar = Gtk.Box(spacing=12, margin_start=28, margin_end=28)
+            self._search_entry = Gtk.SearchEntry(hexpand=True, css_classes=["qm-search"])
+            self._search_entry.connect("search-changed", self._on_search_changed)
+            bar.append(self._search_entry)
+            self._filters, self._all, self._online = self._choice(("", ""), 144, 38)
+            self._online.connect("toggled", lambda _: self._render_device_lists())
+            bar.append(self._filters)
+            page.append(bar)
 
-            top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            search = Gtk.SearchEntry()
-            search.set_hexpand(True)
-            search.set_placeholder_text(self._t("search_placeholder"))
-            search.connect("search-changed", self._on_search_changed)
-            top_bar.append(search)
-            self._search_entry = search
-
-            add_btn = Gtk.Button(label=self._t("btn_add_pair_device"))
-            add_btn.add_css_class("suggested-action")
-            add_btn.connect("clicked", lambda _b: self._open_add_device_dialog())
-            top_bar.append(add_btn)
-            self._add_device_btn = add_btn
-            page.append(top_bar)
-
-            scrolled = Gtk.ScrolledWindow()
-            scrolled.set_vexpand(True)
-            scrolled.set_hexpand(True)
+            scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
             scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-
-            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            content.set_margin_bottom(12)
-
-            fav_heading = Gtk.Label(label=self._t("section_favorites"))
-            fav_heading.set_xalign(0.0)
-            fav_heading.add_css_class("qm-section-title")
-            content.append(fav_heading)
-            self._favorites_heading = fav_heading
-
-            fav_list = Gtk.ListBox()
-            fav_list.set_selection_mode(Gtk.SelectionMode.NONE)
-            fav_list.add_css_class("boxed-list")
-            content.append(fav_list)
-            self._favorites_list = fav_list
-
-            others_heading = Gtk.Label(label=self._t("section_other_devices"))
-            others_heading.set_xalign(0.0)
-            others_heading.add_css_class("qm-section-title")
-            content.append(others_heading)
-            self._others_heading = others_heading
-
-            others_list = Gtk.ListBox()
-            others_list.set_selection_mode(Gtk.SelectionMode.NONE)
-            others_list.add_css_class("boxed-list")
-            content.append(others_list)
-            self._others_list = others_list
-
+            content = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=24,
+                margin_top=24,
+                margin_bottom=24,
+                margin_start=28,
+                margin_end=28,
+            )
+            self._sections = {}
+            for key in ("section_favorites", "section_other_devices"):
+                section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+                heading = Gtk.Label(xalign=0, css_classes=["qm-title"])
+                section.append(heading)
+                rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["qm-panel"])
+                section.append(rows)
+                self._sections[key] = (section, heading, rows)
+                content.append(section)
+            self._empty = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=12,
+                vexpand=True,
+                valign=Gtk.Align.CENTER,
+                halign=Gtk.Align.CENTER,
+            )
+            content.append(self._empty)
             scrolled.set_child(content)
             page.append(scrolled)
-
-            self._render_device_lists()
             return page
 
-        def _build_diagnostics_page(self) -> Any:
-            scrolled = Gtk.ScrolledWindow()
-            scrolled.set_vexpand(True)
-            scrolled.set_hexpand(True)
-
-            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            page.set_margin_top(16)
-            page.set_margin_bottom(16)
-            page.set_margin_start(18)
-            page.set_margin_end(18)
-
-            heading = Gtk.Label(label=self._t("diag_title"))
-            heading.set_xalign(0.0)
-            heading.add_css_class("qm-title")
-            page.append(heading)
-            self._diag_heading = heading
-
-            diag_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            diag_box.add_css_class("qm-card")
-            page.append(diag_box)
-            self._diag_box = diag_box
-
+        def _build_info_page(self, name: str) -> Any:
+            scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            page = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=16,
+                margin_start=28,
+                margin_end=28,
+                margin_bottom=24,
+            )
             scrolled.set_child(page)
-            self._render_diagnostics_view()
+            if name == "settings":
+                self._settings_container = page
+            else:
+                self._diag_box = page
             return scrolled
-
-        def _build_settings_page(self) -> Any:
-            scrolled = Gtk.ScrolledWindow()
-            scrolled.set_vexpand(True)
-            scrolled.set_hexpand(True)
-
-            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            page.set_margin_top(16)
-            page.set_margin_bottom(16)
-            page.set_margin_start(18)
-            page.set_margin_end(18)
-
-            heading = Gtk.Label(label=self._t("settings_title"))
-            heading.set_xalign(0.0)
-            heading.add_css_class("qm-title")
-            page.append(heading)
-            self._settings_heading = heading
-
-            container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            container.add_css_class("qm-card")
-            page.append(container)
-            self._settings_container = container
-
-            feedback = Gtk.Label(label="")
-            feedback.set_xalign(0.0)
-            feedback.add_css_class("qm-dim")
-            page.append(feedback)
-            self._settings_feedback_label = feedback
-
-            scrolled.set_child(page)
-            self._render_settings_view()
-            return scrolled
-
-        # ------------------------------------------------------------------
-        # Dynamic re-localization
-        # ------------------------------------------------------------------
-
-        def _toggle_language(self) -> None:
-            new_lang = "pl" if self._loc.lang == "en" else "en"
-            self._apply_language(new_lang, persist=True)
 
         def _apply_language(self, lang: str, persist: bool = False) -> None:
-            self._settings.lang = "pl" if lang == "pl" else "en"
-            self._loc = AppLocalization.for_language(self._settings.lang)
+            self._settings.lang = lang
+            self._loc = AppLocalization.for_language(lang)
             if persist:
                 try:
                     save_settings(self._settings, config_dir=cli_cfg.config_dir)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._show_banner(str(exc), is_error=True)
 
-            if self._window is not None:
-                self._window.set_title(self._t("app_title"))
-            if self._host_switch_label is not None:
-                self._host_switch_label.set_label(self._t("header_incoming_host"))
-            if self._host_badge_label is not None:
-                self._host_badge_label.set_label(
-                    self._t(self._host_state_key, **self._host_state_kwargs)
-                )
-            if self._pair_btn is not None:
-                self._pair_btn.set_label(self._t("btn_pair"))
-            if self._refresh_btn is not None:
-                self._refresh_btn.set_label(self._t("btn_refresh"))
-            if self._lang_btn is not None:
-                self._lang_btn.set_label("PL" if self._loc.lang == "en" else "EN")
-            if self._stack is not None:
-                for name, key in (
-                    ("devices", "tab_devices"),
-                    ("diagnostics", "tab_diagnostics"),
-                    ("settings", "tab_settings"),
-                ):
-                    child = self._stack.get_child_by_name(name)
-                    if child is not None:
-                        page = self._stack.get_page(child)
-                        if page is not None:
-                            page.set_title(self._t(key))
-            if self._search_entry is not None:
-                self._search_entry.set_placeholder_text(self._t("search_placeholder"))
-            if self._add_device_btn is not None:
-                self._add_device_btn.set_label(self._t("btn_add_pair_device"))
-            if self._favorites_heading is not None:
-                self._favorites_heading.set_label(self._t("section_favorites"))
-            if self._others_heading is not None:
-                self._others_heading.set_label(self._t("section_other_devices"))
-            if self._diag_heading is not None:
-                self._diag_heading.set_label(self._t("diag_title"))
-            if self._settings_heading is not None:
-                self._settings_heading.set_label(self._t("settings_title"))
-            if self._banner_dismiss_btn is not None:
-                self._banner_dismiss_btn.set_label(self._t("banner_dismiss"))
-
+            (self._pl if lang == "pl" else self._en).set_active(True)
+            for name, (_, title) in self._nav.items():
+                title.set_label(self._t("tab_" + name))
+            self._update_header()
+            self._local_title.set_label(self._t("this_computer"))
+            self._host_switch_label.set_label(self._t("header_incoming_host"))
+            self._host_switch.set_tooltip_text(self._t("header_incoming_host"))
+            self._set_host_badge(
+                self._host_state_key, self._host_badge_css, **self._host_state_kwargs
+            )
+            self._pair_label.set_label(self._t("btn_pair"))
+            self._refresh_btn.set_tooltip_text(self._t("btn_refresh"))
+            self._search_entry.set_placeholder_text(self._t("search_placeholder"))
+            self._add_label.set_label(self._t("btn_add_pair_device"))
+            self._filters.set_size_request(172 if lang == "pl" else 144, 38)
+            self._all.set_label(self._t("filter_all"))
+            self._online.set_label(self._t("status_online"))
+            self._banner_dismiss_btn.set_label(self._t("banner_dismiss"))
             self._render_device_lists()
             self._render_diagnostics_view()
             self._render_settings_view()
             self._render_identity_bar()
 
-        # ------------------------------------------------------------------
         # Background CLI runner & refresh
         # ------------------------------------------------------------------
 
@@ -725,6 +596,15 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 return
             self._set_status_bar(self._t("status_bar_refreshing"))
 
+            def update_address(address: Optional[str]) -> None:
+                self._local_address = address
+                self._render_identity_bar()
+
+            threading.Thread(
+                target=lambda: GLib.idle_add(update_address, self._resolve_host_bind_address()),
+                daemon=True,
+            ).start()
+
             def on_devices(out: str) -> None:
                 self._devices = parse_devices_json(out)
                 self._render_device_lists()
@@ -746,23 +626,37 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             self._run_cli_async(self._builder.diagnostics_cmd(), on_diag)
 
         def _render_identity_bar(self) -> None:
-            if self._identity_bar_label is None:
-                return
-            if self._status is None:
-                self._identity_bar_label.set_label("")
-                return
-            dev_id = self._status.device_id or self._t("identity_uninitialized")
-            text = self._t(
-                "status_bar_identity",
-                device_id=dev_id,
-                storage=self._status.storage_mode,
-                tailscale=self._status.tailscale.status,
+            ts = self._status.tailscale if self._status else None
+            self._network_dot.set_css_classes(
+                ["qm-dot", "badge-ok" if ts and ts.available else "badge-muted"]
             )
-            self._identity_bar_label.set_label(text)
-
-        # ------------------------------------------------------------------
-        # Devices list rendering & actions
-        # ------------------------------------------------------------------
+            self._network_status.set_label(
+                f"{ts.online_peers} / {ts.peer_count} {self._t('status_online').lower()}"
+                if ts and ts.available
+                else self._t("network_unavailable")
+            )
+            _clear_box(self._identity_box)
+            addr = self._listening_address or self._local_address
+            fp = self._host_fp or (self._status.fingerprint if self._status else None)
+            self._identity_box.set_visible(bool(addr or fp))
+            for title, value in ((addr, addr), (self._t("diag_fp"), fp)):
+                if not value:
+                    continue
+                button = Gtk.Button(tooltip_text=value, css_classes=["qm-copy"])
+                box = Gtk.Box(spacing=4)
+                box.append(
+                    Gtk.Label(
+                        label=title,
+                        xalign=0,
+                        hexpand=True,
+                        max_width_chars=1,
+                        ellipsize=Pango.EllipsizeMode.MIDDLE,
+                    )
+                )
+                box.append(Gtk.Image(icon_name="edit-copy-symbolic", pixel_size=14))
+                button.set_child(box)
+                button.connect("clicked", lambda _, text=value: self._copy_to_clipboard(text))
+                self._identity_box.append(button)
 
         def _on_search_changed(self, entry: Any) -> None:
             self._search_query = entry.get_text() or ""
@@ -779,155 +673,205 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 return True
 
         def _render_device_lists(self) -> None:
-            if self._favorites_list is None or self._others_list is None:
+            self._count.set_label(str(len(self._devices)))
+            online = self._online.get_active()
+            active = {
+                d.device_id for d in self._devices if self._is_device_session_active(d.device_id)
+            }
+            groups = split_and_filter_devices(
+                self._devices,
+                self._search_query,
+                online_only=online,
+                active_ids=active,
+            )
+            for (key, (section, heading, rows)), devices in zip(self._sections.items(), groups):
+                _clear_box(rows)
+                section.set_visible(bool(devices))
+                heading.set_label(self._t(key))
+                for device in devices:
+                    rows.append(self._make_device_row(device, device.device_id in active))
+
+            _clear_box(self._empty)
+            self._empty.set_visible(not any(groups))
+            if any(groups):
                 return
-            _clear_box(self._favorites_list)
-            _clear_box(self._others_list)
-
-            favorites, others = split_and_filter_devices(self._devices, self._search_query)
-
-            if not favorites:
-                empty = Gtk.Label(label=self._t("empty_favorites"))
-                empty.set_xalign(0.0)
-                empty.set_margin_top(10)
-                empty.set_margin_bottom(10)
-                empty.set_margin_start(12)
-                empty.set_margin_end(12)
-                empty.add_css_class("qm-dim")
-                self._favorites_list.append(empty)
-            else:
-                for dev in favorites:
-                    self._favorites_list.append(self._make_device_row(dev))
-
-            if not others:
-                empty = Gtk.Label(label=self._t("empty_other_devices"))
-                empty.set_xalign(0.0)
-                empty.set_margin_top(10)
-                empty.set_margin_bottom(10)
-                empty.set_margin_start(12)
-                empty.set_margin_end(12)
-                empty.add_css_class("qm-dim")
-                self._others_list.append(empty)
-            else:
-                for dev in others:
-                    self._others_list.append(self._make_device_row(dev))
-
-        def _connection_type_badge(self, conn_type: str) -> tuple[str, str]:
-            norm = conn_type.strip().lower()
-            if norm == "direct":
-                return (self._t("badge_direct"), "badge-ok")
-            if norm == "relayed":
-                return (self._t("badge_relayed"), "badge-warn")
-            if norm == "manual":
-                return (self._t("badge_manual"), "badge-info")
-            return (conn_type or self._t("status_offline"), "badge-muted")
-
-        def _make_device_row(self, device: DeviceEntry) -> Any:
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            row.set_margin_top(10)
-            row.set_margin_bottom(10)
-            row.set_margin_start(12)
-            row.set_margin_end(12)
-
-            # Online indicator dot
-            dot = Gtk.Label(label="●")
-            dot.add_css_class("qm-dot-online" if device.online else "qm-dot-offline")
-            dot.set_tooltip_text(
-                self._t("status_online") if device.online else self._t("status_offline")
-            )
-            row.append(dot)
-
-            # Left info stack
-            info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            info_box.set_hexpand(True)
-
-            top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            name_lbl = Gtk.Label(label=device.name)
-            name_lbl.set_xalign(0.0)
-            name_lbl.add_css_class("qm-title")
-            top_line.append(name_lbl)
-
-            conn_text, conn_css = self._connection_type_badge(device.connection_type)
-            conn_badge = Gtk.Label(label=conn_text)
-            conn_badge.add_css_class("qm-badge")
-            conn_badge.add_css_class(conn_css)
-            top_line.append(conn_badge)
-
-            pair_badge = Gtk.Label(
-                label=self._t("badge_paired") if device.paired else self._t("badge_unpaired")
-            )
-            pair_badge.add_css_class("qm-badge")
-            pair_badge.add_css_class("badge-info" if device.paired else "badge-muted")
-            top_line.append(pair_badge)
-            info_box.append(top_line)
-
-            addr_text = device.address or "—"
-            perms_text = device.permissions or self._t("label_no_permissions")
-            sub_lbl = Gtk.Label(
-                label=f"{addr_text}  •  ID: {device.device_id}  •  {self._t('label_permissions')}: {perms_text}"
-            )
-            sub_lbl.set_xalign(0.0)
-            sub_lbl.add_css_class("qm-dim")
-            sub_lbl.add_css_class("qm-mono")
-            sub_lbl.set_ellipsize(3)
-            info_box.append(sub_lbl)
-            row.append(info_box)
-
-            # Right action buttons
-            actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            actions.set_valign(Gtk.Align.CENTER)
-
-            # Favorite toggle
-            fav_btn = Gtk.Button(label="★" if device.favorite else "☆")
-            fav_btn.set_tooltip_text(
-                self._t("btn_favorite_remove") if device.favorite else self._t("btn_favorite_add")
-            )
-            fav_btn.set_sensitive(device.paired and self._builder is not None)
-            fav_btn.connect(
-                "clicked",
-                lambda _b, d=device: self._toggle_favorite(d),
-            )
-            actions.append(fav_btn)
-
-            # Connect / Disconnect / Pair
-            is_active = self._is_device_session_active(device.device_id)
-            if is_active:
-                conn_btn = Gtk.Button(label=self._t("btn_disconnect"))
-                conn_btn.add_css_class("destructive-action")
-                conn_btn.connect("clicked", lambda _b, d=device: self._disconnect_device(d))
-            elif not device.paired:
-                conn_btn = Gtk.Button(label=self._t("btn_pair_device"))
-                conn_btn.add_css_class("suggested-action")
-                conn_btn.set_sensitive(self._builder is not None)
-                conn_btn.connect(
-                    "clicked", lambda _b, d=device: self._open_pair_remote_dialog(d)
+            if online or self._search_query.strip():
+                self._empty.append(Gtk.Image(icon_name="system-search-symbolic", pixel_size=32))
+                self._empty.append(
+                    Gtk.Label(label=self._t("no_matches"), css_classes=["qm-empty-title"])
                 )
+                reset = Gtk.Button(
+                    label=self._t("reset_filter"),
+                    halign=Gtk.Align.CENTER,
+                    width_request=136,
+                    css_classes=["qm-action", "qm-secondary"],
+                )
+                reset.connect("clicked", self._reset_filter)
+                self._empty.append(reset)
             else:
-                conn_btn = Gtk.Button(label=self._t("btn_connect"))
-                conn_btn.add_css_class("suggested-action")
-                conn_btn.set_sensitive(device.can_connect and self._builder is not None)
-                conn_btn.connect("clicked", lambda _b, d=device: self._connect_device(d))
-            actions.append(conn_btn)
+                self._empty.append(self._picture("Pairing", 264, 120))
+                self._empty.append(
+                    Gtk.Label(label=self._t("empty_title"), css_classes=["qm-empty-title"])
+                )
+                self._empty.append(
+                    Gtk.Label(
+                        label=self._t("empty_subtitle"),
+                        wrap=True,
+                        max_width_chars=36,
+                        justify=Gtk.Justification.CENTER,
+                        css_classes=["qm-message"],
+                    )
+                )
 
-            # Permissions
-            perms_btn = Gtk.Button(label=self._t("btn_permissions"))
-            perms_btn.set_sensitive(device.paired and self._builder is not None)
-            perms_btn.connect("clicked", lambda _b, d=device: self._open_permissions_dialog(d))
-            actions.append(perms_btn)
+        def _reset_filter(self, _button: Any) -> None:
+            self._search_entry.set_text("")
+            self._all.set_active(True)
+            self._search_entry.grab_focus()
 
-            # Revoke
-            revoke_btn = Gtk.Button(label=self._t("btn_revoke"))
-            revoke_btn.set_sensitive(device.paired and self._builder is not None)
-            revoke_btn.connect("clicked", lambda _b, d=device: self._confirm_revoke_device(d))
-            actions.append(revoke_btn)
+        def _device_menu(self, device: DeviceEntry) -> Any:
+            button = Gtk.MenuButton(
+                icon_name="view-more-horizontal-symbolic",
+                width_request=26,
+                valign=Gtk.Align.CENTER,
+                tooltip_text=self._t("more_actions"),
+                css_classes=["qm-more"],
+            )
+            popover = Gtk.Popover()
+            actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            popover.set_child(actions)
+            button.set_popover(popover)
 
-            # Disabled Wake button ("Planned for 0.3")
-            wake_btn = Gtk.Button(label=self._t("btn_wake"))
-            wake_btn.set_sensitive(False)
-            wake_btn.set_tooltip_text(self._t("wake_planned_tooltip"))
-            actions.append(wake_btn)
+            def item(label: str, action: Optional[Callable[[], None]]) -> None:
+                entry = Gtk.Button(css_classes=["flat"], sensitive=action is not None)
+                entry.set_child(Gtk.Label(label=label, xalign=0))
+                if action:
 
-            row.append(actions)
+                    def activate(_: Any) -> None:
+                        popover.popdown()
+                        action()
+
+                    entry.connect("clicked", activate)
+                actions.append(entry)
+
+            if device.address:
+                item(self._t("copy_address"), lambda: self._copy_to_clipboard(device.address))
+            if device.paired and self._builder:
+                item(self._t("btn_permissions"), lambda: self._open_permissions_dialog(device))
+            item(f"{self._t('btn_wake')} · {self._t('wake_planned_tooltip')}", None)
+            if device.paired and self._builder:
+                actions.append(Gtk.Separator())
+                item(self._t("btn_revoke"), lambda: self._confirm_revoke_device(device))
+            return button
+
+        def _make_device_row(self, device: DeviceEntry, active: bool) -> Any:
+            row = Gtk.Box(spacing=12, css_classes=["qm-row"])
+            row.append(self._picture("Display" if device.online or active else "Offline", 46, 38))
+            info = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=5,
+                hexpand=True,
+                valign=Gtk.Align.CENTER,
+            )
+            info.set_tooltip_text(
+                "\n".join(
+                    filter(
+                        None,
+                        (
+                            device.name,
+                            device.device_id,
+                            device.address,
+                            self._t("badge_paired" if device.paired else "badge_unpaired"),
+                            device.permissions,
+                        ),
+                    )
+                )
+            )
+            info.append(
+                Gtk.Label(
+                    label=device.name,
+                    xalign=0,
+                    ellipsize=Pango.EllipsizeMode.END,
+                    css_classes=["qm-title"],
+                )
+            )
+            route = device.connection_type.lower()
+            if route == "relay":
+                route = "relayed"
+            path = (
+                self._t("badge_" + route)
+                if route in ("direct", "relayed", "manual")
+                else device.connection_type
+            )
+            subtitle = "  ·  ".join(filter(None, (device.address or device.device_id, path)))
+            info.append(
+                Gtk.Label(
+                    label=subtitle,
+                    xalign=0,
+                    wrap=True,
+                    lines=2,
+                    wrap_mode=Pango.WrapMode.WORD_CHAR,
+                    ellipsize=Pango.EllipsizeMode.END,
+                    css_classes=["qm-dim"],
+                )
+            )
+            row.append(info)
+
+            status = Gtk.Box(spacing=7, width_request=96)
+            state = "connected" if active else "online" if device.online else "offline"
+            dot = "badge-info" if active else "badge-ok" if device.online else "badge-muted"
+            status.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["qm-dot", dot]))
+            status.append(
+                Gtk.Label(
+                    label=self._t("status_active" if active else "status_" + state),
+                    css_classes=["qm-" + state],
+                )
+            )
+            row.append(status)
+
+            if device.paired:
+                fav = Gtk.Button(
+                    icon_name="starred-symbolic" if device.favorite else "non-starred-symbolic",
+                    tooltip_text=self._t(
+                        "btn_favorite_remove" if device.favorite else "btn_favorite_add"
+                    ),
+                    valign=Gtk.Align.CENTER,
+                    width_request=30,
+                    sensitive=self._builder is not None,
+                    css_classes=["qm-action", "qm-icon"],
+                )
+                if device.favorite:
+                    fav.add_css_class("qm-star")
+                fav.connect("clicked", lambda _: self._toggle_favorite(device))
+                row.append(fav)
+            else:
+                row.append(Gtk.Box(width_request=30))
+
+            if active:
+                title, style, action = "btn_disconnect", "qm-disconnect", self._disconnect_device
+            elif device.paired:
+                title, style, action = "btn_connect", "qm-connect", self._connect_device
+            else:
+                title, style, action = (
+                    "btn_pair_device",
+                    "qm-secondary",
+                    self._open_add_device_dialog,
+                )
+            button = Gtk.Button(
+                label=self._t(title),
+                width_request=104,
+                valign=Gtk.Align.CENTER,
+                css_classes=["qm-action", style],
+            )
+            button.set_sensitive(
+                active
+                or (
+                    self._builder is not None
+                    and (not device.paired or bool(device.can_connect and device.address))
+                )
+            )
+            button.connect("clicked", lambda _: action(device))
+            row.append(button)
+            row.append(self._device_menu(device))
             return row
 
         def _toggle_favorite(self, device: DeviceEntry) -> None:
@@ -984,6 +928,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
         def _on_session_started(self, name: str) -> bool:
             self._set_status_bar(self._t("status_bar_connected", name=name))
             self._render_device_lists()
+            self._render_diagnostics_view()
             return False
 
         def _on_session_ended(self, name: str, returncode: int, err_line: str) -> bool:
@@ -992,6 +937,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             else:
                 self._set_status_bar(self._t("status_bar_disconnected", name=name))
             self._render_device_lists()
+            self._render_diagnostics_view()
             return False
 
         def _disconnect_device(self, device: DeviceEntry) -> None:
@@ -1086,7 +1032,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 for raw_line in proc.stderr:
                     event = parse_host_event_line(raw_line)
                     if event is not None:
-                        GLib.idle_add(self._on_host_event, event)
+                        GLib.idle_add(self._on_host_event, event, bind_addr)
                     else:
                         cleaned = raw_line.strip()
                         if cleaned:
@@ -1111,9 +1057,12 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             self._show_banner(reason, is_error=True)
             return False
 
-        def _on_host_event(self, event: HostEvent) -> bool:
+        def _on_host_event(self, event: HostEvent, bind_addr: str) -> bool:
             if event.kind == "ready":
                 port = event.port if event.port is not None else self._settings.host_port
+                self._listening_address = f"{bind_addr.rsplit(':', 1)[0]}:{port}"
+                self._host_fp = event.fingerprint
+                self._render_identity_bar()
                 self._set_host_badge("host_status_ready", "badge-ok", port=port)
             elif event.kind == "connected":
                 self._set_host_badge("host_status_connected", "badge-info")
@@ -1184,63 +1133,103 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 return
             _clear_box(self._diag_box)
 
-            if self._diagnostics is None:
-                lbl = Gtk.Label(label=self._t("diag_loading"))
-                lbl.set_xalign(0.0)
-                lbl.add_css_class("qm-dim")
-                self._diag_box.append(lbl)
-                return
+            def card(parent: Any, title: str, rows: list[tuple[str, str]]) -> None:
+                box = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL,
+                    spacing=10,
+                    hexpand=True,
+                    valign=Gtk.Align.START,
+                    css_classes=["qm-card"],
+                )
+                box.append(Gtk.Label(label=self._t(title), xalign=0, css_classes=["qm-title"]))
+                for key, text in rows:
+                    row = Gtk.Box(spacing=12)
+                    row.append(
+                        Gtk.Label(label=self._t(key), xalign=0, wrap=True, css_classes=["qm-dim"])
+                    )
+                    row.append(
+                        Gtk.Label(
+                            label=text,
+                            xalign=1,
+                            hexpand=True,
+                            selectable=True,
+                            wrap=True,
+                            wrap_mode=Pango.WrapMode.WORD_CHAR,
+                            max_width_chars=32,
+                        )
+                    )
+                    box.append(row)
+                parent.append(box)
+
+            status = self._status
+            if status:
+                card(
+                    self._diag_box,
+                    "diag_identity",
+                    [
+                        ("diag_device_id", status.device_id or self._t("identity_uninitialized")),
+                        ("diag_fp", status.fingerprint or "—"),
+                        ("diag_storage", status.storage_mode),
+                    ],
+                )
 
             diag = self._diagnostics
+            if not diag:
+                self._diag_box.append(
+                    Gtk.Label(label=self._t("diag_loading"), css_classes=["qm-dim"])
+                )
+                return
+            upper = Gtk.Box(spacing=14, homogeneous=True)
+            lower = Gtk.Box(spacing=14, homogeneous=True)
+            self._diag_box.append(upper)
+            self._diag_box.append(lower)
+            card(
+                upper,
+                "diag_platform",
+                [
+                    ("diag_platform", diag.platform),
+                    ("diag_encoders", ", ".join(diag.encoder_capabilities) or "—"),
+                    ("diag_decoders", ", ".join(diag.decoder_capabilities) or "—"),
+                ],
+            )
             ts = diag.tailscale
-            rows = [
-                (self._t("diag_platform"), diag.platform),
-                (
-                    self._t("diag_encoders"),
-                    ", ".join(diag.encoder_capabilities) if diag.encoder_capabilities else "—",
-                ),
-                (
-                    self._t("diag_decoders"),
-                    ", ".join(diag.decoder_capabilities) if diag.decoder_capabilities else "—",
-                ),
-                (
-                    self._t("diag_tailscale"),
-                    self._t(
-                        "diag_tailscale_summary",
-                        status=ts.status,
-                        peers=ts.peer_count,
-                        online=ts.online_peers,
-                        direct=ts.direct_peers,
-                        relayed=ts.relayed_peers,
+            card(
+                upper,
+                "diag_tailscale",
+                [
+                    (
+                        "diag_tailscale",
+                        self._t("status_active" if ts.available else "network_unavailable"),
                     ),
-                ),
-                (
-                    self._t("diag_rss_mb"),
-                    f"{diag.process_rss_mb:.2f} MB"
-                    if diag.process_rss_mb is not None
-                    else self._t("diag_unmeasured"),
-                ),
-                (self._t("diag_binary_mb"), f"{diag.binary_size_mb:.2f} MB"),
-                (self._t("diag_paired_count"), str(diag.paired_devices_active)),
-            ]
-            if self._status is not None and self._status.fingerprint:
-                rows.append(("SHA-256", self._status.fingerprint))
-
-            grid = Gtk.Grid()
-            grid.set_column_spacing(20)
-            grid.set_row_spacing(10)
-            for idx, (label_text, value_text) in enumerate(rows):
-                k = Gtk.Label(label=label_text)
-                k.set_xalign(0.0)
-                k.add_css_class("qm-dim")
-                v = Gtk.Label(label=value_text)
-                v.set_xalign(0.0)
-                v.set_selectable(True)
-                v.set_wrap(True)
-                v.add_css_class("qm-mono")
-                grid.attach(k, 0, idx, 1, 1)
-                grid.attach(v, 1, idx, 1, 1)
-            self._diag_box.append(grid)
+                    ("diag_peers", str(ts.peer_count)),
+                    ("status_online", str(ts.online_peers)),
+                    ("badge_direct", str(ts.direct_peers)),
+                    ("badge_relayed", str(ts.relayed_peers)),
+                ],
+            )
+            rss = (
+                f"{diag.process_rss_mb:.2f} MB"
+                if diag.process_rss_mb is not None
+                else self._t("diag_unmeasured")
+            )
+            card(
+                lower,
+                "diag_resources",
+                [("diag_rss_mb", rss), ("diag_binary_mb", f"{diag.binary_size_mb:.2f} MB")],
+            )
+            with self._sessions_lock:
+                session_count = len(self._active_sessions)
+            card(
+                lower,
+                "diag_sessions",
+                [
+                    ("diag_paired_count", str(diag.paired_devices_active)),
+                    (
+                        "diag_active",
+                        str(max(session_count, status.active_sessions if status else 0)),
+                    ),
+                ],
+            )
 
         # ------------------------------------------------------------------
         # Settings view rendering & saving
@@ -1251,21 +1240,32 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 return
             _clear_box(self._settings_container)
 
-            grid = Gtk.Grid()
-            grid.set_column_spacing(20)
-            grid.set_row_spacing(12)
+            def group(key: str) -> Any:
+                panel = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL, spacing=12, css_classes=["qm-card"]
+                )
+                panel.append(Gtk.Label(label=self._t(key), xalign=0, css_classes=["qm-title"]))
+                self._settings_container.append(panel)
+                return panel
 
+            def field(panel: Any, key: str, widget: Any) -> None:
+                row = Gtk.Box(spacing=16)
+                label = Gtk.Label(label=self._t(key), xalign=0, hexpand=True, wrap=True)
+                label.set_mnemonic_widget(widget)
+                row.append(label)
+                row.append(widget)
+                panel.append(row)
+
+            host = group("settings_host")
+            client = group("settings_client")
             # Language
-            lang_lbl = Gtk.Label(label=self._t("settings_language"))
-            lang_lbl.set_xalign(0.0)
             lang_dd = Gtk.DropDown.new_from_strings(["English (en)", "Polski (pl)"])
             lang_dd.set_selected(1 if self._settings.lang == "pl" else 0)
-            grid.attach(lang_lbl, 0, 0, 1, 1)
-            grid.attach(lang_dd, 1, 0, 1, 1)
+            language = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["qm-card"])
+            field(language, "settings_language", lang_dd)
+            self._settings_container.prepend(language)
 
             # Host port
-            port_lbl = Gtk.Label(label=self._t("settings_host_port"))
-            port_lbl.set_xalign(0.0)
             port_adj = Gtk.Adjustment(
                 value=float(self._settings.host_port),
                 lower=1024.0,
@@ -1275,32 +1275,28 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 page_size=0.0,
             )
             port_spin = Gtk.SpinButton(adjustment=port_adj, climb_rate=1.0, digits=0)
-            grid.attach(port_lbl, 0, 1, 1, 1)
-            grid.attach(port_spin, 1, 1, 1, 1)
+            field(host, "settings_host_port", port_spin)
+
+            fps_options = sorted({30, 60, self._settings.host_fps})
+            fps = Gtk.DropDown.new_from_strings([f"{rate} FPS" for rate in fps_options])
+            fps.set_selected(fps_options.index(self._settings.host_fps))
+            field(host, "settings_fps", fps)
 
             # Cursor mode
-            cursor_lbl = Gtk.Label(label=self._t("settings_cursor_mode"))
-            cursor_lbl.set_xalign(0.0)
             cursor_dd = Gtk.DropDown.new_from_strings(
                 [self._t("settings_cursor_local"), self._t("settings_cursor_embedded")]
             )
             cursor_dd.set_selected(1 if self._settings.cursor_mode == "embedded" else 0)
-            grid.attach(cursor_lbl, 0, 2, 1, 1)
-            grid.attach(cursor_dd, 1, 2, 1, 1)
+            field(host, "settings_cursor_mode", cursor_dd)
 
             # Input mode
-            input_lbl = Gtk.Label(label=self._t("settings_input_mode"))
-            input_lbl.set_xalign(0.0)
             input_dd = Gtk.DropDown.new_from_strings(
                 [self._t("settings_input_auto"), self._t("settings_input_physical")]
             )
             input_dd.set_selected(1 if self._settings.input_mode == "physical" else 0)
-            grid.attach(input_lbl, 0, 3, 1, 1)
-            grid.attach(input_dd, 1, 3, 1, 1)
+            field(client, "settings_input_mode", input_dd)
 
             # Quality profile
-            quality_lbl = Gtk.Label(label=self._t("settings_quality_profile"))
-            quality_lbl.set_xalign(0.0)
             quality_keys = (
                 "settings_quality_auto",
                 "settings_quality_coding",
@@ -1315,12 +1311,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 else 0
             )
             quality_dd.set_selected(quality_idx)
-            grid.attach(quality_lbl, 0, 4, 1, 1)
-            grid.attach(quality_dd, 1, 4, 1, 1)
+            field(host, "settings_quality_profile", quality_dd)
 
             # Resolution scale
-            scale_lbl = Gtk.Label(label=self._t("settings_resolution_scale"))
-            scale_lbl.set_xalign(0.0)
             scale_keys = (
                 "settings_scale_auto",
                 "settings_scale_native",
@@ -1334,12 +1327,9 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 else 0
             )
             scale_dd.set_selected(scale_idx)
-            grid.attach(scale_lbl, 0, 5, 1, 1)
-            grid.attach(scale_dd, 1, 5, 1, 1)
+            field(host, "settings_resolution_scale", scale_dd)
 
             # Max bitrate (kbps, 0 = Auto)
-            bitrate_lbl = Gtk.Label(label=self._t("settings_max_bitrate"))
-            bitrate_lbl.set_xalign(0.0)
             bitrate_adj = Gtk.Adjustment(
                 value=float(self._settings.max_bitrate_kbps or 0),
                 lower=0.0,
@@ -1349,36 +1339,31 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 page_size=0.0,
             )
             bitrate_spin = Gtk.SpinButton(adjustment=bitrate_adj, climb_rate=1.0, digits=0)
-            grid.attach(bitrate_lbl, 0, 6, 1, 1)
-            grid.attach(bitrate_spin, 1, 6, 1, 1)
+            field(host, "settings_max_bitrate", bitrate_spin)
 
             # Portable mode
-            portable_lbl = Gtk.Label(label=self._t("settings_portable_mode"))
-            portable_lbl.set_xalign(0.0)
             portable_sw = Gtk.Switch()
             portable_sw.set_active(self._settings.portable)
             portable_sw.set_halign(Gtk.Align.START)
-            grid.attach(portable_lbl, 0, 7, 1, 1)
-            grid.attach(portable_sw, 1, 7, 1, 1)
+            field(client, "settings_portable_mode", portable_sw)
 
             # Loopback toggle
-            loop_lbl = Gtk.Label(label=self._t("settings_allow_loopback"))
-            loop_lbl.set_xalign(0.0)
             loop_sw = Gtk.Switch()
             loop_sw.set_active(self._settings.allow_loopback)
             loop_sw.set_halign(Gtk.Align.START)
-            grid.attach(loop_lbl, 0, 8, 1, 1)
-            grid.attach(loop_sw, 1, 8, 1, 1)
+            field(client, "settings_allow_loopback", loop_sw)
 
-            self._settings_container.append(grid)
+            self._settings_feedback_label = Gtk.Label(xalign=0, wrap=True, css_classes=["qm-dim"])
 
             btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            btn_row.set_margin_top(6)
+            self._settings_feedback_label.set_hexpand(True)
+            btn_row.append(self._settings_feedback_label)
             save_btn = Gtk.Button(label=self._t("btn_save_settings"))
-            save_btn.add_css_class("suggested-action")
+            save_btn.set_css_classes(["qm-action", "qm-primary"])
 
             def on_save(_btn: Any) -> None:
                 chosen_lang = "pl" if lang_dd.get_selected() == 1 else "en"
+                self._settings.host_fps = fps_options[fps.get_selected()]
                 self._settings.host_port = int(port_spin.get_value_as_int())
                 self._settings.cursor_mode = (
                     "embedded" if cursor_dd.get_selected() == 1 else "local"
@@ -1418,7 +1403,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                 )
                 if self._settings_feedback_label is not None:
                     self._settings_feedback_label.set_label(msg)
-                self._set_status_bar(msg)
+                self._refresh_all()
 
             save_btn.connect("clicked", on_save)
             btn_row.append(save_btn)
@@ -1428,28 +1413,50 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
         # Modal Dialog 1: Pairing Dialog (Generate Code/QR + Accept Client)
         # ------------------------------------------------------------------
 
+        def _qr_texture(self, uri: str) -> Any:
+            """Build an integer-scaled QR in memory. No temporary files or network requests are needed."""
+            try:
+                import qrcode
+            except ImportError:
+                return None
+            try:
+                code = qrcode.QRCode(border=4)
+                code.add_data(uri)
+                matrix = code.get_matrix()
+            except (ValueError, qrcode.exceptions.DataOverflowError):
+                return None
+            scale = max(1, 180 // len(matrix))
+            side = len(matrix) * scale
+            pixels = b"".join(
+                b"".join((b"\x00" if dark else b"\xff") * (3 * scale) for dark in row) * scale
+                for row in matrix
+            )
+            return Gdk.MemoryTexture.new(
+                side, side, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(pixels), side * 3
+            )
+
         def _open_pairing_dialog(self) -> None:
             if self._builder is None:
                 self._set_status_bar(self._t("status_bar_binary_missing"))
                 return
 
-            dialog = Gtk.Window(transient_for=self._window, modal=True)
-            dialog.set_title(self._t("dialog_pair_title"))
-            dialog.set_default_size(560, 440)
-
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            outer.set_margin_top(16)
-            outer.set_margin_bottom(16)
-            outer.set_margin_start(16)
-            outer.set_margin_end(16)
+            dialog = Gtk.Window(
+                transient_for=self._window,
+                modal=True,
+                default_width=640,
+                title=self._t("dialog_pair_title"),
+            )
+            outer = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=16,
+                css_classes=["qm-root", "qm-dialog"],
+            )
             dialog.set_child(outer)
-
-            pstack = Gtk.Stack()
-            pswitcher = Gtk.StackSwitcher()
-            pswitcher.set_stack(pstack)
-            pswitcher.set_halign(Gtk.Align.CENTER)
-            outer.append(pswitcher)
-            outer.append(pstack)
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+            scroll = Gtk.ScrolledWindow(max_content_height=500, propagate_natural_height=True)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_child(content)
+            outer.append(scroll)
 
             # Shared state for countdown timer & last generated code
             state: dict[str, Any] = {"challenge": None, "timer_id": None}
@@ -1463,11 +1470,24 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             dialog.connect("close-request", lambda _w: (stop_timer(), False)[1])
 
             # Ensure the QUIC host listener is active so remote 1-step pairing succeeds immediately.
-            if self._host_proc is None and self._host_switch is not None and not self._host_switch.get_active():
+            if (
+                self._host_proc is None
+                and self._host_switch is not None
+                and not self._host_switch.get_active()
+            ):
                 self._host_switch.set_active(True)
 
-            # --- Tab 1: Generate Code / QR ---
-            gen_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            identity = Gtk.Box(spacing=16, css_classes=["qm-card"])
+            content.append(identity)
+            qr = Gtk.Picture(visible=False, valign=Gtk.Align.CENTER, can_shrink=False)
+            identity.append(qr)
+            gen_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, hexpand=True)
+            identity.append(gen_box)
+            gen_box.append(
+                Gtk.Label(
+                    label=self._t("dialog_pair_code_label"), xalign=0, css_classes=["qm-title"]
+                )
+            )
             gen_grid = Gtk.Grid()
             gen_grid.set_column_spacing(12)
             gen_grid.set_row_spacing(8)
@@ -1476,37 +1496,39 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             host_name_entry.set_hexpand(True)
             host_name_entry.set_text(default_host_name())
 
-            default_addr = self._resolve_host_bind_address() or f"127.0.0.1:{self._settings.host_port}"
+            default_addr = (
+                self._listening_address
+                or self._local_address
+                or self._resolve_host_bind_address()
+                or ""
+            )
             host_addr_entry = Gtk.Entry()
             host_addr_entry.set_hexpand(True)
             host_addr_entry.set_text(default_addr)
 
-            gen_grid.attach(Gtk.Label(label=self._t("dialog_pair_host_name"), xalign=0.0), 0, 0, 1, 1)
+            gen_grid.attach(
+                Gtk.Label(label=self._t("dialog_pair_host_name"), xalign=0.0), 0, 0, 1, 1
+            )
             gen_grid.attach(host_name_entry, 1, 0, 1, 1)
-            gen_grid.attach(Gtk.Label(label=self._t("dialog_pair_host_addr"), xalign=0.0), 0, 1, 1, 1)
+            gen_grid.attach(
+                Gtk.Label(label=self._t("dialog_pair_host_addr"), xalign=0.0), 0, 1, 1, 1
+            )
             gen_grid.attach(host_addr_entry, 1, 1, 1, 1)
-            gen_box.append(gen_grid)
-
-            gen_btn = Gtk.Button(label=self._t("dialog_pair_generate_btn"))
-            gen_btn.add_css_class("suggested-action")
-            gen_box.append(gen_btn)
-
             code_lbl = Gtk.Label(label="---- ----")
             code_lbl.add_css_class("qm-code-large")
             code_lbl.set_selectable(True)
-            code_lbl.set_halign(Gtk.Align.CENTER)
+            code_lbl.set_halign(Gtk.Align.START)
             gen_box.append(code_lbl)
 
             expiry_lbl = Gtk.Label(label="")
             expiry_lbl.add_css_class("qm-dim")
-            expiry_lbl.set_halign(Gtk.Align.CENTER)
+            expiry_lbl.set_halign(Gtk.Align.START)
             gen_box.append(expiry_lbl)
 
-            qr_entry = Gtk.Entry()
-            qr_entry.set_editable(False)
-            qr_entry.add_css_class("qm-mono")
-            gen_box.append(Gtk.Label(label=self._t("dialog_pair_qr_label"), xalign=0.0))
-            gen_box.append(qr_entry)
+            details = Gtk.Expander(label=self._t("dialog_pair_details"))
+            details.set_child(gen_grid)
+            details.set_expanded(not default_addr)
+            gen_box.append(details)
 
             copy_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             copy_code_btn = Gtk.Button(label=self._t("dialog_pair_copy_code"))
@@ -1516,6 +1538,10 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             copy_row.append(copy_code_btn)
             copy_row.append(copy_qr_btn)
             gen_box.append(copy_row)
+            gen_btn = Gtk.Button(
+                label=self._t("dialog_pair_generate_btn"), css_classes=["qm-action", "qm-secondary"]
+            )
+            gen_box.append(gen_btn)
 
             gen_err_lbl = Gtk.Label(label="")
             gen_err_lbl.set_xalign(0.0)
@@ -1525,8 +1551,15 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             gen_err_lbl.set_visible(False)
             gen_box.append(gen_err_lbl)
 
-            # --- Tab 2: Accept Client ---
-            acc_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            acc_box = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["qm-card"]
+            )
+            acc_box.append(
+                Gtk.Label(
+                    label=self._t("dialog_pair_tab_accept"), xalign=0, css_classes=["qm-title"]
+                )
+            )
+            content.append(acc_box)
             acc_grid = Gtk.Grid()
             acc_grid.set_column_spacing(12)
             acc_grid.set_row_spacing(8)
@@ -1539,9 +1572,13 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             acc_fp_entry.set_hexpand(True)
             acc_fp_entry.add_css_class("qm-mono")
 
-            acc_grid.attach(Gtk.Label(label=self._t("dialog_pair_accept_code"), xalign=0.0), 0, 0, 1, 1)
+            acc_grid.attach(
+                Gtk.Label(label=self._t("dialog_pair_accept_code"), xalign=0.0), 0, 0, 1, 1
+            )
             acc_grid.attach(acc_code_entry, 1, 0, 1, 1)
-            acc_grid.attach(Gtk.Label(label=self._t("dialog_pair_peer_name"), xalign=0.0), 0, 1, 1, 1)
+            acc_grid.attach(
+                Gtk.Label(label=self._t("dialog_pair_peer_name"), xalign=0.0), 0, 1, 1, 1
+            )
             acc_grid.attach(acc_name_entry, 1, 1, 1, 1)
             acc_grid.attach(Gtk.Label(label=self._t("dialog_pair_peer_fp"), xalign=0.0), 0, 2, 1, 1)
             acc_grid.attach(acc_fp_entry, 1, 2, 1, 1)
@@ -1558,16 +1595,13 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             acc_box.append(chk_clip)
 
             acc_btn = Gtk.Button(label=self._t("dialog_pair_accept_btn"))
-            acc_btn.add_css_class("suggested-action")
+            acc_btn.set_css_classes(["qm-action", "qm-primary"])
             acc_box.append(acc_btn)
 
             acc_result_lbl = Gtk.Label(label="")
             acc_result_lbl.set_wrap(True)
             acc_result_lbl.set_selectable(True)
             acc_box.append(acc_result_lbl)
-
-            pstack.add_titled(gen_box, "generate", self._t("dialog_pair_tab_generate"))
-            pstack.add_titled(acc_box, "accept", self._t("dialog_pair_tab_accept"))
 
             def on_tick() -> bool:
                 ch: Optional[PairChallengeView] = state.get("challenge")
@@ -1576,10 +1610,14 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                     return False
                 rem = ch.remaining_secs()
                 if rem <= 0:
+                    copy_code_btn.set_sensitive(False)
+                    copy_qr_btn.set_sensitive(False)
                     expiry_lbl.set_label(self._t("dialog_pair_expired"))
                     state["timer_id"] = None
                     return False
-                expiry_lbl.set_label(self._t("dialog_pair_expires", secs=rem))
+                expiry_lbl.set_label(
+                    self._t("dialog_pair_expires", secs=f"{rem // 60}:{rem % 60:02d}")
+                )
                 return True
 
             def do_generate(_btn: Any) -> None:
@@ -1602,18 +1640,23 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
                     ch = parse_pair_challenge_json(out)
                     state["challenge"] = ch
                     code_lbl.set_label(ch.code)
-                    qr_entry.set_text(ch.qr_uri)
+                    texture = self._qr_texture(ch.qr_uri)
+                    qr.set_paintable(texture)
+                    qr.set_visible(texture is not None)
+                    gen_btn.set_sensitive(True)
                     acc_code_entry.set_text(ch.code)
                     copy_code_btn.set_sensitive(True)
                     copy_qr_btn.set_sensitive(True)
                     stop_timer()
-                    on_tick()
-                    state["timer_id"] = GLib.timeout_add(1000, on_tick)
+                    if on_tick() and dialog.get_visible():
+                        state["timer_id"] = GLib.timeout_add(1000, on_tick)
 
                 def on_err(msg: str) -> None:
+                    gen_btn.set_sensitive(True)
                     gen_err_lbl.set_label(msg)
                     gen_err_lbl.set_visible(True)
 
+                gen_btn.set_sensitive(False)
                 self._run_cli_async(cmd, on_ok, on_error=on_err)
 
             gen_btn.connect("clicked", do_generate)
@@ -1623,7 +1666,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             )
             copy_qr_btn.connect(
                 "clicked",
-                lambda _b: self._copy_to_clipboard(qr_entry.get_text()),
+                lambda _b: self._copy_to_clipboard(state["challenge"].qr_uri),
             )
 
             def do_accept(_btn: Any) -> None:
@@ -1677,334 +1720,208 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             outer.append(footer)
 
             dialog.present()
+            if default_addr:
+                do_generate(gen_btn)
 
         # ------------------------------------------------------------------
-        # Modal Dialog 1b: 1-Step Remote QUIC Pairing (from unpaired device row)
+        # Pair a remote device by code, or add an existing trusted device manually.
         # ------------------------------------------------------------------
 
-        def _open_pair_remote_dialog(self, device: DeviceEntry) -> None:
+        def _open_add_device_dialog(self, device: Optional[DeviceEntry] = None) -> None:
             if self._builder is None:
                 self._show_banner(self._t("status_bar_binary_missing"), is_error=True)
                 return
-
-            dialog = Gtk.Window(transient_for=self._window, modal=True)
-            dialog.set_title(self._t("dialog_pair_remote_title"))
-            dialog.set_default_size(540, 380)
-
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(16)
-            box.set_margin_end(16)
-            dialog.set_child(box)
-
-            intro_lbl = Gtk.Label(
-                label=self._t("dialog_pair_remote_instructions", name=device.name)
+            dialog = Gtk.Window(transient_for=self._window, modal=True, default_width=540)
+            dialog.set_title(self._t("dialog_pair_remote_title" if device else "dialog_add_title"))
+            outer = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=16,
+                css_classes=["qm-root", "qm-dialog"],
             )
-            intro_lbl.set_xalign(0.0)
-            intro_lbl.set_wrap(True)
-            box.append(intro_lbl)
+            dialog.set_child(outer)
+            tabs, _, manual = self._choice((self._t("pair_tab"), self._t("manual_tab")), 0, 34)
+            tabs.set_visible(device is None)
+            outer.append(tabs)
+            instructions = (
+                self._t("dialog_pair_remote_instructions", name=device.name)
+                if device
+                else self._t("pair_instructions")
+            )
+            intro = Gtk.Label(
+                label=instructions, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR
+            )
+            outer.append(intro)
 
-            qr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            qr_entry = Gtk.Entry()
-            qr_entry.set_hexpand(True)
-            qr_entry.set_placeholder_text(self._t("dialog_pair_remote_qr_placeholder"))
-            qr_entry.add_css_class("qm-mono")
-            parse_btn = Gtk.Button(label=self._t("dialog_add_parse_qr_btn"))
+            qr_row = Gtk.Box(spacing=8, css_classes=["qm-card"])
+            qr_entry = Gtk.Entry(
+                hexpand=True, placeholder_text=self._t("dialog_pair_remote_qr_placeholder")
+            )
+            parse = Gtk.Button(label=self._t("dialog_add_parse_qr_btn"))
             qr_row.append(qr_entry)
-            qr_row.append(parse_btn)
-            box.append(qr_row)
+            qr_row.append(parse)
+            outer.append(qr_row)
 
-            grid = Gtk.Grid()
-            grid.set_column_spacing(12)
-            grid.set_row_spacing(8)
-
-            name_entry = Gtk.Entry()
-            name_entry.set_hexpand(True)
-            name_entry.set_text(device.name)
-
-            addr_entry = Gtk.Entry()
-            addr_entry.set_hexpand(True)
-            addr_entry.add_css_class("qm-mono")
-            addr_entry.set_text(normalize_remote_address(device.address or ""))
-
-            code_entry = Gtk.Entry()
-            code_entry.set_hexpand(True)
-            code_entry.set_placeholder_text(
-                self._t("dialog_pair_remote_code_placeholder")
+            fields = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["qm-card"]
             )
-            code_entry.add_css_class("qm-mono")
+            outer.append(fields)
 
-            grid.attach(Gtk.Label(label=self._t("dialog_add_name"), xalign=0.0), 0, 0, 1, 1)
-            grid.attach(name_entry, 1, 0, 1, 1)
-            grid.attach(Gtk.Label(label=self._t("dialog_add_addr"), xalign=0.0), 0, 1, 1, 1)
-            grid.attach(addr_entry, 1, 1, 1, 1)
-            grid.attach(
-                Gtk.Label(label=self._t("dialog_pair_remote_code_label"), xalign=0.0),
-                0,
-                2,
-                1,
-                1,
+            def field(key: str, initial: str = "") -> Any:
+                label = Gtk.Label(label=self._t(key), xalign=0, css_classes=["qm-dim"])
+                entry = Gtk.Entry(text=initial, hexpand=True)
+                label.set_mnemonic_widget(entry)
+                row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                row.append(label)
+                row.append(entry)
+                fields.append(row)
+                return entry
+
+            code = field("dialog_pair_remote_code_label")
+            code.set_placeholder_text(self._t("dialog_pair_remote_code_placeholder"))
+            code.add_css_class("qm-mono")
+            address = field(
+                "dialog_add_addr", normalize_remote_address(device.address or "") if device else ""
             )
-            grid.attach(code_entry, 1, 2, 1, 1)
-            box.append(grid)
+            name = field("dialog_add_name", device.name if device else "")
+            fp = field("dialog_add_fp")
+            fp.add_css_class("qm-mono")
+            permissions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            grants = {}
+            for key in ("view", "control", "clipboard"):
+                check = Gtk.CheckButton(label=self._t("perm_" + key), active=True)
+                permissions.append(check)
+                grants[key] = check
+            fields.append(permissions)
+            favorite = Gtk.CheckButton(
+                label=self._t("dialog_add_favorite"), active=bool(device and device.favorite)
+            )
+            fields.append(favorite)
 
-            chk_fav = Gtk.CheckButton(label=self._t("dialog_add_favorite"))
-            chk_fav.set_active(device.favorite)
-            box.append(chk_fav)
+            error = Gtk.Label(
+                xalign=0,
+                wrap=True,
+                wrap_mode=Pango.WrapMode.WORD_CHAR,
+                selectable=True,
+                visible=False,
+                css_classes=["badge-err"],
+            )
+            outer.append(error)
+            footer = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+            cancel = Gtk.Button(
+                label=self._t("btn_cancel"),
+                width_request=90,
+                css_classes=["qm-action", "qm-secondary"],
+            )
+            cancel.connect("clicked", lambda _: dialog.close())
+            submit = Gtk.Button(css_classes=["qm-action", "qm-primary"])
+            footer.append(cancel)
+            footer.append(submit)
+            outer.append(footer)
 
-            err_lbl = Gtk.Label(label="")
-            err_lbl.set_xalign(0.0)
-            err_lbl.set_wrap(True)
-            err_lbl.set_selectable(True)
-            err_lbl.add_css_class("badge-err")
-            err_lbl.set_visible(False)
-            box.append(err_lbl)
+            def update_mode(*_args: Any) -> None:
+                adding = manual.get_active()
+                intro.set_visible(not adding)
+                code.get_parent().set_visible(not adding)
+                for entry, key in ((name, "dialog_add_name"), (fp, "dialog_add_fp")):
+                    label = self._t(key) if adding else f"{self._t(key)} ({self._t('optional')})"
+                    entry.get_parent().get_first_child().set_label(label)
+                permissions.set_visible(adding)
+                error.set_visible(False)
+                submit.set_label(
+                    self._t("dialog_add_submit" if adding else "dialog_pair_remote_submit")
+                )
 
-            qr_state: dict[str, Optional[str]] = {
-                "expected_fp": None,
-                "qr_addr": None,
-            }
+            def on_error(message: str) -> None:
+                submit.set_sensitive(True)
+                tabs.set_sensitive(True)
+                error.set_label(message)
+                error.set_visible(True)
 
-            def apply_qr_text(raw_uri: str) -> bool:
-                trimmed = raw_uri.strip()
-                if not trimmed:
+            def apply_qr(raw: str) -> bool:
+                if not submit.get_sensitive():
                     return False
                 try:
-                    info = parse_qr_pairing_uri(trimmed)
+                    info = parse_qr_pairing_uri(raw.strip())
                 except AppCoreError as exc:
-                    err_lbl.set_label(str(exc))
-                    err_lbl.set_visible(True)
+                    on_error(str(exc))
                     return False
-                err_lbl.set_visible(False)
-                normalized_qr_addr = normalize_remote_address(info.host_addr)
-                if info.host_name:
-                    name_entry.set_text(info.host_name)
-                addr_entry.set_text(normalized_qr_addr)
-                code_entry.set_text(info.code)
-                qr_state["expected_fp"] = info.host_fingerprint
-                qr_state["qr_addr"] = normalized_qr_addr
+                error.set_visible(False)
+                name.set_text(info.host_name or info.host_device_id)
+                address.set_text(normalize_remote_address(info.host_addr))
+                code.set_text(info.code)
+                fp.set_text(info.host_fingerprint)
                 return True
 
-            parse_btn.connect("clicked", lambda _w: apply_qr_text(qr_entry.get_text() or ""))
-            qr_entry.connect("activate", lambda _w: apply_qr_text(qr_entry.get_text() or ""))
-
-            footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            footer.set_halign(Gtk.Align.END)
-            cancel_btn = Gtk.Button(label=self._t("btn_cancel"))
-            cancel_btn.connect("clicked", lambda _b: dialog.close())
-            pair_btn = Gtk.Button(label=self._t("dialog_pair_remote_submit"))
-            pair_btn.add_css_class("suggested-action")
-
             def on_submit(_widget: Any) -> None:
-                raw_code = (code_entry.get_text() or "").strip()
-                if raw_code.startswith("quickmote://pair?"):
-                    if not apply_qr_text(raw_code):
+                if not submit.get_sensitive():
+                    return
+                adding = manual.get_active()
+                if not adding and code.get_text().strip().startswith("quickmote://pair?"):
+                    if not apply_qr(code.get_text()):
                         return
-                    raw_code = (code_entry.get_text() or "").strip()
-
-                name_val = (name_entry.get_text() or "").strip()
-                addr_val = (addr_entry.get_text() or "").strip()
-                if not addr_val or not raw_code:
-                    err_lbl.set_label(self._t("err_missing_fields"))
-                    err_lbl.set_visible(True)
+                addr = address.get_text().strip()
+                peer = name.get_text().strip()
+                fingerprint = fp.get_text().strip()
+                token = code.get_text().strip()
+                if (
+                    not addr
+                    or (adding and not (peer and fingerprint))
+                    or (not adding and not token)
+                ):
+                    on_error(self._t("err_missing_fields"))
                     return
-
-                err_lbl.set_visible(False)
-                normalized_addr = normalize_remote_address(addr_val)
-                pinned_fp = (
-                    qr_state["expected_fp"]
-                    if qr_state["qr_addr"] == normalized_addr
-                    else None
-                )
 
                 assert self._builder is not None
-                cmd = self._builder.pair_remote(
-                    remote_address=normalized_addr,
-                    code=raw_code,
-                    client_name=default_host_name(),
-                    peer_name=name_val or None,
-                    expected_fingerprint=pinned_fp,
-                    favorite=bool(chk_fav.get_active()),
-                    allow_loopback=self._settings.allow_loopback,
-                )
-
-                pair_btn.set_sensitive(False)
-                self._set_status_bar(
-                    self._t("dialog_pair_remote_pairing", name=name_val or device.name)
-                )
-
-                def on_ok(out: str) -> None:
-                    try:
-                        res: PairRemoteResult = parse_pair_remote_json(out)
-                        paired_name = res.host_name
-                    except AppCoreError:
-                        paired_name = name_val or device.name
-                    dialog.close()
-                    self._show_banner(
-                        self._t("dialog_pair_remote_success", name=paired_name),
-                        is_error=False,
+                if adding:
+                    cmd = self._builder.devices_add_cmd(
+                        name=peer,
+                        addr=addr,
+                        fingerprint=fingerprint,
+                        permissions=[key for key, check in grants.items() if check.get_active()]
+                        or ["view"],
+                        favorite=favorite.get_active(),
                     )
+                else:
+                    cmd = self._builder.pair_remote(
+                        remote_address=normalize_remote_address(addr),
+                        code=token,
+                        client_name=default_host_name(),
+                        peer_name=peer or None,
+                        expected_fingerprint=fingerprint or None,
+                        favorite=favorite.get_active(),
+                        allow_loopback=self._settings.allow_loopback,
+                    )
+
+                def on_success(out: str) -> None:
+                    dialog.close()
+                    if not adding:
+                        try:
+                            paired_name = parse_pair_remote_json(out).host_name
+                        except AppCoreError:
+                            paired_name = peer or addr
+                        self._show_banner(self._t("dialog_pair_remote_success", name=paired_name))
                     self._refresh_all()
 
-                def on_err(msg: str) -> None:
-                    pair_btn.set_sensitive(True)
-                    err_lbl.set_label(msg)
-                    err_lbl.set_visible(True)
+                error.set_visible(False)
+                tabs.set_sensitive(False)
+                submit.set_sensitive(False)
+                self._run_cli_async(cmd, on_success, on_error=on_error, timeout=20.0)
 
-                self._run_cli_async(cmd, on_ok, on_error=on_err, timeout=20.0)
+            manual.connect("toggled", update_mode)
 
-            pair_btn.connect("clicked", on_submit)
-            code_entry.connect("activate", on_submit)
-            footer.append(cancel_btn)
-            footer.append(pair_btn)
-            box.append(footer)
+            def link_changed(entry: Any) -> None:
+                uri = entry.get_text().strip()
+                if uri.startswith("quickmote://pair?"):
+                    apply_qr(uri)
 
+            qr_entry.connect("changed", link_changed)
+            parse.connect("clicked", lambda _: apply_qr(qr_entry.get_text()))
+            qr_entry.connect("activate", lambda _: apply_qr(qr_entry.get_text()))
+            code.connect("activate", on_submit)
+            submit.connect("clicked", on_submit)
+            update_mode()
             dialog.present()
-            code_entry.grab_focus()
-
-        # ------------------------------------------------------------------
-        # Modal Dialog 2: Add / Pair Device Dialog (QR URI auto-fill + manual)
-        # ------------------------------------------------------------------
-
-        def _open_add_device_dialog(self) -> None:
-            if self._builder is None:
-                self._set_status_bar(self._t("status_bar_binary_missing"))
-                return
-
-            dialog = Gtk.Window(transient_for=self._window, modal=True)
-            dialog.set_title(self._t("dialog_add_title"))
-            dialog.set_default_size(540, 420)
-
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(16)
-            box.set_margin_end(16)
-            dialog.set_child(box)
-
-            box.append(Gtk.Label(label=self._t("dialog_add_qr_hint"), xalign=0.0))
-            qr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            qr_entry = Gtk.Entry()
-            qr_entry.set_hexpand(True)
-            qr_entry.set_placeholder_text("quickmote://pair?host=...&fp=...&code=...&addr=...")
-            qr_entry.add_css_class("qm-mono")
-            parse_btn = Gtk.Button(label=self._t("dialog_add_parse_qr_btn"))
-            qr_row.append(qr_entry)
-            qr_row.append(parse_btn)
-            box.append(qr_row)
-
-            grid = Gtk.Grid()
-            grid.set_column_spacing(12)
-            grid.set_row_spacing(8)
-
-            name_entry = Gtk.Entry()
-            name_entry.set_hexpand(True)
-            addr_entry = Gtk.Entry()
-            addr_entry.set_hexpand(True)
-            fp_entry = Gtk.Entry()
-            fp_entry.set_hexpand(True)
-            fp_entry.add_css_class("qm-mono")
-
-            grid.attach(Gtk.Label(label=self._t("dialog_add_name"), xalign=0.0), 0, 0, 1, 1)
-            grid.attach(name_entry, 1, 0, 1, 1)
-            grid.attach(Gtk.Label(label=self._t("dialog_add_addr"), xalign=0.0), 0, 1, 1, 1)
-            grid.attach(addr_entry, 1, 1, 1, 1)
-            grid.attach(Gtk.Label(label=self._t("dialog_add_fp"), xalign=0.0), 0, 2, 1, 1)
-            grid.attach(fp_entry, 1, 2, 1, 1)
-            box.append(grid)
-
-            chk_view = Gtk.CheckButton(label=self._t("perm_view"))
-            chk_view.set_active(True)
-            chk_ctrl = Gtk.CheckButton(label=self._t("perm_control"))
-            chk_ctrl.set_active(True)
-            chk_clip = Gtk.CheckButton(label=self._t("perm_clipboard"))
-            chk_clip.set_active(True)
-            chk_fav = Gtk.CheckButton(label=self._t("dialog_add_favorite"))
-            box.append(chk_view)
-            box.append(chk_ctrl)
-            box.append(chk_clip)
-            box.append(chk_fav)
-
-            err_lbl = Gtk.Label(label="")
-            err_lbl.set_xalign(0.0)
-            err_lbl.set_wrap(True)
-            err_lbl.add_css_class("badge-err")
-            err_lbl.set_visible(False)
-            box.append(err_lbl)
-
-            def apply_qr(_widget: Any) -> None:
-                raw_uri = (qr_entry.get_text() or "").strip()
-                if not raw_uri:
-                    return
-                try:
-                    info = parse_qr_pairing_uri(raw_uri)
-                except AppCoreError as exc:
-                    err_lbl.set_label(str(exc))
-                    err_lbl.set_visible(True)
-                    return
-                err_lbl.set_visible(False)
-                name_entry.set_text(info.host_name or info.host_device_id)
-                addr_entry.set_text(info.host_addr)
-                fp_entry.set_text(info.host_fingerprint)
-
-            parse_btn.connect("clicked", apply_qr)
-            qr_entry.connect("activate", apply_qr)
-
-            footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            footer.set_halign(Gtk.Align.END)
-            cancel_btn = Gtk.Button(label=self._t("btn_cancel"))
-            cancel_btn.connect("clicked", lambda _b: dialog.close())
-            save_btn = Gtk.Button(label=self._t("dialog_add_submit"))
-            save_btn.add_css_class("suggested-action")
-
-            def on_submit(_btn: Any) -> None:
-                name_val = (name_entry.get_text() or "").strip()
-                addr_val = (addr_entry.get_text() or "").strip()
-                fp_val = (fp_entry.get_text() or "").strip()
-                if not name_val or not addr_val or not fp_val:
-                    err_lbl.set_label(self._t("err_missing_fields"))
-                    err_lbl.set_visible(True)
-                    return
-                err_lbl.set_visible(False)
-                perms = [
-                    p
-                    for p, chk in (
-                        ("view", chk_view),
-                        ("control", chk_ctrl),
-                        ("clipboard", chk_clip),
-                    )
-                    if chk.get_active()
-                ]
-                assert self._builder is not None
-                cmd = self._builder.devices_add_cmd(
-                    name=name_val,
-                    addr=addr_val,
-                    fingerprint=fp_val,
-                    permissions=perms or ["view"],
-                    favorite=bool(chk_fav.get_active()),
-                )
-
-                def on_ok(_out: str) -> None:
-                    dialog.close()
-                    self._refresh_all()
-
-                def on_err(msg: str) -> None:
-                    err_lbl.set_label(msg)
-                    err_lbl.set_visible(True)
-
-                self._run_cli_async(cmd, on_ok, on_error=on_err)
-
-            save_btn.connect("clicked", on_submit)
-            footer.append(cancel_btn)
-            footer.append(save_btn)
-            box.append(footer)
-
-            dialog.present()
-
-        # ------------------------------------------------------------------
-        # Modal Dialog 3: Permissions Dialog
-        # ------------------------------------------------------------------
+            code.grab_focus()
 
         def _open_permissions_dialog(self, device: DeviceEntry) -> None:
             if self._builder is None:
@@ -2012,16 +1929,15 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
 
             dialog = Gtk.Window(transient_for=self._window, modal=True)
             dialog.set_title(self._t("dialog_perms_title"))
-            dialog.set_default_size(400, 230)
+            dialog.set_default_size(440, 260)
 
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(16)
-            box.set_margin_end(16)
+            box.set_css_classes(["qm-root", "qm-dialog"])
             dialog.set_child(box)
 
             sub = Gtk.Label(label=self._t("dialog_perms_subtitle", name=device.name))
+            sub.set_wrap(True)
+            sub.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             sub.set_xalign(0.0)
             box.append(sub)
 
@@ -2038,10 +1954,10 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
 
             footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             footer.set_halign(Gtk.Align.END)
-            cancel_btn = Gtk.Button(label=self._t("btn_cancel"))
+            cancel_btn = Gtk.Button(label=self._t("btn_cancel"), width_request=90, css_classes=["qm-action","qm-secondary"])
             cancel_btn.connect("clicked", lambda _b: dialog.close())
             save_btn = Gtk.Button(label=self._t("dialog_perms_save"))
-            save_btn.add_css_class("suggested-action")
+            save_btn.set_css_classes(["qm-action", "qm-primary"])
 
             def on_save(_btn: Any) -> None:
                 perms = [
@@ -2082,20 +1998,18 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
             dialog.set_default_size(420, 160)
 
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            box.set_margin_top(16)
-            box.set_margin_bottom(16)
-            box.set_margin_start(16)
-            box.set_margin_end(16)
+            box.set_css_classes(["qm-root", "qm-dialog"])
             dialog.set_child(box)
 
             lbl = Gtk.Label(label=self._t("confirm_revoke_body", name=device.name))
             lbl.set_wrap(True)
+            lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
             lbl.set_xalign(0.0)
             box.append(lbl)
 
             footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             footer.set_halign(Gtk.Align.END)
-            cancel_btn = Gtk.Button(label=self._t("btn_cancel"))
+            cancel_btn = Gtk.Button(label=self._t("btn_cancel"), width_request=90, css_classes=["qm-action","qm-secondary"])
             cancel_btn.connect("clicked", lambda _b: dialog.close())
             revoke_btn = Gtk.Button(label=self._t("btn_revoke"))
             revoke_btn.add_css_class("destructive-action")
@@ -2126,7 +2040,7 @@ def _run_gtk_app(cli_cfg: AppCliConfig) -> int:
         def _on_shutdown(self, _app: Any) -> None:
             self._stop_host_process()
 
-    return QuickmoteDesktopApp().run()
+    return QuickmoteDesktopApp()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2136,7 +2050,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(f"{summary}\n")
         sys.stdout.flush()
         return 0
-    return _run_gtk_app(cli_cfg)
+    app = _create_gtk_app(cli_cfg)
+    return app if isinstance(app, int) else app.run()
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ let package = Package(
             targets: ["Quickmote"]
         ),
     ],
+    dependencies: [.package(path: "../desktop")],
     targets: [
         .target(
             name: "QuickmoteViewerCore",
@@ -73,12 +74,15 @@ let package = Package(
         ),
         .executableTarget(
             name: "Quickmote",
-            dependencies: ["QuickmoteAppCore", "QuickmoteViewerCore", "QuickmoteViewerUI"],
+            dependencies: [
+                "QuickmoteAppCore", "QuickmoteViewerCore", "QuickmoteViewerUI",
+                .product(name: "QuickmoteDesktop", package: "desktop")
+            ],
             path: "Sources/QuickmoteApp"
         ),
         .testTarget(
             name: "QuickmoteAppTests",
-            dependencies: ["QuickmoteAppCore"],
+            dependencies: ["QuickmoteAppCore", "Quickmote"],
             path: "Tests/QuickmoteAppTests"
         ),
     ]

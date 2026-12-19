@@ -31,6 +31,7 @@ struct AddDeviceSheetView: View {
         self.store = store
         self.prefillDevice = prefillDevice
         _mode = State(initialValue: .pairWithCode)
+        _favorite = State(initialValue: prefillDevice?.favorite ?? false)
         _deviceName = State(initialValue: prefillDevice?.name ?? "")
         let initialAddr = prefillDevice?.address.map { CliCommandBuilder.normalizeRemoteAddress($0) } ?? ""
         _deviceAddress = State(initialValue: initialAddr)
@@ -54,17 +55,15 @@ struct AddDeviceSheetView: View {
                 )
                 .font(.title3.weight(.semibold))
                 Spacer()
-                Button(s.cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
             }
             .padding(16)
 
             if prefillDevice == nil {
-                Picker("", selection: $mode) {
-                    Text(s.pairWithCodeTab).tag(AddDeviceMode.pairWithCode)
-                    Text(s.manualAddTab).tag(AddDeviceMode.manual)
+                DesktopChoice(labels: [s.pairWithCodeTab, s.manualAddTab], selection: mode == .pairWithCode ? 0 : 1) {
+                    mode = $0 == 0 ? .pairWithCode : .manual
                 }
-                .pickerStyle(.segmented)
+                .frame(height: 34)
+                .disabled(isSaving)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
             }
@@ -121,8 +120,7 @@ struct AddDeviceSheetView: View {
                         }
                     }
                     .padding(12)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    .cornerRadius(10)
+                    .desktopPanel()
 
                     if mode == .pairWithCode {
                         pairWithCodeFields
@@ -138,6 +136,8 @@ struct AddDeviceSheetView: View {
             HStack {
                 Spacer()
                 Button(s.cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(DesktopButton(.secondary))
 
                 if mode == .pairWithCode {
                     Button {
@@ -149,7 +149,7 @@ struct AddDeviceSheetView: View {
                             Label(s.pairButton, systemImage: "link")
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DesktopButton(.primary))
                     .keyboardShortcut(.defaultAction)
                     .disabled(
                         isSaving
@@ -166,7 +166,7 @@ struct AddDeviceSheetView: View {
                             Text(s.addDeviceSubmit)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(DesktopButton(.primary))
                     .keyboardShortcut(.defaultAction)
                     .disabled(
                         isSaving
@@ -178,7 +178,8 @@ struct AddDeviceSheetView: View {
             }
             .padding(14)
         }
-        .frame(width: 540, height: mode == .pairWithCode ? 500 : 520)
+        .frame(width: 540, height: 600)
+        .background(Desktop.canvas)
     }
 
     private var pairWithCodeFields: some View {
@@ -228,8 +229,7 @@ struct AddDeviceSheetView: View {
                 .padding(.top, 4)
         }
         .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
+        .desktopPanel()
     }
 
     private var manualFields: some View {
@@ -274,8 +274,7 @@ struct AddDeviceSheetView: View {
                 .padding(.top, 4)
         }
         .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
+        .desktopPanel()
     }
 
     private func applyQrUri(silentErrors: Bool) {

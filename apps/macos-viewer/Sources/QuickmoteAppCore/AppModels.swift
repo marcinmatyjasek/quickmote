@@ -787,3 +787,24 @@ public enum AppLaunchMode {
         arguments.filter { $0 != "--viewer" }
     }
 }
+
+/// Shared rules with the GTK device browser. A live session stays reachable
+/// even if a subsequent discovery snapshot lists the peer as offline.
+public struct DeviceGroups {
+    public let favorites: [DeviceEntry]
+    public let others: [DeviceEntry]
+    public let filtering: Bool
+
+    public init(devices: [DeviceEntry], query: String, onlineOnly: Bool, sessions: Set<String>) {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        filtering = onlineOnly || !needle.isEmpty
+        let matches = devices.filter { device in
+            if onlineOnly && !device.online && !sessions.contains(device.id) { return false }
+            if needle.isEmpty { return true }
+            return [device.name, device.deviceId, device.address, device.connectionType, device.permissions]
+                .compactMap { $0 }.joined(separator: " ").lowercased().contains(needle)
+        }
+        favorites = matches.filter(\.favorite)
+        others = matches.filter { !$0.favorite }
+    }
+}

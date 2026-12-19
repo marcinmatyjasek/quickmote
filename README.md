@@ -25,14 +25,18 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 - **Rust toolchain (edition 2021):** `rustc`, `cargo`, `rustfmt`, and `clippy`.
 - **FFmpeg (`ffmpeg`):** Required for live H.264 encode/decode benchmarks in `quickmote-m1-bench` and `quickmote-m2`.
 - **Swift toolchain (macOS 13+):** `swift` for building and testing `apps/macos-viewer`.
-- **Python 3 (`python3`):** Required for the Linux GTK4 viewer (`apps/linux-viewer`, with `python3-gi` + `gir1.2-gtk-4.0` on Ubuntu) and optional latency helper scripts (`scripts/click-latency-target.py`).
+- **Python 3 (`python3`):** Required for the Linux GTK4 viewer (`apps/linux-viewer`, with `python3-gi`, `gir1.2-gtk-4.0` and `librsvg2-common` on Ubuntu) and optional latency helper scripts (`scripts/click-latency-target.py`).
 - **Tailscale:** Installed and logged into your tailnet for live peer path detection and Tailscale QUIC sessions.
 - **Proofly CLI (optional):** `proofly` for running the local verification Gate configured in `proofly.config.json`.
 - **Linux/Ubuntu host utilities:** `vainfo`, `lspci`, `nvidia-smi` (NVIDIA hosts), PipeWire, and `gstreamer1.0-tools` / `gstreamer1.0-pipewire`.
 
 ## Commands
 
-### Local macOS app and trackpad access
+### Linux and macOS desktop apps
+
+On Linux, run `python3 apps/linux-viewer/quickmote_linux_app.py` or install the launcher with `scripts/install-linux-desktop.sh`. Install `python3-qrcode` for local QR display on Ubuntu. The code and copyable pairing link work without it. Both desktop apps use the artwork and light/dark palette in `apps/desktop/Artwork`.
+
+On the host, open **Pairing code** under **This computer**. This turns on incoming access. On the other computer, choose **Add Device → Pair with Code**. Use **Manual** for an existing trusted device. The device menu (**…**) contains permissions and revocation. Session controls live in the title bar. In Linux full screen, use Ctrl+Alt+Shift+F to return to the window and Ctrl+Alt+Shift+S to toggle diagnostics.
 
 ```sh
 scripts/build-macos-app.sh

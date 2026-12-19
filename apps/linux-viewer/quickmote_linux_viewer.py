@@ -73,8 +73,6 @@ GTK_INSTALL_HINT = (
 
 EVDEV_KEY_RIGHTALT = 100
 POINTER_MIN_INTERVAL_US = 4_166  # ~240 Hz cap for pointer motion bursts
-TOOLBAR_SHOW_Y_PX = 48.0
-TOOLBAR_HIDE_Y_PX = 80.0
 
 
 def monotonic_us() -> int:
@@ -792,7 +790,7 @@ def load_gtk_or_report(
         return 2
 
 
-def _run_gtk_viewer(config: ViewerConfig) -> int:
+def _create_gtk_viewer(config: ViewerConfig) -> Any:
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
         return loaded
@@ -806,7 +804,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
     nv12_supported = gdk_supports_nv12(Gdk)
 
     class QuickmoteLinuxViewerApp:
-        """Native GTK4 viewer window with overlay toolbar, HUD, and QM3 input capture."""
+        """Native GTK4 viewer window with native title bar, HUD, and QM3 input capture."""
 
         def __init__(self) -> None:
             self._app = Gtk.Application(
@@ -818,7 +816,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._window: Any = None
             self._picture: Any = None
             self._status_label: Any = None
-            self._toolbar_revealer: Any = None
+            self._stream_status: Any = None
             self._hud_revealer: Any = None
             self._hud_label: Any = None
             self._fullscreen_btn: Any = None
@@ -880,12 +878,18 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             window.quickmote-window {
                 background-color: #0b0d12;
             }
-            .quickmote-toolbar {
-                background-color: rgba(18, 22, 30, 0.88);
-                border-radius: 10px;
-                padding: 6px 10px;
-                margin-top: 10px;
+            .quickmote-window .session-status {
+                margin-right: 8px;
+                font-size: 12px;
             }
+            .quickmote-window .session-dot {
+                min-width: 7px;
+                min-height: 7px;
+                background-color: #e8a015;
+                border-radius: 50%;
+            }
+            .quickmote-window .session-dot.streaming { background-color: #18ae78; }
+            .quickmote-window headerbar button.active { color: @theme_selected_bg_color; }
             .quickmote-hud {
                 background-color: rgba(14, 18, 26, 0.88);
                 color: #e9eef7;
@@ -904,7 +908,10 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             }
             """
             provider = Gtk.CssProvider()
-            provider.load_from_data(css)
+            if hasattr(provider, "load_from_string"):
+                provider.load_from_string(css.decode())
+            else:
+                provider.load_from_data(css)
             display = Gdk.Display.get_default()
             if display is not None:
                 Gtk.StyleContext.add_provider_for_display(
@@ -916,6 +923,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             window = Gtk.ApplicationWindow(application=self._app)
             window.set_title(config.resolved_title())
+            window.set_titlebar(self._session_header())
             window.set_default_size(1280, 720)
             window.add_css_class("quickmote-window")
             window.connect("notify::is-active", self._on_window_active_changed)
@@ -939,80 +947,23 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             status_label.set_halign(Gtk.Align.CENTER)
             status_label.set_valign(Gtk.Align.CENTER)
             status_label.add_css_class("quickmote-status")
+            status_label.set_can_target(False)
             overlay.add_overlay(status_label)
             self._status_label = status_label
-
-            # Auto-hiding top overlay toolbar
-            toolbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            toolbar_box.add_css_class("quickmote-toolbar")
-
-            fullscreen_btn = Gtk.Button(label=loc.fullscreen)
-            fullscreen_btn.set_focusable(False)
-            fullscreen_btn.connect("clicked", lambda _btn: self._toggle_fullscreen())
-            toolbar_box.append(fullscreen_btn)
-            self._fullscreen_btn = fullscreen_btn
-
-            view_mode_btn = Gtk.Button(label=loc.fit_height)
-            view_mode_btn.set_focusable(False)
-            view_mode_btn.connect("clicked", lambda _btn: self._toggle_view_mode())
-            toolbar_box.append(view_mode_btn)
-            self._view_mode_btn = view_mode_btn
-
-            zone_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            for zone_key, zone_label in (
-                ("left", loc.zone_left),
-                ("center", loc.zone_center),
-                ("right", loc.zone_right),
-            ):
-                zbtn = Gtk.Button(label=zone_label)
-                zbtn.set_focusable(False)
-                zbtn.connect("clicked", lambda _btn, z=zone_key: self._set_pan_zone(z))
-                zone_box.append(zbtn)
-            zone_box.set_visible(False)
-            toolbar_box.append(zone_box)
-            self._zone_box = zone_box
-
-            hud_btn = Gtk.Button(label=loc.show_diagnostics)
-            hud_btn.set_focusable(False)
-            hud_btn.connect("clicked", lambda _btn: self._toggle_diagnostics())
-            toolbar_box.append(hud_btn)
-            self._hud_btn = hud_btn
-
-            if config.enable_input:
-                capture_btn = Gtk.Button(label=loc.release_keyboard)
-                capture_btn.set_focusable(False)
-                capture_btn.connect(
-                    "clicked", lambda _btn: self._toggle_keyboard_capture()
-                )
-                toolbar_box.append(capture_btn)
-                self._capture_btn = capture_btn
-
-            disconnect_btn = Gtk.Button(label=loc.disconnect)
-            disconnect_btn.set_focusable(False)
-            disconnect_btn.connect("clicked", lambda _btn: self._disconnect())
-            toolbar_box.append(disconnect_btn)
-
-            toolbar_revealer = Gtk.Revealer()
-            toolbar_revealer.set_transition_type(
-                Gtk.RevealerTransitionType.SLIDE_DOWN
-            )
-            toolbar_revealer.set_halign(Gtk.Align.CENTER)
-            toolbar_revealer.set_valign(Gtk.Align.START)
-            toolbar_revealer.set_reveal_child(False)
-            toolbar_revealer.set_child(toolbar_box)
-            overlay.add_overlay(toolbar_revealer)
-            self._toolbar_revealer = toolbar_revealer
 
             # Toggleable Diagnostics HUD panel
             hud_label = Gtk.Label(label="")
             hud_label.set_xalign(0.0)
             hud_label.set_selectable(False)
+            hud_label.set_wrap(True)
+            hud_label.set_max_width_chars(55)
             hud_label.add_css_class("quickmote-hud")
             self._hud_label = hud_label
 
             hud_revealer = Gtk.Revealer()
             hud_revealer.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
-            hud_revealer.set_halign(Gtk.Align.END)
+            hud_revealer.set_halign(Gtk.Align.START)
+            hud_revealer.set_can_target(False)
             hud_revealer.set_valign(Gtk.Align.START)
             hud_revealer.set_reveal_child(False)
             hud_revealer.set_child(hud_label)
@@ -1024,9 +975,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             window.present()
             if config.enable_input and self._evdev_touchpad is None:
-                evdev_reader = EvdevTouchpadReader(
-                    on_contacts=self._emit_touchpad_contacts
-                )
+                evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
                 if evdev_reader.start():
                     self._evdev_touchpad = evdev_reader
                     self._sync_evdev_touchpad()
@@ -1039,8 +988,83 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 )
                 reader.start()
 
+        def _session_header(self) -> Any:
+            """Keep local controls outside the remote picture, including its top edge."""
+            header = Gtk.HeaderBar()
+            controls = Gtk.Box(spacing=4)
+            self._stream_dot = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["session-dot"])
+            controls.append(self._stream_dot)
+            self._stream_status = Gtk.Label(
+                label=loc.waiting_for_video_stream, css_classes=["session-status"]
+            )
+            controls.append(self._stream_status)
+            if config.enable_input:
+                self._capture_btn = Gtk.Button(
+                    icon_name="input-keyboard-symbolic",
+                    focusable=False,
+                    tooltip_text=loc.release_keyboard,
+                    css_classes=["flat", "active"],
+                )
+                self._capture_btn.connect("clicked", lambda _: self._toggle_keyboard_capture())
+                controls.append(self._capture_btn)
+            self._hud_btn = Gtk.Button(
+                icon_name="power-profile-performance-symbolic",
+                focusable=False,
+                tooltip_text=loc.show_diagnostics,
+                css_classes=["flat"],
+            )
+            self._hud_btn.connect("clicked", lambda _: self._toggle_diagnostics())
+            controls.append(self._hud_btn)
+
+            menu = Gtk.MenuButton(
+                icon_name="view-more-horizontal-symbolic", tooltip_text=loc.session_controls
+            )
+            menu.add_css_class("flat")
+            popover = Gtk.Popover()
+            actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            popover.set_child(actions)
+            menu.set_popover(popover)
+            controls.append(menu)
+            header.pack_end(controls)
+
+            def menu_action(label: str, callback: Callable[[], None]) -> Any:
+                button = Gtk.Button(label=label, css_classes=["flat"])
+
+                def clicked(_: Any) -> None:
+                    popover.popdown()
+                    callback()
+
+                button.connect("clicked", clicked)
+                actions.append(button)
+                return button
+
+            self._fullscreen_btn = menu_action(loc.fullscreen, self._toggle_fullscreen)
+            self._view_mode_btn = menu_action(loc.fit_height, self._toggle_view_mode)
+            self._zone_box = Gtk.Box(spacing=4, visible=False)
+            for zone, label in (
+                ("left", loc.zone_left),
+                ("center", loc.zone_center),
+                ("right", loc.zone_right),
+            ):
+                button = Gtk.Button(label=label)
+                button.connect("clicked", lambda _, value=zone: self._set_pan_zone(value))
+                self._zone_box.append(button)
+            actions.append(self._zone_box)
+            actions.append(
+                Gtk.Label(
+                    label=loc.shortcut_hint,
+                    wrap=True,
+                    max_width_chars=32,
+                    css_classes=["dim-label", "caption"],
+                )
+            )
+            actions.append(Gtk.Separator())
+            disconnect = menu_action(loc.disconnect, self._disconnect)
+            disconnect.set_css_classes(["destructive-action"])
+            return header
+
         def _attach_controllers(self, picture: Any, window: Any) -> None:
-            # Pointer motion controller (also controls top toolbar reveal and gesture routing)
+            # Pointer motion controller (also controls gesture routing)
             motion = Gtk.EventControllerMotion()
             motion.connect("enter", self._on_pointer_enter)
             motion.connect("motion", self._on_pointer_motion)
@@ -1226,6 +1250,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 self._update_local_cursor()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
+                    self._stream_status.set_label(loc.connected)
+                    self._stream_dot.add_css_class("streaming")
 
             if telemetry is not None:
                 self._latest_telemetry = telemetry
@@ -1336,10 +1362,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _update_local_cursor(self) -> None:
             if self._picture is None:
                 return
-            toolbar_visible = bool(
-                self._toolbar_revealer is not None
-                and self._toolbar_revealer.get_reveal_child()
-            )
             window_active = bool(self._window is not None and self._window.is_active())
             should_hide = (
                 config.hide_local_cursor
@@ -1347,7 +1369,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 and self._keyboard_captured
                 and window_active
                 and self._pointer_widget_pos is not None
-                and not toolbar_visible
                 and self._video_width > 0
             )
             if should_hide != self._local_cursor_hidden:
@@ -1439,11 +1460,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
             was_outside = self._pointer_widget_pos is None
             self._pointer_widget_pos = (float(x), float(y))
-            if self._toolbar_revealer is not None:
-                if y <= TOOLBAR_SHOW_Y_PX:
-                    self._toolbar_revealer.set_reveal_child(True)
-                elif y > TOOLBAR_HIDE_Y_PX:
-                    self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
             if was_outside:
                 self._sync_evdev_touchpad()
@@ -1470,8 +1486,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_pointer_leave(self, _ctrl: Any) -> None:
             self._pointer_widget_pos = None
             self._stop_edge_pan_timer()
-            if self._toolbar_revealer is not None:
-                self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
             self._sync_evdev_touchpad()
 
@@ -1733,7 +1747,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             if self._hud_revealer is not None:
                 self._hud_revealer.set_reveal_child(self._hud_visible)
             if self._hud_btn is not None:
-                self._hud_btn.set_label(
+                self._hud_btn.set_css_classes(["flat", "active"] if self._hud_visible else ["flat"])
+                self._hud_btn.set_tooltip_text(
                     loc.hide_diagnostics if self._hud_visible else loc.show_diagnostics
                 )
             if self._hud_visible:
@@ -1749,10 +1764,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
-                self._capture_btn.set_label(
-                    loc.release_keyboard
-                    if self._keyboard_captured
-                    else loc.capture_keyboard
+                self._capture_btn.set_css_classes(
+                    ["flat", "active"] if self._keyboard_captured else ["flat"]
+                )
+                self._capture_btn.set_tooltip_text(
+                    loc.release_keyboard if self._keyboard_captured else loc.capture_keyboard
                 )
             if self._hud_visible:
                 self._refresh_hud()
@@ -1761,7 +1777,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._emit_release_all()
             self._app.quit()
 
-    return QuickmoteLinuxViewerApp().run()
+    return QuickmoteLinuxViewerApp()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1772,7 +1788,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("SELF_TEST_OK")
         print(json.dumps(summary, separators=(",", ":")))
         return 0
-    return _run_gtk_viewer(config)
+    app = _create_gtk_viewer(config)
+    return app if isinstance(app, int) else app.run()
 
 
 if __name__ == "__main__":
