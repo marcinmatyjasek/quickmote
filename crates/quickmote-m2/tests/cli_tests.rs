@@ -14,6 +14,43 @@ fn s(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn readme_session_and_benchmark_examples_parse_without_running_them() {
+    let mut commands = std::collections::BTreeSet::new();
+    for line in include_str!("../../../README.md").lines() {
+        for command in line.split(" && ") {
+            let Some((_, args)) = command.split_once("-p quickmote-m2 -- ") else {
+                continue;
+            };
+            let args = args
+                .split_whitespace()
+                .map(|arg| match arg {
+                    "<ip>:4433" | "<mac-tailscale-ip>:4433" | "<ubuntu-tailscale-ip>:4433" => {
+                        "127.0.0.1:4433".to_owned()
+                    }
+                    "<sha256-hex>" => "ab".repeat(32),
+                    _ => arg.to_owned(),
+                })
+                .collect::<Vec<_>>();
+            parse_args(&args).unwrap_or_else(|error| panic!("{command}\n{error}"));
+            commands.insert(args[0].clone());
+        }
+    }
+    for required in [
+        "host",
+        "client",
+        "pair",
+        "connect",
+        "loopback-bench",
+        "click-latency-bench",
+    ] {
+        assert!(
+            commands.contains(required),
+            "missing README example for {required}"
+        );
+    }
+}
+
+#[test]
 fn help_and_version_flags_work() {
     assert_eq!(parse_args(&s(&["--help"])).unwrap(), CliAction::Help);
     assert_eq!(parse_args(&s(&["-h"])).unwrap(), CliAction::Help);

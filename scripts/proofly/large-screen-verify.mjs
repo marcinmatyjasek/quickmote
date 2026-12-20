@@ -15,6 +15,7 @@
  *           blocking Gate registration, and zero repository hygiene violations.
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -114,10 +115,6 @@ function isLikelyBinary(buffer) {
 
 function isFiniteNonNegativeNumber(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
-}
-
-function readTextIfExists(path) {
-  return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
 function makeAssertion({
@@ -539,36 +536,19 @@ async function main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Goal 4: English before/after 5120x1440 doc, AGENTS.md, README, Gate & hygiene
+  // Goal 4: Benchmark results, usage examples and repository hygiene
   // ---------------------------------------------------------------------------
   {
-    const docPath = join(cwd, "docs/large-screen-5120x1440-optimization.md");
-    const readmePath = join(cwd, "README.md");
-    const agentsPath = join(cwd, "AGENTS.md");
     const configPath = join(cwd, "proofly.config.json");
-
-    const docText = readTextIfExists(docPath);
-    const readmeText = readTextIfExists(readmePath);
-    const agentsText = readTextIfExists(agentsPath);
-
-    const docValid =
-      existsSync(docPath) &&
-      docText.includes("5120") &&
-      docText.includes("1440") &&
-      docText.includes("33.835 FPS") &&
-      docText.includes("58.770 ms") &&
-      docText.includes("307.20 ms") &&
-      docText.includes("UNVERIFIED") &&
-      findSensitiveData(docText).length === 0;
-
-    const readmeLines = readmeText === "" ? 0 : readmeText.split(/\r?\n/).length;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 120 &&
-      readmeText.includes("docs/large-screen-5120x1440-optimization.md") &&
-      findSensitiveData(readmeText).length === 0;
-
-    const agentsValid = agentsText.includes("large-screen-verify");
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["loopback-bench", "click-latency-bench"],
+      [
+        "5120 × 1440", "33.835 FPS", "58.770 ms", "307.20 ms",
+        /33\.835 FPS \| [\d.]+ FPS/, /58\.770 ms \| [\d.]+ ms/, /307\.20 ms \| [\d.]+ ms/,
+      ],
+    );
 
     let gateConfigured = false;
     try {
@@ -608,12 +588,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-9",
-        step: "[#goal-9] Verify English before/after 5120x1440 benchmark documentation, concise README (<= 120 lines), and AGENTS.md",
+        step: "[#goal-9] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "largeScreenDocs.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docValid && readmeValid && agentsValid,
-        file: "docs/large-screen-5120x1440-optimization.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -633,8 +613,8 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "large-screen/goal-9-docs-and-gate",
-        message: `Large-screen docs/Gate verification failed (docValid=${docValid}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, agentsValid=${agentsValid}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
-        location: { file: "docs/large-screen-5120x1440-optimization.md", line: 1 },
+        message: `Large-screen docs/Gate verification failed (${details}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
@@ -649,7 +629,7 @@ async function main() {
     criteriaRows.push([
       "goal-9",
       passed ? "PASS" : "FAIL",
-      `docValid=${docValid}, readmeLines=${readmeLines}, agentsValid=${agentsValid}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
+      `${details}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
     ]);
   }
 

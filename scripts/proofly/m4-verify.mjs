@@ -11,10 +11,11 @@
  *           rate under intentional FPS adaptation, zero lost input events & bulk throttling.
  * - goal-4: `quickmote-m2` `m4_bench_tests`, live `compare-rustdesk --template` & evaluation,
  *           and `scripts/rustdesk-latency-bench.py` py_compile + `--self-test`.
- * - goal-5: `docs/m4-optimization-comparison.md`, concise `README.md` (<= 120 lines),
- *           `AGENTS.md` mentioning `m4-verify`, and Gate/repository hygiene.
+ * - goal-5: `docs/benchmarks.md`, concise `README.md` (<= 120 lines),
+ *           local verification instructions, and Gate/repository hygiene.
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -166,14 +167,7 @@ async function main() {
   const criteriaRows = [];
   const benchmarkRows = [];
 
-  const m4DocPath = join(cwd, "docs/m4-optimization-comparison.md");
-  const readmePath = join(cwd, "README.md");
-  const agentsPath = join(cwd, "AGENTS.md");
   const configPath = join(cwd, "proofly.config.json");
-
-  const m4DocText = readTextIfExists(m4DocPath);
-  const readmeText = readTextIfExists(readmePath);
-  const agentsText = readTextIfExists(agentsPath);
 
   // ---------------------------------------------------------------------------
   // Goal 1: In-process VideoToolbox tests + live click-latency-bench (< 30 ms P50 on macOS)
@@ -770,32 +764,15 @@ async function main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Goal 5: M4 docs, concise README (<= 120 lines), AGENTS.md, and Gate hygiene
+  // Goal 5: Benchmark results, usage examples and repository hygiene
   // ---------------------------------------------------------------------------
   {
-    const docExists = existsSync(m4DocPath) && m4DocText.length > 300;
-    const docCoversM4 =
-      m4DocText.includes("182.416") &&
-      m4DocText.includes("m4-matrix-bench") &&
-      m4DocText.includes("compare-rustdesk") &&
-      m4DocText.includes("rustdesk-latency-bench.py") &&
-      m4DocText.includes("UNVERIFIED") &&
-      m4DocText.includes("<ubuntu-host>") &&
-      m4DocText.includes("<mac-host>");
-    const docClean = findSensitiveData(m4DocText).length === 0;
-
-    const readmeLines = readmeText === "" ? 0 : readmeText.split(/\r?\n/).length;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 120 &&
-      readmeText.includes("docs/m0-feasibility.md") &&
-      readmeText.includes("docs/m1-capture-encode.md") &&
-      readmeText.includes("docs/m2-quic-video.md") &&
-      readmeText.includes("docs/m3-input-control.md") &&
-      readmeText.includes("docs/m4-optimization-comparison.md") &&
-      findSensitiveData(readmeText).length === 0;
-
-    const agentsMentionsM4 = agentsText.includes("m4-verify");
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["m4-matrix-bench", "compare-rustdesk", "rustdesk-latency-bench.py"],
+      ["182.416 ms", /[\d.]+ ms with in-process VideoToolbox/, "RustDesk"],
+    );
 
     const trackedRun = runCommand("git", ["ls-files", "--cached", "-z"], cwd);
     const stagedRun = runCommand("git", ["diff", "--cached", "--name-only", "-z"], cwd);
@@ -849,12 +826,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-5",
-        step: "[#goal-5] Verify docs/m4-optimization-comparison.md, concise README.md (<= 120 lines), and AGENTS.md (m4-verify) with honest UNVERIFIED gaps and zero private data",
+        step: "[#goal-5] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "m4DocsReadmeAndAgents.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docExists && docCoversM4 && docClean && readmeValid && agentsMentionsM4,
-        file: "docs/m4-optimization-comparison.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -874,13 +851,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m4/goal-5-docs-and-gate",
-        message: `M4 docs/Gate verification failed (docExists=${docExists}, docCoversM4=${docCoversM4}, docClean=${docClean}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, agentsM4=${agentsMentionsM4}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
-        location: { file: "docs/m4-optimization-comparison.md", line: 1 },
+        message: `M4 docs/Gate verification failed (${details}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m4-goal-5-docs-hygiene-and-gate",
-      title: "[#goal-5] M4 documentation, concise README (<= 120 lines), AGENTS.md, Proofly m4-verify Gate config, and zero private data",
+      title: "[#goal-5] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m4-verify.mjs",
       line: 635,
       status: passed ? "PASS" : "FAIL",
@@ -890,7 +867,7 @@ async function main() {
     criteriaRows.push([
       "goal-5",
       passed ? "PASS" : "FAIL",
-      `docCoversM4=${docCoversM4}, readmeLines=${readmeLines}, agentsM4=${agentsMentionsM4}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
+      `${details}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
     ]);
   }
 

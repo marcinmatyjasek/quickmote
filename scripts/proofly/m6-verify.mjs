@@ -16,11 +16,12 @@
  * - goal-4: Full MVP CLI (`m6_mvp_tests`, `resources_tests`) and live sanitized `verify-mvp --json`
  *           measuring time-to-usable (< 1000 ms), binary size (< 50 MB), click latency, and honest
  *           `UNVERIFIED` reporting for unmeasured cross-host/GUI targets.
- * - goal-5: English M6 verification report (`docs/m6-mvp-verification.md`), concise `README.md`
- *           (<= 120 lines), `AGENTS.md` mentioning `m6-verify`, blocking `m6-verify` in
+ * - goal-5: Benchmark reference (`docs/benchmarks.md`), concise `README.md`
+ *           (<= 120 lines), local verification instructions, blocking `m6-verify` in
  *           `proofly.config.json`, and zero hygiene/private-data violations.
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -554,30 +555,16 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
-  // Goal 5: English M6 docs, concise README (<= 120 lines), AGENTS.md, blocking Gate & hygiene
+  // Goal 5: Benchmark results, usage examples and repository hygiene
   // -------------------------------------------------------------------------
   {
-    const docText = readTextIfExists(join(cwd, "docs/m6-mvp-verification.md"));
-    const readmeText = readTextIfExists(join(cwd, "README.md"));
-    const agentsText = readTextIfExists(join(cwd, "AGENTS.md"));
     const configText = readTextIfExists(join(cwd, "proofly.config.json"));
-
-    const readmeLines = readmeText ? readmeText.trimEnd().split(/\r?\n/).length : 0;
-    const docValid =
-      docText.length > 500 &&
-      docText.includes("verify-mvp") &&
-      docText.includes("AccessDenied") &&
-      docText.includes("UNVERIFIED") &&
-      docText.includes("1440") &&
-      findSensitiveData(docText).length === 0;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 120 &&
-      readmeText.includes("Milestone M6") &&
-      readmeText.includes("verify-mvp") &&
-      readmeText.includes("docs/m6-mvp-verification.md") &&
-      findSensitiveData(readmeText).length === 0;
-    const agentsValid = agentsText.includes("m6-verify");
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["verify-mvp", "pair --name", "connect ubuntu-desktop", "--reconnect-window-secs"],
+      ["1440p", /[\d.]+ ms to first decoded frame/, "cross-host clipboard", "lock restoration"],
+    );
 
     let gateConfigured = false;
     try {
@@ -619,12 +606,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-5",
-        step: "[#goal-5] Verify English docs/m6-mvp-verification.md, concise README.md (<= 120 lines), and AGENTS.md",
+        step: "[#goal-5] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "m6Docs.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docValid && readmeValid && agentsValid,
-        file: "docs/m6-mvp-verification.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -644,13 +631,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m6/goal-5-docs-and-gate",
-        message: `M6 docs/Gate check failed (docValid=${docValid}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, agentsValid=${agentsValid}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
-        location: { file: "docs/m6-mvp-verification.md", line: 1 },
+        message: `M6 docs/Gate check failed (${details}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m6-goal-5-docs-and-proofly-gate",
-      title: "[#goal-5] English M6 docs, concise README, AGENTS.md, and blocking Proofly Gate check",
+      title: "[#goal-5] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m6-verify.mjs",
       line: 486,
       status: passed ? "PASS" : "FAIL",
@@ -660,7 +647,7 @@ async function main() {
     criteriaRows.push([
       "goal-5",
       passed ? "PASS" : "FAIL",
-      `docValid=${docValid}, readmeLines=${readmeLines}, agentsValid=${agentsValid}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
+      `${details}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
     ]);
   }
 

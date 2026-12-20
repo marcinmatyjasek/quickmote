@@ -5,11 +5,12 @@
  * Executes live runtime assertions against the M2 deliverables (`quickmote-protocol` tests,
  * `quickmote-media` decoder & client-metrics tests, `quickmote-transport` Quinn QUIC tests,
  * live `quickmote-m2 loopback-bench` JSON telemetry, `apps/macos-viewer` SwiftPM tests &
- * `--self-test`, `docs/m2-quic-video.md` and concise `README.md`, and Gate/commit hygiene)
+ * `--self-test`, `docs/benchmarks.md` and concise `README.md`, and Gate/commit hygiene)
  * and emits Proofly Scenarios with `executedAssertions` linked to Change Goal criteria
  * (`goal-1` through `goal-5`).
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -155,12 +156,7 @@ async function main() {
   const criteriaRows = [];
   let benchmarkRows = [];
 
-  const m2DocPath = join(cwd, "docs/m2-quic-video.md");
-  const readmePath = join(cwd, "README.md");
   const configPath = join(cwd, "proofly.config.json");
-
-  const m2DocText = readTextIfExists(m2DocPath);
-  const readmeText = readTextIfExists(readmePath);
 
   // ---------------------------------------------------------------------------
   // Goal 1: quickmote-protocol TDD coverage (>= 25 tests)
@@ -536,30 +532,15 @@ async function main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Goal 5: M2 docs, concise README, Gate config, and zero hygiene issues
+  // Goal 5: Benchmark results, usage examples and repository hygiene
   // ---------------------------------------------------------------------------
   {
-    const docExists = existsSync(m2DocPath) && m2DocText.length > 200;
-    const docCoversM2 =
-      m2DocText.includes("quickmote-protocol") &&
-      m2DocText.includes("quickmote-media") &&
-      m2DocText.includes("quickmote-transport") &&
-      m2DocText.includes("quickmote-m2") &&
-      m2DocText.includes("apps/macos-viewer") &&
-      m2DocText.includes("loopback-bench") &&
-      m2DocText.includes("UNVERIFIED") &&
-      m2DocText.includes("<ubuntu-host>") &&
-      m2DocText.includes("<mac-host>");
-    const docClean = findSensitiveData(m2DocText).length === 0;
-
-    const readmeLines = readmeText === "" ? 0 : readmeText.split(/\r?\n/).length;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 150 &&
-      readmeText.includes("docs/m2-quic-video.md") &&
-      readmeText.includes("docs/m1-capture-encode.md") &&
-      readmeText.includes("docs/m0-feasibility.md") &&
-      findSensitiveData(readmeText).length === 0;
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["loopback-bench", "macos-window"],
+      [/QUIC.*\d+\/\d+ frames rendered at [\d.]+ FPS/],
+    );
 
     const trackedRun = runCommand("git", ["ls-files", "--cached", "-z"], cwd);
     const stagedRun = runCommand("git", ["diff", "--cached", "--name-only", "-z"], cwd);
@@ -611,12 +592,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-5",
-        step: "[#goal-5] Verify docs/m2-quic-video.md and concise README.md cover M2 seams, loopback measurements, runbook, UNVERIFIED live gaps, and zero private data",
+        step: "[#goal-5] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "m2DocsAndReadme.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docExists && docCoversM2 && docClean && readmeValid,
-        file: "docs/m2-quic-video.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -636,13 +617,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m2/goal-5-docs-and-gate",
-        message: `M2 docs/Gate verification failed (docExists=${docExists}, docCoversM2=${docCoversM2}, docClean=${docClean}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
-        location: { file: "docs/m2-quic-video.md", line: 1 },
+        message: `M2 docs/Gate verification failed (${details}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m2-goal-5-docs-hygiene-and-gate",
-      title: "[#goal-5] M2 documentation, concise README, Proofly m2-verify Gate config, and zero private data",
+      title: "[#goal-5] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m2-verify.mjs",
       line: 486,
       status: passed ? "PASS" : "FAIL",
@@ -652,7 +633,7 @@ async function main() {
     criteriaRows.push([
       "goal-5",
       passed ? "PASS" : "FAIL",
-      `docCoversM2=${docCoversM2}, readmeLines=${readmeLines}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
+      `${details}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
     ]);
   }
 

@@ -6,10 +6,11 @@
  * wire framing tests, `quickmote-input` keymap/Polish/Wayland/latency tests,
  * `quickmote-transport` QUIC input channel tests, `apps/macos-viewer` SwiftPM XCTest suite &
  * `--self-test`, live `quickmote-m2 click-latency-bench` JSON telemetry & Python target syntax,
- * `docs/m3-input-control.md`, concise `README.md`, and Gate/commit hygiene) and emits Proofly
+ * `docs/benchmarks.md`, concise `README.md`, and Gate/commit hygiene) and emits Proofly
  * Scenarios with `executedAssertions` linked to Change Goal criteria (`goal-1` through `goal-6`).
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -166,12 +167,7 @@ async function main() {
   const criteriaRows = [];
   let benchmarkRows = [];
 
-  const m3DocPath = join(cwd, "docs/m3-input-control.md");
-  const readmePath = join(cwd, "README.md");
   const configPath = join(cwd, "proofly.config.json");
-
-  const m3DocText = readTextIfExists(m3DocPath);
-  const readmeText = readTextIfExists(readmePath);
 
   // ---------------------------------------------------------------------------
   // Goal 1: quickmote-protocol M3 input wire protocol TDD coverage (>= 55 tests)
@@ -676,32 +672,15 @@ async function main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Goal 6: M3 docs, concise README (4 milestones), Gate config, and zero hygiene issues
+  // Goal 6: Benchmark results, usage examples and repository hygiene
   // ---------------------------------------------------------------------------
   {
-    const docExists = existsSync(m3DocPath) && m3DocText.length > 200;
-    const docCoversM3 =
-      m3DocText.includes("quickmote-protocol") &&
-      m3DocText.includes("quickmote-input") &&
-      m3DocText.includes("quickmote-transport") &&
-      m3DocText.includes("quickmote-m2") &&
-      m3DocText.includes("apps/macos-viewer") &&
-      m3DocText.includes("click-latency-bench") &&
-      m3DocText.includes("click-latency-target.py") &&
-      m3DocText.includes("UNVERIFIED") &&
-      m3DocText.includes("<ubuntu-host>") &&
-      m3DocText.includes("<mac-host>");
-    const docClean = findSensitiveData(m3DocText).length === 0;
-
-    const readmeLines = readmeText === "" ? 0 : readmeText.split(/\r?\n/).length;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 150 &&
-      readmeText.includes("docs/m0-feasibility.md") &&
-      readmeText.includes("docs/m1-capture-encode.md") &&
-      readmeText.includes("docs/m2-quic-video.md") &&
-      readmeText.includes("docs/m3-input-control.md") &&
-      findSensitiveData(readmeText).length === 0;
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["click-latency-bench", "click-latency-target.py", "--input-mode auto-translate"],
+      [/click latency, \d+ clicks/, /P50\/P95\/P99 fell from [\d./]+ ms to [\d./]+ ms/],
+    );
 
     const trackedRun = runCommand("git", ["ls-files", "--cached", "-z"], cwd);
     const stagedRun = runCommand("git", ["diff", "--cached", "--name-only", "-z"], cwd);
@@ -754,12 +733,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-6",
-        step: "[#goal-6] Verify docs/m3-input-control.md and concise README.md (<= 150 lines, linking M0-M3 docs) cover M3 seams, measurements, runbook, UNVERIFIED live gaps, and zero private data",
+        step: "[#goal-6] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "m3DocsAndReadme.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docExists && docCoversM3 && docClean && readmeValid,
-        file: "docs/m3-input-control.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -779,13 +758,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m3/goal-6-docs-and-gate",
-        message: `M3 docs/Gate verification failed (docExists=${docExists}, docCoversM3=${docCoversM3}, docClean=${docClean}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
-        location: { file: "docs/m3-input-control.md", line: 1 },
+        message: `M3 docs/Gate verification failed (${details}, violations=${violationCount}, gateConfigured=${gateConfigured}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m3-goal-6-docs-hygiene-and-gate",
-      title: "[#goal-6] M3 documentation, concise README, Proofly m3-verify Gate config, and zero private data",
+      title: "[#goal-6] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m3-verify.mjs",
       line: 616,
       status: passed ? "PASS" : "FAIL",
@@ -795,7 +774,7 @@ async function main() {
     criteriaRows.push([
       "goal-6",
       passed ? "PASS" : "FAIL",
-      `docCoversM3=${docCoversM3}, readmeLines=${readmeLines}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
+      `${details}, violations=${violationCount}, gateBlocking=${gateConfigured}`,
     ]);
   }
 

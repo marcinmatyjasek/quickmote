@@ -158,7 +158,7 @@ async function main() {
   const scenarios = [];
   const tableRows = [];
 
-  const feasibilityPath = join(cwd, "docs/m0-feasibility.md");
+  const feasibilityPath = join(cwd, "docs/benchmarks.md");
   const readmePath = join(cwd, "README.md");
   const configPath = join(cwd, "proofly.config.json");
   const probeTestsPath = join(cwd, "crates/quickmote-probe/tests/probe_tests.rs");
@@ -173,13 +173,13 @@ async function main() {
   // ---------------------------------------------------------------------------
   {
     const hasMacBaseline =
-      feasibilityText.includes("<mac-host>") &&
+      feasibilityText.includes("M4 Pro") &&
       feasibilityText.includes("macOS") &&
       feasibilityText.includes("FileVault");
     const hasUbuntuStatus =
-      feasibilityText.includes("<ubuntu-host>") &&
+      feasibilityText.includes("Ubuntu 26.04") &&
       feasibilityText.includes("UNVERIFIED") &&
-      feasibilityText.includes("cargo run -p quickmote-probe");
+      readmeText.includes("cargo run -p quickmote-probe");
     const hasTailscalePath =
       feasibilityText.includes("Tailscale") &&
       /\bdirect\b/i.test(feasibilityText) &&
@@ -194,7 +194,7 @@ async function main() {
         matcher: "toEqual",
         expected: "true",
         passed: hasMacBaseline && hasUbuntuStatus && hasTailscalePath,
-        file: "docs/m0-feasibility.md",
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -204,7 +204,7 @@ async function main() {
         matcher: "toEqual",
         expected: "0",
         passed: leakCount === 0,
-        file: "docs/m0-feasibility.md",
+        file: "docs/benchmarks.md",
         line: 1,
       }),
     ];
@@ -215,7 +215,7 @@ async function main() {
         severity: "error",
         rule: "m0/goal-1-baseline",
         message: `M0 baseline report verification failed (mac=${hasMacBaseline}, ubuntu=${hasUbuntuStatus}, tailscale=${hasTailscalePath}, leaks=${leakCount}).`,
-        location: { file: "docs/m0-feasibility.md", line: 1 },
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
@@ -344,12 +344,13 @@ async function main() {
           row.pending_milestone.length > 0,
       );
 
-    const docSeparatesSections =
-      feasibilityText.includes("## Confirmed Observations") &&
-      feasibilityText.includes("## Hypotheses") &&
-      feasibilityText.includes("## Blockers & Missing Prerequisites") &&
-      feasibilityText.includes("## Pending M1 & M5 Experiments") &&
-      REQUIRED_SESSION_STATES.every((state) => feasibilityText.includes(state));
+    const liveAssessmentsValid =
+      liveHasAllFiveStates &&
+      liveReport.session_matrix.every((row) =>
+        VALID_SUPPORT_STATUSES.has(row.capture) &&
+        VALID_SUPPORT_STATUSES.has(row.input) &&
+        typeof row.notes === "string" && row.notes.trim().length > 0,
+      );
 
     const assertions = [
       makeAssertion({
@@ -364,12 +365,12 @@ async function main() {
       }),
       makeAssertion({
         criterionId: "goal-3",
-        step: "[#goal-3] Verify feasibility report separates confirmed observations, hypotheses, blockers, and pending M1/M5 experiments",
-        target: "feasibilityReport.sectionsSeparatedAcrossSessionStates",
+        step: "[#goal-3] Verify all five live assessments explain capture and input availability",
+        target: "feasibilityMatrix.captureInputAndNotesComplete",
         matcher: "toEqual",
         expected: "true",
-        passed: docSeparatesSections,
-        file: "docs/m0-feasibility.md",
+        passed: liveAssessmentsValid,
+        file: "crates/quickmote-probe/src/model.rs",
         line: 1,
       }),
     ];
@@ -379,8 +380,8 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m0/goal-3-feasibility",
-        message: `Feasibility separation verification failed (liveStates=${liveHasAllFiveStates}, liveBasis=${liveHasBasisAndMilestone}, docSections=${docSeparatesSections}).`,
-        location: { file: "docs/m0-feasibility.md", line: 86 },
+        message: `Feasibility separation verification failed (liveStates=${liveHasAllFiveStates}, liveBasis=${liveHasBasisAndMilestone}, assessments=${liveAssessmentsValid}).`,
+        location: { file: "crates/quickmote-probe/src/model.rs", line: 260 },
       });
     }
     scenarios.push({
@@ -395,7 +396,7 @@ async function main() {
     tableRows.push([
       "goal-3",
       passed ? "PASS" : "FAIL",
-      `liveStates=${liveStates.length}/5, basis=${liveHasBasisAndMilestone}, docSections=${docSeparatesSections}`,
+      `liveStates=${liveStates.length}/5, basis=${liveHasBasisAndMilestone}, assessments=${liveAssessmentsValid}`,
     ]);
   }
 
@@ -408,10 +409,10 @@ async function main() {
     const isConcise = readmeLines > 20 && readmeLines <= 150;
     const hasRequiredSections =
       readmeText.includes("## Overview") &&
-      readmeText.includes("## Current Status") &&
+      readmeText.includes("### Manage devices and connect") &&
       readmeText.includes("## Prerequisites") &&
       readmeText.includes("## Commands") &&
-      readmeText.includes("docs/m0-feasibility.md");
+      readmeText.includes("docs/benchmarks.md");
     const hasTestedCommands =
       readmeText.includes("cargo run -p quickmote-probe -- --text") &&
       readmeText.includes("cargo run -p quickmote-probe -- --json") &&

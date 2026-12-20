@@ -4,11 +4,12 @@
  *
  * Executes live runtime assertions against the M1 deliverables (`quickmote-media` tests,
  * `quickmote-capture` tests, live `quickmote-m1-bench` benchmark and `verify-ubuntu` JSON
- * outputs, `docs/m1-capture-encode.md` and concise `README.md`, and Gate/commit hygiene)
+ * outputs, `docs/benchmarks.md` and concise `README.md`, and Gate/commit hygiene)
  * and emits Proofly Scenarios with `executedAssertions` linked to Change Goal criteria
  * (`goal-1` through `goal-5`).
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -19,14 +20,6 @@ const REQUIRED_M1_SCENARIOS = [
   "headless-no-monitor",
   "locked-screen",
   "no-active-session-and-post-reboot",
-];
-
-const REQUIRED_M1_DOC_SCENARIOS = [
-  "active_desktop_with_monitor",
-  "reconnect_without_display_picker",
-  "headless_no_monitor",
-  "locked_screen",
-  "no_active_session_and_post_reboot",
 ];
 
 const EXCLUDED_LOCAL_DOCS = new Set(["REQUIREMENTS.md", "IMPLEMENTATION_PROMPT.md"]);
@@ -170,12 +163,7 @@ async function main() {
   const criteriaRows = [];
   let benchmarkRows = [];
 
-  const m1DocPath = join(cwd, "docs/m1-capture-encode.md");
-  const readmePath = join(cwd, "README.md");
   const configPath = join(cwd, "proofly.config.json");
-
-  const m1DocText = readTextIfExists(m1DocPath);
-  const readmeText = readTextIfExists(readmePath);
 
   // ---------------------------------------------------------------------------
   // Goal 1: quickmote-media tests (>= 20) + codec negotiation, Annex-B, metrics
@@ -485,44 +473,34 @@ async function main() {
   }
 
   // ---------------------------------------------------------------------------
-  // Goal 4: M1 documentation (docs/m1-capture-encode.md) and concise README.md
+  // Goal 4: Benchmark results, usage examples and repository hygiene
   // ---------------------------------------------------------------------------
   {
-    const docExists = existsSync(m1DocPath) && m1DocText.length > 200;
-    const docCoversFiveScenarios = REQUIRED_M1_DOC_SCENARIOS.every((id) => m1DocText.includes(id));
-    const docCoversSeamsAndResults =
-      m1DocText.includes("quickmote-media") &&
-      m1DocText.includes("quickmote-capture") &&
-      m1DocText.includes("quickmote-m1-bench") &&
-      m1DocText.includes("--pace-realtime") &&
-      m1DocText.includes("UNVERIFIED") &&
-      m1DocText.includes("<ubuntu-host>") &&
-      m1DocText.includes("<mac-host>");
-    const docClean = findSensitiveData(m1DocText).length === 0;
-
-    const readmeLines = readmeText === "" ? 0 : readmeText.split(/\r?\n/).length;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 150 &&
-      readmeText.includes("docs/m1-capture-encode.md") &&
-      readmeText.includes("docs/m0-feasibility.md") &&
-      findSensitiveData(readmeText).length === 0;
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["verify-ubuntu", "quickmote-m1-bench", "--pace-realtime"],
+      [
+        "Active desktop", "Reconnect without a display picker", "Headless", "Locked screen",
+        "No signed-in user or post-reboot login", /NVENC encoded \d+\/\d+ H\.264 frames/,
+      ],
+    );
 
     const assertions = [
       makeAssertion({
         criterionId: "goal-4",
-        step: "[#goal-4] Verify docs/m1-capture-encode.md covers TDD seams, local benchmarks, all 5 Ubuntu scenarios, UNVERIFIED gaps, and zero private data",
+        step: "[#goal-4] Verify Ubuntu capture results, test limits and private data hygiene",
         target: "m1Docs.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docExists && docCoversFiveScenarios && docCoversSeamsAndResults && docClean,
-        file: "docs/m1-capture-encode.md",
+        passed: resultsValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
         criterionId: "goal-4",
-        step: "[#goal-4] Verify README.md stays concise (<= 150 lines), links docs/m1-capture-encode.md and docs/m0-feasibility.md, and contains no private data",
-        target: "readme.conciseAndReferencesM1Doc",
+        step: "[#goal-4] Verify README.md stays concise (<= 120 lines), links the benchmark reference, and contains no private data",
+        target: "readme.conciseAndReferencesBenchmarks",
         matcher: "toEqual",
         expected: "true",
         passed: readmeValid,
@@ -536,13 +514,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m1/goal-4-docs",
-        message: `M1 documentation verification failed (docExists=${docExists}, scenarios=${docCoversFiveScenarios}, seamsResults=${docCoversSeamsAndResults}, docClean=${docClean}, readmeLines=${readmeLines}, readmeValid=${readmeValid}).`,
-        location: { file: "docs/m1-capture-encode.md", line: 1 },
+        message: `M1 documentation verification failed (${details}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m1-goal-4-docs-and-readme",
-      title: "[#goal-4] M1 documentation and concise README.md cover seams, runbook, benchmarks, and UNVERIFIED gaps",
+      title: "[#goal-4] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m1-verify.mjs",
       line: 454,
       status: passed ? "PASS" : "FAIL",
@@ -552,7 +530,7 @@ async function main() {
     criteriaRows.push([
       "goal-4",
       passed ? "PASS" : "FAIL",
-      `docScenarios=${docCoversFiveScenarios}, seamsResults=${docCoversSeamsAndResults}, docClean=${docClean}, readmeLines=${readmeLines}`,
+      `${details}`,
     ]);
   }
 
