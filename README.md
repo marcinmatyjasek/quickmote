@@ -34,7 +34,7 @@ Quickmote is a lightweight remote desktop application for accessing your own dev
 
 ### Linux and macOS desktop apps
 
-On Linux, run `python3 apps/linux-viewer/quickmote_linux_app.py` or install the launcher with `scripts/install-linux-desktop.sh`. Install `python3-qrcode` for local QR display on Ubuntu. The code and copyable pairing link work without it. Both desktop apps use the artwork and light/dark palette in `apps/desktop/Artwork`.
+On Linux, run `python3 apps/linux-viewer/quickmote_linux_app.py` or install the launcher with `scripts/install-linux-desktop.sh`. Install `python3-qrcode` for local QR display on Ubuntu. The code and copyable pairing link work without it. Both desktop apps use the artwork and light/dark palette in `apps/desktop/Artwork`. To isolate 3/4-finger trackpad gestures from GNOME Wayland without logging out or joining the `input` group, run `sudo ./scripts/setup-linux-touchpad-udev.sh` once (grants `uaccess` only to `/dev/uinput` and physical touchpads, never keyboards).
 
 On the host, open **Pairing code** under **This computer**. This turns on incoming access. On the other computer, choose **Add Device → Pair with Code**. Use **Manual** for an existing trusted device. The device menu (**…**) contains permissions and revocation. Session controls live in the title bar. In Linux full screen, use Ctrl+Alt+Shift+F to return to the window and Ctrl+Alt+Shift+S to toggle diagnostics.
 

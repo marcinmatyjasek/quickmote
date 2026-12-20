@@ -812,9 +812,25 @@ def format_touchpad_gesture_status(status: Any, lang: str = "en") -> str:
             return "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
         return "Limited (grab-fallback — /dev/uinput not writable)"
     if mode == "permission-denied":
+        if getattr(status, "in_input_group_pending_relogin", False):
+            if is_pl:
+                return (
+                    "Brak uprawnień w tej sesji (/dev/input — grupa input wymaga ponownego "
+                    "logowania; od razu bez wylogowania: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+                )
+            return (
+                "Inactive in current session (/dev/input — input group needs re-login; "
+                "apply immediately: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+            )
         if is_pl:
-            return "Brak uprawnień (/dev/input — uruchom: sudo usermod -aG input $USER i zaloguj ponownie)"
-        return "Permission needed (/dev/input — run: sudo usermod -aG input $USER and re-login)"
+            return (
+                "Brak uprawnień (/dev/input — uruchom: sudo ./scripts/setup-linux-touchpad-udev.sh "
+                "lub sudo usermod -aG input $USER i zaloguj ponownie)"
+            )
+        return (
+            "Permission needed (/dev/input — run: sudo ./scripts/setup-linux-touchpad-udev.sh "
+            "or sudo usermod -aG input $USER and re-login)"
+        )
     if mode == "no-touchpad":
         if is_pl:
             return "Tylko GTK (nie wykryto fizycznego gładzika)"

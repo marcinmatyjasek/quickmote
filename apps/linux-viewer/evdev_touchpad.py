@@ -28,6 +28,12 @@ from dataclasses import dataclass
 import errno
 import fcntl
 import glob
+try:
+    import grp
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 import os
 import re
 import select
@@ -172,6 +178,7 @@ class TouchpadCaptureStatus:
     device_name: Optional[str] = None
     needs_input_group: bool = False
     needs_uinput_access: bool = False
+    in_input_group_pending_relogin: bool = False
 
     @property
     def is_isolated(self) -> bool:
@@ -213,6 +220,7 @@ def classify_touchpad_status(
     device_name: Optional[str],
     had_input_permission_error: bool,
     uinput_writable: bool,
+    in_input_group_pending_relogin: bool = False,
 ) -> TouchpadCaptureStatus:
     """Classifies Linux touchpad capture readiness from probed permissions and device discovery."""
     if not platform.startswith("linux"):
@@ -223,6 +231,7 @@ def classify_touchpad_status(
                 mode="permission-denied",
                 needs_input_group=True,
                 needs_uinput_access=not uinput_writable,
+                in_input_group_pending_relogin=in_input_group_pending_relogin,
             )
         return TouchpadCaptureStatus(mode="no-touchpad")
     if uinput_writable:
@@ -451,10 +460,21 @@ class EvdevTouchpadTracker:
 
         if self._proxy_mode:
             if not self._grabbed:
-                if self._pending_grab and count == 0:
-                    self._grabbed = True
-                    self._pending_grab = False
-                    return (True, [], None)
+                if self._pending_grab:
+                    if count == 0:
+                        self._grabbed = True
+                        self._pending_grab = False
+                        return (True, [], None)
+                    if effective_fingers >= 3:
+                        self._grabbed = True
+                        self._pending_grab = False
+                        self._swallowing = True
+                        contacts = (
+                            self._current_qm3t_contacts(effective_fingers) if count >= 1 else None
+                        )
+                        if contacts is not None:
+                            self._emitted_gesture = True
+                        return (True, [], contacts)
                 return (None, [], None)
 
             if effective_fingers >= 3:
@@ -652,7 +672,7 @@ class UinputTouchpadProxy:
             fcntl.ioctl(uinput_fd, UI_DEV_SETUP, setup)
             fcntl.ioctl(uinput_fd, UI_DEV_CREATE)
             # Brief settle so udev/libinput attaches to the proxy before grabbing.
-            time.sleep(0.05)
+            time.sleep(0.10)
             return cls(uinput_fd)
         except OSError as exc:
             err_stream.write(
@@ -698,6 +718,22 @@ def _is_uinput_writable() -> bool:
     try:
         return os.access("/dev/uinput", os.W_OK)
     except OSError:
+        return False
+
+
+def _is_input_group_pending_relogin() -> bool:
+    """Returns True when the user is in /etc/group 'input' but the active session lacks it."""
+    if not sys.platform.startswith("linux") or grp is None or pwd is None:
+        return False
+    try:
+        input_grp = grp.getgrnam("input")
+        pw = pwd.getpwuid(os.getuid())
+        in_etc_group = (pw.pw_gid == input_grp.gr_gid) or (pw.pw_name in input_grp.gr_mem)
+        if not in_etc_group:
+            return False
+        active_groups = set(os.getgroups()) | {os.getgid()}
+        return input_grp.gr_gid not in active_groups
+    except (KeyError, OSError):
         return False
 
 
@@ -804,6 +840,9 @@ def probe_linux_touchpad_status() -> TouchpadCaptureStatus:
         device_name=device_name,
         had_input_permission_error=had_perm_error,
         uinput_writable=_is_uinput_writable(),
+        in_input_group_pending_relogin=(
+            _is_input_group_pending_relogin() if had_perm_error and device_name is None else False
+        ),
     )
 
 
@@ -851,18 +890,28 @@ class EvdevTouchpadReader:
             return False
         found, had_perm_error = find_physical_touchpad()
         if found is None:
+            pending_relogin = _is_input_group_pending_relogin() if had_perm_error else False
             self._status = classify_touchpad_status(
                 platform=sys.platform,
                 device_name=None,
                 had_input_permission_error=had_perm_error,
                 uinput_writable=_is_uinput_writable(),
+                in_input_group_pending_relogin=pending_relogin,
             )
             if had_perm_error:
-                self._err_stream.write(
-                    "Note: 3/4-finger touchpad gesture capture over GNOME Wayland requires "
-                    "read access to /dev/input/event* (run: sudo usermod -aG input $USER "
-                    "and log out/in). 2-finger scroll/pinch and keyboard shortcuts remain active.\n"
-                )
+                if pending_relogin:
+                    self._err_stream.write(
+                        "Note: your user is already in the 'input' group in /etc/group, but this "
+                        "desktop session has not picked it up yet. For immediate 3/4-finger "
+                        "touchpad gesture capture without logging out, run: "
+                        "sudo ./scripts/setup-linux-touchpad-udev.sh (or log out and back in).\n"
+                    )
+                else:
+                    self._err_stream.write(
+                        "Note: 3/4-finger touchpad gesture capture over GNOME Wayland requires "
+                        "touchpad evdev access. Run: sudo ./scripts/setup-linux-touchpad-udev.sh "
+                        "(instant, no logout) or sudo usermod -aG input $USER and log out/in.\n"
+                    )
                 self._err_stream.flush()
             return False
 

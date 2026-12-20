@@ -1071,6 +1071,17 @@ class TestAppCliAndSelfTest(unittest.TestCase):
         pl_text = app_core.format_app_touchpad_status("pl", perm)
         self.assertIn("usermod -aG input", en_text)
         self.assertIn("usermod -aG input", pl_text)
+        self.assertIn("setup-linux-touchpad-udev.sh", en_text)
+        self.assertIn("setup-linux-touchpad-udev.sh", pl_text)
+
+        relogin = ev.TouchpadCaptureStatus(
+            mode="permission-denied",
+            needs_input_group=True,
+            needs_uinput_access=False,
+            in_input_group_pending_relogin=True,
+        )
+        self.assertIn("setup-linux-touchpad-udev.sh", app_core.format_app_touchpad_status("en", relogin))
+        self.assertIn("setup-linux-touchpad-udev.sh", app_core.format_app_touchpad_status("pl", relogin))
 
         proxy = ev.TouchpadCaptureStatus(mode="uinput-proxy", device_name="ELAN Touchpad")
         self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("en", proxy))

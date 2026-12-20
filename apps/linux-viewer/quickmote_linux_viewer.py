@@ -823,6 +823,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._window: Any = None
             self._picture: Any = None
             self._status_label: Any = None
+            self._touchpad_notice_box: Any = None
             self._stream_status: Any = None
             self._hud_revealer: Any = None
             self._hud_label: Any = None
@@ -917,6 +918,15 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 padding: 10px 16px;
                 font-size: 14px;
             }
+            .quickmote-touchpad-notice {
+                color: #f7e6c4;
+                background-color: rgba(34, 24, 12, 0.90);
+                border: 1px solid rgba(232, 160, 21, 0.45);
+                border-radius: 8px;
+                padding: 8px 12px;
+                margin: 12px;
+                font-size: 12px;
+            }
             """
             provider = Gtk.CssProvider()
             if hasattr(provider, "load_from_string"):
@@ -938,6 +948,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             window.set_default_size(1280, 720)
             window.add_css_class("quickmote-window")
             window.connect("notify::is-active", self._on_window_active_changed)
+            window.connect("notify::fullscreened", self._on_window_fullscreened_changed)
             window.connect("close-request", self._on_close_request)
             self._window = window
 
@@ -992,6 +1003,30 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 if started:
                     self._evdev_touchpad = evdev_reader
                     self._sync_evdev_touchpad()
+                elif (
+                    self._touchpad_status is not None
+                    and self._touchpad_status.mode == "permission-denied"
+                ):
+                    notice = Gtk.Box(spacing=8)
+                    notice.set_halign(Gtk.Align.CENTER)
+                    notice.set_valign(Gtk.Align.END)
+                    notice.add_css_class("quickmote-touchpad-notice")
+                    notice_label = Gtk.Label(
+                        label=f"{loc.trackpad_gestures}: "
+                        f"{format_touchpad_gesture_status(self._touchpad_status, loc.language)}"
+                    )
+                    notice_label.set_wrap(True)
+                    notice_label.set_max_width_chars(80)
+                    notice.append(notice_label)
+                    dismiss_btn = Gtk.Button(
+                        icon_name="window-close-symbolic",
+                        focusable=False,
+                        css_classes=["flat"],
+                    )
+                    dismiss_btn.connect("clicked", lambda _: notice.set_visible(False))
+                    notice.append(dismiss_btn)
+                    overlay.add_overlay(notice)
+                    self._touchpad_notice_box = notice
                 if self._hud_visible:
                     self._refresh_hud()
             if not self._reader_started:
@@ -1516,6 +1551,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         ) -> None:
             if input_writer is None:
                 return
+            if self._pointer_widget_pos is None:
+                self._pointer_widget_pos = (float(x), float(y))
+                self._sync_evdev_touchpad()
             button_name = gdk_button_to_mouse_button(int(gesture.get_current_button()))
             if button_name is None:
                 return
@@ -1765,6 +1803,16 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._sync_evdev_touchpad()
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
+
+        def _on_window_fullscreened_changed(self, window: Any, _pspec: Any) -> None:
+            is_fs = bool(window.is_fullscreen())
+            if is_fs != self._is_fullscreen:
+                self._is_fullscreen = is_fs
+                if self._fullscreen_btn is not None:
+                    self._fullscreen_btn.set_label(
+                        loc.exit_fullscreen if is_fs else loc.fullscreen
+                    )
+            self._sync_evdev_touchpad()
 
         def _on_close_request(self, _window: Any) -> bool:
             if self._evdev_touchpad is not None:

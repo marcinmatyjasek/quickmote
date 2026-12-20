@@ -1013,10 +1013,20 @@ def format_app_touchpad_status(lang: str, status: Any) -> str:
             else "Limited (grab-fallback — /dev/uinput not writable)"
         )
     if mode == "permission-denied":
+        if getattr(status, "in_input_group_pending_relogin", False):
+            return (
+                "Brak uprawnień w tej sesji (/dev/input — grupa input wymaga ponownego "
+                "logowania; od razu bez wylogowania: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+                if is_pl
+                else "Inactive in current session (/dev/input — input group needs re-login; "
+                "apply immediately: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+            )
         return (
-            "Brak uprawnień (/dev/input — uruchom: sudo usermod -aG input $USER i zaloguj ponownie)"
+            "Brak uprawnień (/dev/input — uruchom: sudo ./scripts/setup-linux-touchpad-udev.sh "
+            "lub sudo usermod -aG input $USER i zaloguj ponownie)"
             if is_pl
-            else "Permission needed (/dev/input — run: sudo usermod -aG input $USER and re-login)"
+            else "Permission needed (/dev/input — run: sudo ./scripts/setup-linux-touchpad-udev.sh "
+            "or sudo usermod -aG input $USER and re-login)"
         )
     if mode == "no-touchpad":
         return (

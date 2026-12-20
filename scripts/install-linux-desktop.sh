@@ -83,3 +83,5 @@ fi
 echo "Installed Quickmote desktop launcher: ${DESKTOP_FILE}"
 echo "Launch from your application menu or run:"
 echo "  python3 \"${APP_SCRIPT}\""
+echo "To isolate 3/4-finger Linux trackpad gestures on Wayland immediately (no logout required):"
+echo "  sudo \"${REPO_ROOT}/scripts/setup-linux-touchpad-udev.sh\""

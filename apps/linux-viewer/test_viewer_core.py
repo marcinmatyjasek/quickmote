@@ -2451,6 +2451,70 @@ class TestLinuxToMacTrackpadGestures(unittest.TestCase):
         self.assertIn("Gesty gładzika:", hud_pl)
         self.assertIn("uinput-proxy", hud_pl)
 
+        # Pending-relogin status (user already in /etc/group 'input' but session lacks it)
+        relogin_status = ev.classify_touchpad_status(
+            platform="linux",
+            device_name=None,
+            had_input_permission_error=True,
+            uinput_writable=True,
+            in_input_group_pending_relogin=True,
+        )
+        self.assertTrue(relogin_status.in_input_group_pending_relogin)
+        self.assertIn(
+            "setup-linux-touchpad-udev.sh",
+            viewer_core.format_touchpad_gesture_status(relogin_status, "en"),
+        )
+        self.assertIn(
+            "setup-linux-touchpad-udev.sh",
+            viewer_core.format_touchpad_gesture_status(relogin_status, "pl"),
+        )
+
+    def test_evdev_tracker_grabs_immediately_when_three_fingers_land_during_pending_grab(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+
+        tracker = ev.EvdevTouchpadTracker(
+            min_x=0, max_x=1000, min_y=0, max_y=1000, proxy_mode=True
+        )
+        # Finger 1 is already touching before window becomes active.
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 1)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 400)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+
+        grab, _, _ = tracker.set_active(True)
+        self.assertIsNone(grab)
+        self.assertFalse(tracker.is_grabbed)
+
+        # Two more fingers land without lifting finger 1 -> must grab and swallow immediately.
+        for slot, x in ((1, 500), (2, 600)):
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 1)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+        grab_now, proxy_ev, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIs(grab_now, True)
+        self.assertTrue(tracker.is_grabbed)
+        self.assertTrue(tracker.is_swallowing)
+        self.assertEqual(proxy_ev, [])
+        assert contacts is not None
+        self.assertEqual(len(contacts), 3)
+
+    def test_touchpad_udev_setup_script_orders_rule_before_73_seat_late(self) -> None:
+        script_path = (
+            Path(__file__).resolve().parents[2]
+            / "scripts"
+            / "setup-linux-touchpad-udev.sh"
+        )
+        content = script_path.read_text(encoding="utf-8")
+        # systemd's 73-seat-late.rules executes RUN{builtin}+="uaccess"; our rule must run
+        # after 60-input-id.rules (ID_INPUT_TOUCHPAD=1) and strictly before 73-seat-late.rules.
+        self.assertIn('/etc/udev/rules.d/70-quickmote-touchpad.rules', content)
+        self.assertIn('ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"', content)
+        self.assertIn('KERNEL=="uinput", MODE="0660", TAG+="uaccess"', content)
+
 
 if __name__ == "__main__":
     unittest.main()
