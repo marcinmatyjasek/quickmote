@@ -1050,6 +1050,32 @@ class TestAppCliAndSelfTest(unittest.TestCase):
         self.assertIn("Error: Wayland portal capture failed", msg)
         self.assertIn("Hint: grant ScreenCast permission", msg)
 
+    def test_touchpad_diagnostics_strings_and_formatter_en_pl(self) -> None:
+        import evdev_touchpad as ev
+
+        self.assertEqual(
+            app_core.AppLocalization.for_language("en").t("diag_touchpad_gestures"),
+            "Trackpad Gestures",
+        )
+        self.assertEqual(
+            app_core.AppLocalization.for_language("pl").t("diag_touchpad_gestures"),
+            "Gesty gładzika",
+        )
+
+        perm = ev.TouchpadCaptureStatus(
+            mode="permission-denied",
+            needs_input_group=True,
+            needs_uinput_access=True,
+        )
+        en_text = app_core.format_app_touchpad_status("en", perm)
+        pl_text = app_core.format_app_touchpad_status("pl", perm)
+        self.assertIn("usermod -aG input", en_text)
+        self.assertIn("usermod -aG input", pl_text)
+
+        proxy = ev.TouchpadCaptureStatus(mode="uinput-proxy", device_name="ELAN Touchpad")
+        self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("en", proxy))
+        self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("pl", proxy))
+
 
 if __name__ == "__main__":
     unittest.main()

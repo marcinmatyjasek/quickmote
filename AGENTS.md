@@ -40,6 +40,7 @@ Checks configured in `proofly.config.json`:
 - `m5-verify` — runtime M5 macOS host (`ScreenCaptureKit` capture, `CGEvent` input injection, Linux-to-macOS keymap/Polish translation, native Linux GTK4 viewer, live `verify-macos`, M5 docs) & Change Goal verification (`scripts/proofly/m5-verify.mjs`, runs after all core checks pass)
 - `m6-verify` — runtime M6 Complete MVP (persistent/portable mutual-TLS identity, single-use pairing, trust/permissions/revocation, 2-min auto-reconnect & host state restoration, QUIC clipboard sync, Tailscale peer catalog, MVP CLI & live `verify-mvp`, M6 docs) & Change Goal verification (`scripts/proofly/m6-verify.mjs`, runs after all core checks pass)
 - `stream-quality-verify` — runtime real-path streaming quality verification (`scripts/proofly/stream-quality-verify.mjs`: lazy-serve post-auth `Welcome` negotiation, native-resolution GUI builders, auto bitrate scaling, `ClientBackpressure` ABR isolation, Linux FFmpeg HEVC decoder args, and honest cross-host `UNVERIFIED` reporting)
+- `linux-gestures-verify` — runtime Linux-to-macOS trackpad gestures verification (`scripts/proofly/linux-gestures-verify.mjs`: 2-slot and multi-slot evdev capture, fullscreen activation, GTK4 pinch/swipe anchor synthesis, macOS staggered-lift planning, end-to-end Python→`QM3T`→Rust contract, EN/PL Linux HUD/app diagnostics, and honest dual-host `UNVERIFIED` reporting)
 
 Treat `UNVERIFIED` honestly — report it with the reason instead of treating it as a pass.
 

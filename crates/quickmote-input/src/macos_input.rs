@@ -596,10 +596,13 @@ impl MacOsEventPlanner {
         };
 
         if self.touchpad_gesture.active_finger_count != count {
+            let preserve_swipe_lock = self.touchpad_gesture.active_finger_count >= 3
+                && count >= 3
+                && self.touchpad_gesture.swipe_triggered;
             self.touchpad_gesture.active_finger_count = count;
             self.touchpad_gesture.start_centroid = centroid;
             self.touchpad_gesture.start_spread = spread;
-            self.touchpad_gesture.swipe_triggered = false;
+            self.touchpad_gesture.swipe_triggered = preserve_swipe_lock;
             self.touchpad_gesture.pinch_steps_emitted = 0;
             return Vec::new();
         }

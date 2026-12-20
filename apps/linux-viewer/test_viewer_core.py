@@ -2171,5 +2171,286 @@ class TestReviewFixesLinuxViewer(unittest.TestCase):
         self.assertFalse(ctypes_called)
 
 
+class TestLinuxToMacTrackpadGestures(unittest.TestCase):
+    """TDD coverage for Linux-to-macOS trackpad gestures (evdev, GTK4, HUD, diagnostics)."""
+
+    def test_evdev_tracker_handles_two_slot_touchpad_with_held_tripletap_and_quadtap(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+
+        for proxy_mode in (True, False):
+            tracker = ev.EvdevTouchpadTracker(
+                min_x=0, max_x=1000, min_y=0, max_y=1000, proxy_mode=proxy_mode
+            )
+            tracker.set_active(True)
+
+            # Frame 1: 2 hardware MT slots + BTN_TOOL_TRIPLETAP=1 (semi-MT / 2-slot touchpad)
+            for slot, x in ((0, 400), (1, 600)):
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 10)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 700)
+            tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_TRIPLETAP, 1)
+            grab, _, contacts1 = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+            if not proxy_mode:
+                self.assertIs(grab, True)
+            self.assertTrue(tracker.is_swallowing)
+            assert contacts1 is not None
+            self.assertEqual(len(contacts1), 3)
+            # Centroid y should match 0.70 (~45875)
+            avg_y1 = sum(c[2] for c in contacts1) / len(contacts1)
+            self.assertAlmostEqual(avg_y1, round(0.70 * 65535), delta=2)
+
+            # Frame 2: fingers move up WITHOUT repeating BTN_TOOL_TRIPLETAP (evdev only emits changes)
+            for slot in (0, 1):
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 450)
+            _, proxy_ev2, contacts2 = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+            self.assertEqual(proxy_ev2, [])
+            assert contacts2 is not None
+            self.assertEqual(len(contacts2), 3)
+            avg_y2 = sum(c[2] for c in contacts2) / len(contacts2)
+            self.assertAlmostEqual(avg_y2, round(0.45 * 65535), delta=2)
+
+            # Frame 3: upgrade to BTN_TOOL_QUADTAP=1 while moving -> emits 4 contacts
+            tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_TRIPLETAP, 0)
+            tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_QUADTAP, 1)
+            for slot in (0, 1):
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 400)
+            _, _, contacts3 = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+            assert contacts3 is not None
+            self.assertEqual(len(contacts3), 4)
+
+            # Frame 4: fingers lift + BTN_TOOL_QUADTAP=0 -> emits lift [] and exits swallow
+            tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_QUADTAP, 0)
+            for slot in (0, 1):
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+                tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+            grab_end, _, contacts_end = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+            self.assertEqual(contacts_end, [])
+            self.assertFalse(tracker.is_swallowing)
+            if not proxy_mode:
+                self.assertIs(grab_end, False)
+
+    def test_evdev_tracker_initial_slot_pre_tracking_coords_and_grab_failure_rollback(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+
+        tracker = ev.EvdevTouchpadTracker(
+            min_x=0, max_x=1000, min_y=0, max_y=1000, proxy_mode=True, initial_slot=2
+        )
+        grab, _, _ = tracker.set_active(True)
+        self.assertIs(grab, True)
+        self.assertTrue(tracker.is_grabbed)
+
+        # If EVIOCGRAB ioctl fails, rolling back prevents proxy duplication of 1-finger frames.
+        tracker.on_grab_failed()
+        self.assertFalse(tracker.is_grabbed)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 50)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 250)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 750)
+        _, proxy_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertEqual(proxy_ev, [])
+
+        # Re-enable after lift and verify out-of-order X/Y before TRACKING_ID preserves coordinates.
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        grab2, _, _ = tracker.set_active(True)
+        self.assertIs(grab2, True)
+
+        # Slot-less events target initial_slot=2; X/Y before TRACKING_ID must not fall back to midpoint.
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 200)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 800)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 60)
+        for slot, x, y in ((0, 100, 800), (1, 300, 800)):
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, y)
+            tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 61 + slot)
+        _, _, contacts = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        assert contacts is not None
+        self.assertEqual(len(contacts), 3)
+        # Slot 2 had (200, 800) -> x_norm ~ 13107, y_norm ~ 52428 (NOT 32768 midpoint)
+        self.assertAlmostEqual(contacts[2][1], round(0.20 * 65535), delta=2)
+        self.assertAlmostEqual(contacts[2][2], round(0.80 * 65535), delta=2)
+
+    def test_touchpad_candidate_selection_and_status_probe(self) -> None:
+        import evdev_touchpad as ev
+
+        candidates = [
+            ev.TouchpadDeviceCandidate(
+                path="/dev/input/event10",
+                name="ELAN Touchpad",
+                min_x=0,
+                max_x=3000,
+                min_y=0,
+                max_y=2000,
+                has_pointer_prop=True,
+                has_direct_prop=False,
+                has_tripletap=True,
+            ),
+            ev.TouchpadDeviceCandidate(
+                path="/dev/input/event2",
+                name="ELAN Touchscreen",
+                min_x=0,
+                max_x=4000,
+                min_y=0,
+                max_y=2500,
+                has_pointer_prop=False,
+                has_direct_prop=True,
+                has_tripletap=True,
+            ),
+            ev.TouchpadDeviceCandidate(
+                path="/dev/input/event3",
+                name="Synaptics TouchPad",
+                min_x=0,
+                max_x=2000,
+                min_y=0,
+                max_y=1500,
+                has_pointer_prop=True,
+                has_direct_prop=False,
+                has_tripletap=True,
+            ),
+        ]
+        selected = ev.select_physical_touchpad_candidate(candidates)
+        assert selected is not None
+        # Must ignore INPUT_PROP_DIRECT touchscreen (event2) and sort numerically (event3 < event10).
+        self.assertEqual(selected.path, "/dev/input/event3")
+
+        # Pure status classification across all permission/capability combinations
+        st_perm = ev.classify_touchpad_status(
+            platform="linux",
+            device_name=None,
+            had_input_permission_error=True,
+            uinput_writable=False,
+        )
+        self.assertEqual(st_perm.mode, "permission-denied")
+        self.assertTrue(st_perm.needs_input_group)
+        self.assertTrue(st_perm.needs_uinput_access)
+
+        st_fallback = ev.classify_touchpad_status(
+            platform="linux",
+            device_name="Synaptics TouchPad",
+            had_input_permission_error=False,
+            uinput_writable=False,
+        )
+        self.assertEqual(st_fallback.mode, "grab-fallback")
+        self.assertFalse(st_fallback.needs_input_group)
+        self.assertTrue(st_fallback.needs_uinput_access)
+
+        st_proxy = ev.classify_touchpad_status(
+            platform="linux",
+            device_name="Synaptics TouchPad",
+            had_input_permission_error=False,
+            uinput_writable=True,
+        )
+        self.assertEqual(st_proxy.mode, "uinput-proxy")
+        self.assertFalse(st_proxy.needs_input_group)
+        self.assertFalse(st_proxy.needs_uinput_access)
+
+    def test_touchpad_synthesizer_prepends_anchor_when_update_arrives_without_begin(
+        self,
+    ) -> None:
+        synth = TouchpadGestureSynthesizer()
+
+        # Pinch update without prior begin must emit [baseline_anchor(0.30), scaled_frame(0.36)]
+        pinch_frames = synth.on_pinch_frames("update", 1.20)
+        self.assertEqual(len(pinch_frames), 2)
+        anchor_spread = (pinch_frames[0][1][1] - pinch_frames[0][0][1]) / 65535.0
+        scaled_spread = (pinch_frames[1][1][1] - pinch_frames[1][0][1]) / 65535.0
+        self.assertAlmostEqual(anchor_spread, 0.30, places=2)
+        self.assertAlmostEqual(scaled_spread, 0.36, places=2)
+
+        # Subsequent update emits only one frame (already active)
+        next_pinch = synth.on_pinch_frames("update", 1.40)
+        self.assertEqual(len(next_pinch), 1)
+        self.assertEqual(synth.on_pinch_frames("end", 1.40), [[]])
+        self.assertEqual(synth.on_pinch_frames("end", 1.0), [])
+
+        # Swipe update without prior begin must emit [neutral_anchor(0.5, 0.5), moved_frame]
+        swipe_frames = synth.on_swipe_frames("update", 3, 0.0, -40.0)
+        self.assertEqual(len(swipe_frames), 2)
+        self.assertEqual(len(swipe_frames[0]), 3)
+        self.assertAlmostEqual(swipe_frames[0][0][2] / 65535.0, 0.50, places=2)
+        self.assertAlmostEqual(swipe_frames[1][0][2] / 65535.0, 0.40, places=2)
+        self.assertEqual(synth.on_swipe_frames("end", 3, 0.0, 0.0), [[]])
+
+    def test_evdev_activation_policy_supports_fullscreen_and_hud_diagnostics_en_pl(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+        import quickmote_linux_viewer
+
+        # Fullscreen activates evdev capture even before pointer_enter fires on picture.
+        self.assertTrue(
+            viewer_core.should_activate_evdev_touchpad(
+                window_active=True,
+                keyboard_captured=True,
+                is_fullscreen=True,
+                pointer_inside=False,
+            )
+        )
+        # Windowed mode still requires pointer inside window so local gestures outside stay intact.
+        self.assertFalse(
+            viewer_core.should_activate_evdev_touchpad(
+                window_active=True,
+                keyboard_captured=True,
+                is_fullscreen=False,
+                pointer_inside=False,
+            )
+        )
+        self.assertTrue(
+            viewer_core.should_activate_evdev_touchpad(
+                window_active=True,
+                keyboard_captured=True,
+                is_fullscreen=False,
+                pointer_inside=True,
+            )
+        )
+        self.assertFalse(
+            viewer_core.should_activate_evdev_touchpad(
+                window_active=True,
+                keyboard_captured=False,
+                is_fullscreen=True,
+                pointer_inside=True,
+            )
+        )
+
+        perm_status = ev.TouchpadCaptureStatus(
+            mode="permission-denied",
+            needs_input_group=True,
+            needs_uinput_access=True,
+        )
+        proxy_status = ev.TouchpadCaptureStatus(
+            mode="uinput-proxy", device_name="ELAN Touchpad"
+        )
+        hud_en = quickmote_linux_viewer.format_diagnostics_text(
+            telemetry=None,
+            loc=Localization.for_language("en"),
+            rendered_frames=0,
+            input_enabled=True,
+            keyboard_captured=True,
+            local_input_events=0,
+            touchpad_status=perm_status,
+        )
+        self.assertIn("Trackpad gestures:", hud_en)
+        self.assertIn("usermod -aG input", hud_en)
+
+        hud_pl = quickmote_linux_viewer.format_diagnostics_text(
+            telemetry=None,
+            loc=Localization.for_language("pl"),
+            rendered_frames=0,
+            input_enabled=True,
+            keyboard_captured=True,
+            local_input_events=0,
+            touchpad_status=proxy_status,
+        )
+        self.assertIn("Gesty gładzika:", hud_pl)
+        self.assertIn("uinput-proxy", hud_pl)
+
+
 if __name__ == "__main__":
     unittest.main()

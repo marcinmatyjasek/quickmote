@@ -27,7 +27,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from evdev_touchpad import EvdevTouchpadReader  # noqa: E402
+from evdev_touchpad import EvdevTouchpadReader, TouchpadCaptureStatus  # noqa: E402
 from viewer_core import (  # noqa: E402
     DecodedNv12Frame,
     EncodedVideoFrame,
@@ -51,6 +51,7 @@ from viewer_core import (  # noqa: E402
     ViewportState,
     bgra_viewport_slice_bounds,
     format_diagnostics_overlay,
+    format_touchpad_gesture_status,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized_viewport,
@@ -60,6 +61,7 @@ from viewer_core import (  # noqa: E402
     run_self_test,
     scroll_deltas_to_120,
     select_gst_decoder_spec,
+    should_activate_evdev_touchpad,
     should_auto_fit_height,
     xkb_hardware_keycode_to_evdev,
 )
@@ -97,6 +99,7 @@ def format_diagnostics_text(
     input_enabled: bool,
     keyboard_captured: bool,
     local_input_events: int,
+    touchpad_status: Optional[TouchpadCaptureStatus] = None,
 ) -> str:
     """Formats the toggleable Diagnostics HUD content in English or Polish."""
     if not input_enabled:
@@ -117,8 +120,12 @@ def format_diagnostics_text(
         f"{loc.rendered_frames}: {rendered_frames}",
         f"{loc.input_control}: {input_state}",
         f"{loc.input_events_sent}: {events_sent}",
-        loc.shortcut_hint,
     ]
+    if input_enabled and touchpad_status is not None:
+        lines.append(
+            f"{loc.trackpad_gestures}: {format_touchpad_gesture_status(touchpad_status, loc.language)}"
+        )
+    lines.append(loc.shortcut_hint)
     return "\n".join(lines)
 
 
@@ -853,6 +860,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
             self._evdev_touchpad: Optional[EvdevTouchpadReader] = None
+            self._touchpad_status: Optional[TouchpadCaptureStatus] = (
+                TouchpadCaptureStatus(mode="gtk-only") if config.enable_input else None
+            )
+            self._legacy_pinch_active = False
             self._last_multi_gesture_ts = 0.0
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
@@ -976,9 +987,13 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             window.present()
             if config.enable_input and self._evdev_touchpad is None:
                 evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
-                if evdev_reader.start():
+                started = evdev_reader.start()
+                self._touchpad_status = evdev_reader.status
+                if started:
                     self._evdev_touchpad = evdev_reader
                     self._sync_evdev_touchpad()
+                if self._hud_visible:
+                    self._refresh_hud()
             if not self._reader_started:
                 self._reader_started = True
                 reader = threading.Thread(
@@ -1099,10 +1114,11 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 zoom.connect("cancel", self._on_zoom_end)
                 picture.add_controller(zoom)
 
-                # Native Wayland/X11 3/4-finger touchpad swipe -> QM3T
+                # Native Wayland/X11 3/4-finger swipe & 2-finger pinch -> QM3T in CAPTURE phase
                 # Note: PyGObject marshals Gtk.EventControllerLegacy::event's GdkEvent arg as
                 # None on some GTK4 builds, so _on_legacy_event reads ctrl.get_current_event().
                 legacy = Gtk.EventControllerLegacy()
+                legacy.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                 legacy.connect("event", self._on_legacy_event)
                 picture.add_controller(legacy)
 
@@ -1288,6 +1304,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 input_enabled=config.enable_input,
                 keyboard_captured=self._keyboard_captured,
                 local_input_events=local_events,
+                touchpad_status=self._touchpad_status,
             )
             self._hud_label.set_label(text)
 
@@ -1449,7 +1466,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             window_active = bool(self._window is not None and self._window.is_active())
             pointer_inside = self._pointer_widget_pos is not None
             self._evdev_touchpad.set_window_active(
-                window_active and self._keyboard_captured and pointer_inside
+                should_activate_evdev_touchpad(
+                    window_active=window_active,
+                    keyboard_captured=self._keyboard_captured,
+                    is_fullscreen=self._is_fullscreen,
+                    pointer_inside=pointer_inside,
+                )
             )
 
         def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
@@ -1560,14 +1582,38 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             input_writer.write_packet(pkt)
             return True
 
-        def _on_zoom_begin(self, _gesture: Any, _sequence: Any) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("begin", 1.0))
+        def _emit_touchpad_frame_sequence(
+            self, frames: Sequence[list[tuple[int, int, int]]]
+        ) -> bool:
+            emitted = False
+            for contacts in frames:
+                if self._emit_touchpad_contacts(contacts):
+                    emitted = True
+            return emitted
+
+        def _on_zoom_begin(self, gesture: Any, _sequence: Any) -> None:
+            if not self._keyboard_captured or self._legacy_pinch_active:
+                return
+            set_state = getattr(gesture, "set_state", None)
+            claimed = getattr(getattr(Gtk, "EventSequenceState", None), "CLAIMED", None)
+            if callable(set_state) and claimed is not None:
+                try:
+                    set_state(claimed)
+                except Exception:
+                    pass
+            self._emit_touchpad_frame_sequence(touchpad_synth.on_pinch_frames("begin", 1.0))
 
         def _on_zoom_scale_changed(self, _gesture: Any, scale: float) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("update", float(scale)))
+            if not self._keyboard_captured or self._legacy_pinch_active:
+                return
+            self._emit_touchpad_frame_sequence(
+                touchpad_synth.on_pinch_frames("update", float(scale))
+            )
 
         def _on_zoom_end(self, _gesture: Any, _sequence: Any) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("end", 1.0))
+            if self._legacy_pinch_active:
+                return
+            self._emit_touchpad_frame_sequence(touchpad_synth.on_pinch_frames("end", 1.0))
 
         def _touchpad_phase_name(self, phase: Any) -> str:
             if phase == Gdk.TouchpadGesturePhase.BEGIN:
@@ -1581,19 +1627,31 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             return ""
 
         def _on_legacy_event(self, ctrl: Any, event: Any) -> bool:
-            if input_writer is None:
+            if input_writer is None or not self._keyboard_captured:
                 return False
             ev = event if event is not None else ctrl.get_current_event()
             if ev is None:
                 return False
             ev_type = ev.get_event_type()
-            if ev_type != Gdk.EventType.TOUCHPAD_SWIPE:
-                return False
-            phase = self._touchpad_phase_name(ev.get_gesture_phase())
-            n_fingers = int(ev.get_n_fingers())
-            dx, dy = ev.get_deltas()
-            contacts = touchpad_synth.on_swipe(phase, n_fingers, float(dx), float(dy))
-            return self._emit_touchpad_contacts(contacts)
+            if ev_type == Gdk.EventType.TOUCHPAD_SWIPE:
+                phase = self._touchpad_phase_name(ev.get_gesture_phase())
+                n_fingers = int(ev.get_n_fingers())
+                dx, dy = ev.get_deltas()
+                frames = touchpad_synth.on_swipe_frames(phase, n_fingers, float(dx), float(dy))
+                return self._emit_touchpad_frame_sequence(frames)
+            if ev_type == Gdk.EventType.TOUCHPAD_PINCH:
+                n_fingers = int(ev.get_n_fingers())
+                if n_fingers != 2:
+                    return False
+                phase = self._touchpad_phase_name(ev.get_gesture_phase())
+                scale = float(ev.get_pinch_scale())
+                if phase in ("begin", "update"):
+                    self._legacy_pinch_active = True
+                elif phase in ("end", "cancel"):
+                    self._legacy_pinch_active = False
+                frames = touchpad_synth.on_pinch_frames(phase, scale)
+                return self._emit_touchpad_frame_sequence(frames)
+            return False
 
         def _gdk_modifiers(self, state: Any) -> int:
             mod5 = getattr(Gdk.ModifierType, "MOD5_MASK", 0)
@@ -1688,6 +1746,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         def _emit_release_all(self) -> None:
             self._stop_edge_pan_timer()
             self._stop_pointer_flush_timer()
+            self._legacy_pinch_active = False
             touchpad_synth.reset()
             self._pressed_evdev_keys.clear()
             if input_writer is not None:
@@ -1741,6 +1800,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._is_fullscreen = True
                 if self._fullscreen_btn is not None:
                     self._fullscreen_btn.set_label(loc.exit_fullscreen)
+            self._sync_evdev_touchpad()
 
         def _toggle_diagnostics(self) -> None:
             self._hud_visible = not self._hud_visible

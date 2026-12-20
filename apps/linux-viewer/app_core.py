@@ -763,6 +763,7 @@ _EN_STRINGS: dict[str, str] = {
     "diag_platform": "Platform",
     "diag_encoders": "Video Encoders",
     "diag_decoders": "Video Decoders",
+    "diag_touchpad_gestures": "Trackpad Gestures",
     "diag_tailscale": "Tailscale",
     "diag_rss_mb": "Process RSS",
     "diag_binary_mb": "Binary Size",
@@ -911,6 +912,7 @@ _PL_STRINGS: dict[str, str] = {
     "diag_platform": "Platforma",
     "diag_encoders": "Enkodery wideo",
     "diag_decoders": "Dekodery wideo",
+    "diag_touchpad_gestures": "Gesty gładzika",
     "diag_tailscale": "Tailscale",
     "diag_rss_mb": "Pamięć RSS procesu",
     "diag_binary_mb": "Rozmiar binarki",
@@ -989,6 +991,44 @@ _PL_STRINGS: dict[str, str] = {
     "err_missing_fields": "Wypełnij wszystkie wymagane pola.",
     "err_no_tailscale_ip": "Nie wykryto lokalnego adresu IPv4 Tailscale. Włącz 'Zezwól na loopback' w Ustawieniach lub uruchom Tailscale.",
 }
+
+
+def format_app_touchpad_status(lang: str, status: Any) -> str:
+    """Formats Linux touchpad gesture capture status for the desktop app Diagnostics view."""
+    mode = getattr(status, "mode", "gtk-only")
+    device = getattr(status, "device_name", None)
+    is_pl = lang.strip().lower() == "pl"
+
+    if mode == "uinput-proxy":
+        suffix = f" ({device})" if device else ""
+        return (
+            f"Aktywne (uinput-proxy{suffix})"
+            if is_pl
+            else f"Active (uinput-proxy{suffix})"
+        )
+    if mode == "grab-fallback":
+        return (
+            "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
+            if is_pl
+            else "Limited (grab-fallback — /dev/uinput not writable)"
+        )
+    if mode == "permission-denied":
+        return (
+            "Brak uprawnień (/dev/input — uruchom: sudo usermod -aG input $USER i zaloguj ponownie)"
+            if is_pl
+            else "Permission needed (/dev/input — run: sudo usermod -aG input $USER and re-login)"
+        )
+    if mode == "no-touchpad":
+        return (
+            "Tylko GTK (nie wykryto fizycznego gładzika)"
+            if is_pl
+            else "GTK only (no physical touchpad detected)"
+        )
+    return (
+        "Tylko GTK (2-palcowy pinch/scroll)"
+        if is_pl
+        else "GTK only (2-finger pinch/scroll)"
+    )
 
 
 @dataclass(frozen=True)

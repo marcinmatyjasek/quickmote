@@ -40,6 +40,7 @@ from app_core import (  # noqa: E402
     VALID_RESOLUTION_SCALES,
     default_host_name,
     detect_local_tailscale_ipv4,
+    format_app_touchpad_status,
     load_settings,
     normalize_remote_address,
     parse_app_cli_args,
@@ -57,6 +58,9 @@ from app_core import (  # noqa: E402
     save_settings,
     split_and_filter_devices,
 )
+
+
+from evdev_touchpad import probe_linux_touchpad_status  # noqa: E402
 
 
 ARTWORK = Path(_SCRIPT_DIR).parent / "desktop" / "Artwork"
@@ -1183,6 +1187,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             lower = Gtk.Box(spacing=14, homogeneous=True)
             self._diag_box.append(upper)
             self._diag_box.append(lower)
+            touchpad_text = format_app_touchpad_status(
+                self._settings.lang, probe_linux_touchpad_status()
+            )
             card(
                 upper,
                 "diag_platform",
@@ -1190,6 +1197,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     ("diag_platform", diag.platform),
                     ("diag_encoders", ", ".join(diag.encoder_capabilities) or "—"),
                     ("diag_decoders", ", ".join(diag.decoder_capabilities) or "—"),
+                    ("diag_touchpad_gestures", touchpad_text),
                 ],
             )
             ts = diag.tailscale

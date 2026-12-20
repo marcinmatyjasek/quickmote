@@ -684,58 +684,78 @@ class TouchpadGestureSynthesizer:
         self._swipe_cum_dy = 0.0
         self._pinch_active = False
 
-    def on_pinch(self, phase: str, scale: float) -> Optional[list[tuple[int, int, int]]]:
-        """Handles a touchpad pinch gesture event and returns ``QM3T`` contacts or ``None``."""
+    def on_pinch_frames(
+        self, phase: str, scale: float
+    ) -> list[list[tuple[int, int, int]]]:
+        """Handles a pinch event and returns ordered ``QM3T`` contact frames (with baseline anchor)."""
         if phase == "begin":
             self._pinch_active = True
-            return self._pinch_contacts(_PINCH_BASE_SPREAD)
+            return [self._pinch_contacts(_PINCH_BASE_SPREAD)]
         if phase == "update":
+            frames: list[list[tuple[int, int, int]]] = []
             if not self._pinch_active:
                 self._pinch_active = True
+                frames.append(self._pinch_contacts(_PINCH_BASE_SPREAD))
             safe_scale = scale if math.isfinite(scale) and scale > 0.0 else 1.0
             spread = max(0.04, min(0.90, _PINCH_BASE_SPREAD * safe_scale))
-            return self._pinch_contacts(spread)
+            frames.append(self._pinch_contacts(spread))
+            return frames
         if phase in ("end", "cancel"):
             was_active = self._pinch_active
             self._pinch_active = False
-            return [] if was_active else None
-        return None
+            return [[]] if was_active else []
+        return []
 
-    def on_swipe(
+    def on_pinch(self, phase: str, scale: float) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a touchpad pinch gesture event and returns ``QM3T`` contacts or ``None``."""
+        frames = self.on_pinch_frames(phase, scale)
+        return frames[-1] if frames else None
+
+    def on_swipe_frames(
         self, phase: str, n_fingers: int, dx: float, dy: float
-    ) -> Optional[list[tuple[int, int, int]]]:
-        """Handles a 3/4-finger touchpad swipe event and returns ``QM3T`` contacts or ``None``."""
+    ) -> list[list[tuple[int, int, int]]]:
+        """Handles a 3/4-finger swipe event and returns ordered ``QM3T`` frames (with anchor)."""
         if phase in ("end", "cancel"):
             was_active = self._swipe_fingers > 0
             self._swipe_fingers = 0
             self._swipe_cum_dx = 0.0
             self._swipe_cum_dy = 0.0
-            return [] if was_active else None
+            return [[]] if was_active else []
 
         clamped_fingers = max(0, min(MAX_TOUCHPAD_CONTACTS, int(n_fingers)))
         if clamped_fingers < 3:
-            return None
+            return []
 
         if phase == "begin":
             self._swipe_fingers = clamped_fingers
             self._swipe_cum_dx = 0.0
             self._swipe_cum_dy = 0.0
-            return self._cluster_contacts(clamped_fingers, 0.5, 0.5)
+            return [self._cluster_contacts(clamped_fingers, 0.5, 0.5)]
 
         if phase == "update":
+            frames: list[list[tuple[int, int, int]]] = []
             if self._swipe_fingers != clamped_fingers:
                 self._swipe_fingers = clamped_fingers
                 self._swipe_cum_dx = 0.0
                 self._swipe_cum_dy = 0.0
+                frames.append(self._cluster_contacts(clamped_fingers, 0.5, 0.5))
             if math.isfinite(dx):
                 self._swipe_cum_dx += dx
             if math.isfinite(dy):
                 self._swipe_cum_dy += dy
             cx = max(0.10, min(0.90, 0.5 + self._swipe_cum_dx / _SWIPE_NORM_DIVISOR))
             cy = max(0.10, min(0.90, 0.5 + self._swipe_cum_dy / _SWIPE_NORM_DIVISOR))
-            return self._cluster_contacts(clamped_fingers, cx, cy)
+            frames.append(self._cluster_contacts(clamped_fingers, cx, cy))
+            return frames
 
-        return None
+        return []
+
+    def on_swipe(
+        self, phase: str, n_fingers: int, dx: float, dy: float
+    ) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a 3/4-finger touchpad swipe event and returns ``QM3T`` contacts or ``None``."""
+        frames = self.on_swipe_frames(phase, n_fingers, dx, dy)
+        return frames[-1] if frames else None
 
     @staticmethod
     def _pinch_contacts(spread: float) -> list[tuple[int, int, int]]:
@@ -757,6 +777,51 @@ class TouchpadGestureSynthesizer:
             (slot, _norm_u16(start_x + spacing * slot), y_norm)
             for slot in range(n_fingers)
         ]
+
+
+def should_activate_evdev_touchpad(
+    *,
+    window_active: bool,
+    keyboard_captured: bool,
+    is_fullscreen: bool,
+    pointer_inside: bool,
+) -> bool:
+    """Returns whether Linux evdev 3/4-finger gesture isolation should be active.
+
+    Mirrors macOS ``TouchpadEventTapPolicy``: requires an active focused viewer with
+    input capture enabled, and activates either when fullscreen or while the pointer
+    is inside the remote desktop surface.
+    """
+    return bool(window_active and keyboard_captured and (is_fullscreen or pointer_inside))
+
+
+def format_touchpad_gesture_status(status: Any, lang: str = "en") -> str:
+    """Formats a localized English/Polish summary of Linux touchpad gesture capture status."""
+    mode = getattr(status, "mode", "gtk-only")
+    device = getattr(status, "device_name", None)
+    is_pl = lang.strip().lower() == "pl"
+
+    if mode == "uinput-proxy":
+        if is_pl:
+            suffix = f" ({device})" if device else ""
+            return f"Aktywne (uinput-proxy{suffix})"
+        suffix = f" ({device})" if device else ""
+        return f"Active (uinput-proxy{suffix})"
+    if mode == "grab-fallback":
+        if is_pl:
+            return "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
+        return "Limited (grab-fallback — /dev/uinput not writable)"
+    if mode == "permission-denied":
+        if is_pl:
+            return "Brak uprawnień (/dev/input — uruchom: sudo usermod -aG input $USER i zaloguj ponownie)"
+        return "Permission needed (/dev/input — run: sudo usermod -aG input $USER and re-login)"
+    if mode == "no-touchpad":
+        if is_pl:
+            return "Tylko GTK (nie wykryto fizycznego gładzika)"
+        return "GTK only (no physical touchpad detected)"
+    if is_pl:
+        return "Tylko GTK (2-palcowy pinch/scroll)"
+    return "GTK only (2-finger pinch/scroll)"
 
 
 # ---------------------------------------------------------------------------
@@ -1401,6 +1466,7 @@ class Localization:
     input_released: str
     input_disabled: str
     input_events_sent: str
+    trackpad_gestures: str
     click_to_display_latency: str
     capture_keyboard: str
     release_keyboard: str
@@ -1476,6 +1542,7 @@ _LOCALIZATION_EN = Localization(
     input_released="Released",
     input_disabled="Disabled (view-only)",
     input_events_sent="Input events sent",
+    trackpad_gestures="Trackpad gestures",
     click_to_display_latency="Click-to-display (p50)",
     capture_keyboard="Capture Keyboard",
     release_keyboard="Release Keyboard",
@@ -1539,6 +1606,7 @@ _LOCALIZATION_PL = Localization(
     input_released="Zwolnione",
     input_disabled="Wyłączone (tylko podgląd)",
     input_events_sent="Wysłane zdarzenia wejścia",
+    trackpad_gestures="Gesty gładzika",
     click_to_display_latency="Opóźnienie klik→obraz (p50)",
     capture_keyboard="Przechwyć klawiaturę",
     release_keyboard="Zwolnij klawiaturę",

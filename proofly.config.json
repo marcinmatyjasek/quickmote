@@ -149,6 +149,14 @@
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "Stream Quality Real-Path Verification Log"
+    },
+    "linux-gestures-verify": {
+      "description": "Verify Linux-to-macOS trackpad gestures (2-slot and multi-slot evdev capture, fullscreen activation, GTK4 pinch/swipe anchor synthesis, macOS staggered-lift planning, end-to-end Python->QM3T->Rust contract, and EN/PL Linux HUD/app diagnostics)",
+      "command": ["node", "scripts/proofly/linux-gestures-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "Linux-to-macOS Trackpad Gestures Verification Log"
     }
   },
   "gates": {
@@ -169,7 +177,8 @@
         "large-screen-verify": { "mode": "blocking" },
         "m5-verify": { "mode": "blocking" },
         "m6-verify": { "mode": "blocking" },
-        "stream-quality-verify": { "mode": "blocking" }
+        "stream-quality-verify": { "mode": "blocking" },
+        "linux-gestures-verify": { "mode": "blocking" }
       }
     }
   }
