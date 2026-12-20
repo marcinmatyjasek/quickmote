@@ -85,7 +85,6 @@ final class VideoLayerNSView: NSView {
     private var isLocalCursorHidden: Bool = false
 
     var inputEnabled: Bool = false
-    var touchpadPassthrough: Bool = false
     var hideLocalCursor: Bool = false {
         didSet {
             updateLocalCursorVisibility()
@@ -405,7 +404,7 @@ final class VideoLayerNSView: NSView {
     // MARK: - Indirect Trackpad Multitouch Capture
 
     override func touchesBegan(with event: NSEvent) {
-        guard inputEnabled, touchpadPassthrough else {
+        guard inputEnabled, window?.isKeyWindow == true else {
             super.touchesBegan(with: event)
             return
         }
@@ -413,7 +412,7 @@ final class VideoLayerNSView: NSView {
     }
 
     override func touchesMoved(with event: NSEvent) {
-        guard inputEnabled, touchpadPassthrough else {
+        guard inputEnabled, window?.isKeyWindow == true else {
             super.touchesMoved(with: event)
             return
         }
@@ -421,7 +420,7 @@ final class VideoLayerNSView: NSView {
     }
 
     override func touchesEnded(with event: NSEvent) {
-        guard inputEnabled, touchpadPassthrough else {
+        guard inputEnabled, window?.isKeyWindow == true else {
             super.touchesEnded(with: event)
             return
         }
@@ -429,7 +428,7 @@ final class VideoLayerNSView: NSView {
     }
 
     override func touchesCancelled(with event: NSEvent) {
-        guard inputEnabled, touchpadPassthrough else {
+        guard inputEnabled, window?.isKeyWindow == true else {
             super.touchesCancelled(with: event)
             return
         }
@@ -478,7 +477,6 @@ final class VideoLayerNSView: NSView {
 /// (`CALayer.contents`), avoiding SwiftUI view-tree diffing during steady-state 60/120 FPS streaming.
 struct VideoSurfaceView: NSViewRepresentable {
     let inputEnabled: Bool
-    let touchpadPassthrough: Bool
     let hideLocalCursor: Bool
     let videoResolution: (width: UInt32, height: UInt32)?
     let onAttachView: (VideoLayerNSView) -> Void
@@ -489,7 +487,6 @@ struct VideoSurfaceView: NSViewRepresentable {
 
     init(
         inputEnabled: Bool = false,
-        touchpadPassthrough: Bool = false,
         hideLocalCursor: Bool = false,
         videoResolution: (width: UInt32, height: UInt32)? = nil,
         onAttachView: @escaping (VideoLayerNSView) -> Void,
@@ -499,7 +496,6 @@ struct VideoSurfaceView: NSViewRepresentable {
         onTouchpadTouches: (([RawTrackpadTouch]) -> Void)? = nil
     ) {
         self.inputEnabled = inputEnabled
-        self.touchpadPassthrough = touchpadPassthrough
         self.hideLocalCursor = hideLocalCursor
         self.videoResolution = videoResolution
         self.onAttachView = onAttachView
@@ -522,7 +518,6 @@ struct VideoSurfaceView: NSViewRepresentable {
 
     private func applyInputConfiguration(to view: VideoLayerNSView) {
         view.inputEnabled = inputEnabled
-        view.touchpadPassthrough = touchpadPassthrough
         view.hideLocalCursor = hideLocalCursor
         view.videoResolution = videoResolution
         view.onPointerMove = onPointerMove

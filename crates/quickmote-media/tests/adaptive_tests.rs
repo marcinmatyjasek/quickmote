@@ -1,7 +1,8 @@
 use quickmote_media::{
     estimate_frame_motion, generate_text_sharpness_test_frame, AdaptationMode,
-    AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget, FrameRateAccounting,
-    FrameRateAccountingSummary, MediaError, NetworkFeedback, PixelFormat,
+    AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget, ChromaSubsampling,
+    ContentMode, ContentModeClassifier, FrameRateAccounting, FrameRateAccountingSummary,
+    MediaError, NetworkFeedback, PixelFormat, QualityProfile,
 };
 
 #[test]
@@ -400,4 +401,189 @@ fn frame_rate_accounting_validates_nominal_fps_and_handles_empty_window() {
     assert_eq!(empty.unintended_drop_rate_pct, 0.0);
     assert_eq!(empty.adapted_delivery_ratio, 0.0);
     assert_eq!(empty.intentional_fps_reduction_frames, 0.0);
+}
+
+#[test]
+fn quality_profiles_parse_display_defaults_and_generate_valid_adaptive_configs() {
+    assert_eq!(QualityProfile::default(), QualityProfile::Auto);
+
+    let all_profiles = [
+        (QualityProfile::Auto, "auto", 60, 100, 6),
+        (QualityProfile::Coding, "coding", 60, 125, 3),
+        (QualityProfile::Balanced, "balanced", 60, 100, 6),
+        (
+            QualityProfile::UltraLowLatency,
+            "ultra-low-latency",
+            120,
+            80,
+            10,
+        ),
+        (QualityProfile::MaximumQuality, "max-quality", 60, 150, 2),
+    ];
+
+    for (profile, expected_str, expected_fps, expected_scale, expected_hold) in all_profiles {
+        assert_eq!(profile.as_str(), expected_str);
+        assert_eq!(profile.to_string(), expected_str);
+        assert_eq!(QualityProfile::parse_str(expected_str), Some(profile));
+        assert_eq!(
+            QualityProfile::parse_str(&expected_str.to_ascii_uppercase()),
+            Some(profile)
+        );
+        assert_eq!(profile.target_fps(), expected_fps);
+        assert_eq!(profile.bitrate_scale_percent(), expected_scale);
+        assert_eq!(profile.still_hold_frames(), expected_hold);
+
+        let cfg = profile.to_adaptive_config(12_000, 60);
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("profile {profile} config must validate: {e}"));
+        assert_eq!(cfg.max_fps, 60);
+        assert_eq!(cfg.still_hold_frames, expected_hold);
+        assert!(cfg.min_bitrate_kbps <= cfg.initial_bitrate_kbps);
+        assert!(cfg.initial_bitrate_kbps <= cfg.max_bitrate_kbps);
+
+        // Controller construction must also succeed for every profile.
+        let controller = AdaptiveQualityController::new(cfg.clone())
+            .expect("controller must accept profile config");
+        assert_eq!(
+            controller.current_target().bitrate_kbps,
+            cfg.initial_bitrate_kbps
+        );
+    }
+
+    assert_eq!(
+        QualityProfile::parse_str("maximum-quality"),
+        Some(QualityProfile::MaximumQuality)
+    );
+    assert_eq!(QualityProfile::parse_str("invalid-profile"), None);
+
+    // Relative ordering of initial bitrates across profiles for the same base bitrate.
+    let ull = QualityProfile::UltraLowLatency.to_adaptive_config(20_000, 60);
+    let bal = QualityProfile::Balanced.to_adaptive_config(20_000, 60);
+    let coding = QualityProfile::Coding.to_adaptive_config(20_000, 60);
+    let max_q = QualityProfile::MaximumQuality.to_adaptive_config(20_000, 60);
+    assert!(ull.initial_bitrate_kbps < bal.initial_bitrate_kbps);
+    assert!(bal.initial_bitrate_kbps < coding.initial_bitrate_kbps);
+    assert!(coding.initial_bitrate_kbps < max_q.initial_bitrate_kbps);
+
+    // Edge cases: zero max_fps falls back to profile.target_fps(), low fps clamps min_fps cleanly.
+    let zero_fps_cfg = QualityProfile::UltraLowLatency.to_adaptive_config(10_000, 0);
+    zero_fps_cfg
+        .validate()
+        .expect("zero max_fps falls back cleanly");
+    assert_eq!(zero_fps_cfg.max_fps, 120);
+
+    let low_fps_cfg = QualityProfile::Coding.to_adaptive_config(500, 15);
+    low_fps_cfg
+        .validate()
+        .expect("low fps and bitrate validate cleanly");
+    assert_eq!(low_fps_cfg.max_fps, 15);
+    assert!(low_fps_cfg.min_fps <= 15);
+}
+
+#[test]
+fn chroma_subsampling_defaults_and_strings() {
+    assert_eq!(ChromaSubsampling::default(), ChromaSubsampling::Yuv420);
+    assert_eq!(ChromaSubsampling::Yuv420.as_str(), "yuv420");
+    assert_eq!(ChromaSubsampling::Yuv420.to_string(), "yuv420");
+    assert_eq!(
+        ChromaSubsampling::Yuv444Experimental.as_str(),
+        "yuv444-experimental"
+    );
+    assert_eq!(
+        ChromaSubsampling::Yuv444Experimental.to_string(),
+        "yuv444-experimental"
+    );
+}
+
+#[test]
+fn content_mode_defaults_and_string_representations() {
+    assert_eq!(ContentMode::default(), ContentMode::Desktop);
+    assert_eq!(ContentMode::Desktop.as_str(), "desktop");
+    assert_eq!(ContentMode::Desktop.to_string(), "desktop");
+    assert_eq!(ContentMode::Motion.as_str(), "motion");
+    assert_eq!(ContentMode::Motion.to_string(), "motion");
+    assert_eq!(ContentMode::Video.as_str(), "video");
+    assert_eq!(ContentMode::Video.to_string(), "video");
+}
+
+#[test]
+fn content_mode_classifier_transitions_desktop_motion_video_and_back() {
+    let mut classifier = ContentModeClassifier::new();
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+
+    // Static / sparse small-area edits stay Desktop.
+    for _ in 0..8 {
+        assert_eq!(classifier.observe(0.005), ContentMode::Desktop);
+    }
+
+    // Burst motion for 1..=14 frames classifies as Motion.
+    for frame in 1..=14 {
+        assert_eq!(
+            classifier.observe(0.04),
+            ContentMode::Motion,
+            "frame {frame} of motion should classify as Motion"
+        );
+    }
+
+    // 15th consecutive high-motion frame promotes to Video.
+    assert_eq!(classifier.observe(0.015), ContentMode::Video);
+    assert_eq!(classifier.observe(0.25), ContentMode::Video);
+
+    // Brief low-motion pauses (< 6 frames) hold Video without flickering to Desktop.
+    for frame in 1..=5 {
+        assert_eq!(
+            classifier.observe(0.014),
+            ContentMode::Video,
+            "still frame {frame} (< 6) should hold Video"
+        );
+    }
+
+    // 6th consecutive low-motion frame returns to Desktop.
+    assert_eq!(classifier.observe(0.0), ContentMode::Desktop);
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+
+    // Non-finite inputs are treated safely as 0.0 (still).
+    assert_eq!(classifier.observe(0.10), ContentMode::Motion);
+    for _ in 0..5 {
+        assert_eq!(classifier.observe(f64::NAN), ContentMode::Motion);
+    }
+    assert_eq!(classifier.observe(f64::INFINITY), ContentMode::Desktop);
+
+    // Reset restores Desktop immediately.
+    assert_eq!(classifier.observe(0.20), ContentMode::Motion);
+    classifier.reset();
+    assert_eq!(classifier.current_mode(), ContentMode::Desktop);
+}
+
+#[test]
+fn content_mode_classifier_preserves_video_hysteresis_across_brief_still_gaps() {
+    let mut classifier = ContentModeClassifier::new();
+
+    // Reach Video after 15 consecutive motion frames.
+    for _ in 0..15 {
+        classifier.observe(0.05);
+    }
+    assert_eq!(classifier.current_mode(), ContentMode::Video);
+
+    // 1..=5 low-motion frames followed by resumed motion must remain Video (e.g. 24/30fps at 60Hz).
+    for gap_len in 1..=5 {
+        for _ in 0..gap_len {
+            assert_eq!(
+                classifier.observe(0.0),
+                ContentMode::Video,
+                "still gap of {gap_len} frames must hold Video"
+            );
+        }
+        assert_eq!(
+            classifier.observe(0.05),
+            ContentMode::Video,
+            "resumed motion after {gap_len} still frames must stay Video without demoting to Motion"
+        );
+    }
+
+    // 6 consecutive low-motion frames return to Desktop.
+    for _ in 0..5 {
+        assert_eq!(classifier.observe(0.0), ContentMode::Video);
+    }
+    assert_eq!(classifier.observe(0.0), ContentMode::Desktop);
 }

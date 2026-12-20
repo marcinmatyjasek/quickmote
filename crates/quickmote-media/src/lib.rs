@@ -13,16 +13,18 @@ pub mod videotoolbox;
 
 pub use adaptive::{
     AdaptationMode, AdaptiveControllerConfig, AdaptiveQualityController, AdaptiveTarget,
-    FrameRateAccounting, FrameRateAccountingSummary, NetworkFeedback,
+    ChromaSubsampling, ContentMode, ContentModeClassifier, FrameRateAccounting,
+    FrameRateAccountingSummary, NetworkFeedback, QualityProfile,
 };
 pub use client_metrics::{
     ClientVideoMetricsCollector, ClientVideoMetricsSummary, FrameDropKind,
     DEFAULT_MAX_LATENCY_SAMPLES,
 };
 pub use decoder::{
-    build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_decoder_usable,
-    probe_ffmpeg_hwaccels, select_decoder_backend, DecodedFrame, DecoderBackendKind, DecoderConfig,
-    DecoderSelectionPolicy, FakeVideoDecoder, FfmpegH264Decoder, VideoDecoder,
+    build_ffmpeg_decoder_args, build_ffmpeg_decoder_args_for_codec, parse_ffmpeg_hwaccels_output,
+    probe_ffmpeg_decoder_usable, probe_ffmpeg_hwaccels, select_decoder_backend, DecodedFrame,
+    DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy, FakeVideoDecoder, FfmpegH264Decoder,
+    VideoDecoder,
 };
 pub use encoder::{
     build_ffmpeg_args, parse_ffmpeg_encoders_output, probe_ffmpeg_backend_usable,

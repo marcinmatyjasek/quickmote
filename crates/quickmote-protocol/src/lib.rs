@@ -1,6 +1,7 @@
 //! Versioned Quickmote wire protocol, QUIC traffic priority mapping, input framing,
 //! video datagram fragmentation, and dependency-aware stale-frame reassembly.
 
+pub mod clipboard;
 pub mod control;
 pub mod error;
 pub mod input;
@@ -9,9 +10,13 @@ pub mod reassembly;
 pub mod version;
 pub mod video_datagram;
 
+pub use clipboard::{
+    decode_clipboard_message, decode_clipboard_payload, encode_clipboard_message, ClipboardMessage,
+    MAX_CLIPBOARD_MESSAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+};
 pub use control::{
     decode_control_message, decode_control_payload, encode_control_message, ControlMessage,
-    KeyframeRequestReason, MAX_CONTROL_MESSAGE_BYTES,
+    KeyframeRequestReason, MAX_CONTROL_MESSAGE_BYTES, MAX_NACK_FRAGMENTS,
 };
 pub use error::ProtocolError;
 pub use input::{
@@ -23,7 +28,8 @@ pub use input::{
 };
 pub use priority::{TrafficClass, TransportKind};
 pub use reassembly::{
-    DropReason, FrameReassembler, FrameReassemblerConfig, ReassembledFrame, ReassemblyOutput,
+    DropReason, FrameReassembler, FrameReassemblerConfig, NackRequest, ReassembledFrame,
+    ReassemblyOutput,
 };
 pub use version::{
     negotiate_session, FeatureFlags, NegotiatedSession, NegotiationError, NegotiationOffer,

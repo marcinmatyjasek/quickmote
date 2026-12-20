@@ -1,21 +1,24 @@
 """Pure Python 3 standard-library core for Quickmote's native Linux GTK4 viewer.
 
-Implements binary stdin video/telemetry framing (``QM2F``/``QM2M``/``QM2E``),
-stdout remote input framing (``QM3P``/``QM3I``), coordinate/keycode/modifier
-conversions, EN/PL localization, local shortcuts, CLI argument parsing, and an
-offline self-test suite with zero GTK dependency.
+Implements binary stdin video/telemetry framing (``QM2F``/``QM2H``/``QM2M``/``QM2E``),
+stdout remote input framing (``QM3P``/``QM3I``/``QM3T``), async input pipe writing,
+GStreamer hardware decoder selection, coordinate/keycode/modifier conversions,
+EN/PL localization, local shortcuts, CLI argument parsing, and an offline
+self-test suite with zero GTK/GStreamer dependency.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import io
 import json
 import math
 import struct
 import threading
-from typing import Any, BinaryIO, Mapping, Optional, Sequence, Union
+import time
+from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
 
 
 # ---------------------------------------------------------------------------
@@ -24,16 +27,21 @@ from typing import Any, BinaryIO, Mapping, Optional, Sequence, Union
 
 PIPE_HEADER_BYTES = 8
 PIPE_MAGIC_FRAME = b"QM2F"
+PIPE_MAGIC_H264 = b"QM2H"
 PIPE_MAGIC_TELEMETRY = b"QM2M"
 PIPE_MAGIC_END_OF_STREAM = b"QM2E"
 
 PIPE_FRAME_SUBHEADER_BYTES = 24
+PIPE_H264_SUBHEADER_BYTES = 36
+PIPE_H264_FLAG_KEYFRAME = 0x01
+PIPE_H264_FLAG_HEVC = 0x02
 PIPE_MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 67_108_864 (64 MiB)
+PIPE_MAX_H264_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16_777_216 (16 MiB)
 PIPE_MAX_JSON_PAYLOAD_BYTES = 1 * 1024 * 1024  # 1_048_576 (1 MiB)
 
 
 class PipeProtocolError(ValueError):
-    """Raised when an incoming QM2F/QM2M/QM2E pipe packet is malformed."""
+    """Raised when an incoming QM2F/QM2H/QM2M/QM2E pipe packet is malformed."""
 
 
 @dataclass(frozen=True)
@@ -49,6 +57,50 @@ class VideoFrame:
     @property
     def kind(self) -> str:
         return "frame"
+
+
+@dataclass(frozen=True)
+class EncodedVideoFrame:
+    """Compressed Annex-B H.264 or HEVC Access Unit received over ``QM2H``."""
+
+    sequence: int
+    width: int
+    height: int
+    is_keyframe: bool
+    is_hevc: bool
+    capture_us: int
+    encode_us: int
+    payload: bytes
+
+    @property
+    def kind(self) -> str:
+        return "encoded_frame"
+
+    @property
+    def codec(self) -> str:
+        return "hevc" if self.is_hevc else "h264"
+
+
+@dataclass(frozen=True)
+class DecodedNv12Frame:
+    """Decoded semi-planar NV12 video frame ready for zero-copy GTK4 presentation."""
+
+    sequence: int
+    width: int
+    height: int
+    y_stride: int
+    uv_stride: int
+    uv_offset: int
+    data: bytes
+    y_offset: int = 0
+    colorimetry: Optional[str] = None
+
+    @property
+    def kind(self) -> str:
+        return "nv12_frame"
+
+
+RenderableFrame = Union[VideoFrame, DecodedNv12Frame]
 
 
 @dataclass(frozen=True)
@@ -73,6 +125,23 @@ class TelemetrySnapshot:
     input_enabled: Optional[bool] = None
     input_events_sent: Optional[int] = None
     click_to_display_p50_ms: Optional[float] = None
+    encoder_backend: Optional[str] = None
+    encoder_hardware_accelerated: Optional[bool] = None
+    queue_wait_p50_ms: Optional[float] = None
+    network_dropped_frames: Optional[int] = None
+    dependency_dropped_frames: Optional[int] = None
+    render_skipped_frames: Optional[int] = None
+    keyframe_requests: Optional[int] = None
+    quality_mode: Optional[str] = None
+    content_mode: Optional[str] = None
+    passthrough_handoff: Optional[bool] = None
+    frame_interval_p95_ms: Optional[float] = None
+    frame_interval_p99_ms: Optional[float] = None
+    stutter_count_100ms: Optional[int] = None
+    source_pause_count_100ms: Optional[int] = None
+    nack_requests_sent: Optional[int] = None
+    nack_recovered_frames: Optional[int] = None
+    fec_recovered_frames: Optional[int] = None
 
     @property
     def kind(self) -> str:
@@ -116,32 +185,45 @@ class TelemetrySnapshot:
                 )
             return val
 
-        input_enabled_raw = data.get("input_enabled")
-        if input_enabled_raw is not None and not isinstance(input_enabled_raw, bool):
-            raise PipeProtocolError(
-                "QM2M telemetry field 'input_enabled' must be a boolean when present"
-            )
-
-        input_events_raw = data.get("input_events_sent")
-        if input_events_raw is not None and (
-            isinstance(input_events_raw, bool)
-            or not isinstance(input_events_raw, int)
-            or input_events_raw < 0
-        ):
-            raise PipeProtocolError(
-                "QM2M telemetry field 'input_events_sent' must be a non-negative integer"
-            )
-
-        click_p50_raw = data.get("click_to_display_p50_ms")
-        click_p50: Optional[float] = None
-        if click_p50_raw is not None:
-            if isinstance(click_p50_raw, bool) or not isinstance(
-                click_p50_raw, (int, float)
-            ):
+        def opt_bool(key: str) -> Optional[bool]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, bool):
                 raise PipeProtocolError(
-                    "QM2M telemetry field 'click_to_display_p50_ms' must be a number"
+                    f"QM2M telemetry field '{key}' must be a boolean when present"
                 )
-            click_p50 = float(click_p50_raw)
+            return val
+
+        def opt_int(key: str) -> Optional[int]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a non-negative integer"
+                )
+            return val
+
+        def opt_float(key: str) -> Optional[float]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a number"
+                )
+            return float(val)
+
+        def opt_str(key: str) -> Optional[str]:
+            val = data.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise PipeProtocolError(
+                    f"QM2M telemetry field '{key}' must be a string when present"
+                )
+            return val
 
         return cls(
             width=req_int("width"),
@@ -159,9 +241,26 @@ class TelemetrySnapshot:
             decode_p50_ms=req_float("decode_p50_ms"),
             render_p50_ms=req_float("render_p50_ms"),
             status_text=req_str("status_text"),
-            input_enabled=input_enabled_raw,
-            input_events_sent=input_events_raw,
-            click_to_display_p50_ms=click_p50,
+            input_enabled=opt_bool("input_enabled"),
+            input_events_sent=opt_int("input_events_sent"),
+            click_to_display_p50_ms=opt_float("click_to_display_p50_ms"),
+            encoder_backend=opt_str("encoder_backend"),
+            encoder_hardware_accelerated=opt_bool("encoder_hardware_accelerated"),
+            queue_wait_p50_ms=opt_float("queue_wait_p50_ms"),
+            network_dropped_frames=opt_int("network_dropped_frames"),
+            dependency_dropped_frames=opt_int("dependency_dropped_frames"),
+            render_skipped_frames=opt_int("render_skipped_frames"),
+            keyframe_requests=opt_int("keyframe_requests"),
+            quality_mode=opt_str("quality_mode"),
+            content_mode=opt_str("content_mode"),
+            passthrough_handoff=opt_bool("passthrough_handoff"),
+            frame_interval_p95_ms=opt_float("frame_interval_p95_ms"),
+            frame_interval_p99_ms=opt_float("frame_interval_p99_ms"),
+            stutter_count_100ms=opt_int("stutter_count_100ms"),
+            source_pause_count_100ms=opt_int("source_pause_count_100ms"),
+            nack_requests_sent=opt_int("nack_requests_sent"),
+            nack_recovered_frames=opt_int("nack_recovered_frames"),
+            fec_recovered_frames=opt_int("fec_recovered_frames"),
         )
 
 
@@ -174,7 +273,7 @@ class EndOfStream:
         return "end_of_stream"
 
 
-PipePacket = Union[VideoFrame, TelemetrySnapshot, EndOfStream]
+PipePacket = Union[VideoFrame, EncodedVideoFrame, TelemetrySnapshot, EndOfStream]
 
 
 def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
@@ -188,6 +287,17 @@ def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
             raise PipeProtocolError(
                 f"QM2F payload length ({payload_len}) exceeds limit "
                 f"({PIPE_MAX_FRAME_PAYLOAD_BYTES} bytes)"
+            )
+    elif magic == PIPE_MAGIC_H264:
+        if payload_len <= PIPE_H264_SUBHEADER_BYTES:
+            raise PipeProtocolError(
+                f"QM2H payload length ({payload_len}) must exceed "
+                f"{PIPE_H264_SUBHEADER_BYTES}-byte subheader"
+            )
+        if payload_len > PIPE_MAX_H264_PAYLOAD_BYTES:
+            raise PipeProtocolError(
+                f"QM2H payload length ({payload_len}) exceeds limit "
+                f"({PIPE_MAX_H264_PAYLOAD_BYTES} bytes)"
             )
     elif magic == PIPE_MAGIC_TELEMETRY:
         if payload_len == 0:
@@ -230,6 +340,28 @@ def _decode_pipe_payload(magic: bytes, payload: bytes) -> PipePacket:
             height=height,
             capture_to_decode_us=capture_to_decode_us,
             bgra=bytes(payload[PIPE_FRAME_SUBHEADER_BYTES:]),
+        )
+
+    if magic == PIPE_MAGIC_H264:
+        if len(payload) <= PIPE_H264_SUBHEADER_BYTES:
+            raise PipeProtocolError("Truncated or empty QM2H Access Unit payload")
+        sequence, width, height, flags, capture_us, encode_us = struct.unpack_from(
+            "!QIIIQQ", payload, 0
+        )
+        if width == 0 or height == 0:
+            raise PipeProtocolError(
+                f"QM2H frame dimensions must be non-zero, got {width}x{height}"
+            )
+        au_payload = bytes(payload[PIPE_H264_SUBHEADER_BYTES:])
+        return EncodedVideoFrame(
+            sequence=sequence,
+            width=width,
+            height=height,
+            is_keyframe=bool(flags & PIPE_H264_FLAG_KEYFRAME),
+            is_hevc=bool(flags & PIPE_H264_FLAG_HEVC),
+            capture_us=capture_us,
+            encode_us=encode_us,
+            payload=au_payload,
         )
 
     if magic == PIPE_MAGIC_TELEMETRY:
@@ -552,58 +684,78 @@ class TouchpadGestureSynthesizer:
         self._swipe_cum_dy = 0.0
         self._pinch_active = False
 
-    def on_pinch(self, phase: str, scale: float) -> Optional[list[tuple[int, int, int]]]:
-        """Handles a touchpad pinch gesture event and returns ``QM3T`` contacts or ``None``."""
+    def on_pinch_frames(
+        self, phase: str, scale: float
+    ) -> list[list[tuple[int, int, int]]]:
+        """Handles a pinch event and returns ordered ``QM3T`` contact frames (with baseline anchor)."""
         if phase == "begin":
             self._pinch_active = True
-            return self._pinch_contacts(_PINCH_BASE_SPREAD)
+            return [self._pinch_contacts(_PINCH_BASE_SPREAD)]
         if phase == "update":
+            frames: list[list[tuple[int, int, int]]] = []
             if not self._pinch_active:
                 self._pinch_active = True
+                frames.append(self._pinch_contacts(_PINCH_BASE_SPREAD))
             safe_scale = scale if math.isfinite(scale) and scale > 0.0 else 1.0
             spread = max(0.04, min(0.90, _PINCH_BASE_SPREAD * safe_scale))
-            return self._pinch_contacts(spread)
+            frames.append(self._pinch_contacts(spread))
+            return frames
         if phase in ("end", "cancel"):
             was_active = self._pinch_active
             self._pinch_active = False
-            return [] if was_active else None
-        return None
+            return [[]] if was_active else []
+        return []
 
-    def on_swipe(
+    def on_pinch(self, phase: str, scale: float) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a touchpad pinch gesture event and returns ``QM3T`` contacts or ``None``."""
+        frames = self.on_pinch_frames(phase, scale)
+        return frames[-1] if frames else None
+
+    def on_swipe_frames(
         self, phase: str, n_fingers: int, dx: float, dy: float
-    ) -> Optional[list[tuple[int, int, int]]]:
-        """Handles a 3/4-finger touchpad swipe event and returns ``QM3T`` contacts or ``None``."""
+    ) -> list[list[tuple[int, int, int]]]:
+        """Handles a 3/4-finger swipe event and returns ordered ``QM3T`` frames (with anchor)."""
         if phase in ("end", "cancel"):
             was_active = self._swipe_fingers > 0
             self._swipe_fingers = 0
             self._swipe_cum_dx = 0.0
             self._swipe_cum_dy = 0.0
-            return [] if was_active else None
+            return [[]] if was_active else []
 
         clamped_fingers = max(0, min(MAX_TOUCHPAD_CONTACTS, int(n_fingers)))
         if clamped_fingers < 3:
-            return None
+            return []
 
         if phase == "begin":
             self._swipe_fingers = clamped_fingers
             self._swipe_cum_dx = 0.0
             self._swipe_cum_dy = 0.0
-            return self._cluster_contacts(clamped_fingers, 0.5, 0.5)
+            return [self._cluster_contacts(clamped_fingers, 0.5, 0.5)]
 
         if phase == "update":
+            frames: list[list[tuple[int, int, int]]] = []
             if self._swipe_fingers != clamped_fingers:
                 self._swipe_fingers = clamped_fingers
                 self._swipe_cum_dx = 0.0
                 self._swipe_cum_dy = 0.0
+                frames.append(self._cluster_contacts(clamped_fingers, 0.5, 0.5))
             if math.isfinite(dx):
                 self._swipe_cum_dx += dx
             if math.isfinite(dy):
                 self._swipe_cum_dy += dy
             cx = max(0.10, min(0.90, 0.5 + self._swipe_cum_dx / _SWIPE_NORM_DIVISOR))
             cy = max(0.10, min(0.90, 0.5 + self._swipe_cum_dy / _SWIPE_NORM_DIVISOR))
-            return self._cluster_contacts(clamped_fingers, cx, cy)
+            frames.append(self._cluster_contacts(clamped_fingers, cx, cy))
+            return frames
 
-        return None
+        return []
+
+    def on_swipe(
+        self, phase: str, n_fingers: int, dx: float, dy: float
+    ) -> Optional[list[tuple[int, int, int]]]:
+        """Handles a 3/4-finger touchpad swipe event and returns ``QM3T`` contacts or ``None``."""
+        frames = self.on_swipe_frames(phase, n_fingers, dx, dy)
+        return frames[-1] if frames else None
 
     @staticmethod
     def _pinch_contacts(spread: float) -> list[tuple[int, int, int]]:
@@ -625,6 +777,67 @@ class TouchpadGestureSynthesizer:
             (slot, _norm_u16(start_x + spacing * slot), y_norm)
             for slot in range(n_fingers)
         ]
+
+
+def should_activate_evdev_touchpad(
+    *,
+    window_active: bool,
+    keyboard_captured: bool,
+    is_fullscreen: bool,
+    pointer_inside: bool,
+) -> bool:
+    """Returns whether Linux evdev 3/4-finger gesture isolation should be active.
+
+    Mirrors macOS ``TouchpadEventTapPolicy``: requires an active focused viewer with
+    input capture enabled, and activates either when fullscreen or while the pointer
+    is inside the remote desktop surface.
+    """
+    return bool(window_active and keyboard_captured and (is_fullscreen or pointer_inside))
+
+
+def format_touchpad_gesture_status(status: Any, lang: str = "en") -> str:
+    """Formats a localized English/Polish summary of Linux touchpad gesture capture status."""
+    mode = getattr(status, "mode", "gtk-only")
+    device = getattr(status, "device_name", None)
+    is_pl = lang.strip().lower() == "pl"
+
+    if mode == "uinput-proxy":
+        if is_pl:
+            suffix = f" ({device})" if device else ""
+            return f"Aktywne (uinput-proxy{suffix})"
+        suffix = f" ({device})" if device else ""
+        return f"Active (uinput-proxy{suffix})"
+    if mode == "grab-fallback":
+        if is_pl:
+            return "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
+        return "Limited (grab-fallback — /dev/uinput not writable)"
+    if mode == "permission-denied":
+        if getattr(status, "in_input_group_pending_relogin", False):
+            if is_pl:
+                return (
+                    "Brak uprawnień w tej sesji (/dev/input — grupa input wymaga ponownego "
+                    "logowania; od razu bez wylogowania: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+                )
+            return (
+                "Inactive in current session (/dev/input — input group needs re-login; "
+                "apply immediately: sudo ./scripts/setup-linux-touchpad-udev.sh)"
+            )
+        if is_pl:
+            return (
+                "Brak uprawnień (/dev/input — uruchom: sudo ./scripts/setup-linux-touchpad-udev.sh "
+                "lub sudo usermod -aG input $USER i zaloguj ponownie)"
+            )
+        return (
+            "Permission needed (/dev/input — run: sudo ./scripts/setup-linux-touchpad-udev.sh "
+            "or sudo usermod -aG input $USER and re-login)"
+        )
+    if mode == "no-touchpad":
+        if is_pl:
+            return "Tylko GTK (nie wykryto fizycznego gładzika)"
+        return "GTK only (no physical touchpad detected)"
+    if is_pl:
+        return "Tylko GTK (2-palcowy pinch/scroll)"
+    return "GTK only (2-finger pinch/scroll)"
 
 
 # ---------------------------------------------------------------------------
@@ -790,6 +1003,322 @@ def bgra_viewport_slice_bounds(
     return (start, max(0, end - start), stride)
 
 
+def nv12_viewport_crop(
+    frame: DecodedNv12Frame, src_x: int, src_y: int, src_w: int, src_h: int
+) -> tuple[int, int, int, int]:
+    """Computes even-aligned ``(crop_w, crop_h, y_offset, uv_offset)`` for zero-copy NV12 crop."""
+    if (
+        src_x == 0
+        and src_y == 0
+        and src_w == frame.width
+        and src_h == frame.height
+    ) or frame.width < 2 or frame.height < 2:
+        return (frame.width, frame.height, frame.y_offset, frame.uv_offset)
+
+    x = max(0, min(frame.width - 2, src_x)) & ~1
+    y = max(0, min(frame.height - 2, src_y)) & ~1
+    w = max(2, min(frame.width - x, src_w)) & ~1
+    h = max(2, min(frame.height - y, src_h)) & ~1
+    y_offset = frame.y_offset + y * frame.y_stride + x
+    uv_offset = frame.uv_offset + (y // 2) * frame.uv_stride + x
+    return (w, h, y_offset, uv_offset)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib GStreamer colorimetry -> CICP tuple mapper (for Gdk.CicpParams)
+# ---------------------------------------------------------------------------
+
+_GST_COLORIMETRY_PRESETS: dict[str, tuple[int, int, int, bool]] = {
+    "bt709": (1, 1, 1, False),
+    "bt709-full": (1, 1, 1, True),
+    "bt601": (6, 6, 6, False),
+    "bt601-full": (6, 6, 6, True),
+    "smpte170m": (6, 6, 6, False),
+    "smpte170m-full": (6, 6, 6, True),
+    "smpte240m": (7, 6, 6, False),
+    "bt2020": (9, 14, 9, False),
+    "bt2020-10": (9, 14, 9, False),
+    "bt2020-12": (9, 15, 9, False),
+    "srgb": (1, 13, 1, True),
+}
+
+# GStreamer GstVideoColorMatrix enum -> CICP matrix_coefficients (GTK4 supported set)
+_GST_MATRIX_TO_CICP: dict[int, int] = {
+    3: 1,  # GST_VIDEO_COLOR_MATRIX_BT709 -> BT.709
+    4: 6,  # GST_VIDEO_COLOR_MATRIX_BT601 -> SMPTE 170M / BT.601
+    5: 6,  # GST_VIDEO_COLOR_MATRIX_SMPTE240M -> closest GTK4-supported BT.601 matrix
+    6: 9,  # GST_VIDEO_COLOR_MATRIX_BT2020 -> BT.2020 NCL
+}
+
+# GStreamer GstVideoTransferFunction enum -> CICP transfer_function (GTK4 supported set)
+_GST_TRANSFER_TO_CICP: dict[int, int] = {
+    1: 8,   # GAMMA10 -> linear
+    4: 4,   # GAMMA22 -> gamma 2.2
+    5: 1,   # BT709 -> BT.709
+    6: 6,   # SMPTE240M -> closest GTK4-supported SMPTE 170M transfer
+    7: 13,  # SRGB -> sRGB
+    8: 5,   # GAMMA28 -> gamma 2.8
+    11: 15, # BT2020_12 -> BT.2020 12-bit
+    13: 14, # BT2020_10 -> BT.2020 10-bit
+    14: 16, # SMPTE2084 -> PQ
+    15: 18, # ARIB_STD_B67 -> HLG
+    16: 6,  # BT601 -> SMPTE 170M / BT.601
+}
+
+# GStreamer GstVideoColorPrimaries enum -> CICP color_primaries (GTK4 supported set)
+_GST_PRIMARIES_TO_CICP: dict[int, int] = {
+    1: 1,   # BT709
+    3: 5,   # BT470BG
+    4: 6,   # SMPTE170M
+    5: 7,   # SMPTE240M
+    7: 9,   # BT2020
+    11: 12, # SMPTEEG432 (Display P3)
+}
+
+
+def parse_gst_colorimetry(
+    colorimetry_str: Optional[str],
+) -> tuple[int, int, int, bool]:
+    """Maps a GStreamer caps ``colorimetry`` string to ``(primaries, transfer, matrix, is_full_range)``.
+
+    Defaults to BT.709 narrow ``(1, 1, 1, False)`` when ``colorimetry_str`` is absent,
+    empty, or unrecognized. Supports named presets (``bt709``, ``bt601``, ``smpte170m``,
+    ``bt2020``, ``srgb``, and ``*-full`` variants) as well as GStreamer's 4-field
+    ``range:matrix:transfer:primaries`` numeric representation.
+    """
+    if not colorimetry_str or not isinstance(colorimetry_str, str):
+        return (1, 1, 1, False)
+
+    norm = colorimetry_str.strip().lower()
+    if not norm:
+        return (1, 1, 1, False)
+
+    preset = _GST_COLORIMETRY_PRESETS.get(norm)
+    if preset is not None:
+        return preset
+
+    parts = norm.split(":")
+    if len(parts) == 4:
+        try:
+            gst_range, gst_matrix, gst_transfer, gst_primaries = (
+                int(p) for p in parts
+            )
+        except ValueError:
+            return (1, 1, 1, False)
+
+        # GST_VIDEO_COLOR_RANGE_0_255 == 1 (full); GST_VIDEO_COLOR_RANGE_16_235 == 2 (narrow)
+        is_full_range = gst_range == 1
+        matrix = _GST_MATRIX_TO_CICP.get(gst_matrix, 1)
+        transfer = _GST_TRANSFER_TO_CICP.get(gst_transfer, 1)
+        primaries = _GST_PRIMARIES_TO_CICP.get(gst_primaries, 1)
+        return (primaries, transfer, matrix, is_full_range)
+
+    return (1, 1, 1, False)
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib GStreamer hardware decoder pipeline selector (zero GI import)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GstDecoderSpec:
+    """Selected GStreamer video decoder pipeline specification."""
+
+    codec: str
+    parser: str
+    decoder: str
+    backend_name: str
+    hardware_accelerated: bool
+    needs_cuda_download: bool
+    needs_vulkan_download: bool
+    needs_videoconvert: bool
+    decoder_props: dict[str, Any]
+
+
+_NVDEC_PROPS: dict[str, Any] = {
+    "max-display-delay": 0,
+    "discard-corrupted-frames": True,
+    "max-errors": -1,
+}
+
+_LIBAV_PROPS: dict[str, Any] = {
+    "max-threads": 1,
+}
+
+
+def select_gst_decoder_spec(
+    codec: str, available_elements: Iterable[str]
+) -> Optional[GstDecoderSpec]:
+    """Selects the highest-priority GStreamer H.264/HEVC decoder from ``available_elements``.
+
+    Preference order:
+    ``nvh264dec``/``nvh265dec`` -> ``vah264dec``/``vah265dec`` ->
+    ``vulkanh264dec``/``vulkanh265dec`` -> ``avdec_h264``/``avdec_h265``.
+    Returns ``None`` if ``appsrc``, the codec parser, or any supported decoder is missing.
+    """
+    codec_norm = codec.strip().lower()
+    if codec_norm == "h265":
+        codec_norm = "hevc"
+    if codec_norm not in ("h264", "hevc"):
+        return None
+
+    avail = set(available_elements)
+    parser = "h264parse" if codec_norm == "h264" else "h265parse"
+    if "appsrc" not in avail or parser not in avail:
+        return None
+
+    if codec_norm == "h264":
+        candidates: list[tuple[str, str, bool, dict[str, Any], bool]] = [
+            ("nvh264dec", "nvdec", True, dict(_NVDEC_PROPS), False),
+            ("vah264dec", "vaapi", True, {}, False),
+            ("vulkanh264dec", "vulkan", True, {}, False),
+            ("avdec_h264", "libav", False, dict(_LIBAV_PROPS), True),
+        ]
+    else:
+        candidates = [
+            ("nvh265dec", "nvdec", True, dict(_NVDEC_PROPS), False),
+            ("vah265dec", "vaapi", True, {}, False),
+            ("vulkanh265dec", "vulkan", True, {}, False),
+            ("avdec_h265", "libav", False, dict(_LIBAV_PROPS), True),
+        ]
+
+    for decoder, backend_name, hw_accel, props, needs_vc in candidates:
+        if decoder in avail:
+            return GstDecoderSpec(
+                codec=codec_norm,
+                parser=parser,
+                decoder=decoder,
+                backend_name=backend_name,
+                hardware_accelerated=hw_accel,
+                needs_cuda_download=(
+                    decoder in ("nvh264dec", "nvh265dec") and "cudadownload" in avail
+                ),
+                needs_vulkan_download=(
+                    decoder in ("vulkanh264dec", "vulkanh265dec")
+                    and "vulkandownload" in avail
+                ),
+                needs_videoconvert=needs_vc,
+                decoder_props=props,
+            )
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Async non-blocking stdout input pipe writer with latest-wins QM3P coalescing
+# ---------------------------------------------------------------------------
+
+
+class InputPipeWriter:
+    """Async background-thread writer for stdout ``QM3P``/``QM3I``/``QM3T`` packets.
+
+    Coalesces consecutive ``QM3P`` pointer packets (latest-wins) while preserving
+    strict ordering ahead of discrete ``QM3I`` and ``QM3T`` packets, and never
+    blocks the caller thread on pipe I/O.
+    """
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._stream = stream
+        self._cond = threading.Condition(threading.Lock())
+        self._queue: deque[bytes] = deque()
+        self._writing = False
+        self._stop_requested = False
+        self._closed = False
+        self._events_sent = 0
+        self._coalesced_pointers = 0
+        self._thread = threading.Thread(
+            target=self._writer_loop,
+            name="quickmote-input-writer",
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def events_sent(self) -> int:
+        with self._cond:
+            return self._events_sent
+
+    @property
+    def coalesced_pointers(self) -> int:
+        with self._cond:
+            return self._coalesced_pointers
+
+    @property
+    def is_closed(self) -> bool:
+        with self._cond:
+            return self._closed
+
+    def write_packet(self, packet: bytes) -> bool:
+        """Enqueues a framed packet without blocking; returns ``False`` if closed."""
+        with self._cond:
+            if self._closed or self._stop_requested:
+                return False
+            if (
+                packet[:4] == PIPE_MAGIC_INPUT_POINTER
+                and self._queue
+                and self._queue[-1][:4] == PIPE_MAGIC_INPUT_POINTER
+            ):
+                self._queue[-1] = packet
+                self._coalesced_pointers += 1
+            else:
+                self._queue.append(packet)
+            self._cond.notify()
+            return True
+
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Waits until all queued packets have been written or the pipe closes."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._cond:
+            while (self._queue or self._writing) and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Flushes queued packets and stops the background writer thread."""
+        with self._cond:
+            self._stop_requested = True
+            self._cond.notify_all()
+        self._thread.join(timeout=max(0.0, timeout))
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._queue and not self._stop_requested:
+                    self._cond.wait()
+                if not self._queue and self._stop_requested:
+                    self._closed = True
+                    self._cond.notify_all()
+                    return
+                batch = list(self._queue)
+                self._queue.clear()
+                self._writing = True
+
+            payload = batch[0] if len(batch) == 1 else b"".join(batch)
+            try:
+                self._stream.write(payload)
+                self._stream.flush()
+            except (BrokenPipeError, OSError):
+                with self._cond:
+                    self._closed = True
+                    self._writing = False
+                    self._queue.clear()
+                    self._cond.notify_all()
+                return
+
+            with self._cond:
+                self._events_sent += len(batch)
+                self._writing = False
+                if not self._queue:
+                    self._cond.notify_all()
+
+
 def map_view_to_normalized_viewport(
     view_x: float,
     view_y: float,
@@ -906,6 +1435,8 @@ class Localization:
 
     language: str
     window_title: str
+    session_controls: str
+    connected: str
     waiting_for_video_stream: str
     stream_ended: str
     stream_error: str
@@ -913,6 +1444,7 @@ class Localization:
     resolution: str
     frame_rate: str
     codec: str
+    encoder_backend: str
     decoder_backend: str
     hardware_acceleration: str
     yes: str
@@ -921,10 +1453,23 @@ class Localization:
     network_path: str
     rtt: str
     dropped_frames: str
+    network_dropped_frames: str
+    dependency_dropped_frames: str
+    render_skipped_frames: str
+    keyframe_requests: str
+    recovery_nack_fec: str
+    recovery_nack_ok_sent_fec: str
+    quality_mode: str
+    content_mode: str
+    frame_interval: str
+    stutters_100ms: str
+    delivery_and_source_gaps: str
+    passthrough_handoff: str
     capture_latency: str
     encode_latency: str
     decode_latency: str
     render_latency: str
+    queue_wait_latency: str
     rendered_frames: str
     diagnostics_title: str
     show_diagnostics: str
@@ -937,6 +1482,7 @@ class Localization:
     input_released: str
     input_disabled: str
     input_events_sent: str
+    trackpad_gestures: str
     click_to_display_latency: str
     capture_keyboard: str
     release_keyboard: str
@@ -965,6 +1511,8 @@ class Localization:
 _LOCALIZATION_EN = Localization(
     language="en",
     window_title="Quickmote Viewer",
+    session_controls="Session controls",
+    connected="Connected",
     waiting_for_video_stream="Waiting for video stream...",
     stream_ended="Video stream ended",
     stream_error="Stream error",
@@ -972,6 +1520,7 @@ _LOCALIZATION_EN = Localization(
     resolution="Resolution",
     frame_rate="Frame rate (FPS)",
     codec="Codec",
+    encoder_backend="Encoder",
     decoder_backend="Decoder",
     hardware_acceleration="Hardware acceleration",
     yes="Yes",
@@ -980,10 +1529,23 @@ _LOCALIZATION_EN = Localization(
     network_path="Network path",
     rtt="RTT",
     dropped_frames="Dropped frames",
+    network_dropped_frames="network",
+    dependency_dropped_frames="dependency",
+    render_skipped_frames="render skipped",
+    keyframe_requests="Keyframe requests",
+    recovery_nack_fec="Recovery (NACK / FEC)",
+    recovery_nack_ok_sent_fec="Recovery (NACK ok/sent / FEC)",
+    quality_mode="Quality mode",
+    content_mode="Content mode",
+    frame_interval="Frame interval (p95/p99)",
+    stutters_100ms="Stutters (>100 ms)",
+    delivery_and_source_gaps="Delivery stalls / source gaps (>100 ms)",
+    passthrough_handoff="Passthrough handoff",
     capture_latency="Capture latency (p50)",
     encode_latency="Encode latency (p50)",
     decode_latency="Decode latency (p50)",
     render_latency="Render latency (p50)",
+    queue_wait_latency="Queue wait (p50)",
     rendered_frames="Rendered frames",
     diagnostics_title="Diagnostics",
     show_diagnostics="Diagnostics",
@@ -996,6 +1558,7 @@ _LOCALIZATION_EN = Localization(
     input_released="Released",
     input_disabled="Disabled (view-only)",
     input_events_sent="Input events sent",
+    trackpad_gestures="Trackpad gestures",
     click_to_display_latency="Click-to-display (p50)",
     capture_keyboard="Capture Keyboard",
     release_keyboard="Release Keyboard",
@@ -1012,6 +1575,8 @@ _LOCALIZATION_EN = Localization(
 _LOCALIZATION_PL = Localization(
     language="pl",
     window_title="Podgląd Quickmote",
+    session_controls="Opcje sesji",
+    connected="Połączono",
     waiting_for_video_stream="Oczekiwanie na strumień wideo...",
     stream_ended="Strumień wideo zakończony",
     stream_error="Błąd strumienia",
@@ -1019,6 +1584,7 @@ _LOCALIZATION_PL = Localization(
     resolution="Rozdzielczość",
     frame_rate="Klatki na sekundę (FPS)",
     codec="Kodek",
+    encoder_backend="Enkoder",
     decoder_backend="Dekoder",
     hardware_acceleration="Akceleracja sprzętowa",
     yes="Tak",
@@ -1027,10 +1593,23 @@ _LOCALIZATION_PL = Localization(
     network_path="Ścieżka sieciowa",
     rtt="RTT",
     dropped_frames="Pominięte klatki",
+    network_dropped_frames="sieć",
+    dependency_dropped_frames="zależności",
+    render_skipped_frames="pominięte w renderze",
+    keyframe_requests="Żądania klatek kluczowych",
+    recovery_nack_fec="Odzyskiwanie (NACK / FEC)",
+    recovery_nack_ok_sent_fec="Odzyskiwanie (NACK ok/wysł / FEC)",
+    quality_mode="Tryb jakości",
+    content_mode="Tryb treści",
+    frame_interval="Interwał klatek (p95/p99)",
+    stutters_100ms="Zacięcia (>100 ms)",
+    delivery_and_source_gaps="Zacięcia transmisji / przerwy źródła (>100 ms)",
+    passthrough_handoff="Przekazanie passthrough",
     capture_latency="Opóźnienie przechwytywania (p50)",
     encode_latency="Opóźnienie kodowania (p50)",
     decode_latency="Opóźnienie dekodowania (p50)",
     render_latency="Opóźnienie renderowania (p50)",
+    queue_wait_latency="Oczekiwanie w kolejce (p50)",
     rendered_frames="Wyrenderowane klatki",
     diagnostics_title="Diagnostyka",
     show_diagnostics="Diagnostyka",
@@ -1043,6 +1622,7 @@ _LOCALIZATION_PL = Localization(
     input_released="Zwolnione",
     input_disabled="Wyłączone (tylko podgląd)",
     input_events_sent="Wysłane zdarzenia wejścia",
+    trackpad_gestures="Gesty gładzika",
     click_to_display_latency="Opóźnienie klik→obraz (p50)",
     capture_keyboard="Przechwyć klawiaturę",
     release_keyboard="Zwolnij klawiaturę",
@@ -1055,6 +1635,122 @@ _LOCALIZATION_PL = Localization(
         "Ctrl+Alt+Shift: F pełny ekran · Z dopasuj/powiększ · 1/2/3 lewa/środek/prawa · S diagnostyka · K zwolnij klawiaturę · Q rozłącz"
     ),
 )
+
+
+def format_diagnostics_overlay(
+    snapshot: Optional[TelemetrySnapshot],
+    lang: str = "en",
+) -> str:
+    """Formats a crisp multi-line diagnostics HUD summary in English or Polish."""
+    loc = Localization.for_language(lang)
+    if snapshot is None:
+        return "\n".join(
+            [
+                f"{loc.diagnostics_title}",
+                f"{loc.status}: {loc.waiting_for_video_stream}",
+            ]
+        )
+
+    lines = [
+        f"{loc.diagnostics_title}",
+        f"{loc.status}: {snapshot.status_text}",
+        f"{loc.resolution}: {snapshot.width} x {snapshot.height} @ {snapshot.fps:.1f} FPS",
+        f"{loc.codec}: {snapshot.codec}",
+    ]
+
+    if snapshot.encoder_backend is not None:
+        if snapshot.encoder_hardware_accelerated is not None:
+            enc_hw = "HW" if snapshot.encoder_hardware_accelerated else "SW"
+            lines.append(
+                f"{loc.encoder_backend}: {snapshot.encoder_backend} ({enc_hw})"
+            )
+        else:
+            lines.append(f"{loc.encoder_backend}: {snapshot.encoder_backend}")
+
+    dec_hw = "HW" if snapshot.hardware_accelerated else "SW"
+    lines.append(f"{loc.decoder_backend}: {snapshot.decoder_backend} ({dec_hw})")
+    lines.append(
+        f"{loc.hardware_acceleration}: {loc.yes_no(snapshot.hardware_accelerated)}"
+    )
+    lines.append(f"{loc.bitrate}: {snapshot.bitrate_kbps:.0f} kbps")
+    lines.append(f"{loc.network_path}: {snapshot.network_path}")
+    lines.append(f"{loc.rtt}: {snapshot.rtt_ms:.2f} ms")
+    lines.append(f"{loc.capture_latency}: {snapshot.capture_p50_ms:.2f} ms")
+    lines.append(f"{loc.encode_latency}: {snapshot.encode_p50_ms:.2f} ms")
+    lines.append(f"{loc.decode_latency}: {snapshot.decode_p50_ms:.2f} ms")
+    lines.append(f"{loc.render_latency}: {snapshot.render_p50_ms:.2f} ms")
+    if snapshot.queue_wait_p50_ms is not None:
+        lines.append(f"{loc.queue_wait_latency}: {snapshot.queue_wait_p50_ms:.2f} ms")
+    if (
+        snapshot.frame_interval_p95_ms is not None
+        and snapshot.frame_interval_p99_ms is not None
+    ):
+        lines.append(
+            f"{loc.frame_interval}: "
+            f"{snapshot.frame_interval_p95_ms:.1f} / {snapshot.frame_interval_p99_ms:.1f} ms"
+        )
+    elif snapshot.frame_interval_p95_ms is not None:
+        lines.append(
+            f"{loc.frame_interval}: {snapshot.frame_interval_p95_ms:.1f} ms"
+        )
+    total_gaps = snapshot.stutter_count_100ms
+    source_gaps = snapshot.source_pause_count_100ms
+    if total_gaps is not None:
+        if source_gaps is not None and source_gaps <= total_gaps:
+            lines.append(f"{loc.delivery_and_source_gaps}: {total_gaps - source_gaps} / {source_gaps}")
+        else:
+            lines.append(f"{loc.stutters_100ms}: {total_gaps}")
+
+    drop_parts: list[str] = []
+    if snapshot.network_dropped_frames is not None:
+        drop_parts.append(
+            f"{loc.network_dropped_frames}: {snapshot.network_dropped_frames}"
+        )
+    if snapshot.dependency_dropped_frames is not None:
+        drop_parts.append(
+            f"{loc.dependency_dropped_frames}: {snapshot.dependency_dropped_frames}"
+        )
+    if snapshot.render_skipped_frames is not None:
+        drop_parts.append(
+            f"{loc.render_skipped_frames}: {snapshot.render_skipped_frames}"
+        )
+    if drop_parts:
+        lines.append(
+            f"{loc.dropped_frames}: {snapshot.dropped_frames} ({', '.join(drop_parts)})"
+        )
+    else:
+        lines.append(f"{loc.dropped_frames}: {snapshot.dropped_frames}")
+
+    if snapshot.keyframe_requests is not None:
+        lines.append(f"{loc.keyframe_requests}: {snapshot.keyframe_requests}")
+    if (
+        snapshot.nack_requests_sent is not None
+        or snapshot.nack_recovered_frames is not None
+        or snapshot.fec_recovered_frames is not None
+    ):
+        nack_sent = snapshot.nack_requests_sent or 0
+        fec = snapshot.fec_recovered_frames or 0
+        if snapshot.nack_recovered_frames is not None:
+            lines.append(
+                f"{loc.recovery_nack_ok_sent_fec}: "
+                f"{snapshot.nack_recovered_frames}/{nack_sent} / {fec}"
+            )
+        else:
+            lines.append(f"{loc.recovery_nack_fec}: {nack_sent} / {fec}")
+    if snapshot.quality_mode is not None:
+        lines.append(f"{loc.quality_mode}: {snapshot.quality_mode}")
+    if snapshot.content_mode is not None:
+        lines.append(f"{loc.content_mode}: {snapshot.content_mode}")
+    if snapshot.passthrough_handoff is not None:
+        lines.append(
+            f"{loc.passthrough_handoff}: {loc.yes_no(snapshot.passthrough_handoff)}"
+        )
+    if snapshot.click_to_display_p50_ms is not None:
+        lines.append(
+            f"{loc.click_to_display_latency}: {snapshot.click_to_display_p50_ms:.2f} ms"
+        )
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1190,7 +1886,7 @@ class LatestFrameMailbox:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._frame: Optional[VideoFrame] = None
+        self._frame: Optional[RenderableFrame] = None
         self._telemetry: Optional[TelemetrySnapshot] = None
         self._ended: bool = False
         self._error: Optional[str] = None
@@ -1201,7 +1897,7 @@ class LatestFrameMailbox:
         with self._lock:
             return self._dropped_ui_frames
 
-    def put_frame(self, frame: VideoFrame) -> None:
+    def put_frame(self, frame: RenderableFrame) -> None:
         with self._lock:
             if self._frame is not None:
                 self._dropped_ui_frames += 1
@@ -1222,7 +1918,7 @@ class LatestFrameMailbox:
     def take_pending(
         self,
     ) -> tuple[
-        Optional[VideoFrame], Optional[TelemetrySnapshot], bool, Optional[str]
+        Optional[RenderableFrame], Optional[TelemetrySnapshot], bool, Optional[str]
     ]:
         with self._lock:
             frame = self._frame
@@ -1294,6 +1990,58 @@ def run_self_test() -> dict[str, Any]:
     assert PipeProtocolDecoder.read_next_packet(stream) is None
     checks.append("pipe_protocol_qm2f_qm2m_qm2e")
 
+    # 1b. QM2H compressed H.264/HEVC round-trip & GStreamer decoder spec selection
+    h264_au = b"\x00\x00\x00\x01\x67\x64\x00\x1f\x00\x00\x00\x01\x65\x88\x84"
+    hevc_au = b"\x00\x00\x00\x01\x40\x01\x0c\x01\x00\x00\x00\x01\x26\x01\xaf"
+    qm2h_h264_body = (
+        struct.pack("!QIIIQQ", 101, 1920, 1080, PIPE_H264_FLAG_KEYFRAME, 1200, 2300)
+        + h264_au
+    )
+    qm2h_hevc_body = (
+        struct.pack(
+            "!QIIIQQ",
+            102,
+            5120,
+            1440,
+            PIPE_H264_FLAG_KEYFRAME | PIPE_H264_FLAG_HEVC,
+            1500,
+            3100,
+        )
+        + hevc_au
+    )
+    qm2h_wire = (
+        PIPE_MAGIC_H264
+        + struct.pack("!I", len(qm2h_h264_body))
+        + qm2h_h264_body
+        + PIPE_MAGIC_H264
+        + struct.pack("!I", len(qm2h_hevc_body))
+        + qm2h_hevc_body
+    )
+    dec_h = PipeProtocolDecoder()
+    decoded_h: list[PipePacket] = []
+    for i in range(0, len(qm2h_wire), 11):
+        decoded_h.extend(dec_h.push(qm2h_wire[i : i + 11]))
+    assert len(decoded_h) == 2
+    assert isinstance(decoded_h[0], EncodedVideoFrame)
+    assert decoded_h[0].is_keyframe and not decoded_h[0].is_hevc
+    assert decoded_h[0].payload == h264_au
+    assert isinstance(decoded_h[1], EncodedVideoFrame)
+    assert decoded_h[1].is_keyframe and decoded_h[1].is_hevc
+    assert decoded_h[1].payload == hevc_au
+    h_stream = io.BytesIO(qm2h_wire)
+    assert PipeProtocolDecoder.read_next_packet(h_stream) == decoded_h[0]
+    assert PipeProtocolDecoder.read_next_packet(h_stream) == decoded_h[1]
+    assert PipeProtocolDecoder.read_next_packet(h_stream) is None
+    spec_nv = select_gst_decoder_spec(
+        "hevc", {"appsrc", "h265parse", "nvh265dec", "cudadownload", "avdec_h265"}
+    )
+    assert spec_nv is not None and spec_nv.decoder == "nvh265dec"
+    assert spec_nv.needs_cuda_download and spec_nv.decoder_props["max-display-delay"] == 0
+    assert parse_gst_colorimetry(None) == (1, 1, 1, False)
+    assert parse_gst_colorimetry("bt601") == (6, 6, 6, False)
+    assert parse_gst_colorimetry("1:3:5:1") == (1, 1, 1, True)
+    checks.append("pipe_protocol_qm2h_and_gst_selector")
+
     # 2. Input pipe encoding (QM3P + QM3I with Polish diacritics)
     ptr = InputPipeEncoder.encode_pointer(32768, 16384, 1000)
     assert len(ptr) == 20 and ptr[:4] == PIPE_MAGIC_INPUT_POINTER
@@ -1348,10 +2096,18 @@ def run_self_test() -> dict[str, Any]:
     assert matcher.match(MODIFIER_CTRL, 46) is None
     mailbox = LatestFrameMailbox()
     mailbox.put_frame(decoded_inc[0])
-    mailbox.put_frame(decoded_inc[0])
+    nv12_sample = DecodedNv12Frame(2, 4, 4, 4, 4, 16, bytes(24))
+    mailbox.put_frame(nv12_sample)
     assert mailbox.dropped_ui_frames == 1
-    assert mailbox.take_pending()[0] == decoded_inc[0]
-    checks.append("shortcuts_and_mailbox")
+    assert mailbox.take_pending()[0] == nv12_sample
+    buf_out = io.BytesIO()
+    async_writer = InputPipeWriter(buf_out)
+    assert async_writer.write_packet(ptr)
+    assert async_writer.write_packet(btn)
+    assert async_writer.flush(timeout=2.0)
+    async_writer.close(timeout=2.0)
+    assert buf_out.getvalue() == ptr + btn
+    checks.append("shortcuts_mailbox_and_async_input_writer")
 
     return {
         "status": "ok",

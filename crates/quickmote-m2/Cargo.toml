@@ -17,6 +17,7 @@ path = "src/main.rs"
 quickmote-capture = { path = "../quickmote-capture" }
 quickmote-input = { path = "../quickmote-input" }
 quickmote-media = { path = "../quickmote-media" }
+quickmote-mvp = { path = "../quickmote-mvp" }
 quickmote-probe = { path = "../quickmote-probe" }
 quickmote-protocol = { path = "../quickmote-protocol" }
 quickmote-transport = { path = "../quickmote-transport" }

@@ -152,4 +152,63 @@ final class DisplaySelectionTests: XCTestCase {
             XCTAssertEqual(error as? DisplaySelectionError, .displayNotFound(99))
         }
     }
+
+    func testScalePercentScalesActualNativeDisplayResolutionNotBoundingBox() throws {
+        // 2560x1440 display inside a 3840x2160 bounding box:
+        // 75% must yield 1920x1080 and 50% must yield 1280x720 (not 2560x1440).
+        let qhd = [
+            DisplayDescriptor(displayId: 50, width: 2560, height: 1440, scaleFactor: 2.0, isPrimary: true),
+        ]
+        let qhd75 = try DisplaySelection.select(
+            displays: qhd,
+            requestedDisplayId: nil,
+            requestedWidth: 3840,
+            requestedHeight: 2160,
+            pixelFormat: .nv12,
+            scalePercent: 75
+        )
+        XCTAssertEqual(qhd75.outputWidth, 1920)
+        XCTAssertEqual(qhd75.outputHeight, 1080)
+
+        let qhd50 = try DisplaySelection.select(
+            displays: qhd,
+            requestedDisplayId: nil,
+            requestedWidth: 3840,
+            requestedHeight: 2160,
+            pixelFormat: .nv12,
+            scalePercent: 50
+        )
+        XCTAssertEqual(qhd50.outputWidth, 1280)
+        XCTAssertEqual(qhd50.outputHeight, 720)
+
+        // Retina 3024x1964 display at 50% inside 3840x2160 -> 1512x982.
+        let retina = [
+            DisplayDescriptor(displayId: 51, width: 3024, height: 1964, scaleFactor: 2.0, isPrimary: true),
+        ]
+        let retina50 = try DisplaySelection.select(
+            displays: retina,
+            requestedDisplayId: nil,
+            requestedWidth: 3840,
+            requestedHeight: 2160,
+            pixelFormat: .nv12,
+            scalePercent: 50
+        )
+        XCTAssertEqual(retina50.outputWidth, 1512)
+        XCTAssertEqual(retina50.outputHeight, 982)
+
+        // Ultrawide 5120x1440 with 0x0 native request and 50% scale -> 2560x720.
+        let ultrawide = [
+            DisplayDescriptor(displayId: 52, width: 5120, height: 1440, scaleFactor: 1.0, isPrimary: true),
+        ]
+        let uw50 = try DisplaySelection.select(
+            displays: ultrawide,
+            requestedDisplayId: nil,
+            requestedWidth: 0,
+            requestedHeight: 0,
+            pixelFormat: .nv12,
+            scalePercent: 50
+        )
+        XCTAssertEqual(uw50.outputWidth, 2560)
+        XCTAssertEqual(uw50.outputHeight, 720)
+    }
 }

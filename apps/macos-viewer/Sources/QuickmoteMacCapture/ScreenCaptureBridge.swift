@@ -6,6 +6,7 @@ import Darwin
 import Foundation
 import QuickmoteMacCaptureCore
 import ScreenCaptureKit
+import VideoToolbox
 
 /// Monotonic microsecond clock used for `QMMC` capture timestamps and latency measurements.
 func monotonicNowUs() -> UInt64 {
@@ -193,7 +194,9 @@ func makeStreamConfiguration(
     config.scalesToFit = true
     switch pixelFormat {
     case .nv12:
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        // Use VideoRange (`420v`) so ScreenCaptureKit's IOSurface pixel buffers match
+        // VideoToolbox's expected YCbCr range without color-range conversion or washed blacks.
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
     case .bgra8:
         config.pixelFormat = kCVPixelFormatType_32BGRA
     }
@@ -601,7 +604,8 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
             requestedDisplayId: options.displayId,
             requestedWidth: options.width,
             requestedHeight: options.height,
-            pixelFormat: options.pixelFormat
+            pixelFormat: options.pixelFormat,
+            scalePercent: options.scalePercent
         )
     } catch let error as DisplaySelectionError {
         switch error {
@@ -712,5 +716,863 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
         // Ignore stop errors during shutdown.
     }
 
+    return exitCode
+}
+
+// MARK: - Direct ScreenCaptureKit -> VideoToolbox QMEH Encoded Streaming
+
+/// Per-frame timing context passed through `VTCompressionSessionEncodeFrame`'s `sourceFrameRefcon`.
+private final class EncodedFrameTimingContext {
+    let captureUs: UInt64
+    let encodeStartUs: UInt64
+
+    init(captureUs: UInt64, encodeStartUs: UInt64) {
+        self.captureUs = captureUs
+        self.encodeStartUs = encodeStartUs
+    }
+}
+
+/// Errors thrown while initializing or configuring the in-process VideoToolbox compression session.
+private enum VideoToolboxInitError: Error, CustomStringConvertible {
+    case createFailed(codec: String, status: OSStatus)
+    case prepareFailed(status: OSStatus)
+
+    var description: String {
+        switch self {
+        case .createFailed(let codec, let status):
+            return "VTCompressionSessionCreate(\(codec)) failed with OSStatus \(status)"
+        case .prepareFailed(let status):
+            return "VTCompressionSessionPrepareToEncodeFrames failed with OSStatus \(status)"
+        }
+    }
+}
+
+/// Queries whether the active `VTCompressionSession` selected hardware video encoding.
+private func queryHardwareAccelerated(_ session: VTCompressionSession) -> Bool {
+    var rawValue: Unmanaged<CFTypeRef>?
+    let status = withUnsafeMutablePointer(to: &rawValue) { ptr in
+        VTSessionCopyProperty(
+            session,
+            key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+            allocator: kCFAllocatorDefault,
+            valueOut: UnsafeMutableRawPointer(ptr)
+        )
+    }
+    guard status == noErr, let cfVal = rawValue?.takeRetainedValue() else {
+        return false
+    }
+    if let boolVal = cfVal as? Bool {
+        return boolVal
+    }
+    if let numVal = cfVal as? NSNumber {
+        return numVal.boolValue
+    }
+    return false
+}
+
+/// Applies `ConstantBitRate` when supported, or falls back to `AverageBitRate` plus
+/// `DataRateLimits` (`bytesPerSec * 5 / 4` cap over a 0.5s window, falling back to 1.0s) so
+/// `ConstantBitRate` and `DataRateLimits` are never configured simultaneously.
+private func applyVideoToolboxBitrate(
+    session: VTCompressionSession,
+    bitrateKbps: UInt32,
+    preferConstantBitRate: Bool
+) -> Bool {
+    let bitrateBps = max(1_000, Int64(bitrateKbps) * 1_000)
+    var usingCbr = false
+
+    if preferConstantBitRate {
+        let cbrStatus = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_ConstantBitRate,
+            value: NSNumber(value: bitrateBps)
+        )
+        if cbrStatus == noErr {
+            usingCbr = true
+        }
+    }
+
+    if !usingCbr {
+        _ = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: bitrateBps)
+        )
+
+        // Cap short-window bursts at 1.25x target bitrate over a 0.5s window (with 1.0s fallback)
+        // only in AverageBitRate mode, since ConstantBitRate and DataRateLimits are mutually
+        // exclusive in VideoToolbox.
+        let bytesPerSec = max(1, bitrateBps / 8)
+        let bytesPerHalfSec = max(1, (bytesPerSec * 5) / 8)
+        let halfSecLimits: [NSNumber] = [NSNumber(value: bytesPerHalfSec), NSNumber(value: 0.5)]
+        let limitStatus = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: halfSecLimits as CFArray
+        )
+        if limitStatus != noErr {
+            let oneSecBytes = max(1, (bytesPerSec * 5) / 4)
+            let oneSecLimits: [NSNumber] = [NSNumber(value: oneSecBytes), NSNumber(value: 1.0)]
+            _ = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_DataRateLimits,
+                value: oneSecLimits as CFArray
+            )
+        }
+    }
+
+    return usingCbr
+}
+
+/// Checks whether a VideoToolbox compressed `CMSampleBuffer` is marked as a sync (keyframe) sample.
+///
+/// Returns `false` when the sample attachments array is absent or empty so the caller falls back
+/// to inspecting the AVCC/HVCC NAL unit types rather than mis-tagging P-frames as keyframes.
+private func isEncodedSampleKeyframe(_ sampleBuffer: CMSampleBuffer) -> Bool {
+    guard let attachments = CMSampleBufferGetSampleAttachmentsArray(
+        sampleBuffer,
+        createIfNecessary: false
+    ) as? [[CFString: Any]],
+          let first = attachments.first
+    else {
+        return false
+    }
+    if let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+        return !notSync
+    }
+    if let notSyncNum = first[kCMSampleAttachmentKey_NotSync] as? NSNumber {
+        return !notSyncNum.boolValue
+    }
+    return true
+}
+
+/// Scans a 4-byte length-prefixed AVCC/HVCC sample buffer for an IDR (H.264) or IRAP (HEVC) slice.
+private func lengthPrefixedContainsKeyframe(_ data: Data, isHevc: Bool) -> Bool {
+    let start = data.startIndex
+    let total = data.count
+    var offset = 0
+    while offset + 4 <= total {
+        let idx = start + offset
+        let nalLen = Int(
+            (UInt32(data[idx]) << 24)
+                | (UInt32(data[idx + 1]) << 16)
+                | (UInt32(data[idx + 2]) << 8)
+                | UInt32(data[idx + 3])
+        )
+        offset += 4
+        if nalLen <= 0 || offset + nalLen > total {
+            break
+        }
+        let headerByte = data[start + offset]
+        if isHevc {
+            let nalType = (headerByte >> 1) & 0x3F
+            if (16...21).contains(nalType) {
+                return true
+            }
+        } else {
+            let nalType = headerByte & 0x1F
+            if nalType == 5 {
+                return true
+            }
+        }
+        offset += nalLen
+    }
+    return false
+}
+
+/// Extracts VPS/SPS/PPS parameter sets from an HEVC `CMFormatDescription`.
+private func extractHevcParameterSets(from formatDesc: CMFormatDescription) -> [Data] {
+    var sets: [Data] = []
+    var count: Int = 0
+    let countStatus = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        formatDesc,
+        parameterSetIndex: 0,
+        parameterSetPointerOut: nil,
+        parameterSetSizeOut: nil,
+        parameterSetCountOut: &count,
+        nalUnitHeaderLengthOut: nil
+    )
+    guard countStatus == noErr, count > 0 else {
+        return sets
+    }
+    sets.reserveCapacity(count)
+    for index in 0..<count {
+        var ptr: UnsafePointer<UInt8>?
+        var size: Int = 0
+        let status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: index,
+            parameterSetPointerOut: &ptr,
+            parameterSetSizeOut: &size,
+            parameterSetCountOut: nil,
+            nalUnitHeaderLengthOut: nil
+        )
+        if status == noErr, let ptr, size > 0 {
+            sets.append(Data(bytes: ptr, count: size))
+        }
+    }
+    return sets
+}
+
+/// Extracts SPS/PPS parameter sets from an H.264 `CMFormatDescription`.
+private func extractH264ParameterSets(from formatDesc: CMFormatDescription) -> [Data] {
+    var sets: [Data] = []
+    var count: Int = 0
+    let countStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        formatDesc,
+        parameterSetIndex: 0,
+        parameterSetPointerOut: nil,
+        parameterSetSizeOut: nil,
+        parameterSetCountOut: &count,
+        nalUnitHeaderLengthOut: nil
+    )
+    guard countStatus == noErr, count > 0 else {
+        return sets
+    }
+    sets.reserveCapacity(count)
+    for index in 0..<count {
+        var ptr: UnsafePointer<UInt8>?
+        var size: Int = 0
+        let status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: index,
+            parameterSetPointerOut: &ptr,
+            parameterSetSizeOut: &size,
+            parameterSetCountOut: nil,
+            nalUnitHeaderLengthOut: nil
+        )
+        if status == noErr, let ptr, size > 0 {
+            sets.append(Data(bytes: ptr, count: size))
+        }
+    }
+    return sets
+}
+
+/// C-compatible VideoToolbox compression output callback forwarding into [`LiveQmehEncodedWriter`].
+private let vtCompressionOutputCallback: VTCompressionOutputCallback = {
+    outputCallbackRefCon, sourceFrameRefCon, status, infoFlags, sampleBuffer in
+    let timingContext: EncodedFrameTimingContext? = sourceFrameRefCon.map {
+        Unmanaged<EncodedFrameTimingContext>.fromOpaque($0).takeRetainedValue()
+    }
+    guard let outputCallbackRefCon else {
+        return
+    }
+    let writer = Unmanaged<LiveQmehEncodedWriter>.fromOpaque(outputCallbackRefCon).takeUnretainedValue()
+    writer.handleEncodedSample(
+        status: status,
+        infoFlags: infoFlags,
+        sampleBuffer: sampleBuffer,
+        timingContext: timingContext
+    )
+}
+
+/// `SCStreamOutput` & `SCStreamDelegate` that feeds `ScreenCaptureKit` `CVPixelBuffer` frames
+/// directly into Apple `VideoToolbox` with zero CPU pixel copies and writes `QMEH` packets to
+/// `stdout`.
+final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let codecName: String
+    let isHevc: Bool
+    private(set) var hardwareAccelerated: Bool = false
+
+    private let fps: UInt32
+    private let maxFrames: UInt64
+
+    // Lock discipline:
+    // - `sessionLock` protects `session`, `sessionInvalidated`, `forceNextKeyframe`, `useConstantBitRate`.
+    // - `writeLock` serializes `QMEH` packet writes to `STDOUT_FILENO`.
+    // - `stateLock` is a leaf lock protecting `emittedFrames`, `finished`, `exitCode`.
+    // `handleEncodedSample` MUST NOT acquire `sessionLock` because VideoToolbox may invoke the
+    // callback synchronously inside `VTCompressionSessionEncodeFrame`.
+    private let sessionLock = NSLock()
+    private let writeLock = NSLock()
+    private let stateLock = NSLock()
+    private let doneSemaphore = DispatchSemaphore(value: 0)
+
+    private var session: VTCompressionSession?
+    private var sessionInvalidated = false
+    private var forceNextKeyframe = true
+    private var useConstantBitRate = true
+    private var emittedFrames: UInt64 = 0
+    private var finished = false
+    private var exitCode: Int32 = 0
+
+    init(
+        width: UInt32,
+        height: UInt32,
+        fps: UInt32,
+        requestedCodec: MacCaptureVideoCodec,
+        bitrateKbps: UInt32,
+        gopSize: UInt32,
+        maxFrames: UInt64
+    ) throws {
+        let initialIsHevc: Bool
+        switch requestedCodec {
+        case .auto, .hevc:
+            initialIsHevc = true
+        case .h264:
+            initialIsHevc = false
+        }
+
+        self.fps = max(1, fps)
+        self.maxFrames = maxFrames
+        self.isHevc = initialIsHevc
+        self.codecName = initialIsHevc ? "hevc" : "h264"
+        super.init()
+
+        let encoderSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
+        ]
+        let cmCodecType: CMVideoCodecType = initialIsHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let selfRef = Unmanaged.passUnretained(self).toOpaque()
+
+        var createdSession: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: cmCodecType,
+            encoderSpecification: encoderSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: vtCompressionOutputCallback,
+            refcon: selfRef,
+            compressionSessionOut: &createdSession
+        )
+        guard createStatus == noErr, let vtSession = createdSession else {
+            throw VideoToolboxInitError.createFailed(codec: codecName, status: createStatus)
+        }
+
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_RealTime,
+            value: kCFBooleanTrue
+        )
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_AllowFrameReordering,
+            value: kCFBooleanFalse
+        )
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_MaxFrameDelayCount,
+            value: NSNumber(value: 0)
+        )
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+            value: kCFBooleanTrue
+        )
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            value: NSNumber(value: Int32(clamping: max(1, gopSize)))
+        )
+        _ = VTSessionSetProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_ExpectedFrameRate,
+            value: NSNumber(value: Int32(clamping: self.fps))
+        )
+        if initialIsHevc {
+            _ = VTSessionSetProperty(
+                vtSession,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_HEVC_Main_AutoLevel
+            )
+        } else {
+            let mainStatus = VTSessionSetProperty(
+                vtSession,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_H264_Main_AutoLevel
+            )
+            if mainStatus != noErr {
+                _ = VTSessionSetProperty(
+                    vtSession,
+                    key: kVTCompressionPropertyKey_ProfileLevel,
+                    value: kVTProfileLevel_H264_Baseline_AutoLevel
+                )
+            }
+        }
+
+        self.useConstantBitRate = applyVideoToolboxBitrate(
+            session: vtSession,
+            bitrateKbps: bitrateKbps,
+            preferConstantBitRate: true
+        )
+
+        let prepStatus = VTCompressionSessionPrepareToEncodeFrames(vtSession)
+        guard prepStatus == noErr else {
+            VTCompressionSessionInvalidate(vtSession)
+            throw VideoToolboxInitError.prepareFailed(status: prepStatus)
+        }
+
+        self.session = vtSession
+        self.hardwareAccelerated = queryHardwareAccelerated(vtSession)
+    }
+
+    deinit {
+        shutdownSession()
+    }
+
+    func requestKeyframe() {
+        sessionLock.lock()
+        forceNextKeyframe = true
+        sessionLock.unlock()
+    }
+
+    func setBitrateKbps(_ bitrateKbps: UInt32) {
+        guard bitrateKbps > 0 else { return }
+        sessionLock.lock()
+        if !sessionInvalidated, let vtSession = session {
+            useConstantBitRate = applyVideoToolboxBitrate(
+                session: vtSession,
+                bitrateKbps: bitrateKbps,
+                preferConstantBitRate: useConstantBitRate
+            )
+        }
+        sessionLock.unlock()
+    }
+
+    func requestStop(exitCode: Int32 = 0) {
+        stateLock.lock()
+        if !finished {
+            self.exitCode = exitCode
+            finished = true
+            doneSemaphore.signal()
+        }
+        stateLock.unlock()
+    }
+
+    func waitUntilFinished() -> Int32 {
+        doneSemaphore.wait()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return exitCode
+    }
+
+    func shutdownSession() {
+        sessionLock.lock()
+        sessionInvalidated = true
+        let activeSession = session
+        session = nil
+        sessionLock.unlock()
+
+        if let activeSession {
+            _ = VTCompressionSessionCompleteFrames(activeSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(activeSession)
+        }
+    }
+
+    private func isFinished() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return finished
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, isCompleteFrameSampleBuffer(sampleBuffer) else {
+            return
+        }
+        guard !isFinished() else {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let nowHostTime = CMClockGetTime(CMClockGetHostTimeClock())
+        let captureUs: UInt64
+        if pts.isNumeric && nowHostTime.isNumeric {
+            let deltaSec = CMTimeGetSeconds(CMTimeSubtract(nowHostTime, pts))
+            if deltaSec.isFinite && deltaSec > 0 && deltaSec < 0.5 {
+                captureUs = UInt64(deltaSec * 1_000_000.0)
+            } else {
+                captureUs = 0
+            }
+        } else {
+            captureUs = 0
+        }
+
+        let encodeStartUs = monotonicNowUs()
+        let encodePts = pts.isNumeric
+            ? pts
+            : CMTime(value: Int64(bitPattern: encodeStartUs), timescale: 1_000_000)
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+
+        sessionLock.lock()
+        guard !sessionInvalidated, let vtSession = session else {
+            sessionLock.unlock()
+            return
+        }
+        let shouldForceKeyframe = forceNextKeyframe
+        forceNextKeyframe = false
+
+        let frameProperties: CFDictionary? = shouldForceKeyframe
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
+            : nil
+
+        let timingCtx = EncodedFrameTimingContext(
+            captureUs: captureUs,
+            encodeStartUs: encodeStartUs
+        )
+        let frameRefcon = Unmanaged.passRetained(timingCtx).toOpaque()
+        let encodeStatus = VTCompressionSessionEncodeFrame(
+            vtSession,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: encodePts,
+            duration: duration,
+            frameProperties: frameProperties,
+            sourceFrameRefcon: frameRefcon,
+            infoFlagsOut: nil
+        )
+        sessionLock.unlock()
+
+        if encodeStatus != noErr {
+            Unmanaged<EncodedFrameTimingContext>.fromOpaque(frameRefcon).release()
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(
+                    code: .backendUnavailable,
+                    detail: "VTCompressionSessionEncodeFrame failed with OSStatus \(encodeStatus)"
+                )
+            )
+            requestStop(exitCode: 1)
+        }
+    }
+
+    fileprivate func handleEncodedSample(
+        status: OSStatus,
+        infoFlags: VTEncodeInfoFlags,
+        sampleBuffer: CMSampleBuffer?,
+        timingContext: EncodedFrameTimingContext?
+    ) {
+        if isFinished() {
+            return
+        }
+        guard status == noErr else {
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(
+                    code: .backendUnavailable,
+                    detail: "VideoToolbox output callback error (OSStatus \(status))"
+                )
+            )
+            requestStop(exitCode: 1)
+            return
+        }
+        if infoFlags.contains(.frameDropped) {
+            return
+        }
+        guard let sampleBuffer,
+              let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
+        else {
+            return
+        }
+
+        let dataLength = CMBlockBufferGetDataLength(dataBuffer)
+        guard dataLength > 0 else {
+            return
+        }
+
+        var lengthPrefixed = Data(count: dataLength)
+        let copyStatus = lengthPrefixed.withUnsafeMutableBytes { rawBuffer -> OSStatus in
+            guard let base = rawBuffer.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(
+                dataBuffer,
+                atOffset: 0,
+                dataLength: dataLength,
+                destination: base
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else {
+            requestStop(exitCode: 1)
+            return
+        }
+
+        let isKeyframe = isEncodedSampleKeyframe(sampleBuffer)
+            || lengthPrefixedContainsKeyframe(lengthPrefixed, isHevc: isHevc)
+        var parameterSets: [Data] = []
+        if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            parameterSets = isHevc
+                ? extractHevcParameterSets(from: formatDesc)
+                : extractH264ParameterSets(from: formatDesc)
+        }
+
+        let encodeDoneUs = monotonicNowUs()
+        let captureUs = timingContext?.captureUs ?? 0
+        let encodeUs: UInt64
+        if let startUs = timingContext?.encodeStartUs, encodeDoneUs >= startUs {
+            encodeUs = encodeDoneUs - startUs
+        } else {
+            encodeUs = 0
+        }
+
+        do {
+            let annexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+                lengthPrefixed,
+                parameterSets: parameterSets
+            )
+            let packet = QmehFramePacket(
+                isKeyframe: isKeyframe,
+                isHevc: isHevc,
+                captureUs: captureUs,
+                encodeUs: encodeUs,
+                payload: annexB
+            )
+            let wireBytes = try QmehFrameCodec.encode(packet)
+
+            writeLock.lock()
+            let wroteOk = !isFinished() && writeAll(fd: STDOUT_FILENO, data: wireBytes)
+            writeLock.unlock()
+
+            if !wroteOk {
+                requestStop(exitCode: 0)
+                return
+            }
+
+            stateLock.lock()
+            emittedFrames += 1
+            if maxFrames > 0 && emittedFrames >= maxFrames && !finished {
+                finished = true
+                exitCode = 0
+                doneSemaphore.signal()
+            }
+            stateLock.unlock()
+        } catch {
+            requestStop(exitCode: 1)
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        requestStop(exitCode: 1)
+    }
+}
+
+/// Runs live direct `ScreenCaptureKit` -> `VideoToolbox` `QMEH` encoded streaming mode (`--encode`).
+func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
+    if detectScreenLocked() == true {
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(
+                code: .sessionLocked,
+                detail: "macOS desktop session screen is locked"
+            )
+        )
+        return 1
+    }
+
+    if !CGPreflightScreenCaptureAccess() {
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(
+                code: .permissionDenied,
+                detail: "Screen Recording permission is not granted"
+            )
+        )
+        return 1
+    }
+
+    let content: SCShareableContent
+    do {
+        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    } catch {
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(
+                code: .backendUnavailable,
+                detail: "SCShareableContent query failed: \(error.localizedDescription)"
+            )
+        )
+        return 1
+    }
+
+    let mainId = CGMainDisplayID()
+    let descriptors = content.displays.map { makeDisplayDescriptor(from: $0, mainDisplayId: mainId) }
+
+    // Always use NV12 geometry rules (even width/height >= 2) for 4:2:0 VideoToolbox encoding.
+    let plan: SelectedDisplayPlan
+    do {
+        plan = try DisplaySelection.select(
+            displays: descriptors,
+            requestedDisplayId: options.displayId,
+            requestedWidth: options.width,
+            requestedHeight: options.height,
+            pixelFormat: .nv12,
+            scalePercent: options.scalePercent
+        )
+    } catch let error as DisplaySelectionError {
+        switch error {
+        case .noDisplay, .displayNotFound:
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(code: .noDisplay, detail: error.description)
+            )
+            return 1
+        case .invalidDimensions:
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(code: .invalidConfig, detail: error.description)
+            )
+            return 2
+        }
+    } catch {
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(code: .backendUnavailable, detail: "\(error)")
+        )
+        return 1
+    }
+
+    guard let targetScDisplay = content.displays.first(where: { $0.displayID == plan.display.displayId }) else {
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(
+                code: .noDisplay,
+                detail: "selected display \(plan.display.displayId) disappeared before stream start"
+            )
+        )
+        return 1
+    }
+
+    let writer: LiveQmehEncodedWriter
+    do {
+        writer = try LiveQmehEncodedWriter(
+            width: plan.outputWidth,
+            height: plan.outputHeight,
+            fps: options.fps,
+            requestedCodec: options.codec,
+            bitrateKbps: options.bitrateKbps,
+            gopSize: options.gopSize,
+            maxFrames: options.frames
+        )
+    } catch {
+        if options.codec == .auto && plan.outputWidth <= 4096 && plan.outputHeight <= 4096 {
+            do {
+                writer = try LiveQmehEncodedWriter(
+                    width: plan.outputWidth,
+                    height: plan.outputHeight,
+                    fps: options.fps,
+                    requestedCodec: .h264,
+                    bitrateKbps: options.bitrateKbps,
+                    gopSize: options.gopSize,
+                    maxFrames: options.frames
+                )
+            } catch let fallbackError {
+                writeStderrLine(
+                    QmmcFrameCodec.formatErrorLine(
+                        code: .backendUnavailable,
+                        detail: "failed to initialize VideoToolbox encoder: \(fallbackError)"
+                    )
+                )
+                return 1
+            }
+        } else {
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(
+                    code: .backendUnavailable,
+                    detail: "failed to initialize VideoToolbox encoder: \(error)"
+                )
+            )
+            return 1
+        }
+    }
+
+    let filter = SCContentFilter(display: targetScDisplay, excludingWindows: [])
+    let config = makeStreamConfiguration(
+        width: plan.outputWidth,
+        height: plan.outputHeight,
+        fps: options.fps,
+        pixelFormat: .nv12,
+        showsCursor: !options.hideCursor
+    )
+    let queue = DispatchQueue(label: "quickmote.maccapture.encoded", qos: .userInteractive)
+    let stream = SCStream(filter: filter, configuration: config, delegate: writer)
+
+    do {
+        try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: queue)
+        try await stream.startCapture()
+    } catch {
+        writer.shutdownSession()
+        writeStderrLine(
+            QmmcFrameCodec.formatErrorLine(
+                code: .backendUnavailable,
+                detail: "failed to start ScreenCaptureKit encoded stream: \(error.localizedDescription)"
+            )
+        )
+        return 1
+    }
+
+    // Install clean signal handlers for SIGINT / SIGTERM.
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
+    sigintSource.setEventHandler { writer.requestStop(exitCode: 0) }
+    sigintSource.resume()
+
+    let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .utility))
+    sigtermSource.setEventHandler { writer.requestStop(exitCode: 0) }
+    sigtermSource.resume()
+
+    // Read live stdin control commands ("KEYFRAME\n", "BITRATE <kbps>\n", "STOP\n") and exit
+    // cleanly on stdin EOF when launched over a pipe.
+    if isatty(STDIN_FILENO) == 0 {
+        DispatchQueue.global(qos: .userInteractive).async {
+            var lineBuffer = Data()
+            var chunk = [UInt8](repeating: 0, count: 256)
+            while true {
+                let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+                if n < 0 && errno == EINTR {
+                    continue
+                }
+                if n <= 0 {
+                    writer.requestStop(exitCode: 0)
+                    return
+                }
+                lineBuffer.append(contentsOf: chunk[0..<n])
+                while let newlineIdx = lineBuffer.firstIndex(of: 0x0A) {
+                    let lineData = Data(lineBuffer[lineBuffer.startIndex..<newlineIdx])
+                    lineBuffer.removeSubrange(lineBuffer.startIndex...newlineIdx)
+                    guard let rawLine = String(data: lineData, encoding: .utf8) else {
+                        continue
+                    }
+                    let cmd = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cmd == "KEYFRAME" {
+                        writer.requestKeyframe()
+                    } else if cmd == "STOP" {
+                        writer.requestStop(exitCode: 0)
+                        return
+                    } else if cmd.hasPrefix("BITRATE ") {
+                        let arg = cmd.dropFirst("BITRATE ".count)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let kbps = UInt32(arg), kbps > 0 {
+                            writer.setBitrateKbps(kbps)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit READY_ENCODED handshake on stderr now that ScreenCaptureKit + VideoToolbox are active.
+    let readyLine = QmehFrameCodec.formatReadyEncodedLine(
+        width: plan.outputWidth,
+        height: plan.outputHeight,
+        fps: options.fps,
+        codec: writer.codecName,
+        displayId: plan.display.displayId,
+        displays: plan.displayCount,
+        scale: plan.display.scaleFactor,
+        hardwareAccelerated: writer.hardwareAccelerated
+    )
+    writeStderrLine(readyLine)
+
+    let exitCode = await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
+        DispatchQueue.global(qos: .userInitiated).async {
+            let code = writer.waitUntilFinished()
+            continuation.resume(returning: code)
+        }
+    }
+
+    sigintSource.cancel()
+    sigtermSource.cancel()
+
+    do {
+        try await stream.stopCapture()
+    } catch {
+        // Ignore stop errors during shutdown.
+    }
+
+    writer.shutdownSession()
     return exitCode
 }

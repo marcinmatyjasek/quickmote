@@ -1410,6 +1410,9 @@ async fn run_packet_loss_isolated_scenario(
     };
 
     let host_task = tokio::spawn(async move {
+        // Disable NACK retransmission during this isolated unrecoverable-loss phase so
+        // `ImpairedDatagramShaper` drops exercise IDR keyframe recovery deterministically.
+        host.set_nack_retransmit_enabled(false);
         let mut shaper = ImpairedDatagramShaper::new(NetworkImpairmentConfig::packet_loss_only(
             loss_pct,
             0x4D34_0001,

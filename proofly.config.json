@@ -59,7 +59,7 @@
       "args": ["test", "--workspace"],
       "timeoutMs": 600000,
       "evidenceName": "Cargo Test Output",
-      "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
+      "paths": ["README.md", "**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
     },
     "rust-doc": {
       "description": "Build Rust workspace documentation without dependencies and fail on warnings",
@@ -71,7 +71,7 @@
       "paths": ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*"]
     },
     "m0-verify": {
-      "description": "Verify M0 runtime probe output, feasibility report, English README, and Gate hygiene with structured assertions",
+      "description": "Verify M0 runtime probe output, host benchmark baseline, English README, and Gate hygiene with structured assertions",
       "command": ["node", "scripts/proofly/m0-verify.mjs"],
       "result": "json",
       "cache": false,
@@ -79,7 +79,7 @@
       "evidenceName": "M0 Verification Log"
     },
     "m1-verify": {
-      "description": "Verify M1 capture/media TDD suites, live synthetic H.264 benchmark telemetry, honest verify-ubuntu output, M1 docs, and Gate hygiene",
+      "description": "Verify M1 capture/media TDD suites, live synthetic H.264 benchmark telemetry, honest verify-ubuntu output, benchmark evidence and usage examples, and Gate hygiene",
       "command": ["node", "scripts/proofly/m1-verify.mjs"],
       "result": "json",
       "cache": false,
@@ -95,7 +95,7 @@
       "evidenceName": "M1 Ubuntu Live Verification Log"
     },
     "m2-verify": {
-      "description": "Verify M2 protocol/decoder/QUIC TDD suites, live Quinn QUIC loopback benchmark telemetry, native SwiftUI macOS viewer, M2 docs, and Gate hygiene",
+      "description": "Verify M2 protocol/decoder/QUIC TDD suites, live Quinn QUIC loopback benchmark telemetry, native SwiftUI macOS viewer, benchmark evidence and usage examples, and Gate hygiene",
       "command": ["node", "scripts/proofly/m2-verify.mjs"],
       "result": "json",
       "cache": false,
@@ -103,7 +103,7 @@
       "evidenceName": "M2 Verification Log"
     },
     "m3-verify": {
-      "description": "Verify M3 input protocol/keymap/QUIC TDD suites, native macOS SwiftUI input capture, live click-to-display loopback benchmark, M3 docs, and Gate hygiene",
+      "description": "Verify M3 input protocol/keymap/QUIC TDD suites, native macOS SwiftUI input capture, live click-to-display loopback benchmark, benchmark evidence and usage examples, and Gate hygiene",
       "command": ["node", "scripts/proofly/m3-verify.mjs"],
       "result": "json",
       "cache": false,
@@ -111,7 +111,7 @@
       "evidenceName": "M3 Verification Log"
     },
     "m4-verify": {
-      "description": "Verify M4 in-process VideoToolbox latency (<30 ms P50 on macOS), quality/adaptive/impairment TDD suites, live m4-matrix-bench, compare-rustdesk & Python helper, M4 docs, and Gate hygiene",
+      "description": "Verify M4 in-process VideoToolbox latency (<30 ms P50 on macOS), quality/adaptive/impairment TDD suites, live m4-matrix-bench, compare-rustdesk & Python helper, benchmark evidence and usage examples, and Gate hygiene",
       "command": ["node", "scripts/proofly/m4-verify.mjs"],
       "result": "json",
       "cache": false,
@@ -127,12 +127,36 @@
       "evidenceName": "Large-Screen 5120x1440 Verification Log"
     },
     "m5-verify": {
-      "description": "Verify M5 macOS host ScreenCaptureKit capture, CoreGraphics CGEvent input & Linux-to-macOS keymap, native Linux GTK4 viewer, live verify-macos telemetry, M5 docs, and Gate hygiene",
+      "description": "Verify M5 macOS host ScreenCaptureKit capture, CoreGraphics CGEvent input & Linux-to-macOS keymap, native Linux GTK4 viewer, live verify-macos telemetry, benchmark evidence and usage examples, and Gate hygiene",
       "command": ["node", "scripts/proofly/m5-verify.mjs"],
       "result": "json",
       "cache": false,
       "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
       "evidenceName": "M5 Verification Log"
+    },
+    "m6-verify": {
+      "description": "Verify M6 Complete MVP identity/pairing/trust/permissions/revocation, auto-reconnect & host state restoration, QUIC clipboard sync & Tailscale catalog, MVP CLI & live verify-mvp telemetry, benchmark evidence and usage examples, and Gate hygiene",
+      "command": ["node", "scripts/proofly/m6-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "M6 Verification Log"
+    },
+    "stream-quality-verify": {
+      "description": "Verify real production streaming paths (lazy-serve post-auth Welcome negotiation, native resolution GUI builders, auto bitrate scaling, ClientBackpressure ABR isolation, FFmpeg HEVC decoder, and honest cross-host UNVERIFIED boundary)",
+      "command": ["node", "scripts/proofly/stream-quality-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "Stream Quality Real-Path Verification Log"
+    },
+    "linux-gestures-verify": {
+      "description": "Verify Linux-to-macOS trackpad gestures (2-slot and multi-slot evdev capture, fullscreen activation, GTK4 pinch/swipe anchor synthesis, macOS staggered-lift planning, end-to-end Python->QM3T->Rust contract, and EN/PL Linux HUD/app diagnostics)",
+      "command": ["node", "scripts/proofly/linux-gestures-verify.mjs"],
+      "result": "json",
+      "cache": false,
+      "dependsOn": ["repo-hygiene", "rust-bypass", "format", "clippy", "test", "rust-doc"],
+      "evidenceName": "Linux-to-macOS Trackpad Gestures Verification Log"
     }
   },
   "gates": {
@@ -151,7 +175,10 @@
         "m3-verify": { "mode": "blocking" },
         "m4-verify": { "mode": "blocking" },
         "large-screen-verify": { "mode": "blocking" },
-        "m5-verify": { "mode": "blocking" }
+        "m5-verify": { "mode": "blocking" },
+        "m6-verify": { "mode": "blocking" },
+        "stream-quality-verify": { "mode": "blocking" },
+        "linux-gestures-verify": { "mode": "blocking" }
       }
     }
   }

@@ -195,3 +195,48 @@ public struct TrackpadGestureTranslator: Sendable {
         actions.append(.key(macKeycode: MacKeycode.control, state: .released, modifiers: []))
     }
 }
+
+/// macOS can send raw contacts for a Spaces swipe without ever sending AppKit's .swipe.
+/// For hosts without a native touchpad, recognize one deliberate translation per contact set.
+public struct TrackpadSwipeRecognizer {
+    private var start: [RawTrackpadTouch] = []
+    private var fired = false
+
+    public init() {}
+
+    public var isTracking: Bool { !start.isEmpty }
+
+    public mutating func update(_ contacts: [RawTrackpadTouch]) -> (dx: Double, dy: Double)? {
+        guard contacts.count >= 3 else {
+            self = Self()
+            return nil
+        }
+        guard !fired else { return nil }
+        guard contacts.count <= 4 else {
+            fired = true
+            return nil
+        }
+        guard start.count == contacts.count else {
+            start = contacts
+            return nil
+        }
+        var deltas: [(x: Double, y: Double)] = []
+        for point in contacts {
+            guard let origin = start.first(where: { $0.id == point.id }) else {
+                start = contacts
+                return nil
+            }
+            deltas.append((point.normalizedX - origin.normalizedX, point.normalizedY - origin.normalizedY))
+        }
+        let dx = deltas.reduce(0) { $0 + $1.x } / Double(contacts.count)
+        let dy = deltas.reduce(0) { $0 + $1.y } / Double(contacts.count)
+        // Require motion across 8% of the pad, with every finger moving in the same direction.
+        let horizontal = abs(dx) > abs(dy)
+        let distance = horizontal ? dx : dy
+        guard abs(distance) >= 0.08,
+              deltas.allSatisfy({ (horizontal ? $0.x : $0.y) / distance >= 0.5 })
+        else { return nil }
+        fired = true
+        return (dx, dy)
+    }
+}

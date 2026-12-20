@@ -7,15 +7,19 @@ pub mod format;
 pub mod input_pipe;
 pub mod m4_bench;
 pub mod m5_verify;
+pub mod m6_mvp;
 pub mod runner;
 pub mod sink;
 
 pub use cli::{
-    help_text, parse_args, version_text, CliAction, ClickLatencyBenchConfig, ClientCliConfig,
-    CompareRustDeskConfig, CursorModeChoice, DecoderChoice, EncoderChoice, HostCliConfig,
-    HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
-    LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat, PortalSourceChoice, RenderSinkChoice,
-    VerifyMacOsConfig, ViewerLang, WaylandBackendChoice,
+    help_text, parse_args, recommended_bitrate_kbps, version_text, CliAction,
+    ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
+    CursorModeChoice, DecoderChoice, DevicesAction, DevicesCliConfig, DiagnosticsCliConfig,
+    DisconnectCliConfig, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
+    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat,
+    PairAction, PairCliConfig, PortalSourceChoice, RenderSinkChoice, ResolutionScaleChoice,
+    StatusCliConfig, VerifyMacOsConfig, VerifyMvpConfig, ViewerLang, WakeCliConfig,
+    WaylandBackendChoice,
 };
 pub use error::M2Error;
 pub use format::{
@@ -46,9 +50,18 @@ pub use m5_verify::{
     render_m5_verify_text, run_m5_input_translation_checks, run_verify_macos,
     M5InputTranslationChecks, M5QuicLoopbackSummary, M5VerifyReport, MacOsLiveBenchMetrics,
 };
+pub use m6_mvp::{
+    format_m6_verify_report, render_m6_verify_json, render_m6_verify_text, resolve_connect_target,
+    run_connect_cli, run_devices_cli, run_devices_cli_with_peers, run_diagnostics_cli,
+    run_disconnect_cli, run_disconnect_cli_with_hooks, run_pair_cli, run_pair_cli_async,
+    run_status_cli, run_verify_mvp, run_wake_cli, ActiveSessionRecord, ActiveSessionRegistry,
+    M6BidirectionalReadinessChecks, M6ClipboardSyncChecks, M6PerformanceAndResourcesSummary,
+    M6ReconnectAndRestoreChecks, M6TrustAndPairingChecks, M6VerifyReport, ResolvedConnectTarget,
+    TailscaleReachability,
+};
 pub use runner::{
-    build_decoder, build_decoder_with_format, build_encoder, current_platform_id,
-    default_negotiation_offer, host_keyframe_interval, negotiation_offer,
+    build_decoder, build_decoder_with_format, build_decoder_with_format_and_codec, build_encoder,
+    current_platform_id, default_negotiation_offer, host_keyframe_interval, negotiation_offer,
     negotiation_offer_for_codec, negotiation_offer_with_touchpad, parse_macos_source_display_id,
     parse_tailscale_peer_direct, preferred_wayland_capture_format, resolve_network_path_label,
     run_click_latency_bench, run_client_cli, run_client_passthrough_stream, run_client_stream,

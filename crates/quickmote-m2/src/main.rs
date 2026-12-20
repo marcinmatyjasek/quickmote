@@ -10,6 +10,10 @@ use quickmote_m2::format::{
 };
 use quickmote_m2::m4_bench::{format_m4_matrix_report, run_compare_rustdesk, run_m4_matrix_bench};
 use quickmote_m2::m5_verify::{format_m5_verify_report, run_verify_macos};
+use quickmote_m2::m6_mvp::{
+    format_m6_verify_report, run_connect_cli, run_devices_cli, run_diagnostics_cli,
+    run_disconnect_cli, run_pair_cli_async, run_status_cli, run_verify_mvp, run_wake_cli,
+};
 use quickmote_m2::runner::{
     run_click_latency_bench, run_client_cli, run_host_cli, run_loopback_bench,
 };
@@ -67,11 +71,13 @@ async fn main() -> ExitCode {
             let shutdown = spawn_ctrl_c_watcher();
             match run_client_cli(&config, Some(shutdown)).await {
                 Ok(report) => {
-                    let rendered = match config.output_format {
-                        OutputFormat::Text => render_m2_report_text(&report),
-                        OutputFormat::Json => render_m2_report_json(&report),
-                    };
-                    print!("{rendered}");
+                    if config.render != quickmote_m2::cli::RenderSinkChoice::StdioPipe {
+                        let rendered = match config.output_format {
+                            OutputFormat::Text => render_m2_report_text(&report),
+                            OutputFormat::Json => render_m2_report_json(&report),
+                        };
+                        print!("{rendered}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -129,6 +135,96 @@ async fn main() -> ExitCode {
         CliAction::VerifyMacOs(config) => match run_verify_macos(&config).await {
             Ok(report) => {
                 let rendered = format_m5_verify_report(&report, config.output_format);
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Devices(config) => match run_devices_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Pair(config) => match run_pair_cli_async(&config).await {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Connect(config) => {
+            let shutdown = spawn_ctrl_c_watcher();
+            match run_connect_cli(&config, Some(shutdown)).await {
+                Ok(report) => {
+                    if config.render != quickmote_m2::cli::RenderSinkChoice::StdioPipe {
+                        let rendered = match config.output_format {
+                            OutputFormat::Text => render_m2_report_text(&report),
+                            OutputFormat::Json => render_m2_report_json(&report),
+                        };
+                        print!("{rendered}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {}", sanitize_text(&err.to_string()));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CliAction::Status(config) => match run_status_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Disconnect(config) => match run_disconnect_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Diagnostics(config) => match run_diagnostics_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Wake(config) => match run_wake_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::VerifyMvp(config) => match run_verify_mvp(&config).await {
+            Ok(report) => {
+                let rendered = format_m6_verify_report(&report, config.output_format);
                 print!("{rendered}");
                 ExitCode::SUCCESS
             }

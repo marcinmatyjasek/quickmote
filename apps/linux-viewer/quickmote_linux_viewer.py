@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Native Linux GTK4 viewer for Quickmote (Milestone M5).
+"""Native Linux GTK4 viewer for Quickmote (Milestone M5 / Phase 1).
 
-Reads decoded BGRA8 video frames (``QM2F``), telemetry snapshots (``QM2M``), and
-end-of-stream markers (``QM2E``) from ``stdin``, renders them via GTK4
-``Gdk.MemoryTexture`` + ``Gtk.Picture``, and optionally captures pointer, scroll,
-and keyboard events to ``stdout`` using ``QM3P`` and ``QM3I`` framing.
+Reads decoded BGRA8 video frames (``QM2F``), compressed Annex-B H.264/HEVC
+Access Units (``QM2H``), telemetry snapshots (``QM2M``), and end-of-stream
+markers (``QM2E``) from ``stdin``, decodes ``QM2H`` in-process via GStreamer
+hardware decoders into NV12, renders frames via GTK4 ``Gdk.MemoryTextureBuilder``
+/ ``Gdk.MemoryTexture`` + ``Gtk.Picture``, and optionally captures pointer,
+scroll, touchpad, and keyboard events to ``stdout`` using async ``QM3P``/``QM3I``/``QM3T``
+framing with latest-wins pointer coalescing.
 """
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import importlib
 import json
 from pathlib import Path
@@ -22,16 +27,21 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from evdev_touchpad import EvdevTouchpadReader  # noqa: E402
+from evdev_touchpad import EvdevTouchpadReader, TouchpadCaptureStatus  # noqa: E402
 from viewer_core import (  # noqa: E402
+    DecodedNv12Frame,
+    EncodedVideoFrame,
     EndOfStream,
+    GstDecoderSpec,
     InputPipeEncoder,
     InputPipeError,
+    InputPipeWriter,
     LatestFrameMailbox,
     LocalShortcutMatcher,
     Localization,
     PipeProtocolDecoder,
     PipeProtocolError,
+    RenderableFrame,
     TelemetrySnapshot,
     TouchpadGestureSynthesizer,
     VIEW_MODE_FIT,
@@ -40,12 +50,18 @@ from viewer_core import (  # noqa: E402
     ViewerConfig,
     ViewportState,
     bgra_viewport_slice_bounds,
+    format_diagnostics_overlay,
+    format_touchpad_gesture_status,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
     map_view_to_normalized_viewport,
+    nv12_viewport_crop,
     parse_cli_args,
+    parse_gst_colorimetry,
     run_self_test,
     scroll_deltas_to_120,
+    select_gst_decoder_spec,
+    should_activate_evdev_touchpad,
     should_auto_fit_height,
     xkb_hardware_keycode_to_evdev,
 )
@@ -59,8 +75,6 @@ GTK_INSTALL_HINT = (
 
 EVDEV_KEY_RIGHTALT = 100
 POINTER_MIN_INTERVAL_US = 4_166  # ~240 Hz cap for pointer motion bursts
-TOOLBAR_SHOW_Y_PX = 48.0
-TOOLBAR_HIDE_Y_PX = 80.0
 
 
 def monotonic_us() -> int:
@@ -85,6 +99,7 @@ def format_diagnostics_text(
     input_enabled: bool,
     keyboard_captured: bool,
     local_input_events: int,
+    touchpad_status: Optional[TouchpadCaptureStatus] = None,
 ) -> str:
     """Formats the toggleable Diagnostics HUD content in English or Polish."""
     if not input_enabled:
@@ -94,72 +109,670 @@ def format_diagnostics_text(
     else:
         input_state = loc.input_released
 
-    if telemetry is None:
-        lines = [
-            f"{loc.diagnostics_title}",
-            f"{loc.status}: {loc.waiting_for_video_stream}",
-            f"{loc.rendered_frames}: {rendered_frames}",
-            f"{loc.input_control}: {input_state}",
-            f"{loc.input_events_sent}: {local_input_events}",
-            loc.shortcut_hint,
-        ]
-        return "\n".join(lines)
-
+    overlay_text = format_diagnostics_overlay(telemetry, loc.language)
     events_sent = (
         telemetry.input_events_sent
-        if telemetry.input_events_sent is not None
+        if telemetry is not None and telemetry.input_events_sent is not None
         else local_input_events
     )
     lines = [
-        f"{loc.diagnostics_title}",
-        f"{loc.status}: {telemetry.status_text}",
-        f"{loc.resolution}: {telemetry.width} x {telemetry.height}",
-        f"{loc.frame_rate}: {telemetry.fps:.1f}",
-        f"{loc.codec}: {telemetry.codec}",
-        f"{loc.decoder_backend}: {telemetry.decoder_backend}",
-        f"{loc.hardware_acceleration}: {loc.yes_no(telemetry.hardware_accelerated)}",
-        f"{loc.bitrate}: {telemetry.bitrate_kbps:.0f} kbps",
-        f"{loc.network_path}: {telemetry.network_path}",
-        f"{loc.rtt}: {telemetry.rtt_ms:.2f} ms",
-        f"{loc.dropped_frames}: {telemetry.dropped_frames}",
-        f"{loc.capture_latency}: {telemetry.capture_p50_ms:.2f} ms",
-        f"{loc.encode_latency}: {telemetry.encode_p50_ms:.2f} ms",
-        f"{loc.decode_latency}: {telemetry.decode_p50_ms:.2f} ms",
-        f"{loc.render_latency}: {telemetry.render_p50_ms:.2f} ms",
+        overlay_text,
         f"{loc.rendered_frames}: {rendered_frames}",
         f"{loc.input_control}: {input_state}",
         f"{loc.input_events_sent}: {events_sent}",
     ]
-    if telemetry.click_to_display_p50_ms is not None:
+    if input_enabled and touchpad_status is not None:
         lines.append(
-            f"{loc.click_to_display_latency}: {telemetry.click_to_display_p50_ms:.2f} ms"
+            f"{loc.trackpad_gestures}: {format_touchpad_gesture_status(touchpad_status, loc.language)}"
         )
     lines.append(loc.shortcut_hint)
     return "\n".join(lines)
 
 
-class InputPipeWriter:
-    """Thread-safe binary writer for stdout ``QM3P`` and ``QM3I`` packets."""
+_GST_CANDIDATE_ELEMENTS: tuple[str, ...] = (
+    "appsrc",
+    "appsink",
+    "capsfilter",
+    "h264parse",
+    "h265parse",
+    "nvh264dec",
+    "nvh265dec",
+    "cudadownload",
+    "vah264dec",
+    "vah265dec",
+    "vulkanh264dec",
+    "vulkanh265dec",
+    "vulkandownload",
+    "avdec_h264",
+    "avdec_h265",
+    "videoconvert",
+)
 
-    def __init__(self, stream: BinaryIO) -> None:
-        self._stream = stream
+
+class _PyGBoxed(ctypes.Structure):
+    _fields_ = [
+        ("ob_refcnt", ctypes.c_ssize_t),
+        ("ob_type", ctypes.c_void_p),
+        ("boxed", ctypes.c_void_p),
+    ]
+
+
+class _GstMetaC(ctypes.Structure):
+    _fields_ = [("flags", ctypes.c_int), ("info", ctypes.c_void_p)]
+
+
+class _GstVideoMetaC(ctypes.Structure):
+    _fields_ = [
+        ("meta", _GstMetaC),
+        ("buffer", ctypes.c_void_p),
+        ("flags", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("id", ctypes.c_int),
+        ("width", ctypes.c_uint),
+        ("height", ctypes.c_uint),
+        ("n_planes", ctypes.c_uint),
+        ("offset", ctypes.c_size_t * 4),
+        ("stride", ctypes.c_int * 4),
+    ]
+
+
+_GST_VIDEO_LIB: Any = None
+_GST_VIDEO_LIB_LOADED = False
+_GST_VIDEO_GI: Any = None
+_GST_VIDEO_GI_LOADED = False
+
+
+def _load_gst_video_gi() -> Any:
+    global _GST_VIDEO_GI, _GST_VIDEO_GI_LOADED
+    if _GST_VIDEO_GI_LOADED:
+        return _GST_VIDEO_GI
+    _GST_VIDEO_GI_LOADED = True
+    try:
+        import gi  # type: ignore[import-not-found]
+
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import GstVideo  # type: ignore[import-not-found]
+
+        _GST_VIDEO_GI = GstVideo
+    except Exception:
+        _GST_VIDEO_GI = None
+    return _GST_VIDEO_GI
+
+
+def _load_gst_video_lib() -> Any:
+    global _GST_VIDEO_LIB, _GST_VIDEO_LIB_LOADED
+    if _GST_VIDEO_LIB_LOADED:
+        return _GST_VIDEO_LIB
+    _GST_VIDEO_LIB_LOADED = True
+    try:
+        lib_name = ctypes.util.find_library("gstvideo-1.0")
+        if not lib_name:
+            return None
+        lib = ctypes.CDLL(lib_name)
+        lib.gst_buffer_get_video_meta.argtypes = [ctypes.c_void_p]
+        lib.gst_buffer_get_video_meta.restype = ctypes.POINTER(_GstVideoMetaC)
+        _GST_VIDEO_LIB = lib
+    except Exception:
+        _GST_VIDEO_LIB = None
+    return _GST_VIDEO_LIB
+
+
+def _validate_nv12_meta_layout(
+    meta: Any, width: int, height: int, total_bytes: int
+) -> Optional[tuple[int, int, int, int]]:
+    """Validates NV12 plane offsets and strides from GstVideoMeta."""
+    if getattr(meta, "n_planes", 0) < 2:
+        return None
+    y_offset = int(meta.offset[0])
+    y_stride = int(meta.stride[0])
+    uv_stride = int(meta.stride[1])
+    uv_offset = int(meta.offset[1])
+    uv_rows = (height + 1) // 2
+    if (
+        y_offset >= 0
+        and y_stride >= width
+        and uv_stride >= width
+        and uv_offset >= y_offset + y_stride * height
+        and uv_offset + uv_stride * uv_rows <= total_bytes
+    ):
+        return (y_offset, y_stride, uv_stride, uv_offset)
+    return None
+
+
+def _extract_nv12_layout(
+    gst_buffer: Any,
+    width: int,
+    height: int,
+    total_bytes: int,
+    gst_video_module: Any = None,
+    ctypes_lib: Any = None,
+) -> tuple[int, int, int, int]:
+    """Extracts ``(y_offset, y_stride, uv_stride, uv_offset)`` from GstVideoMeta or standard NV12 alignment.
+
+    Prefers ``gi.repository.GstVideo.buffer_get_video_meta`` when available, falling back
+    to a GIL- and pointer-hash-guarded ctypes lookup, and finally to standard NV12 alignment.
+    """
+    gv = _load_gst_video_gi() if gst_video_module is None else gst_video_module
+    if gv is not None and gv is not False:
+        try:
+            get_meta = getattr(gv, "buffer_get_video_meta", None)
+            if callable(get_meta):
+                meta = get_meta(gst_buffer)
+                if meta is not None:
+                    validated = _validate_nv12_meta_layout(
+                        meta, width, height, total_bytes
+                    )
+                    if validated is not None:
+                        return validated
+        except Exception:
+            pass
+    elif getattr(sys, "_is_gil_enabled", lambda: True)():
+        lib = _load_gst_video_lib() if ctypes_lib is None else ctypes_lib
+        if lib is not None:
+            try:
+                buf_ptr = _PyGBoxed.from_address(id(gst_buffer)).boxed
+                if buf_ptr and buf_ptr == hash(gst_buffer):
+                    meta_ptr = lib.gst_buffer_get_video_meta(buf_ptr)
+                    if meta_ptr:
+                        validated = _validate_nv12_meta_layout(
+                            meta_ptr.contents, width, height, total_bytes
+                        )
+                        if validated is not None:
+                            return validated
+            except Exception:
+                pass
+
+    uv_rows = (height + 1) // 2
+    if total_bytes == width * height + width * uv_rows:
+        return (0, width, width, width * height)
+
+    aligned_stride = (width + 3) & ~3
+    uv_offset = aligned_stride * height
+    if uv_offset + aligned_stride * uv_rows <= total_bytes:
+        return (0, aligned_stride, aligned_stride, uv_offset)
+
+    return (0, width, width, width * height)
+
+
+def gdk_supports_nv12(gdk_module: Any) -> bool:
+    """Returns ``True`` when GTK4/GDK supports NV12 textures with CICP color states."""
+    return (
+        hasattr(gdk_module, "MemoryTextureBuilder")
+        and hasattr(getattr(gdk_module, "MemoryFormat", None), "G8_B8R8_420")
+        and hasattr(gdk_module, "CicpParams")
+        and hasattr(gdk_module, "CicpRange")
+    )
+
+
+def build_nv12_color_state(
+    gdk_module: Any,
+    colorimetry: Optional[str],
+    cache: Optional[dict[tuple[int, int, int, bool], Any]] = None,
+) -> Any:
+    """Builds and caches a ``Gdk.ColorState`` matching GStreamer NV12 caps colorimetry."""
+    key = parse_gst_colorimetry(colorimetry)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    primaries, transfer, matrix, is_full_range = key
+    try:
+        cicp = gdk_module.CicpParams.new()
+        cicp.set_color_primaries(primaries)
+        cicp.set_transfer_function(transfer)
+        cicp.set_matrix_coefficients(matrix)
+        cicp.set_range(
+            gdk_module.CicpRange.FULL if is_full_range else gdk_module.CicpRange.NARROW
+        )
+        color_state = cicp.build_color_state()
+    except Exception:
+        fallback_key = (1, 1, 1, False)
+        if cache is not None and fallback_key in cache:
+            color_state = cache[fallback_key]
+        else:
+            cicp = gdk_module.CicpParams.new()
+            cicp.set_color_primaries(1)
+            cicp.set_transfer_function(1)
+            cicp.set_matrix_coefficients(1)
+            cicp.set_range(gdk_module.CicpRange.NARROW)
+            color_state = cicp.build_color_state()
+            if cache is not None:
+                cache[fallback_key] = color_state
+
+    if cache is not None:
+        cache[key] = color_state
+    return color_state
+
+
+def build_nv12_texture(
+    gdk_module: Any,
+    frame: DecodedNv12Frame,
+    gbytes: Any,
+    crop_w: int,
+    crop_h: int,
+    y_off: int,
+    uv_off: int,
+    color_state_cache: Optional[dict[tuple[int, int, int, bool], Any]] = None,
+) -> Any:
+    """Builds a color-managed NV12 ``Gdk.Texture`` using ``Gdk.MemoryTextureBuilder``."""
+    builder = gdk_module.MemoryTextureBuilder.new()
+    builder.set_width(crop_w)
+    builder.set_height(crop_h)
+    builder.set_format(gdk_module.MemoryFormat.G8_B8R8_420)
+    builder.set_bytes(gbytes)
+    builder.set_offset(0, y_off)
+    builder.set_stride_for_plane(0, frame.y_stride)
+    builder.set_offset(1, uv_off)
+    builder.set_stride_for_plane(1, frame.uv_stride)
+    builder.set_color_state(
+        build_nv12_color_state(gdk_module, frame.colorimetry, cache=color_state_cache)
+    )
+    return builder.build()
+
+
+class GstHardwareDecoder:
+    """In-process GStreamer hardware/software decoder for ``QM2H`` Annex-B Access Units.
+
+    Decodes H.264 and HEVC Access Units into ``DecodedNv12Frame`` (or ``VideoFrame`` BGRA8
+    when ``output_format="BGRA"``). Cleanly resets and waits for the next keyframe on
+    codec changes or decode errors without crashing the viewer.
+    """
+
+    def __init__(
+        self,
+        output_format: str = "NV12",
+        gst_module: Any = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._closed = False
-        self.events_sent = 0
+        self._output_format = output_format.upper()
+        self._gst = gst_module
+        self._gst_initialized = False
+        self._pipeline: Any = None
+        self._appsrc: Any = None
+        self._appsink: Any = None
+        self._bus: Any = None
+        self._active_codec: Optional[str] = None
+        self._active_spec: Optional[GstDecoderSpec] = None
+        self._awaiting_keyframe: bool = True
+        self._frames_decoded_on_pipeline: int = 0
+        self._failed_decoders: dict[str, set[str]] = {"h264": set(), "hevc": set()}
 
-    def write_packet(self, packet: bytes) -> bool:
-        """Writes and flushes a framed packet; returns False if the pipe is closed."""
+    @property
+    def active_spec(self) -> Optional[GstDecoderSpec]:
+        with self._lock:
+            return self._active_spec
+
+    @property
+    def active_codec(self) -> Optional[str]:
+        with self._lock:
+            return self._active_codec
+
+    @property
+    def awaiting_keyframe(self) -> bool:
+        with self._lock:
+            return self._awaiting_keyframe
+
+    def _ensure_gst(self) -> Any:
+        if self._gst is None:
+            import gi  # type: ignore[import-not-found]
+
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst  # type: ignore[import-not-found]
+
+            self._gst = Gst
+        if not self._gst_initialized:
+            self._gst.init(None)
+            self._gst_initialized = True
+        return self._gst
+
+    def _discover_available_elements(self, gst: Any) -> set[str]:
+        available: set[str] = set()
+        for name in _GST_CANDIDATE_ELEMENTS:
+            if gst.ElementFactory.find(name) is not None:
+                available.add(name)
+        return available
+
+    def _reset_locked(self) -> None:
+        pipeline = self._pipeline
+        self._pipeline = None
+        self._appsrc = None
+        self._appsink = None
+        self._bus = None
+        self._active_codec = None
+        self._active_spec = None
+        self._awaiting_keyframe = True
+        self._frames_decoded_on_pipeline = 0
+        if pipeline is not None and self._gst is not None:
+            try:
+                pipeline.set_state(self._gst.State.NULL)
+            except Exception:
+                pass
+
+    def reset(self) -> None:
+        """Tears down the active GStreamer pipeline and waits for the next keyframe."""
+        with self._lock:
+            self._reset_locked()
+
+    def close(self) -> None:
+        """Releases all GStreamer resources and prevents further decoding."""
+        with self._lock:
+            self._closed = True
+            self._reset_locked()
+
+    def _start_pipeline(
+        self, codec: str, excluded: Optional[set[str]] = None
+    ) -> bool:
+        try:
+            gst = self._ensure_gst()
+        except Exception:
+            return False
+
+        available = self._discover_available_elements(gst)
+        if "appsink" not in available or "capsfilter" not in available:
+            return False
+
+        failed = self._failed_decoders.setdefault(codec, set())
+        while True:
+            skip = failed if excluded is None else (failed | excluded)
+            spec = select_gst_decoder_spec(codec, available - skip)
+            if spec is None:
+                if excluded is None and failed:
+                    failed.clear()
+                return False
+
+            if self._build_and_play(gst, spec, available):
+                self._active_codec = codec
+                self._active_spec = spec
+                self._frames_decoded_on_pipeline = 0
+                return True
+
+            failed.add(spec.decoder)
+
+    def _build_and_play(
+        self, gst: Any, spec: GstDecoderSpec, available: set[str]
+    ) -> bool:
+        pipeline = gst.Pipeline.new(f"quickmote-dec-{spec.codec}")
+        if pipeline is None:
+            return False
+
+        try:
+            appsrc = gst.ElementFactory.make("appsrc", "src")
+            parser = gst.ElementFactory.make(spec.parser, "parser")
+            decoder = gst.ElementFactory.make(spec.decoder, "decoder")
+            capsfilter = gst.ElementFactory.make("capsfilter", "outcaps")
+            appsink = gst.ElementFactory.make("appsink", "sink")
+            if not all((appsrc, parser, decoder, capsfilter, appsink)):
+                return False
+
+            media_type = "h265" if spec.codec == "hevc" else "h264"
+            in_caps = gst.Caps.from_string(
+                f"video/x-{media_type},stream-format=byte-stream,alignment=au"
+            )
+            appsrc.set_property("format", gst.Format.TIME)
+            appsrc.set_property("is-live", True)
+            appsrc.set_property("do-timestamp", True)
+            appsrc.set_property("caps", in_caps)
+
+            for prop_name, prop_value in spec.decoder_props.items():
+                if decoder.find_property(prop_name) is not None:
+                    decoder.set_property(prop_name, prop_value)
+
+            out_caps = gst.Caps.from_string(
+                f"video/x-raw,format={self._output_format}"
+            )
+            capsfilter.set_property("caps", out_caps)
+
+            appsink.set_property("sync", False)
+            appsink.set_property("drop", True)
+            appsink.set_property("max-buffers", 2)
+
+            chain: list[Any] = [appsrc, parser, decoder]
+            if spec.needs_cuda_download:
+                cuda_dl = gst.ElementFactory.make("cudadownload", "cudadl")
+                if cuda_dl is None:
+                    return False
+                chain.append(cuda_dl)
+            elif spec.needs_vulkan_download:
+                vk_dl = gst.ElementFactory.make("vulkandownload", "vkdl")
+                if vk_dl is None:
+                    return False
+                chain.append(vk_dl)
+
+            if spec.needs_videoconvert or self._output_format != "NV12":
+                if "videoconvert" not in available:
+                    return False
+                vc = gst.ElementFactory.make("videoconvert", "vc")
+                if vc is None:
+                    return False
+                chain.append(vc)
+
+            chain.extend((capsfilter, appsink))
+
+            for el in chain:
+                pipeline.add(el)
+            for prev_el, next_el in zip(chain, chain[1:]):
+                if not prev_el.link(next_el):
+                    pipeline.set_state(gst.State.NULL)
+                    return False
+
+            state_ret = pipeline.set_state(gst.State.PLAYING)
+            if state_ret == gst.StateChangeReturn.FAILURE:
+                pipeline.set_state(gst.State.NULL)
+                return False
+
+            self._pipeline = pipeline
+            self._appsrc = appsrc
+            self._appsink = appsink
+            self._bus = pipeline.get_bus()
+            return True
+        except Exception:
+            try:
+                pipeline.set_state(gst.State.NULL)
+            except Exception:
+                pass
+            return False
+
+    def _poll_bus_status(self) -> tuple[bool, bool]:
+        """Returns ``(has_fatal_message, is_bus_error)`` from the GStreamer bus."""
+        if self._bus is None or self._gst is None:
+            return (False, False)
+        err_msg = self._bus.pop_filtered(self._gst.MessageType.ERROR)
+        if err_msg is not None:
+            return (True, True)
+        eos_msg = self._bus.pop_filtered(self._gst.MessageType.EOS)
+        if eos_msg is not None:
+            return (True, False)
+        return (False, False)
+
+    def _sample_to_frame(
+        self, sample: Any, encoded: EncodedVideoFrame
+    ) -> Optional[RenderableFrame]:
+        caps = sample.get_caps()
+        gst_buffer = sample.get_buffer()
+        if caps is None or gst_buffer is None:
+            return None
+
+        struct0 = caps.get_structure(0)
+        ok_w, width = struct0.get_int("width")
+        ok_h, height = struct0.get_int("height")
+        if not ok_w or not ok_h or width <= 0 or height <= 0:
+            width = encoded.width
+            height = encoded.height
+        colorimetry: Optional[str] = None
+        get_str = getattr(struct0, "get_string", None)
+        if callable(get_str):
+            raw_colorimetry = get_str("colorimetry")
+            if isinstance(raw_colorimetry, str) and raw_colorimetry:
+                colorimetry = raw_colorimetry
+
+        mapped, map_info = gst_buffer.map(self._gst.MapFlags.READ)
+        if not mapped:
+            return None
+        try:
+            raw = bytes(map_info.data)
+        finally:
+            gst_buffer.unmap(map_info)
+
+        if self._output_format == "BGRA":
+            expected = width * height * 4
+            if len(raw) == expected:
+                bgra = raw
+            elif len(raw) > expected:
+                row_bytes = width * 4
+                stride = len(raw) // height
+                if stride >= row_bytes:
+                    bgra = b"".join(
+                        raw[row * stride : row * stride + row_bytes]
+                        for row in range(height)
+                    )
+                else:
+                    return None
+            else:
+                return None
+            return VideoFrame(
+                sequence=encoded.sequence,
+                width=width,
+                height=height,
+                capture_to_decode_us=encoded.capture_us + encoded.encode_us,
+                bgra=bgra,
+            )
+
+        y_offset, y_stride, uv_stride, uv_offset = _extract_nv12_layout(
+            gst_buffer, width, height, len(raw)
+        )
+        return DecodedNv12Frame(
+            sequence=encoded.sequence,
+            width=width,
+            height=height,
+            y_stride=y_stride,
+            uv_stride=uv_stride,
+            uv_offset=uv_offset,
+            data=raw,
+            y_offset=y_offset,
+            colorimetry=colorimetry,
+        )
+
+    def decode(self, frame: EncodedVideoFrame) -> Optional[RenderableFrame]:
+        """Pushes one ``EncodedVideoFrame`` and returns the latest decoded frame if ready."""
         with self._lock:
             if self._closed:
-                return False
-            try:
-                self._stream.write(packet)
-                self._stream.flush()
-                self.events_sent += 1
-                return True
-            except (BrokenPipeError, OSError):
-                self._closed = True
-                return False
+                return None
+            codec = frame.codec
+            if self._active_codec is not None and self._active_codec != codec:
+                self._reset_locked()
+
+            if self._awaiting_keyframe:
+                if not frame.is_keyframe:
+                    return None
+                if self._pipeline is None and not self._start_pipeline(codec):
+                    return None
+
+            if self._pipeline is None or self._appsrc is None or self._appsink is None:
+                self._awaiting_keyframe = True
+                return None
+
+            return self._push_and_pull(
+                frame, allow_fallback=frame.is_keyframe, tried_decoders=set()
+            )
+
+    def _push_and_pull(
+        self,
+        frame: EncodedVideoFrame,
+        allow_fallback: bool,
+        tried_decoders: Optional[set[str]] = None,
+    ) -> Optional[RenderableFrame]:
+        gst = self._gst
+        assert gst is not None
+        assert self._appsrc is not None
+        assert self._appsink is not None
+
+        if tried_decoders is None:
+            tried_decoders = set()
+
+        buf = gst.Buffer.new_wrapped(frame.payload)
+        flow = self._appsrc.emit("push-buffer", buf)
+        bus_fatal, is_bus_error = self._poll_bus_status()
+        if flow != gst.FlowReturn.OK or bus_fatal:
+            return self._handle_decode_failure(
+                frame,
+                allow_fallback,
+                permanent_failure=is_bus_error,
+                tried_decoders=tried_decoders,
+            )
+
+        timeout_ns = (
+            500_000_000
+            if (self._frames_decoded_on_pipeline == 0 or frame.is_keyframe)
+            else 50_000_000
+        )
+        sample = self._appsink.emit("try-pull-sample", timeout_ns)
+        bus_fatal, is_bus_error = self._poll_bus_status()
+        if bus_fatal:
+            return self._handle_decode_failure(
+                frame,
+                allow_fallback,
+                permanent_failure=is_bus_error,
+                tried_decoders=tried_decoders,
+            )
+
+        if sample is None:
+            if self._frames_decoded_on_pipeline == 0 and allow_fallback:
+                return self._handle_decode_failure(
+                    frame,
+                    allow_fallback=True,
+                    permanent_failure=False,
+                    tried_decoders=tried_decoders,
+                )
+            return None
+
+        # Drain any queued frames so the viewer always presents the newest decoded image.
+        while True:
+            newer = self._appsink.emit("try-pull-sample", 0)
+            if newer is None:
+                break
+            sample = newer
+
+        decoded = self._sample_to_frame(sample, frame)
+        if decoded is None:
+            self._reset_locked()
+            return None
+
+        self._awaiting_keyframe = False
+        self._frames_decoded_on_pipeline += 1
+        return decoded
+
+    def _handle_decode_failure(
+        self,
+        frame: EncodedVideoFrame,
+        allow_fallback: bool,
+        permanent_failure: bool = False,
+        tried_decoders: Optional[set[str]] = None,
+    ) -> Optional[RenderableFrame]:
+        if tried_decoders is None:
+            tried_decoders = set()
+        can_fallback = (
+            allow_fallback
+            and self._frames_decoded_on_pipeline == 0
+            and self._active_spec is not None
+        )
+        if self._active_spec is not None:
+            tried_decoders.add(self._active_spec.decoder)
+            if can_fallback and permanent_failure:
+                self._failed_decoders.setdefault(frame.codec, set()).add(
+                    self._active_spec.decoder
+                )
+        self._reset_locked()
+        if can_fallback:
+            if self._start_pipeline(frame.codec, excluded=tried_decoders):
+                return self._push_and_pull(
+                    frame, allow_fallback=True, tried_decoders=tried_decoders
+                )
+            failed = self._failed_decoders.setdefault(frame.codec, set())
+            if self._gst is not None:
+                available = self._discover_available_elements(self._gst)
+                if select_gst_decoder_spec(frame.codec, available - failed) is None:
+                    failed.clear()
+        return None
 
 
 def load_gtk_or_report(
@@ -184,7 +797,7 @@ def load_gtk_or_report(
         return 2
 
 
-def _run_gtk_viewer(config: ViewerConfig) -> int:
+def _create_gtk_viewer(config: ViewerConfig) -> Any:
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
         return loaded
@@ -195,9 +808,10 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
     mailbox = LatestFrameMailbox()
     touchpad_synth = TouchpadGestureSynthesizer()
     input_writer = InputPipeWriter(sys.stdout.buffer) if config.enable_input else None
+    nv12_supported = gdk_supports_nv12(Gdk)
 
     class QuickmoteLinuxViewerApp:
-        """Native GTK4 viewer window with overlay toolbar, HUD, and QM3 input capture."""
+        """Native GTK4 viewer window with native title bar, HUD, and QM3 input capture."""
 
         def __init__(self) -> None:
             self._app = Gtk.Application(
@@ -209,7 +823,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._window: Any = None
             self._picture: Any = None
             self._status_label: Any = None
-            self._toolbar_revealer: Any = None
+            self._touchpad_notice_box: Any = None
+            self._stream_status: Any = None
             self._hud_revealer: Any = None
             self._hud_label: Any = None
             self._fullscreen_btn: Any = None
@@ -220,7 +835,12 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             self._video_width = 0
             self._video_height = 0
+            self._last_frame: Optional[RenderableFrame] = None
             self._last_frame_gbytes: Any = None
+            self._nv12_color_states: dict[tuple[int, int, int, bool], Any] = {}
+            self._gst_decoder: Optional[GstHardwareDecoder] = None
+            self._gst_decoder_lock = threading.Lock()
+            self._shutdown_requested = False
             self._viewport = ViewportState(mode=VIEW_MODE_FIT, pan_x=0.5)
             self._user_chose_view_mode = False
             self._auto_view_mode_evaluated = False
@@ -241,6 +861,10 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
             self._evdev_touchpad: Optional[EvdevTouchpadReader] = None
+            self._touchpad_status: Optional[TouchpadCaptureStatus] = (
+                TouchpadCaptureStatus(mode="gtk-only") if config.enable_input else None
+            )
+            self._legacy_pinch_active = False
             self._last_multi_gesture_ts = 0.0
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
@@ -253,18 +877,31 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 if self._evdev_touchpad is not None:
                     self._evdev_touchpad.stop()
                     self._evdev_touchpad = None
+                with self._gst_decoder_lock:
+                    self._shutdown_requested = True
+                    decoder = self._gst_decoder
+                if decoder is not None:
+                    decoder.close()
+                if input_writer is not None:
+                    input_writer.close(timeout=1.0)
 
         def _install_css(self) -> None:
             css = b"""
             window.quickmote-window {
                 background-color: #0b0d12;
             }
-            .quickmote-toolbar {
-                background-color: rgba(18, 22, 30, 0.88);
-                border-radius: 10px;
-                padding: 6px 10px;
-                margin-top: 10px;
+            .quickmote-window .session-status {
+                margin-right: 8px;
+                font-size: 12px;
             }
+            .quickmote-window .session-dot {
+                min-width: 7px;
+                min-height: 7px;
+                background-color: #e8a015;
+                border-radius: 50%;
+            }
+            .quickmote-window .session-dot.streaming { background-color: #18ae78; }
+            .quickmote-window headerbar button.active { color: @theme_selected_bg_color; }
             .quickmote-hud {
                 background-color: rgba(14, 18, 26, 0.88);
                 color: #e9eef7;
@@ -281,9 +918,21 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 padding: 10px 16px;
                 font-size: 14px;
             }
+            .quickmote-touchpad-notice {
+                color: #f7e6c4;
+                background-color: rgba(34, 24, 12, 0.90);
+                border: 1px solid rgba(232, 160, 21, 0.45);
+                border-radius: 8px;
+                padding: 8px 12px;
+                margin: 12px;
+                font-size: 12px;
+            }
             """
             provider = Gtk.CssProvider()
-            provider.load_from_data(css)
+            if hasattr(provider, "load_from_string"):
+                provider.load_from_string(css.decode())
+            else:
+                provider.load_from_data(css)
             display = Gdk.Display.get_default()
             if display is not None:
                 Gtk.StyleContext.add_provider_for_display(
@@ -295,9 +944,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             window = Gtk.ApplicationWindow(application=self._app)
             window.set_title(config.resolved_title())
+            window.set_titlebar(self._session_header())
             window.set_default_size(1280, 720)
             window.add_css_class("quickmote-window")
             window.connect("notify::is-active", self._on_window_active_changed)
+            window.connect("notify::fullscreened", self._on_window_fullscreened_changed)
             window.connect("close-request", self._on_close_request)
             self._window = window
 
@@ -318,80 +969,23 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             status_label.set_halign(Gtk.Align.CENTER)
             status_label.set_valign(Gtk.Align.CENTER)
             status_label.add_css_class("quickmote-status")
+            status_label.set_can_target(False)
             overlay.add_overlay(status_label)
             self._status_label = status_label
-
-            # Auto-hiding top overlay toolbar
-            toolbar_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            toolbar_box.add_css_class("quickmote-toolbar")
-
-            fullscreen_btn = Gtk.Button(label=loc.fullscreen)
-            fullscreen_btn.set_focusable(False)
-            fullscreen_btn.connect("clicked", lambda _btn: self._toggle_fullscreen())
-            toolbar_box.append(fullscreen_btn)
-            self._fullscreen_btn = fullscreen_btn
-
-            view_mode_btn = Gtk.Button(label=loc.fit_height)
-            view_mode_btn.set_focusable(False)
-            view_mode_btn.connect("clicked", lambda _btn: self._toggle_view_mode())
-            toolbar_box.append(view_mode_btn)
-            self._view_mode_btn = view_mode_btn
-
-            zone_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-            for zone_key, zone_label in (
-                ("left", loc.zone_left),
-                ("center", loc.zone_center),
-                ("right", loc.zone_right),
-            ):
-                zbtn = Gtk.Button(label=zone_label)
-                zbtn.set_focusable(False)
-                zbtn.connect("clicked", lambda _btn, z=zone_key: self._set_pan_zone(z))
-                zone_box.append(zbtn)
-            zone_box.set_visible(False)
-            toolbar_box.append(zone_box)
-            self._zone_box = zone_box
-
-            hud_btn = Gtk.Button(label=loc.show_diagnostics)
-            hud_btn.set_focusable(False)
-            hud_btn.connect("clicked", lambda _btn: self._toggle_diagnostics())
-            toolbar_box.append(hud_btn)
-            self._hud_btn = hud_btn
-
-            if config.enable_input:
-                capture_btn = Gtk.Button(label=loc.release_keyboard)
-                capture_btn.set_focusable(False)
-                capture_btn.connect(
-                    "clicked", lambda _btn: self._toggle_keyboard_capture()
-                )
-                toolbar_box.append(capture_btn)
-                self._capture_btn = capture_btn
-
-            disconnect_btn = Gtk.Button(label=loc.disconnect)
-            disconnect_btn.set_focusable(False)
-            disconnect_btn.connect("clicked", lambda _btn: self._disconnect())
-            toolbar_box.append(disconnect_btn)
-
-            toolbar_revealer = Gtk.Revealer()
-            toolbar_revealer.set_transition_type(
-                Gtk.RevealerTransitionType.SLIDE_DOWN
-            )
-            toolbar_revealer.set_halign(Gtk.Align.CENTER)
-            toolbar_revealer.set_valign(Gtk.Align.START)
-            toolbar_revealer.set_reveal_child(False)
-            toolbar_revealer.set_child(toolbar_box)
-            overlay.add_overlay(toolbar_revealer)
-            self._toolbar_revealer = toolbar_revealer
 
             # Toggleable Diagnostics HUD panel
             hud_label = Gtk.Label(label="")
             hud_label.set_xalign(0.0)
             hud_label.set_selectable(False)
+            hud_label.set_wrap(True)
+            hud_label.set_max_width_chars(55)
             hud_label.add_css_class("quickmote-hud")
             self._hud_label = hud_label
 
             hud_revealer = Gtk.Revealer()
             hud_revealer.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
-            hud_revealer.set_halign(Gtk.Align.END)
+            hud_revealer.set_halign(Gtk.Align.START)
+            hud_revealer.set_can_target(False)
             hud_revealer.set_valign(Gtk.Align.START)
             hud_revealer.set_reveal_child(False)
             hud_revealer.set_child(hud_label)
@@ -403,12 +997,38 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
             window.present()
             if config.enable_input and self._evdev_touchpad is None:
-                evdev_reader = EvdevTouchpadReader(
-                    on_contacts=self._emit_touchpad_contacts
-                )
-                if evdev_reader.start():
+                evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
+                started = evdev_reader.start()
+                self._touchpad_status = evdev_reader.status
+                if started:
                     self._evdev_touchpad = evdev_reader
                     self._sync_evdev_touchpad()
+                elif (
+                    self._touchpad_status is not None
+                    and self._touchpad_status.mode == "permission-denied"
+                ):
+                    notice = Gtk.Box(spacing=8)
+                    notice.set_halign(Gtk.Align.CENTER)
+                    notice.set_valign(Gtk.Align.END)
+                    notice.add_css_class("quickmote-touchpad-notice")
+                    notice_label = Gtk.Label(
+                        label=f"{loc.trackpad_gestures}: "
+                        f"{format_touchpad_gesture_status(self._touchpad_status, loc.language)}"
+                    )
+                    notice_label.set_wrap(True)
+                    notice_label.set_max_width_chars(80)
+                    notice.append(notice_label)
+                    dismiss_btn = Gtk.Button(
+                        icon_name="window-close-symbolic",
+                        focusable=False,
+                        css_classes=["flat"],
+                    )
+                    dismiss_btn.connect("clicked", lambda _: notice.set_visible(False))
+                    notice.append(dismiss_btn)
+                    overlay.add_overlay(notice)
+                    self._touchpad_notice_box = notice
+                if self._hud_visible:
+                    self._refresh_hud()
             if not self._reader_started:
                 self._reader_started = True
                 reader = threading.Thread(
@@ -418,8 +1038,83 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 )
                 reader.start()
 
+        def _session_header(self) -> Any:
+            """Keep local controls outside the remote picture, including its top edge."""
+            header = Gtk.HeaderBar()
+            controls = Gtk.Box(spacing=4)
+            self._stream_dot = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["session-dot"])
+            controls.append(self._stream_dot)
+            self._stream_status = Gtk.Label(
+                label=loc.waiting_for_video_stream, css_classes=["session-status"]
+            )
+            controls.append(self._stream_status)
+            if config.enable_input:
+                self._capture_btn = Gtk.Button(
+                    icon_name="input-keyboard-symbolic",
+                    focusable=False,
+                    tooltip_text=loc.release_keyboard,
+                    css_classes=["flat", "active"],
+                )
+                self._capture_btn.connect("clicked", lambda _: self._toggle_keyboard_capture())
+                controls.append(self._capture_btn)
+            self._hud_btn = Gtk.Button(
+                icon_name="power-profile-performance-symbolic",
+                focusable=False,
+                tooltip_text=loc.show_diagnostics,
+                css_classes=["flat"],
+            )
+            self._hud_btn.connect("clicked", lambda _: self._toggle_diagnostics())
+            controls.append(self._hud_btn)
+
+            menu = Gtk.MenuButton(
+                icon_name="view-more-horizontal-symbolic", tooltip_text=loc.session_controls
+            )
+            menu.add_css_class("flat")
+            popover = Gtk.Popover()
+            actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            popover.set_child(actions)
+            menu.set_popover(popover)
+            controls.append(menu)
+            header.pack_end(controls)
+
+            def menu_action(label: str, callback: Callable[[], None]) -> Any:
+                button = Gtk.Button(label=label, css_classes=["flat"])
+
+                def clicked(_: Any) -> None:
+                    popover.popdown()
+                    callback()
+
+                button.connect("clicked", clicked)
+                actions.append(button)
+                return button
+
+            self._fullscreen_btn = menu_action(loc.fullscreen, self._toggle_fullscreen)
+            self._view_mode_btn = menu_action(loc.fit_height, self._toggle_view_mode)
+            self._zone_box = Gtk.Box(spacing=4, visible=False)
+            for zone, label in (
+                ("left", loc.zone_left),
+                ("center", loc.zone_center),
+                ("right", loc.zone_right),
+            ):
+                button = Gtk.Button(label=label)
+                button.connect("clicked", lambda _, value=zone: self._set_pan_zone(value))
+                self._zone_box.append(button)
+            actions.append(self._zone_box)
+            actions.append(
+                Gtk.Label(
+                    label=loc.shortcut_hint,
+                    wrap=True,
+                    max_width_chars=32,
+                    css_classes=["dim-label", "caption"],
+                )
+            )
+            actions.append(Gtk.Separator())
+            disconnect = menu_action(loc.disconnect, self._disconnect)
+            disconnect.set_css_classes(["destructive-action"])
+            return header
+
         def _attach_controllers(self, picture: Any, window: Any) -> None:
-            # Pointer motion controller (also controls top toolbar reveal and gesture routing)
+            # Pointer motion controller (also controls gesture routing)
             motion = Gtk.EventControllerMotion()
             motion.connect("enter", self._on_pointer_enter)
             motion.connect("motion", self._on_pointer_motion)
@@ -454,10 +1149,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 zoom.connect("cancel", self._on_zoom_end)
                 picture.add_controller(zoom)
 
-                # Native Wayland/X11 3/4-finger touchpad swipe -> QM3T
+                # Native Wayland/X11 3/4-finger swipe & 2-finger pinch -> QM3T in CAPTURE phase
                 # Note: PyGObject marshals Gtk.EventControllerLegacy::event's GdkEvent arg as
                 # None on some GTK4 builds, so _on_legacy_event reads ctrl.get_current_event().
                 legacy = Gtk.EventControllerLegacy()
+                legacy.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                 legacy.connect("event", self._on_legacy_event)
                 picture.add_controller(legacy)
 
@@ -470,6 +1166,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
 
         def _stdin_reader_loop(self) -> None:
             stream = sys.stdin.buffer
+            gst_decoder: Optional[GstHardwareDecoder] = None
             try:
                 while True:
                     packet = PipeProtocolDecoder.read_next_packet(stream)
@@ -480,16 +1177,33 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                     if isinstance(packet, VideoFrame):
                         mailbox.put_frame(packet)
                         self._schedule_drain()
+                    elif isinstance(packet, EncodedVideoFrame):
+                        if gst_decoder is None:
+                            with self._gst_decoder_lock:
+                                if self._shutdown_requested:
+                                    return
+                                gst_decoder = GstHardwareDecoder(
+                                    output_format="NV12" if nv12_supported else "BGRA"
+                                )
+                                self._gst_decoder = gst_decoder
+                        decoded = gst_decoder.decode(packet)
+                        if decoded is not None:
+                            mailbox.put_frame(decoded)
+                            self._schedule_drain()
                     elif isinstance(packet, TelemetrySnapshot):
                         mailbox.put_telemetry(packet)
                         self._schedule_drain()
             except (PipeProtocolError, OSError) as exc:
                 mailbox.mark_error(str(exc))
                 self._schedule_drain()
+            finally:
+                if gst_decoder is not None:
+                    gst_decoder.close()
 
         def _render_current_frame(self) -> None:
             if (
                 self._picture is None
+                or self._last_frame is None
                 or self._last_frame_gbytes is None
                 or self._video_width <= 0
                 or self._video_height <= 0
@@ -500,6 +1214,25 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             src_x, src_y, src_w, src_h = self._viewport.compute_crop(
                 view_w, view_h, self._video_width, self._video_height
             )
+            if isinstance(self._last_frame, DecodedNv12Frame):
+                if not nv12_supported:
+                    return
+                crop_w, crop_h, y_off, uv_off = nv12_viewport_crop(
+                    self._last_frame, src_x, src_y, src_w, src_h
+                )
+                texture = build_nv12_texture(
+                    Gdk,
+                    self._last_frame,
+                    self._last_frame_gbytes,
+                    crop_w,
+                    crop_h,
+                    y_off,
+                    uv_off,
+                    color_state_cache=self._nv12_color_states,
+                )
+                self._picture.set_paintable(texture)
+                return
+
             if (
                 src_x == 0
                 and src_y == 0
@@ -545,7 +1278,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             if frame is not None and self._picture is not None:
                 self._video_width = frame.width
                 self._video_height = frame.height
-                self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
+                self._last_frame = frame
+                if isinstance(frame, DecodedNv12Frame):
+                    self._last_frame_gbytes = GLib.Bytes.new(frame.data)
+                else:
+                    self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
                 self._rendered_frames += 1
 
                 if not self._auto_view_mode_evaluated and not self._user_chose_view_mode:
@@ -564,6 +1301,8 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 self._update_local_cursor()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
+                    self._stream_status.set_label(loc.connected)
+                    self._stream_dot.add_css_class("streaming")
 
             if telemetry is not None:
                 self._latest_telemetry = telemetry
@@ -600,6 +1339,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 input_enabled=config.enable_input,
                 keyboard_captured=self._keyboard_captured,
                 local_input_events=local_events,
+                touchpad_status=self._touchpad_status,
             )
             self._hud_label.set_label(text)
 
@@ -674,10 +1414,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _update_local_cursor(self) -> None:
             if self._picture is None:
                 return
-            toolbar_visible = bool(
-                self._toolbar_revealer is not None
-                and self._toolbar_revealer.get_reveal_child()
-            )
             window_active = bool(self._window is not None and self._window.is_active())
             should_hide = (
                 config.hide_local_cursor
@@ -685,7 +1421,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 and self._keyboard_captured
                 and window_active
                 and self._pointer_widget_pos is not None
-                and not toolbar_visible
                 and self._video_width > 0
             )
             if should_hide != self._local_cursor_hidden:
@@ -766,7 +1501,12 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             window_active = bool(self._window is not None and self._window.is_active())
             pointer_inside = self._pointer_widget_pos is not None
             self._evdev_touchpad.set_window_active(
-                window_active and self._keyboard_captured and pointer_inside
+                should_activate_evdev_touchpad(
+                    window_active=window_active,
+                    keyboard_captured=self._keyboard_captured,
+                    is_fullscreen=self._is_fullscreen,
+                    pointer_inside=pointer_inside,
+                )
             )
 
         def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
@@ -777,11 +1517,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
             was_outside = self._pointer_widget_pos is None
             self._pointer_widget_pos = (float(x), float(y))
-            if self._toolbar_revealer is not None:
-                if y <= TOOLBAR_SHOW_Y_PX:
-                    self._toolbar_revealer.set_reveal_child(True)
-                elif y > TOOLBAR_HIDE_Y_PX:
-                    self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
             if was_outside:
                 self._sync_evdev_touchpad()
@@ -808,8 +1543,6 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _on_pointer_leave(self, _ctrl: Any) -> None:
             self._pointer_widget_pos = None
             self._stop_edge_pan_timer()
-            if self._toolbar_revealer is not None:
-                self._toolbar_revealer.set_reveal_child(False)
             self._update_local_cursor()
             self._sync_evdev_touchpad()
 
@@ -818,6 +1551,9 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         ) -> None:
             if input_writer is None:
                 return
+            if self._pointer_widget_pos is None:
+                self._pointer_widget_pos = (float(x), float(y))
+                self._sync_evdev_touchpad()
             button_name = gdk_button_to_mouse_button(int(gesture.get_current_button()))
             if button_name is None:
                 return
@@ -884,14 +1620,38 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             input_writer.write_packet(pkt)
             return True
 
-        def _on_zoom_begin(self, _gesture: Any, _sequence: Any) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("begin", 1.0))
+        def _emit_touchpad_frame_sequence(
+            self, frames: Sequence[list[tuple[int, int, int]]]
+        ) -> bool:
+            emitted = False
+            for contacts in frames:
+                if self._emit_touchpad_contacts(contacts):
+                    emitted = True
+            return emitted
+
+        def _on_zoom_begin(self, gesture: Any, _sequence: Any) -> None:
+            if not self._keyboard_captured or self._legacy_pinch_active:
+                return
+            set_state = getattr(gesture, "set_state", None)
+            claimed = getattr(getattr(Gtk, "EventSequenceState", None), "CLAIMED", None)
+            if callable(set_state) and claimed is not None:
+                try:
+                    set_state(claimed)
+                except Exception:
+                    pass
+            self._emit_touchpad_frame_sequence(touchpad_synth.on_pinch_frames("begin", 1.0))
 
         def _on_zoom_scale_changed(self, _gesture: Any, scale: float) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("update", float(scale)))
+            if not self._keyboard_captured or self._legacy_pinch_active:
+                return
+            self._emit_touchpad_frame_sequence(
+                touchpad_synth.on_pinch_frames("update", float(scale))
+            )
 
         def _on_zoom_end(self, _gesture: Any, _sequence: Any) -> None:
-            self._emit_touchpad_contacts(touchpad_synth.on_pinch("end", 1.0))
+            if self._legacy_pinch_active:
+                return
+            self._emit_touchpad_frame_sequence(touchpad_synth.on_pinch_frames("end", 1.0))
 
         def _touchpad_phase_name(self, phase: Any) -> str:
             if phase == Gdk.TouchpadGesturePhase.BEGIN:
@@ -905,19 +1665,31 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             return ""
 
         def _on_legacy_event(self, ctrl: Any, event: Any) -> bool:
-            if input_writer is None:
+            if input_writer is None or not self._keyboard_captured:
                 return False
             ev = event if event is not None else ctrl.get_current_event()
             if ev is None:
                 return False
             ev_type = ev.get_event_type()
-            if ev_type != Gdk.EventType.TOUCHPAD_SWIPE:
-                return False
-            phase = self._touchpad_phase_name(ev.get_gesture_phase())
-            n_fingers = int(ev.get_n_fingers())
-            dx, dy = ev.get_deltas()
-            contacts = touchpad_synth.on_swipe(phase, n_fingers, float(dx), float(dy))
-            return self._emit_touchpad_contacts(contacts)
+            if ev_type == Gdk.EventType.TOUCHPAD_SWIPE:
+                phase = self._touchpad_phase_name(ev.get_gesture_phase())
+                n_fingers = int(ev.get_n_fingers())
+                dx, dy = ev.get_deltas()
+                frames = touchpad_synth.on_swipe_frames(phase, n_fingers, float(dx), float(dy))
+                return self._emit_touchpad_frame_sequence(frames)
+            if ev_type == Gdk.EventType.TOUCHPAD_PINCH:
+                n_fingers = int(ev.get_n_fingers())
+                if n_fingers != 2:
+                    return False
+                phase = self._touchpad_phase_name(ev.get_gesture_phase())
+                scale = float(ev.get_pinch_scale())
+                if phase in ("begin", "update"):
+                    self._legacy_pinch_active = True
+                elif phase in ("end", "cancel"):
+                    self._legacy_pinch_active = False
+                frames = touchpad_synth.on_pinch_frames(phase, scale)
+                return self._emit_touchpad_frame_sequence(frames)
+            return False
 
         def _gdk_modifiers(self, state: Any) -> int:
             mod5 = getattr(Gdk.ModifierType, "MOD5_MASK", 0)
@@ -1012,6 +1784,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
         def _emit_release_all(self) -> None:
             self._stop_edge_pan_timer()
             self._stop_pointer_flush_timer()
+            self._legacy_pinch_active = False
             touchpad_synth.reset()
             self._pressed_evdev_keys.clear()
             if input_writer is not None:
@@ -1030,6 +1803,16 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._sync_evdev_touchpad()
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
+
+        def _on_window_fullscreened_changed(self, window: Any, _pspec: Any) -> None:
+            is_fs = bool(window.is_fullscreen())
+            if is_fs != self._is_fullscreen:
+                self._is_fullscreen = is_fs
+                if self._fullscreen_btn is not None:
+                    self._fullscreen_btn.set_label(
+                        loc.exit_fullscreen if is_fs else loc.fullscreen
+                    )
+            self._sync_evdev_touchpad()
 
         def _on_close_request(self, _window: Any) -> bool:
             if self._evdev_touchpad is not None:
@@ -1065,13 +1848,15 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
                 self._is_fullscreen = True
                 if self._fullscreen_btn is not None:
                     self._fullscreen_btn.set_label(loc.exit_fullscreen)
+            self._sync_evdev_touchpad()
 
         def _toggle_diagnostics(self) -> None:
             self._hud_visible = not self._hud_visible
             if self._hud_revealer is not None:
                 self._hud_revealer.set_reveal_child(self._hud_visible)
             if self._hud_btn is not None:
-                self._hud_btn.set_label(
+                self._hud_btn.set_css_classes(["flat", "active"] if self._hud_visible else ["flat"])
+                self._hud_btn.set_tooltip_text(
                     loc.hide_diagnostics if self._hud_visible else loc.show_diagnostics
                 )
             if self._hud_visible:
@@ -1087,10 +1872,11 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._update_local_cursor()
             self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
-                self._capture_btn.set_label(
-                    loc.release_keyboard
-                    if self._keyboard_captured
-                    else loc.capture_keyboard
+                self._capture_btn.set_css_classes(
+                    ["flat", "active"] if self._keyboard_captured else ["flat"]
+                )
+                self._capture_btn.set_tooltip_text(
+                    loc.release_keyboard if self._keyboard_captured else loc.capture_keyboard
                 )
             if self._hud_visible:
                 self._refresh_hud()
@@ -1099,7 +1885,7 @@ def _run_gtk_viewer(config: ViewerConfig) -> int:
             self._emit_release_all()
             self._app.quit()
 
-    return QuickmoteLinuxViewerApp().run()
+    return QuickmoteLinuxViewerApp()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1110,7 +1896,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("SELF_TEST_OK")
         print(json.dumps(summary, separators=(",", ":")))
         return 0
-    return _run_gtk_viewer(config)
+    app = _create_gtk_viewer(config)
+    return app if isinstance(app, int) else app.run()
 
 
 if __name__ == "__main__":

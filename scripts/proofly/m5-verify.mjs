@@ -13,11 +13,12 @@
  *           offline `--self-test`, and Rust `LinuxWindowSink` / `LinuxKey` pipe tests.
  * - goal-4: `quickmote-m2` M5 CLI & live `verify-macos --json` producing real ScreenCaptureKit ->
  *           VideoToolbox and QUIC loopback metrics on macOS (honest `UNVERIFIED` on non-macOS).
- * - goal-5: English M5 report (`docs/m5-macos-host.md`), concise `README.md` (<= 120 lines),
- *           `AGENTS.md` mentioning `m5-verify`, blocking `m5-verify` in `proofly.config.json`,
+ * - goal-5: Benchmark reference (`docs/benchmarks.md`), concise `README.md` (<= 120 lines),
+ *           local verification instructions, blocking `m5-verify` in `proofly.config.json`,
  *           and zero private-data or hygiene violations.
  */
 
+import { checkDocumentation } from "./documentation.mjs";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -577,30 +578,16 @@ async function main() {
   }
 
   // -------------------------------------------------------------------------
-  // Goal 5: English M5 docs, concise README (<= 120 lines), AGENTS.md, Gate & hygiene
+  // Goal 5: Benchmark results, usage examples and repository hygiene
   // -------------------------------------------------------------------------
   {
-    const docText = readTextIfExists(join(cwd, "docs/m5-macos-host.md"));
-    const readmeText = readTextIfExists(join(cwd, "README.md"));
-    const agentsText = readTextIfExists(join(cwd, "AGENTS.md"));
     const configText = readTextIfExists(join(cwd, "proofly.config.json"));
-
-    const readmeLines = readmeText ? readmeText.trimEnd().split(/\r?\n/).length : 0;
-    const docValid =
-      docText.length > 500 &&
-      docText.includes("ScreenCaptureKit") &&
-      docText.includes("FileVault") &&
-      docText.includes("UNVERIFIED") &&
-      docText.includes("linux-window") &&
-      findSensitiveData(docText).length === 0;
-    const readmeValid =
-      readmeLines > 20 &&
-      readmeLines <= 120 &&
-      readmeText.includes("Milestone M5") &&
-      readmeText.includes("verify-macos") &&
-      readmeText.includes("linux-window") &&
-      findSensitiveData(readmeText).length === 0;
-    const agentsValid = agentsText.includes("m5-verify");
+    const { readmeValid, resultsValid, details } = checkDocumentation(
+      cwd,
+      findSensitiveData,
+      ["verify-macos", "linux-window", "--source macos"],
+      [/ScreenCaptureKit capture P50 was [\d.]+ ms/, "FileVault"],
+    );
 
     let gateConfigured = false;
     try {
@@ -642,12 +629,12 @@ async function main() {
     const assertions = [
       makeAssertion({
         criterionId: "goal-5",
-        step: "[#goal-5] Verify English docs/m5-macos-host.md, concise README.md (<= 120 lines), and AGENTS.md",
+        step: "[#goal-5] Verify benchmark results, test limits, usage examples and private data hygiene",
         target: "m5Docs.completeAndSanitized",
         matcher: "toEqual",
         expected: "true",
-        passed: docValid && readmeValid && agentsValid,
-        file: "docs/m5-macos-host.md",
+        passed: resultsValid && readmeValid,
+        file: "docs/benchmarks.md",
         line: 1,
       }),
       makeAssertion({
@@ -667,13 +654,13 @@ async function main() {
       findings.push({
         severity: "error",
         rule: "m5/goal-5-docs-and-gate",
-        message: `M5 docs/Gate check failed (docValid=${docValid}, readmeLines=${readmeLines}, readmeValid=${readmeValid}, agentsValid=${agentsValid}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
-        location: { file: "docs/m5-macos-host.md", line: 1 },
+        message: `M5 docs/Gate check failed (${details}, gateConfigured=${gateConfigured}, violations=${violationCount}).`,
+        location: { file: "docs/benchmarks.md", line: 1 },
       });
     }
     scenarios.push({
       scenario: "m5-goal-5-docs-and-proofly-gate",
-      title: "[#goal-5] English M5 docs, concise README, AGENTS.md, and blocking Proofly Gate check",
+      title: "[#goal-5] Verify benchmark evidence, usage examples and hygiene",
       file: "scripts/proofly/m5-verify.mjs",
       line: 472,
       status: passed ? "PASS" : "FAIL",
@@ -683,7 +670,7 @@ async function main() {
     criteriaRows.push([
       "goal-5",
       passed ? "PASS" : "FAIL",
-      `docValid=${docValid}, readmeLines=${readmeLines}, agentsValid=${agentsValid}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
+      `${details}, gateBlocking=${gateConfigured}, violations=${violationCount}`,
     ]);
   }
 

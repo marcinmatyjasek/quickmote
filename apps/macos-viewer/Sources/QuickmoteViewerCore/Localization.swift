@@ -15,6 +15,10 @@ public enum ViewerLanguage: String, Codable, CaseIterable, Equatable, Sendable {
 public struct LocalizedStrings: Equatable, Sendable {
     public let windowTitle: String
     public let waitingForVideoStream: String
+    public let streaming: String
+    public let sessionControls: String
+    public let toggleFullscreen: String
+    public let endSession: String
     public let streamEnded: String
     public let streamError: String
     public let status: String
@@ -47,10 +51,47 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let releaseCaptureHint: String
     public let captureKeyboard: String
     public let releaseKeyboard: String
+    public let trackpadGesturesLabel: String
+    public let gesturesExclusiveHid: String
+    public let gesturesExclusiveSession: String
+    public let gesturesSharedNeedsAccessibility: String
+    public let gesturesSharedNeedsMonitoring: String
+    public let gesturesUnavailable: String
+    public let gesturesShortcuts: String
+    public let retryGestureCapture: String
+    public let gesturePermissionBannerText: String
+    public let grantAccessibilityButton: String
+    public let inputMonitoringButton: String
+    public let encoderBackend: String
+    public let queueWaitLatency: String
+    public let passthroughHandoffNote: String
+    public let connectionLabel: String
+    public let connectionDirect: String
+    public let connectionRelayed: String
+    public let qualityModeLabel: String
+    public let contentModeLabel: String
+    public let presentFpsLabel: String
+    public let frameIntervalLabel: String
+    public let stutters100MsLabel: String
+    public let deliveryAndSourceGapsLabel: String
+    public let allDisplayGapsLabel: String
+    public let droppedNetworkShort: String
+    public let droppedDependencyShort: String
+    public let droppedRenderSkipShort: String
+    public let keyframeRequestsLabel: String
+    public let recoveryNackFecLabel: String
+    public let recoveryNackOkSentFecLabel: String
+    public let sectionStream: String
+    public let sectionPipeline: String
+    public let sectionTransport: String
 
     public init(
         windowTitle: String,
         waitingForVideoStream: String,
+        streaming: String,
+        sessionControls: String,
+        toggleFullscreen: String,
+        endSession: String,
         streamEnded: String,
         streamError: String,
         status: String,
@@ -82,10 +123,47 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: String,
         releaseCaptureHint: String,
         captureKeyboard: String,
-        releaseKeyboard: String
+        releaseKeyboard: String,
+        trackpadGesturesLabel: String,
+        gesturesExclusiveHid: String,
+        gesturesExclusiveSession: String,
+        gesturesSharedNeedsAccessibility: String,
+        gesturesSharedNeedsMonitoring: String,
+        gesturesUnavailable: String,
+        gesturesShortcuts: String,
+        retryGestureCapture: String,
+        gesturePermissionBannerText: String,
+        grantAccessibilityButton: String,
+        inputMonitoringButton: String,
+        encoderBackend: String,
+        queueWaitLatency: String,
+        passthroughHandoffNote: String,
+        connectionLabel: String,
+        connectionDirect: String,
+        connectionRelayed: String,
+        qualityModeLabel: String,
+        contentModeLabel: String,
+        presentFpsLabel: String,
+        frameIntervalLabel: String,
+        stutters100MsLabel: String,
+        deliveryAndSourceGapsLabel: String,
+        allDisplayGapsLabel: String,
+        droppedNetworkShort: String,
+        droppedDependencyShort: String,
+        droppedRenderSkipShort: String,
+        keyframeRequestsLabel: String,
+        recoveryNackFecLabel: String,
+        recoveryNackOkSentFecLabel: String,
+        sectionStream: String,
+        sectionPipeline: String,
+        sectionTransport: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
+        self.streaming = streaming
+        self.sessionControls = sessionControls
+        self.toggleFullscreen = toggleFullscreen
+        self.endSession = endSession
         self.streamEnded = streamEnded
         self.streamError = streamError
         self.status = status
@@ -118,6 +196,39 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.releaseCaptureHint = releaseCaptureHint
         self.captureKeyboard = captureKeyboard
         self.releaseKeyboard = releaseKeyboard
+        self.trackpadGesturesLabel = trackpadGesturesLabel
+        self.gesturesExclusiveHid = gesturesExclusiveHid
+        self.gesturesExclusiveSession = gesturesExclusiveSession
+        self.gesturesSharedNeedsAccessibility = gesturesSharedNeedsAccessibility
+        self.gesturesSharedNeedsMonitoring = gesturesSharedNeedsMonitoring
+        self.gesturesUnavailable = gesturesUnavailable
+        self.gesturesShortcuts = gesturesShortcuts
+        self.retryGestureCapture = retryGestureCapture
+        self.gesturePermissionBannerText = gesturePermissionBannerText
+        self.grantAccessibilityButton = grantAccessibilityButton
+        self.inputMonitoringButton = inputMonitoringButton
+        self.encoderBackend = encoderBackend
+        self.queueWaitLatency = queueWaitLatency
+        self.passthroughHandoffNote = passthroughHandoffNote
+        self.connectionLabel = connectionLabel
+        self.connectionDirect = connectionDirect
+        self.connectionRelayed = connectionRelayed
+        self.qualityModeLabel = qualityModeLabel
+        self.contentModeLabel = contentModeLabel
+        self.presentFpsLabel = presentFpsLabel
+        self.frameIntervalLabel = frameIntervalLabel
+        self.stutters100MsLabel = stutters100MsLabel
+        self.deliveryAndSourceGapsLabel = deliveryAndSourceGapsLabel
+        self.allDisplayGapsLabel = allDisplayGapsLabel
+        self.droppedNetworkShort = droppedNetworkShort
+        self.droppedDependencyShort = droppedDependencyShort
+        self.droppedRenderSkipShort = droppedRenderSkipShort
+        self.keyframeRequestsLabel = keyframeRequestsLabel
+        self.recoveryNackFecLabel = recoveryNackFecLabel
+        self.recoveryNackOkSentFecLabel = recoveryNackOkSentFecLabel
+        self.sectionStream = sectionStream
+        self.sectionPipeline = sectionPipeline
+        self.sectionTransport = sectionTransport
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -136,6 +247,10 @@ public struct LocalizedStrings: Equatable, Sendable {
     public static let english = LocalizedStrings(
         windowTitle: "Quickmote Viewer",
         waitingForVideoStream: "Waiting for video stream...",
+        streaming: "Connected",
+        sessionControls: "Session controls",
+        toggleFullscreen: "Toggle Full Screen",
+        endSession: "End Session",
         streamEnded: "Video stream ended",
         streamError: "Stream error",
         status: "Status",
@@ -157,8 +272,8 @@ public struct LocalizedStrings: Equatable, Sendable {
         renderedFrames: "Rendered frames",
         diagnosticsTitle: "Diagnostics",
         toggleDiagnosticsHint: "Press D to toggle diagnostics",
-        showDiagnostics: "Show Diagnostics (D)",
-        hideDiagnostics: "Hide Diagnostics (D)",
+        showDiagnostics: "Show Diagnostics",
+        hideDiagnostics: "Hide Diagnostics",
         close: "Close",
         inputControl: "Input control",
         inputActive: "Active",
@@ -167,12 +282,49 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: "Click-to-display (p50)",
         releaseCaptureHint: "Ctrl+Option+D: diagnostics · Ctrl+Option+Esc: release keyboard",
         captureKeyboard: "Capture Keyboard",
-        releaseKeyboard: "Release Keyboard"
+        releaseKeyboard: "Release Keyboard",
+        trackpadGesturesLabel: "Trackpad gestures",
+        gesturesExclusiveHid: "HID filter",
+        gesturesExclusiveSession: "Session filter",
+        gesturesSharedNeedsAccessibility: "Shared (grant Accessibility)",
+        gesturesSharedNeedsMonitoring: "Shared (Input Monitoring)",
+        gesturesUnavailable: "Filter unavailable",
+        gesturesShortcuts: "Shortcuts",
+        retryGestureCapture: "Retry gesture capture",
+        gesturePermissionBannerText: "macOS system gestures are not blocked yet. Check access for the running copy of Quickmote.",
+        grantAccessibilityButton: "Grant Accessibility",
+        inputMonitoringButton: "Input Monitoring",
+        encoderBackend: "Encoder",
+        queueWaitLatency: "Queue wait (p50)",
+        passthroughHandoffNote: "pipe handoff",
+        connectionLabel: "Connection",
+        connectionDirect: "Direct",
+        connectionRelayed: "DERP (Relayed)",
+        qualityModeLabel: "Quality mode",
+        contentModeLabel: "Content mode",
+        presentFpsLabel: "Display FPS (2 s)",
+        frameIntervalLabel: "Frame interval (p95/p99)",
+        stutters100MsLabel: "Stutters (>100 ms)",
+        deliveryAndSourceGapsLabel: "Delivery stalls / source gaps (>100 ms)",
+        allDisplayGapsLabel: "All display gaps this session (>100 ms)",
+        droppedNetworkShort: "net",
+        droppedDependencyShort: "dep",
+        droppedRenderSkipShort: "skip",
+        keyframeRequestsLabel: "Keyframe requests",
+        recoveryNackFecLabel: "Recovery (NACK / FEC)",
+        recoveryNackOkSentFecLabel: "Recovery (NACK ok/sent / FEC)",
+        sectionStream: "Stream",
+        sectionPipeline: "Pipeline & Latency",
+        sectionTransport: "Transport & Input"
     )
 
     public static let polish = LocalizedStrings(
         windowTitle: "Podgląd Quickmote",
         waitingForVideoStream: "Oczekiwanie na strumień wideo...",
+        streaming: "Połączono",
+        sessionControls: "Opcje sesji",
+        toggleFullscreen: "Przełącz pełny ekran",
+        endSession: "Zakończ sesję",
         streamEnded: "Strumień wideo zakończony",
         streamError: "Błąd strumienia",
         status: "Status",
@@ -194,8 +346,8 @@ public struct LocalizedStrings: Equatable, Sendable {
         renderedFrames: "Wyrenderowane klatki",
         diagnosticsTitle: "Diagnostyka",
         toggleDiagnosticsHint: "Naciśnij D, aby przełączyć diagnostykę",
-        showDiagnostics: "Pokaż diagnostykę (D)",
-        hideDiagnostics: "Ukryj diagnostykę (D)",
+        showDiagnostics: "Pokaż diagnostykę",
+        hideDiagnostics: "Ukryj diagnostykę",
         close: "Zamknij",
         inputControl: "Sterowanie wejściem",
         inputActive: "Aktywne",
@@ -204,6 +356,39 @@ public struct LocalizedStrings: Equatable, Sendable {
         clickToDisplayLatency: "Opóźnienie klik→obraz (p50)",
         releaseCaptureHint: "Ctrl+Option+D: diagnostyka · Ctrl+Option+Esc: zwolnij klawiaturę",
         captureKeyboard: "Przechwyć klawiaturę",
-        releaseKeyboard: "Zwolnij klawiaturę"
+        releaseKeyboard: "Zwolnij klawiaturę",
+        trackpadGesturesLabel: "Gesty gładzika",
+        gesturesExclusiveHid: "Filtr HID",
+        gesturesExclusiveSession: "Filtr sesji",
+        gesturesSharedNeedsAccessibility: "Współdzielone (nadaj Dostępność)",
+        gesturesSharedNeedsMonitoring: "Współdzielone (monitorowanie)",
+        gesturesUnavailable: "Filtr niedostępny",
+        gesturesShortcuts: "Skróty",
+        retryGestureCapture: "Ponów przechwytywanie gestów",
+        gesturePermissionBannerText: "Gesty systemowe macOS nie są jeszcze blokowane. Sprawdź uprawnienia uruchomionej kopii Quickmote.",
+        grantAccessibilityButton: "Nadaj Dostępność",
+        inputMonitoringButton: "Monitorowanie wprowadzania",
+        encoderBackend: "Enkoder",
+        queueWaitLatency: "Kolejka (p50)",
+        passthroughHandoffNote: "przekazanie potokiem",
+        connectionLabel: "Połączenie",
+        connectionDirect: "Bezpośrednie",
+        connectionRelayed: "DERP (Przekaźnik)",
+        qualityModeLabel: "Tryb jakości",
+        contentModeLabel: "Tryb treści",
+        presentFpsLabel: "FPS ekranu (2 s)",
+        frameIntervalLabel: "Interwał klatek (p95/p99)",
+        stutters100MsLabel: "Zacięcia (>100 ms)",
+        deliveryAndSourceGapsLabel: "Zacięcia transmisji / przerwy źródła (>100 ms)",
+        allDisplayGapsLabel: "Wszystkie przerwy obrazu w sesji (>100 ms)",
+        droppedNetworkShort: "sieć",
+        droppedDependencyShort: "zal",
+        droppedRenderSkipShort: "pominięte",
+        keyframeRequestsLabel: "Żądania klatek kluczowych",
+        recoveryNackFecLabel: "Odzyskiwanie (NACK / FEC)",
+        recoveryNackOkSentFecLabel: "Odzyskiwanie (NACK ok/wysł / FEC)",
+        sectionStream: "Strumień",
+        sectionPipeline: "Potok i opóźnienia",
+        sectionTransport: "Transport i wejście"
     )
 }

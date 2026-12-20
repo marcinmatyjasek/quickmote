@@ -1,19 +1,21 @@
 //! Milestone M2 host streamer, client receiver, and end-to-end QUIC loopback benchmark runners.
 
 use std::collections::VecDeque;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
     CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
-    DirectEncoderPreference, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
-    MacOsScreenCaptureSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
-    SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
-    WaylandEncodedH264Source, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
+    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource, PortalCursorMode,
+    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
+    WaylandEncodedConfig, WaylandEncodedH264Source, WaylandPortalCaptureConfig,
+    WaylandPortalFrameSource,
 };
 use quickmote_input::{
     evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
@@ -23,34 +25,42 @@ use quickmote_input::{
     RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
-    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, ClientVideoMetricsCollector,
-    ClientVideoMetricsSummary, Codec, CodecNegotiator, DecodedFrame, DecoderBackendKind,
-    DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig,
-    EncoderSelectionPolicy, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder,
-    FfmpegH264Encoder, FrameDropKind, FrameTimestamps, MediaError, NegotiatedEncoder, PixelFormat,
-    RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
+    probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
+    ClientVideoMetricsCollector, ClientVideoMetricsSummary, Codec, CodecNegotiator, ContentMode,
+    ContentModeClassifier, DecodedFrame, DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy,
+    EncodedPacket, EncoderBackendKind, EncoderConfig, EncoderSelectionPolicy, FakeVideoDecoder,
+    FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder, FrameDropKind, FrameTimestamps,
+    MediaError, NegotiatedEncoder, NetworkFeedback, PixelFormat, QualityProfile, RawFrame,
+    VideoDecoder, VideoDimensions, VideoEncoder, DEFAULT_MAX_LATENCY_SAMPLES,
 };
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
+use quickmote_mvp::{
+    default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
+    DisplayLayoutSnapshot, DisplayMode, FileTrustStore, HostLifecycleManager, HostRestoreSettings,
+    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend, TrustStore,
+};
 use quickmote_probe::model::Platform;
 use quickmote_probe::sanitize::{parse_json, sanitize_text};
 use quickmote_protocol::{
-    ButtonState, DropReason, FeatureFlags, FrameReassemblerConfig, InputEvent, InputEventPayload,
-    KeyState, KeyframeRequestReason, ModifierFlags, MouseButton, NegotiationOffer,
-    PointerPositionDatagram, ProtocolVersion,
+    ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
+    FrameReassemblerConfig, InputEvent, InputEventPayload, KeyState, KeyframeRequestReason,
+    ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram, ProtocolVersion,
 };
 use quickmote_transport::{
-    classify_network_path, is_tailscale_ip, ClientConnectConfig, ClientInputSender,
-    ClientRecvEvent, ClientVideoSession, HostControlEvent, HostInputEvent, HostInputReceiver,
-    HostStreamConfig, HostTransportStats, HostVideoSession, NetworkPathKind, NetworkPolicy,
+    classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
+    ClientInputSender, ClientRecvEvent, ClientVideoSession, ClipboardChannel, EphemeralIdentity,
+    HostControlEvent, HostInputEvent, HostInputReceiver, HostStreamConfig, HostTransportStats,
+    HostVideoSession, IncomingPeerConnectionWithState, NetworkPathKind, NetworkPolicy,
     QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice, DecoderChoice, EncoderChoice,
-    HostCliConfig, HostSourceChoice, InputBackendChoice, InputInjectorChoice, InputModeChoice,
-    LoopbackBenchConfig, PortalSourceChoice, RenderSinkChoice, WaylandBackendChoice,
+    recommended_bitrate_kbps, ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice,
+    DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
+    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, PortalSourceChoice,
+    RenderSinkChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
 use crate::input_pipe::{
@@ -58,7 +68,7 @@ use crate::input_pipe::{
     TranslatedViewerInput,
 };
 use crate::sink::{
-    FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, ViewerTelemetry,
+    FrameSink, HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry,
 };
 
 /// JSON schema version emitted by `quickmote-m2` reports.
@@ -66,17 +76,25 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 const HOST_PACKET_CHANNEL_CAPACITY: usize = 4;
 const HOST_LIVE_PACKET_CHANNEL_CAPACITY: usize = 2;
-const KEYFRAME_REQUEST_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
-const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 8;
+const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 6;
+// Cold decoder and window setup can outlast the opening burst. Share one deadline
+// across the burst so a slow sink cannot renew its startup allowance on every frame.
+const CLIENT_CONSUMER_STARTUP_BUDGET: Duration = Duration::from_millis(200);
+// A retransmission can release several frames in decode order at once. Give the
+// consumer a fraction of a 60 Hz frame to free a slot before breaking the chain.
+const CLIENT_DELTA_SEND_TIMEOUT: Duration = Duration::from_millis(4);
 const CLIENT_KEYFRAME_SEND_TIMEOUT: Duration = Duration::from_millis(20);
+const CLIENT_DECODER_DRAIN_POLL: Duration = Duration::from_millis(10);
 const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const TELEMETRY_FRAME_INTERVAL: u64 = 10;
 const TELEMETRY_TIME_INTERVAL: Duration = Duration::from_millis(250);
 const ROLLING_RATE_WINDOW: Duration = Duration::from_secs(2);
+const CLIENT_CONTENT_MOTION_MIN_PACKET_BYTES: usize = 4_096;
+const CLIENT_CONTENT_MOTION_MAX_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Complete session report produced by `quickmote-m2 client` or `quickmote-m2 loopback-bench`.
 #[derive(Debug, Clone, PartialEq)]
@@ -487,6 +505,21 @@ pub fn build_decoder_with_format(
     dimensions: VideoDimensions,
     output_format: PixelFormat,
 ) -> Result<Box<dyn VideoDecoder>, M2Error> {
+    build_decoder_with_format_and_codec(choice, dimensions, output_format, Codec::H264)
+}
+
+/// Instantiates a client video decoder according to `choice`, `dimensions`, `output_format`, and
+/// negotiated `codec` (`H264` or `Hevc`).
+///
+/// # Errors
+///
+/// Returns [`M2Error::Media`] if decoder backend selection or initialization fails.
+pub fn build_decoder_with_format_and_codec(
+    choice: DecoderChoice,
+    dimensions: VideoDimensions,
+    output_format: PixelFormat,
+    codec: Codec,
+) -> Result<Box<dyn VideoDecoder>, M2Error> {
     match choice {
         DecoderChoice::Fake => {
             let decoder = FakeVideoDecoder::new(DecoderConfig {
@@ -506,7 +539,7 @@ pub fn build_decoder_with_format(
             if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
                 return Ok(Box::new(native));
             }
-            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
+            let decoder = FfmpegH264Decoder::new_with_codec(decoder_cfg, codec)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::VideoToolbox => {
@@ -519,15 +552,18 @@ pub fn build_decoder_with_format(
             if let Ok(native) = NativeVideoToolboxDecoder::new(decoder_cfg.clone()) {
                 return Ok(Box::new(native));
             }
-            let decoder = FfmpegH264Decoder::new(decoder_cfg)?;
+            let decoder = FfmpegH264Decoder::new_with_codec(decoder_cfg, codec)?;
             Ok(Box::new(decoder))
         }
         DecoderChoice::Software => {
-            let decoder = FfmpegH264Decoder::new(DecoderConfig {
-                dimensions,
-                output_format,
-                policy: DecoderSelectionPolicy::SoftwareOnly,
-            })?;
+            let decoder = FfmpegH264Decoder::new_with_codec(
+                DecoderConfig {
+                    dimensions,
+                    output_format,
+                    policy: DecoderSelectionPolicy::SoftwareOnly,
+                },
+                codec,
+            )?;
             Ok(Box::new(decoder))
         }
     }
@@ -536,23 +572,53 @@ pub fn build_decoder_with_format(
 const DEFAULT_MACOS_MAX_CAPTURE_WIDTH: u32 = 3840;
 const DEFAULT_MACOS_MAX_CAPTURE_HEIGHT: u32 = 2160;
 
+fn effective_host_dimensions(config: &HostCliConfig) -> (u32, u32) {
+    if config.explicit_dimensions {
+        (config.width, config.height)
+    } else {
+        config
+            .resolution_scale
+            .scale_dimensions(config.width, config.height)
+    }
+}
+
+fn effective_host_bitrate_kbps(
+    config: &HostCliConfig,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: Codec,
+) -> u32 {
+    if config.explicit_bitrate {
+        config.bitrate_kbps
+    } else {
+        let base = recommended_bitrate_kbps(width, height, fps, codec);
+        let scale = config.quality_profile.bitrate_scale_percent();
+        let scaled = (u64::from(base) * u64::from(scale) + 50) / 100;
+        u32::try_from(scaled).unwrap_or(base).clamp(4_000, 90_000)
+    }
+}
+
 fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
 ) -> MacOsCaptureConfig {
-    let (width, height) = if config.explicit_dimensions {
-        (config.width, config.height)
+    let (width, height, scale_percent) = if config.explicit_dimensions {
+        (config.width, config.height, 100)
     } else {
-        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) so ultrawide and
-        // Retina macOS displays capture crisply within H.264 hardware limits with zero black bars.
+        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) and let
+        // QuickmoteMacCapture apply `--scale-percent` against the display's actual native
+        // resolution so 75%/50% scales the display itself instead of the bounding box.
         (
             DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
             DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+            config.resolution_scale.scale_percent(),
         )
     };
     MacOsCaptureConfig {
         width,
         height,
+        scale_percent,
         fps: config.fps,
         pixel_format: preferred_wayland_capture_format(width, height),
         display_id: config.display_id,
@@ -582,11 +648,13 @@ fn build_host_source(
     let max_frames = (config.frames > 0).then_some(config.frames);
     let mut warnings = Vec::new();
 
+    let (target_width, target_height) = effective_host_dimensions(config);
+
     match config.source {
         HostSourceChoice::Synthetic => {
             let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                width: config.width,
-                height: config.height,
+                width: target_width,
+                height: target_height,
                 fps: config.fps,
                 pixel_format: CapturePixelFormat::Bgra8,
                 max_frames,
@@ -625,8 +693,8 @@ fn build_host_source(
                             "Live macOS ScreenCaptureKit capture unavailable ({err}); selected synthetic frame source."
                         )));
                         let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                            width: config.width,
-                            height: config.height,
+                            width: target_width,
+                            height: target_height,
                             fps: config.fps,
                             pixel_format: CapturePixelFormat::Bgra8,
                             max_frames,
@@ -641,8 +709,8 @@ fn build_host_source(
                     platform.as_str()
                 ));
                 let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                    width: config.width,
-                    height: config.height,
+                    width: target_width,
+                    height: target_height,
                     fps: config.fps,
                     pixel_format: CapturePixelFormat::Bgra8,
                     max_frames,
@@ -660,8 +728,8 @@ fn build_host_source(
                                 .to_string(),
                         );
                         let source = SyntheticFrameSource::new(SyntheticSourceConfig {
-                            width: config.width,
-                            height: config.height,
+                            width: target_width,
+                            height: target_height,
                             fps: config.fps,
                             pixel_format: CapturePixelFormat::Bgra8,
                             max_frames,
@@ -712,11 +780,12 @@ fn connect_wayland_source(
         WaylandBackendChoice::Mutter => WaylandBackendPreference::MutterDirect,
         WaylandBackendChoice::Portal => WaylandBackendPreference::XdgPortal,
     };
+    let (target_width, target_height) = effective_host_dimensions(config);
     let capture_config = WaylandPortalCaptureConfig {
-        width: config.width,
-        height: config.height,
+        width: target_width,
+        height: target_height,
         fps: config.fps,
-        pixel_format: preferred_wayland_capture_format(config.width, config.height),
+        pixel_format: preferred_wayland_capture_format(target_width, target_height),
         max_frames,
         profile: config.profile.clone(),
         token_store_dir,
@@ -907,6 +976,8 @@ pub async fn run_host_stream(
             video,
             max_frames,
             warnings,
+            quality_profile: QualityProfile::Auto,
+            initial_bitrate_kbps: None,
         },
         Box::new(NoopInputInjector::new()),
         shutdown,
@@ -923,6 +994,32 @@ pub struct HostStreamRunParams {
     pub max_frames: u64,
     /// Non-fatal warnings accumulated during capture/encoder/injector setup.
     pub warnings: Vec<String>,
+    /// Selected visual quality vs. latency profile controlling sharpness restoration thresholds.
+    pub quality_profile: QualityProfile,
+    /// Optional initial encoder target bitrate in kilobits per second (anchors live ABR when an
+    /// explicit `--bitrate-kbps` cap or configured pipeline bitrate is supplied).
+    pub initial_bitrate_kbps: Option<u32>,
+}
+
+/// Resolves the initial ABR target bitrate (in kbps) for [`run_host_stream_with_input`],
+/// honoring `params.initial_bitrate_kbps` when present and falling back to resolution- and
+/// profile-scaled [`recommended_bitrate_kbps`].
+#[must_use]
+pub fn resolve_host_abr_initial_bitrate_kbps(params: &HostStreamRunParams, codec: Codec) -> u32 {
+    params
+        .initial_bitrate_kbps
+        .filter(|&kbps| kbps > 0)
+        .unwrap_or_else(|| {
+            let base = recommended_bitrate_kbps(
+                params.video.width,
+                params.video.height,
+                params.video.fps.max(1),
+                codec,
+            );
+            let scale = params.quality_profile.bitrate_scale_percent();
+            let scaled = (u64::from(base) * u64::from(scale) + 50) / 100;
+            u32::try_from(scaled).unwrap_or(base).clamp(4_000, 90_000)
+        })
 }
 
 #[derive(Default)]
@@ -956,18 +1053,123 @@ fn format_idle_timeout_label(idle_timeout_secs: u64) -> String {
     }
 }
 
+/// Lightweight host-side motion-to-still sharpness restoration tracker backed by
+/// [`AdaptiveQualityController`].
+///
+/// Samples up to ~4,096 evenly-spaced luma pixels per raw frame (O(1) memory and a few microseconds
+/// even on 5120x1440 ultrawide displays) and triggers a one-shot sharpness-restoring keyframe once
+/// rapid visual motion settles into a still desktop view.
+struct SharpnessRestoreTracker {
+    controller: Option<AdaptiveQualityController>,
+    prev_dims: Option<(u32, u32)>,
+    prev_luma: Vec<u8>,
+    curr_luma: Vec<u8>,
+}
+
+impl SharpnessRestoreTracker {
+    fn new(quality_profile: QualityProfile, max_fps: u32) -> Self {
+        let controller = if quality_profile == QualityProfile::Auto {
+            None
+        } else {
+            let cfg = quality_profile.to_adaptive_config(12_000, max_fps.max(1));
+            AdaptiveQualityController::new(cfg).ok()
+        };
+        Self {
+            controller,
+            prev_dims: None,
+            prev_luma: Vec::new(),
+            curr_luma: Vec::new(),
+        }
+    }
+
+    fn observe_frame(&mut self, raw: &RawFrame) -> bool {
+        let Some(controller) = self.controller.as_mut() else {
+            return false;
+        };
+        let width = raw.dimensions.width as usize;
+        let height = raw.dimensions.height as usize;
+        let pixel_count = width.saturating_mul(height);
+        if pixel_count == 0 {
+            return false;
+        }
+
+        // Stride so we inspect at most ~4,096 pixels per frame.
+        let stride = (pixel_count / 4_096).max(1);
+        self.curr_luma.clear();
+        match raw.pixel_format {
+            PixelFormat::Nv12 => {
+                let y_plane_len = pixel_count.min(raw.data.len());
+                let y_plane = &raw.data[..y_plane_len];
+                let mut idx = 0usize;
+                while idx < y_plane.len() {
+                    self.curr_luma.push(y_plane[idx]);
+                    idx += stride;
+                }
+            }
+            PixelFormat::Bgra8 => {
+                let mut idx = 0usize;
+                let step = stride.saturating_mul(4);
+                while idx + 3 < raw.data.len() {
+                    let b = u32::from(raw.data[idx]);
+                    let g = u32::from(raw.data[idx + 1]);
+                    let r = u32::from(raw.data[idx + 2]);
+                    let y = ((2126 * r + 7152 * g + 722 * b) / 10_000) as u8;
+                    self.curr_luma.push(y);
+                    idx += step;
+                }
+            }
+            PixelFormat::Rgb24 => {
+                let mut idx = 0usize;
+                let step = stride.saturating_mul(3);
+                while idx + 2 < raw.data.len() {
+                    let r = u32::from(raw.data[idx]);
+                    let g = u32::from(raw.data[idx + 1]);
+                    let b = u32::from(raw.data[idx + 2]);
+                    let y = ((2126 * r + 7152 * g + 722 * b) / 10_000) as u8;
+                    self.curr_luma.push(y);
+                    idx += step;
+                }
+            }
+        }
+
+        let dims = (raw.dimensions.width, raw.dimensions.height);
+        let motion_score = if self.prev_dims == Some(dims)
+            && self.prev_luma.len() == self.curr_luma.len()
+            && !self.curr_luma.is_empty()
+        {
+            let diff_sum: u64 = self
+                .prev_luma
+                .iter()
+                .zip(&self.curr_luma)
+                .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                .sum();
+            (diff_sum as f64 / (self.curr_luma.len() as f64 * 255.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        self.prev_dims = Some(dims);
+        std::mem::swap(&mut self.prev_luma, &mut self.curr_luma);
+
+        let target = controller.update(&NetworkFeedback {
+            packet_loss_pct: 0.0,
+            rtt_ms: 0.0,
+            estimated_bandwidth_kbps: None,
+            motion_score,
+        });
+        target.request_sharp_refresh
+    }
+}
+
 fn maybe_apply_keyframe_request(
     encoder: &mut dyn VideoEncoder,
     keyframe_requested: &AtomicBool,
-    last_forced_keyframe: &mut Option<Instant>,
+    keyframe_throttle: &mut KeyframeThrottle,
 ) -> Result<(), M2Error> {
-    if keyframe_requested.swap(false, Ordering::AcqRel) {
-        let allow_force =
-            last_forced_keyframe.is_none_or(|prev| prev.elapsed() >= KEYFRAME_REQUEST_MIN_INTERVAL);
-        if allow_force {
-            encoder.request_keyframe()?;
-            *last_forced_keyframe = Some(Instant::now());
-        }
+    if keyframe_requested.swap(false, Ordering::AcqRel)
+        && keyframe_throttle.allow_and_record(Instant::now())
+    {
+        encoder.request_keyframe()?;
     }
     Ok(())
 }
@@ -989,10 +1191,14 @@ pub async fn run_host_stream_with_input(
     mut injector: Box<dyn InputInjector>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
+    let initial_abr_kbps =
+        resolve_host_abr_initial_bitrate_kbps(&params, session.negotiated().codec);
     let HostStreamRunParams {
         video,
         max_frames,
         mut warnings,
+        quality_profile,
+        initial_bitrate_kbps: _,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec.as_str().to_string();
@@ -1025,6 +1231,7 @@ pub async fn run_host_stream_with_input(
     let (tx, mut rx) = mpsc::channel::<Result<EncodedPacket, M2Error>>(channel_capacity);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let keyframe_requested = Arc::new(AtomicBool::new(false));
+    let pending_bitrate_kbps = Arc::new(AtomicU32::new(0));
 
     let (live_capture_slot, capture_worker, encode_worker) = if max_frames == 0 {
         let slot_pair = Arc::new((Mutex::new(LiveCaptureSlot::default()), Condvar::new()));
@@ -1077,11 +1284,14 @@ pub async fn run_host_stream_with_input(
 
         let enc_stop = Arc::clone(&stop_flag);
         let enc_kf = Arc::clone(&keyframe_requested);
+        let enc_pending_bitrate = Arc::clone(&pending_bitrate_kbps);
         let enc_slot = Arc::clone(&slot_pair);
+        let enc_fps = video.fps;
         let encode_worker = tokio::task::spawn_blocking(move || {
             let (lock, cvar) = &*enc_slot;
             let mut encode_seq = 0u64;
-            let mut last_forced_keyframe: Option<Instant> = None;
+            let mut keyframe_throttle = KeyframeThrottle::new();
+            let mut sharpness_tracker = SharpnessRestoreTracker::new(quality_profile, enc_fps);
 
             loop {
                 let next_item = {
@@ -1129,8 +1339,17 @@ pub async fn run_host_stream_with_input(
                 raw.sequence = encode_seq;
                 encode_seq = encode_seq.saturating_add(1);
 
+                let next_bitrate = enc_pending_bitrate.swap(0, Ordering::AcqRel);
+                if next_bitrate > 0 {
+                    let _ = encoder.set_bitrate_kbps(next_bitrate);
+                }
+
+                if sharpness_tracker.observe_frame(&raw) {
+                    enc_kf.store(true, Ordering::Release);
+                }
+
                 if let Err(err) =
-                    maybe_apply_keyframe_request(&mut *encoder, &enc_kf, &mut last_forced_keyframe)
+                    maybe_apply_keyframe_request(&mut *encoder, &enc_kf, &mut keyframe_throttle)
                 {
                     enc_stop.store(true, Ordering::Relaxed);
                     let _ = tx.blocking_send(Err(err));
@@ -1172,9 +1391,12 @@ pub async fn run_host_stream_with_input(
     } else {
         let worker_stop = Arc::clone(&stop_flag);
         let worker_kf = Arc::clone(&keyframe_requested);
+        let worker_pending_bitrate = Arc::clone(&pending_bitrate_kbps);
+        let worker_fps = video.fps;
         let worker = tokio::task::spawn_blocking(move || {
             let mut captured_count = 0u64;
-            let mut last_forced_keyframe: Option<Instant> = None;
+            let mut keyframe_throttle = KeyframeThrottle::new();
+            let mut sharpness_tracker = SharpnessRestoreTracker::new(quality_profile, worker_fps);
             while !worker_stop.load(Ordering::Relaxed) && captured_count < max_frames {
                 match source.next_frame() {
                     Ok(captured) => {
@@ -1187,10 +1409,17 @@ pub async fn run_host_stream_with_input(
                                 return;
                             }
                         };
+                        let next_bitrate = worker_pending_bitrate.swap(0, Ordering::AcqRel);
+                        if next_bitrate > 0 {
+                            let _ = encoder.set_bitrate_kbps(next_bitrate);
+                        }
+                        if sharpness_tracker.observe_frame(&raw) {
+                            worker_kf.store(true, Ordering::Release);
+                        }
                         if let Err(err) = maybe_apply_keyframe_request(
                             &mut *encoder,
                             &worker_kf,
-                            &mut last_forced_keyframe,
+                            &mut keyframe_throttle,
                         ) {
                             let _ = tx.blocking_send(Err(err));
                             source.stop();
@@ -1241,11 +1470,102 @@ pub async fn run_host_stream_with_input(
 
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
-    let mut keyframe_requests_handled = 0u64;
-    let mut client_ended = false;
+    let keyframe_requests_handled = Arc::new(AtomicU64::new(0));
+    let network_keyframe_requests = Arc::new(AtomicU64::new(0));
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let control_ended_notify = Arc::new(Notify::new());
+    let control_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (control_stop_tx, mut control_stop_rx) = watch::channel(false);
+    let control_task = session.take_control_session().map(|mut ctrl_session| {
+        let kf_handled = Arc::clone(&keyframe_requests_handled);
+        let net_kf_reqs = Arc::clone(&network_keyframe_requests);
+        let ctrl_stop_flag = Arc::clone(&stop_flag);
+        let ctrl_client_ended = Arc::clone(&client_ended);
+        let ctrl_ended_notify = Arc::clone(&control_ended_notify);
+        let ctrl_warnings = Arc::clone(&control_warnings);
+        let ctrl_kf_flag = Arc::clone(&keyframe_requested);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = control_stop_rx.changed() => {
+                        if changed.is_err() || *control_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ctrl = ctrl_session.handle_control_once() => {
+                        match ctrl {
+                            Ok(HostControlEvent::KeyframeRequested { reason, .. }) => {
+                                kf_handled.fetch_add(1, Ordering::Relaxed);
+                                if reason == KeyframeRequestReason::PacketLoss {
+                                    net_kf_reqs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                ctrl_kf_flag.store(true, Ordering::Release);
+                            }
+                            Ok(HostControlEvent::SessionEnded { reason })
+                            | Ok(HostControlEvent::Other(ControlMessage::SessionCancel {
+                                reason,
+                            })) => {
+                                let clean = sanitize_text(&reason);
+                                eprintln!("Host session ended by client: {clean}");
+                                if !is_expected_session_end_reason(&clean) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Client ended session: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                            Ok(HostControlEvent::PingReplied { .. }
+                                | HostControlEvent::NackRequested { .. }
+                                | HostControlEvent::Other(_)) => {}
+                            Err(err) => {
+                                let clean = sanitize_text(&err.to_string());
+                                eprintln!("Host session ended (control stream): {clean}");
+                                if !matches!(err, TransportError::SessionEnded(_)) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Host control stream ended: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ctrl_session
+        })
+    });
     let mut worker_error: Option<M2Error> = None;
+    let mut live_abr = if max_frames == 0 {
+        Some(LiveHostAbrState::new(
+            initial_abr_kbps,
+            session.transport_stats(),
+        ))
+    } else {
+        None
+    };
+    let mut abr_tick = tokio::time::interval(HOST_ABR_INTERVAL);
+    abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    abr_tick.tick().await;
 
     loop {
+        if client_ended.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
             maybe_pkt = rx.recv() => {
                 match maybe_pkt {
@@ -1273,7 +1593,7 @@ pub async fn run_host_stream_with_input(
                                         &format!("Host video transport ended: {clean}"),
                                     );
                                 }
-                                client_ended = true;
+                                client_ended.store(true, Ordering::Release);
                                 stop_flag.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -1287,38 +1607,23 @@ pub async fn run_host_stream_with_input(
                     None => break,
                 }
             }
-            ctrl = session.handle_control_once() => {
-                match ctrl {
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                    Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                        keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        keyframe_requested.store(true, Ordering::Release);
-                    }
-                    Ok(HostControlEvent::SessionEnded { reason }) => {
-                        let clean = sanitize_text(&reason);
-                        eprintln!("Host session ended by client: {clean}");
-                        if !is_expected_session_end_reason(&clean) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Client ended session: {clean}"),
-                            );
+            () = control_ended_notify.notified() => {
+                break;
+            }
+            _ = abr_tick.tick(), if live_abr.is_some() => {
+                if let Some(abr) = live_abr.as_mut() {
+                    let stats = session.transport_stats();
+                    if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
+                        abr.update(stats, network_keyframe_requests.load(Ordering::Relaxed))
+                    {
+                        let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "Host ABR bitrate adjusted (raw): {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, net_kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
+                        );
+                        pending_bitrate_kbps.store(next_kbps, Ordering::Release);
+                        if next_kbps > prev_kbps && next_kbps >= abr.max_bitrate_kbps {
+                            keyframe_requested.store(true, Ordering::Release);
                         }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Err(err) => {
-                        let clean = sanitize_text(&err.to_string());
-                        eprintln!("Host session ended (control stream): {clean}");
-                        if !matches!(err, TransportError::SessionEnded(_)) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Host control stream ended: {clean}"),
-                            );
-                        }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
                     }
                 }
             }
@@ -1346,8 +1651,13 @@ pub async fn run_host_stream_with_input(
     }
 
     if let Some(err) = worker_error {
+        let _ = control_stop_tx.send(true);
+        if let Some(handle) = control_task {
+            if let Ok(mut ctrl) = handle.await {
+                let _ = ctrl.send_session_end("host pipeline error").await;
+            }
+        }
         let _ = input_stop_tx.send(true);
-        let _ = session.send_session_end("host pipeline error").await;
         session.close();
         if let Some(handle) = input_task {
             let _ = handle.await;
@@ -1355,43 +1665,50 @@ pub async fn run_host_stream_with_input(
         return Err(err);
     }
 
-    if !client_ended {
+    if !client_ended.load(Ordering::Acquire) {
         // Allow trailing unreliable video datagrams to arrive before sending reliable SessionEnd.
         let drain_deadline =
             tokio::time::Instant::now() + Duration::from_millis(HOST_PRE_END_DRAIN_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(drain_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => {
-                            client_ended = true;
-                            break;
-                        }
-                    }
-                }
-            }
+        tokio::select! {
+            () = tokio::time::sleep_until(drain_deadline) => {}
+            () = control_ended_notify.notified() => {}
         }
     }
 
-    if !client_ended {
-        let _ = session.send_session_end("stream complete").await;
-        let close_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(close_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
+    let _ = control_stop_tx.send(true);
+    let recovered_control = if let Some(handle) = control_task {
+        handle.await.ok()
+    } else {
+        None
+    };
+
+    {
+        let extra = control_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for warning in extra.iter() {
+            push_runtime_warning(&mut warnings, warning);
+        }
+    }
+
+    if !client_ended.load(Ordering::Acquire) {
+        if let Some(mut ctrl) = recovered_control {
+            let _ = ctrl.send_session_end("stream complete").await;
+            let close_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(close_deadline) => break,
+                    res = ctrl.handle_control_once() => {
+                        match res {
+                            Ok(HostControlEvent::PingReplied { .. }
+                            | HostControlEvent::NackRequested { .. }
+                            | HostControlEvent::Other(_)) => {}
+                            Ok(HostControlEvent::KeyframeRequested { .. }) => {
+                                keyframe_requests_handled.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                         }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                     }
                 }
             }
@@ -1420,7 +1737,7 @@ pub async fn run_host_stream_with_input(
         target_fps: video.fps,
         frames_sent,
         datagrams_sent,
-        keyframe_requests_handled,
+        keyframe_requests_handled: keyframe_requests_handled.load(Ordering::Relaxed),
         rtt_ms,
         input_control_negotiated,
         input_backend,
@@ -1447,8 +1764,47 @@ pub const fn should_use_native_h264_passthrough(
     is_macos: bool,
 ) -> bool {
     is_macos
-        && matches!(render, RenderSinkChoice::MacOsWindow)
+        && matches!(
+            render,
+            RenderSinkChoice::MacOsWindow | RenderSinkChoice::StdioPipe
+        )
         && matches!(decoder, DecoderChoice::Auto | DecoderChoice::VideoToolbox)
+}
+
+/// Returns `true` when the client should forward compressed `QM2H` H.264/HEVC Access Units
+/// directly to the native viewer process (macOS VideoToolbox or Linux GTK4 GStreamer) instead of
+/// running a separate client-side FFmpeg decoder subprocess.
+#[must_use]
+pub const fn should_use_encoded_passthrough(
+    render: RenderSinkChoice,
+    decoder: DecoderChoice,
+    is_macos: bool,
+    linux_gst_available: bool,
+) -> bool {
+    if should_use_native_h264_passthrough(render, decoder, is_macos) {
+        return true;
+    }
+    !is_macos
+        && linux_gst_available
+        && matches!(render, RenderSinkChoice::LinuxWindow)
+        && matches!(decoder, DecoderChoice::Auto)
+}
+
+/// Maps discovered Linux GStreamer hardware decoder capability identifiers (`"gst-nvdec"`,
+/// `"gst-vaapi"`, `"gst-vulkan"`) to the truthful [`DecoderBackendKind`] reported in the viewer
+/// telemetry HUD for `QM2H` passthrough sessions.
+#[must_use]
+pub fn select_linux_passthrough_decoder_backend(gst_hw_decoders: &[String]) -> DecoderBackendKind {
+    if gst_hw_decoders.iter().any(|cap| cap == "gst-nvdec") {
+        DecoderBackendKind::Nvenc
+    } else if gst_hw_decoders
+        .iter()
+        .any(|cap| cap == "gst-vaapi" || cap == "gst-vulkan")
+    {
+        DecoderBackendKind::VaApi
+    } else {
+        DecoderBackendKind::SoftwareH264
+    }
 }
 
 /// Parses `tailscale status --json` output to determine whether the peer owning `remote_ip`
@@ -1631,8 +1987,8 @@ enum ClientInputDirection {
 }
 
 impl ClientInputBridge {
-    fn start(
-        mut stdout: ChildStdout,
+    fn start<R: Read + Send + 'static>(
+        mut input_reader: R,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
         direction: ClientInputDirection,
@@ -1659,7 +2015,7 @@ impl ClientInputBridge {
             let mut mac_translator = InputTranslator::new(key_mode);
             let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
             loop {
-                match read_next_viewer_input(&mut stdout) {
+                match read_next_viewer_input(&mut input_reader) {
                     Ok(Some(msg)) => {
                         let translated = match direction {
                             ClientInputDirection::MacToLinux => {
@@ -1769,6 +2125,7 @@ impl ClientInputBridge {
 
 fn spawn_macos_window_with_input(
     config: &ClientCliConfig,
+    window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(MacOsWindowSink, Option<ClientInputBridge>), M2Error> {
@@ -1780,7 +2137,7 @@ fn spawn_macos_window_with_input(
     let hide_local_cursor = !session.client_cursor_enabled();
     let mut mac_sink = MacOsWindowSink::spawn_with_full_options(
         config.lang.as_str(),
-        None,
+        window_title,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
@@ -1805,15 +2162,46 @@ fn spawn_macos_window_with_input(
     Ok((mac_sink, input_bridge))
 }
 
+fn spawn_stdio_pipe_with_input(
+    config: &ClientCliConfig,
+    session: &mut ClientVideoSession,
+    input_active: bool,
+) -> Result<(PipeViewerSink<std::io::Stdout>, Option<ClientInputBridge>), M2Error> {
+    let touchpad_passthrough = input_active
+        && session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
+    let client_cursor = session.client_cursor_enabled();
+    eprintln!(
+        "QUICKMOTE_CLIENT_EVENT negotiated input={} touchpad={} client_cursor={}",
+        input_active, touchpad_passthrough, client_cursor
+    );
+    let sink = PipeViewerSink::new(std::io::stdout());
+    let input_bridge = if input_active {
+        let sender = session.take_input_sender()?;
+        Some(ClientInputBridge::start(
+            std::io::stdin(),
+            sender,
+            config.input_mode,
+            ClientInputDirection::MacToLinux,
+        ))
+    } else {
+        None
+    };
+    Ok((sink, input_bridge))
+}
+
 fn spawn_linux_window_with_input(
     config: &ClientCliConfig,
+    window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
     let hide_local_cursor = !session.client_cursor_enabled();
     let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
         config.lang.as_str(),
-        None,
+        window_title,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
@@ -1930,6 +2318,9 @@ struct ConsumerWorkerContext {
     done: Arc<Notify>,
     input_enabled: Option<bool>,
     input_events_sent: Option<Arc<AtomicU64>>,
+    nack_requests_sent: Arc<AtomicU64>,
+    nack_recovered_frames: Arc<AtomicU64>,
+    fec_recovered_frames: Arc<AtomicU64>,
     end_reason: Arc<Mutex<Option<String>>>,
 }
 
@@ -1985,19 +2376,221 @@ impl RollingRateWindow {
     }
 }
 
+struct QueuedClientPacket {
+    packet: EncodedPacket,
+    enqueued_at: Instant,
+}
+
+struct QueueWaitTracker {
+    samples_us: VecDeque<u64>,
+    max_samples: usize,
+}
+
+impl QueueWaitTracker {
+    fn new() -> Self {
+        Self {
+            samples_us: VecDeque::with_capacity(DEFAULT_MAX_LATENCY_SAMPLES),
+            max_samples: DEFAULT_MAX_LATENCY_SAMPLES,
+        }
+    }
+
+    fn record_us(&mut self, wait_us: u64) {
+        if self.samples_us.len() >= self.max_samples {
+            self.samples_us.pop_front();
+        }
+        self.samples_us.push_back(wait_us);
+    }
+
+    fn p50_ms(&self) -> Option<f64> {
+        if self.samples_us.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = self.samples_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let idx = (sorted.len() - 1) / 2;
+        Some(sorted[idx] as f64 / 1_000.0)
+    }
+}
+
+/// Inter-frame presentation gap threshold in microseconds (`100 ms`) above which a frame gap is
+/// counted as a visible presentation stutter.
+pub const FRAME_STUTTER_THRESHOLD_US: u64 = 100_000;
+
+/// Lightweight rolling tracker for client inter-frame presentation pacing (P95/P99 intervals and
+/// `> 100 ms` stutter counts).
+#[derive(Debug, Clone)]
+pub struct FramePacingTracker {
+    intervals_us: VecDeque<u64>,
+    max_samples: usize,
+    last_frame_at: Option<Instant>,
+    last_source: Option<(u64, u64)>,
+    stutter_count_100ms: u64,
+    source_pause_count_100ms: u64,
+}
+
+impl Default for FramePacingTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePacingTracker {
+    /// Creates an empty [`FramePacingTracker`] retaining up to [`DEFAULT_MAX_LATENCY_SAMPLES`]
+    /// recent inter-frame intervals.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_max_samples(DEFAULT_MAX_LATENCY_SAMPLES)
+    }
+
+    /// Creates an empty [`FramePacingTracker`] with a custom rolling window capacity.
+    #[must_use]
+    pub fn with_max_samples(max_samples: usize) -> Self {
+        let cap = max_samples.max(1);
+        Self {
+            intervals_us: VecDeque::with_capacity(cap),
+            max_samples: cap,
+            last_frame_at: None,
+            last_source: None,
+            stutter_count_100ms: 0,
+            source_pause_count_100ms: 0,
+        }
+    }
+
+    /// Records a presented frame timestamp, updating the rolling interval buffer and stutter count
+    /// when a previous frame timestamp exists.
+    pub fn record_frame(&mut self, presented_at: Instant) {
+        self.record_presentation(presented_at, None);
+    }
+
+    /// Records a client presentation with a host capture completion timestamp. A long
+    /// gap already present at capture can reflect a damage-driven desktop
+    /// or a stalled host. Neither case proves that the desktop was idle.
+    pub fn record_sourced_frame(
+        &mut self,
+        presented_at: Instant,
+        sequence: u64,
+        capture_done_us: u64,
+    ) {
+        self.record_presentation(presented_at, Some((sequence, capture_done_us)));
+    }
+
+    fn record_presentation(&mut self, presented_at: Instant, source: Option<(u64, u64)>) {
+        let previous_source = std::mem::replace(&mut self.last_source, source);
+        let Some(prev) = self.last_frame_at.replace(presented_at) else {
+            return;
+        };
+        let interval_us = u64::try_from(presented_at.saturating_duration_since(prev).as_micros())
+            .unwrap_or(u64::MAX);
+        self.record_interval_us(interval_us);
+
+        // Only compare elapsed times within each clock. Keep unexplained
+        // gaps, missing sequences, and substantial extra delay as stalls.
+        const SOURCE_GAP_TOLERANCE_US: u64 = 25_000;
+        if let (Some((prev_seq, prev_us)), Some((seq, us))) = (previous_source, source) {
+            let host_gap = us.saturating_sub(prev_us);
+            if interval_us > FRAME_STUTTER_THRESHOLD_US
+                && host_gap > FRAME_STUTTER_THRESHOLD_US
+                && prev_seq.checked_add(1) == Some(seq)
+                && host_gap.abs_diff(interval_us) <= SOURCE_GAP_TOLERANCE_US
+            {
+                self.source_pause_count_100ms = self.source_pause_count_100ms.saturating_add(1);
+            }
+        }
+    }
+
+    /// Records an explicit inter-frame presentation interval in microseconds.
+    pub fn record_interval_us(&mut self, interval_us: u64) {
+        if interval_us > FRAME_STUTTER_THRESHOLD_US {
+            self.stutter_count_100ms = self.stutter_count_100ms.saturating_add(1);
+        }
+        if self.intervals_us.len() >= self.max_samples {
+            self.intervals_us.pop_front();
+        }
+        self.intervals_us.push_back(interval_us);
+    }
+
+    /// Computes `(p95_ms, p99_ms)` over the rolling inter-frame interval buffer in a single sort.
+    #[must_use]
+    pub fn percentiles_ms(&self) -> (Option<f64>, Option<f64>) {
+        if self.intervals_us.is_empty() {
+            return (None, None);
+        }
+        let mut sorted: Vec<u64> = self.intervals_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let idx_for = |pct: f64| -> usize {
+            ((pct * n as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1)
+        };
+        let p95_ms = sorted[idx_for(0.95)] as f64 / 1_000.0;
+        let p99_ms = sorted[idx_for(0.99)] as f64 / 1_000.0;
+        (Some(p95_ms), Some(p99_ms))
+    }
+
+    /// Returns the 95th percentile inter-frame presentation interval in milliseconds, if available.
+    #[must_use]
+    pub fn p95_ms(&self) -> Option<f64> {
+        self.percentiles_ms().0
+    }
+
+    /// Returns the 99th percentile inter-frame presentation interval in milliseconds, if available.
+    #[must_use]
+    pub fn p99_ms(&self) -> Option<f64> {
+        self.percentiles_ms().1
+    }
+
+    /// Returns the cumulative count of recorded inter-frame intervals exceeding `100 ms`.
+    #[must_use]
+    pub const fn stutter_count_100ms(&self) -> u64 {
+        self.stutter_count_100ms
+    }
+
+    /// Subset of the cumulative long gaps also observed at the source.
+    #[must_use]
+    pub const fn source_pause_count_100ms(&self) -> u64 {
+        self.source_pause_count_100ms
+    }
+}
+
+fn estimate_packet_motion_score(
+    is_keyframe: bool,
+    payload_len: usize,
+    inter_frame_interval: Option<Duration>,
+) -> f64 {
+    if !is_keyframe
+        && payload_len >= CLIENT_CONTENT_MOTION_MIN_PACKET_BYTES
+        && inter_frame_interval.is_some_and(|dt| dt <= CLIENT_CONTENT_MOTION_MAX_INTERVAL)
+    {
+        (payload_len as f64 / 65_536.0).min(1.0)
+    } else {
+        0.0
+    }
+}
+
 fn run_client_consumer_worker(
-    mut rx: mpsc::Receiver<EncodedPacket>,
+    mut rx: mpsc::Receiver<QueuedClientPacket>,
     mut ctx: ConsumerWorkerContext,
 ) -> Result<(), M2Error> {
     let mut rendered_count = 0u64;
     let mut last_telemetry_at = Instant::now();
     let mut published_any_telemetry = false;
     let mut rolling_rates = RollingRateWindow::new(ctx.started, ROLLING_RATE_WINDOW);
+    let mut queue_wait_tracker = QueueWaitTracker::new();
+    let mut frame_pacing = FramePacingTracker::new();
+    let mut content_mode_classifier = ContentModeClassifier::default();
+    let passthrough_handoff = matches!(
+        ctx.decode_stage,
+        ClientDecodeStage::EncodedPassthrough { .. }
+    );
     let mut run_error: Option<M2Error> = None;
 
     let mut maybe_publish_telemetry = |sink: &mut dyn FrameSink,
                                        rendered: u64,
-                                       rates: &mut RollingRateWindow|
+                                       rates: &mut RollingRateWindow,
+                                       queue_wait: &QueueWaitTracker,
+                                       pacing: &FramePacingTracker,
+                                       content_mode: ContentMode|
      -> Result<(), M2Error> {
         if !published_any_telemetry
             || rendered.is_multiple_of(TELEMETRY_FRAME_INTERVAL)
@@ -2020,6 +2613,15 @@ fn run_client_consumer_worker(
                         .as_ref()
                         .map(|counter| counter.load(Ordering::Relaxed)),
                 ),
+                queue_wait.p50_ms(),
+                passthrough_handoff,
+                pacing,
+                content_mode,
+                (
+                    ctx.nack_requests_sent.load(Ordering::Relaxed),
+                    ctx.nack_recovered_frames.load(Ordering::Relaxed),
+                    ctx.fec_recovered_frames.load(Ordering::Relaxed),
+                ),
             );
             telemetry.fps = live_fps;
             telemetry.bitrate_kbps = live_bitrate_kbps;
@@ -2030,7 +2632,11 @@ fn run_client_consumer_worker(
         Ok(())
     };
 
-    while let Some(packet) = rx.blocking_recv() {
+    let rt_handle = tokio::runtime::Handle::current();
+    let mut pending_async_bytes = 0u64;
+    let mut pending_async_keyframe = false;
+
+    loop {
         if ctx.cancel.load(Ordering::Acquire) {
             break;
         }
@@ -2039,81 +2645,179 @@ fn run_client_consumer_worker(
             break;
         }
 
-        match &mut ctx.decode_stage {
-            ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
-                Ok(decoded_frames) => {
-                    let mut packet_bytes = packet.payload.len() as u64;
-                    for decoded in decoded_frames {
-                        if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
-                            break;
+        let has_pending_decode = matches!(
+            &ctx.decode_stage,
+            ClientDecodeStage::Decode(decoder) if decoder.has_pending_frames()
+        );
+
+        let next_queued = if has_pending_decode {
+            match rt_handle.block_on(tokio::time::timeout(CLIENT_DECODER_DRAIN_POLL, rx.recv())) {
+                Ok(Some(queued)) => Some(queued),
+                Ok(None) => break,
+                Err(_) => None,
+            }
+        } else {
+            match rx.blocking_recv() {
+                Some(queued) => Some(queued),
+                None => break,
+            }
+        };
+
+        if ctx.cancel.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut decoded_batch: Option<(Vec<DecodedFrame>, u64, bool)> = None;
+
+        match next_queued {
+            None => {
+                if let ClientDecodeStage::Decode(decoder) = &mut ctx.decode_stage {
+                    match decoder.try_recv_decoded() {
+                        Ok(decoded_frames) if !decoded_frames.is_empty() => {
+                            let bytes = std::mem::take(&mut pending_async_bytes);
+                            let is_kf = std::mem::take(&mut pending_async_keyframe);
+                            decoded_batch = Some((decoded_frames, bytes, is_kf));
                         }
-                        let render_dur = match ctx.sink.present(&decoded) {
-                            Ok(dur) => dur,
-                            Err(err) => {
-                                run_error = Some(err);
-                                break;
+                        Ok(_) => {}
+                        Err(err) => {
+                            run_error = Some(M2Error::Media(err));
+                        }
+                    }
+                }
+            }
+            Some(queued) => {
+                let queue_wait_us =
+                    u64::try_from(queued.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                queue_wait_tracker.record_us(queue_wait_us);
+                let packet = queued.packet;
+
+                match &mut ctx.decode_stage {
+                    ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
+                        Ok(decoded_frames) => {
+                            if decoded_frames.is_empty() {
+                                pending_async_bytes =
+                                    pending_async_bytes.saturating_add(packet.payload.len() as u64);
+                                pending_async_keyframe |= packet.is_keyframe;
+                            } else {
+                                let bytes = std::mem::take(&mut pending_async_bytes)
+                                    .saturating_add(packet.payload.len() as u64);
+                                let is_kf = std::mem::take(&mut pending_async_keyframe)
+                                    || packet.is_keyframe;
+                                decoded_batch = Some((decoded_frames, bytes, is_kf));
                             }
-                        };
-                        let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
-                        {
-                            let mut guard = lock_metrics(&ctx.metrics);
-                            guard.record_frame_decoded(&decoded);
-                            guard.record_frame_rendered(render_us);
                         }
-                        rolling_rates.record(Instant::now(), packet_bytes);
-                        packet_bytes = 0;
-                        rendered_count = rendered_count.saturating_add(1);
-                        if let Err(err) = maybe_publish_telemetry(
-                            &mut *ctx.sink,
-                            rendered_count,
-                            &mut rolling_rates,
-                        ) {
+                        Err(err) => {
+                            run_error = Some(M2Error::Media(err));
+                        }
+                    },
+                    ClientDecodeStage::EncodedPassthrough {
+                        backend,
+                        dimensions,
+                    } => match ctx.sink.present_encoded(&packet, *dimensions) {
+                        Ok(present_dur) => {
+                            let render_us =
+                                u64::try_from(present_dur.as_micros()).unwrap_or(u64::MAX);
+                            let meta = DecodedFrame {
+                                sequence: packet.sequence,
+                                dimensions: *dimensions,
+                                pixel_format: PixelFormat::Bgra8,
+                                backend: *backend,
+                                is_keyframe: packet.is_keyframe,
+                                capture_start_us: packet.capture_start_us,
+                                capture_done_us: packet.capture_done_us,
+                                encode_start_us: packet.encode_start_us,
+                                encode_done_us: packet.encode_done_us,
+                                decode_start_us: 0,
+                                decode_done_us: 0,
+                                data: Vec::new(),
+                            };
+                            {
+                                let mut guard = lock_metrics(&ctx.metrics);
+                                guard.record_frame_decoded(&meta);
+                                guard.record_frame_rendered(render_us);
+                            }
+                            let presented_at = Instant::now();
+                            let inter_frame_interval = frame_pacing
+                                .last_frame_at
+                                .map(|prev| presented_at.saturating_duration_since(prev));
+                            content_mode_classifier.observe(estimate_packet_motion_score(
+                                packet.is_keyframe,
+                                packet.payload.len(),
+                                inter_frame_interval,
+                            ));
+                            rolling_rates.record(presented_at, packet.payload.len() as u64);
+                            frame_pacing.record_sourced_frame(
+                                presented_at,
+                                packet.sequence,
+                                packet.capture_done_us,
+                            );
+                            rendered_count = rendered_count.saturating_add(1);
+                            if let Err(err) = maybe_publish_telemetry(
+                                &mut *ctx.sink,
+                                rendered_count,
+                                &mut rolling_rates,
+                                &queue_wait_tracker,
+                                &frame_pacing,
+                                content_mode_classifier.current_mode(),
+                            ) {
+                                run_error = Some(err);
+                            }
+                        }
+                        Err(err) => {
                             run_error = Some(err);
-                            break;
                         }
-                    }
+                    },
                 }
-                Err(err) => {
-                    run_error = Some(M2Error::Media(err));
+            }
+        }
+
+        if let Some((decoded_frames, mut packet_bytes, is_keyframe)) = decoded_batch {
+            for decoded in decoded_frames {
+                if ctx.max_frames > 0 && rendered_count >= ctx.max_frames {
+                    break;
                 }
-            },
-            ClientDecodeStage::EncodedPassthrough {
-                backend,
-                dimensions,
-            } => match ctx.sink.present_encoded(&packet, *dimensions) {
-                Ok(present_dur) => {
-                    let render_us = u64::try_from(present_dur.as_micros()).unwrap_or(u64::MAX);
-                    let meta = DecodedFrame {
-                        sequence: packet.sequence,
-                        dimensions: *dimensions,
-                        pixel_format: PixelFormat::Bgra8,
-                        backend: *backend,
-                        is_keyframe: packet.is_keyframe,
-                        capture_start_us: packet.capture_start_us,
-                        capture_done_us: packet.capture_done_us,
-                        encode_start_us: packet.encode_start_us,
-                        encode_done_us: packet.encode_done_us,
-                        decode_start_us: 0,
-                        decode_done_us: 0,
-                        data: Vec::new(),
-                    };
-                    {
-                        let mut guard = lock_metrics(&ctx.metrics);
-                        guard.record_frame_decoded(&meta);
-                        guard.record_frame_rendered(render_us);
-                    }
-                    rolling_rates.record(Instant::now(), packet.payload.len() as u64);
-                    rendered_count = rendered_count.saturating_add(1);
-                    if let Err(err) =
-                        maybe_publish_telemetry(&mut *ctx.sink, rendered_count, &mut rolling_rates)
-                    {
+                let render_dur = match ctx.sink.present(&decoded) {
+                    Ok(dur) => dur,
+                    Err(err) => {
                         run_error = Some(err);
+                        break;
                     }
+                };
+                let render_us = u64::try_from(render_dur.as_micros()).unwrap_or(u64::MAX);
+                {
+                    let mut guard = lock_metrics(&ctx.metrics);
+                    guard.record_frame_decoded(&decoded);
+                    guard.record_frame_rendered(render_us);
                 }
-                Err(err) => {
+                let presented_at = Instant::now();
+                let inter_frame_interval = frame_pacing
+                    .last_frame_at
+                    .map(|prev| presented_at.saturating_duration_since(prev));
+                content_mode_classifier.observe(estimate_packet_motion_score(
+                    is_keyframe,
+                    usize::try_from(packet_bytes).unwrap_or(usize::MAX),
+                    inter_frame_interval,
+                ));
+                rolling_rates.record(presented_at, packet_bytes);
+                frame_pacing.record_sourced_frame(
+                    presented_at,
+                    decoded.sequence,
+                    decoded.capture_done_us,
+                );
+                packet_bytes = 0;
+                rendered_count = rendered_count.saturating_add(1);
+                if let Err(err) = maybe_publish_telemetry(
+                    &mut *ctx.sink,
+                    rendered_count,
+                    &mut rolling_rates,
+                    &queue_wait_tracker,
+                    &frame_pacing,
+                    content_mode_classifier.current_mode(),
+                ) {
                     run_error = Some(err);
+                    break;
                 }
-            },
+            }
         }
 
         if run_error.is_some() {
@@ -2155,6 +2859,11 @@ fn run_client_consumer_worker(
                             guard.record_frame_decoded(&decoded);
                             guard.record_frame_rendered(render_us);
                         }
+                        frame_pacing.record_sourced_frame(
+                            Instant::now(),
+                            decoded.sequence,
+                            decoded.capture_done_us,
+                        );
                         rendered_count = rendered_count.saturating_add(1);
                     }
                 }
@@ -2193,6 +2902,15 @@ fn run_client_consumer_worker(
                 ctx.input_events_sent
                     .as_ref()
                     .map(|counter| counter.load(Ordering::Relaxed)),
+            ),
+            queue_wait_tracker.p50_ms(),
+            passthrough_handoff,
+            &frame_pacing,
+            content_mode_classifier.current_mode(),
+            (
+                ctx.nack_requests_sent.load(Ordering::Relaxed),
+                ctx.nack_recovered_frames.load(Ordering::Relaxed),
+                ctx.fec_recovered_frames.load(Ordering::Relaxed),
             ),
         );
         let _ = ctx.sink.publish_telemetry(&final_telemetry);
@@ -2260,10 +2978,13 @@ async fn run_client_stream_inner(
     } else {
         CLIENT_CONSUMER_CHANNEL_CAPACITY
     };
-    let (tx, rx) = mpsc::channel::<EncodedPacket>(consumer_capacity);
+    let (tx, rx) = mpsc::channel::<QueuedClientPacket>(consumer_capacity);
     let cancel_consumer = Arc::new(AtomicBool::new(false));
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
+    let nack_requests_sent = Arc::new(AtomicU64::new(0));
+    let nack_recovered_frames = Arc::new(AtomicU64::new(0));
+    let fec_recovered_frames = Arc::new(AtomicU64::new(0));
     let end_reason = Arc::new(Mutex::new(None::<String>));
 
     let worker_ctx = ConsumerWorkerContext {
@@ -2281,10 +3002,14 @@ async fn run_client_stream_inner(
         done: Arc::clone(&consumer_done),
         input_enabled,
         input_events_sent,
+        nack_requests_sent: Arc::clone(&nack_requests_sent),
+        nack_recovered_frames: Arc::clone(&nack_recovered_frames),
+        fec_recovered_frames: Arc::clone(&fec_recovered_frames),
         end_reason: Arc::clone(&end_reason),
     };
     let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
 
+    let mut first_packet_at = None;
     let mut awaiting_consumer_keyframe = false;
     let mut last_forwarded_seq: Option<u64> = None;
     let mut recv_error: Option<M2Error> = None;
@@ -2300,6 +3025,11 @@ async fn run_client_stream_inner(
                         dropped,
                         keyframe_requested,
                     }) => {
+                        nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+                        nack_recovered_frames
+                            .store(session.nack_recovered_frames(), Ordering::Relaxed);
+                        fec_recovered_frames
+                            .store(session.fec_recovered_frames(), Ordering::Relaxed);
                         {
                             let mut guard = lock_metrics(&metrics);
                             if datagrams_received > 0 {
@@ -2333,74 +3063,60 @@ async fn run_client_stream_inner(
 
                         let packet = frame.into_encoded_packet(codec, video_params.encoder_backend);
                         if drop_when_full {
+                            let opening = first_packet_at.get_or_insert_with(Instant::now);
                             let pkt_seq = packet.sequence;
                             let pkt_is_keyframe = packet.is_keyframe;
                             if awaiting_consumer_keyframe && !pkt_is_keyframe {
                                 lock_metrics(&metrics)
                                     .record_frame_dropped(FrameDropKind::DependencySkip);
                             } else {
-                                match tx.try_send(packet) {
+                                let queued = QueuedClientPacket {
+                                    packet,
+                                    enqueued_at: Instant::now(),
+                                };
+                                match tx.try_send(queued) {
                                     Ok(()) => {
                                         awaiting_consumer_keyframe = false;
                                         last_forwarded_seq = Some(pkt_seq);
                                     }
-                                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                    Err(mpsc::error::TrySendError::Full(queued)) => {
                                         if consumer_hit_limit.load(Ordering::Acquire) {
                                             let _ =
                                                 session.send_session_end("max frames reached").await;
                                             break;
                                         }
-                                        if pkt.is_keyframe {
-                                            match tokio::time::timeout(
-                                                CLIENT_KEYFRAME_SEND_TIMEOUT,
-                                                tx.send(pkt),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(())) => {
-                                                    awaiting_consumer_keyframe = false;
-                                                    last_forwarded_seq = Some(pkt_seq);
-                                                }
-                                                Ok(Err(_)) => {
-                                                    if consumer_hit_limit.load(Ordering::Acquire) {
-                                                        let _ = session
-                                                            .send_session_end("max frames reached")
-                                                            .await;
-                                                    }
-                                                    break;
-                                                }
-                                                Err(_) => {
-                                                    awaiting_consumer_keyframe = true;
-                                                    {
-                                                        let mut guard = lock_metrics(&metrics);
-                                                        guard.record_frame_dropped(
-                                                            FrameDropKind::RenderSkip,
-                                                        );
-                                                        guard.record_keyframe_request();
-                                                    }
-                                                    let _ = session
-                                                        .send_keyframe_request(
-                                                            KeyframeRequestReason::PacketLoss,
-                                                            last_forwarded_seq,
-                                                        )
-                                                        .await;
-                                                }
-                                            }
+                                        let timeout = if pkt_is_keyframe {
+                                            CLIENT_KEYFRAME_SEND_TIMEOUT
                                         } else {
-                                            awaiting_consumer_keyframe = true;
-                                            {
-                                                let mut guard = lock_metrics(&metrics);
-                                                guard.record_frame_dropped(
-                                                    FrameDropKind::RenderSkip,
-                                                );
-                                                guard.record_keyframe_request();
+                                            CLIENT_DELTA_SEND_TIMEOUT
+                                        };
+                                        let startup_remaining = CLIENT_CONSUMER_STARTUP_BUDGET
+                                            .saturating_sub(opening.elapsed());
+                                        match tx.send_timeout(queued, timeout.max(startup_remaining)).await {
+                                            Ok(()) => {
+                                                awaiting_consumer_keyframe = false;
+                                                last_forwarded_seq = Some(pkt_seq);
                                             }
-                                            let _ = session
-                                                .send_keyframe_request(
-                                                    KeyframeRequestReason::PacketLoss,
-                                                    last_forwarded_seq,
-                                                )
-                                                .await;
+                                            Err(mpsc::error::SendTimeoutError::Closed(_)) => {
+                                                if consumer_hit_limit.load(Ordering::Acquire) {
+                                                    let _ = session.send_session_end("max frames reached").await;
+                                                }
+                                                break;
+                                            }
+                                            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                                                awaiting_consumer_keyframe = true;
+                                                {
+                                                    let mut guard = lock_metrics(&metrics);
+                                                    guard.record_frame_dropped(FrameDropKind::RenderSkip);
+                                                    guard.record_keyframe_request();
+                                                }
+                                                let _ = session
+                                                    .send_keyframe_request(
+                                                        KeyframeRequestReason::ClientBackpressure,
+                                                        last_forwarded_seq,
+                                                    )
+                                                    .await;
+                                            }
                                         }
                                     }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2412,7 +3128,14 @@ async fn run_client_stream_inner(
                                     }
                                 }
                             }
-                        } else if tx.send(packet).await.is_err() {
+                        } else if tx
+                            .send(QueuedClientPacket {
+                                packet,
+                                enqueued_at: Instant::now(),
+                            })
+                            .await
+                            .is_err()
+                        {
                             if consumer_hit_limit.load(Ordering::Acquire) {
                                 let _ = session.send_session_end("max frames reached").await;
                             }
@@ -2448,11 +3171,15 @@ async fn run_client_stream_inner(
             }
             () = wait_for_shutdown(&mut shutdown) => {
                 cancel_consumer.store(true, Ordering::Release);
-                let _ = session.send_session_end("client interrupted").await;
+                let _ = session.send_session_cancel("client cancelled").await;
                 break;
             }
         }
     }
+
+    nack_requests_sent.store(session.nack_requests_sent(), Ordering::Relaxed);
+    nack_recovered_frames.store(session.nack_recovered_frames(), Ordering::Relaxed);
+    fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
 
     drop(tx);
     if let Some(bridge) = input_bridge {
@@ -2491,6 +3218,7 @@ async fn run_client_stream_inner(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // -- internal telemetry snapshot builder grouping negotiated params and live counters
 fn build_viewer_telemetry(
     video: &VideoStreamParams,
     codec: Codec,
@@ -2499,8 +3227,15 @@ fn build_viewer_telemetry(
     summary: &ClientVideoMetricsSummary,
     status_text: &str,
     input_meta: (Option<bool>, Option<u64>),
+    queue_wait_p50_ms: Option<f64>,
+    passthrough_handoff: bool,
+    pacing: &FramePacingTracker,
+    content_mode: ContentMode,
+    recovery_stats: (u64, u64, u64),
 ) -> ViewerTelemetry {
     let (input_enabled, input_events_sent) = input_meta;
+    let (frame_interval_p95_ms, frame_interval_p99_ms) = pacing.percentiles_ms();
+    let (nack_requests_sent, nack_recovered_frames, fec_recovered_frames) = recovery_stats;
     ViewerTelemetry {
         width: video.width,
         height: video.height,
@@ -2520,6 +3255,23 @@ fn build_viewer_telemetry(
         input_enabled,
         input_events_sent,
         click_to_display_p50_ms: None,
+        encoder_backend: Some(video.encoder_backend.as_str().to_string()),
+        encoder_hardware_accelerated: Some(video.hardware_accelerated),
+        queue_wait_p50_ms,
+        network_dropped_frames: Some(summary.frames_dropped_network),
+        render_skipped_frames: Some(summary.frames_dropped_render),
+        keyframe_requests: Some(summary.keyframe_requests_sent),
+        quality_mode: Some(QualityProfile::Auto.as_str().to_string()),
+        passthrough_handoff: Some(passthrough_handoff),
+        dependency_dropped_frames: Some(summary.frames_dropped_dependency),
+        frame_interval_p95_ms,
+        frame_interval_p99_ms,
+        stutter_count_100ms: Some(pacing.stutter_count_100ms()),
+        source_pause_count_100ms: Some(pacing.source_pause_count_100ms()),
+        content_mode: Some(content_mode.as_str().to_string()),
+        nack_requests_sent: Some(nack_requests_sent),
+        nack_recovered_frames: Some(nack_recovered_frames),
+        fec_recovered_frames: Some(fec_recovered_frames),
     }
 }
 
@@ -2636,6 +3388,8 @@ pub async fn run_loopback_bench(config: &LoopbackBenchConfig) -> Result<M2Sessio
 
 fn build_host_input_injector(
     config: &HostCliConfig,
+    resolved_width: u32,
+    resolved_height: u32,
     captured_macos_display_id: Option<u32>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
@@ -2647,7 +3401,7 @@ fn build_host_input_injector(
     };
 
     let build_wayland_cfg = || -> WaylandInputConfig {
-        let mut cfg = WaylandInputConfig::new(config.width, config.height);
+        let mut cfg = WaylandInputConfig::new(resolved_width, resolved_height);
         cfg.backend_preference = backend_preference;
         cfg.profile = format!("{}-input", config.profile);
         cfg.allow_interactive = !config.unattended;
@@ -2723,7 +3477,30 @@ const fn direct_encoder_backend_kind(kind: DirectEncoderKind) -> EncoderBackendK
     match kind {
         DirectEncoderKind::NvencCuda | DirectEncoderKind::Nvenc => EncoderBackendKind::Nvenc,
         DirectEncoderKind::VaApi => EncoderBackendKind::VaApi,
+        DirectEncoderKind::VideoToolbox => EncoderBackendKind::VideoToolbox,
         DirectEncoderKind::X264 => EncoderBackendKind::SoftwareX264,
+    }
+}
+
+/// Resolves the `--codec` request passed to `QuickmoteMacCapture --encode` and the initial
+/// expected [`Codec`] used for bitrate estimation before `READY_ENCODED` reports the active codec.
+///
+/// - Dimensions exceeding `4096 px` require `Some(DirectVideoCodec::Hevc)`.
+/// - When `prefer_hevc` is `true` and dimensions are `<= 4096 px`, passes `None` (`--codec auto`)
+///   so older Macs without hardware HEVC encode cleanly fall back to H.264 in Swift.
+/// - When `prefer_hevc` is `false` and dimensions are `<= 4096 px`, requests
+///   `Some(DirectVideoCodec::H264)`.
+const fn select_macos_encoded_codec_request(
+    prefer_hevc: bool,
+    req_width: u32,
+    req_height: u32,
+) -> (Option<DirectVideoCodec>, Codec) {
+    if req_width > 4096 || req_height > 4096 {
+        (Some(DirectVideoCodec::Hevc), Codec::Hevc)
+    } else if prefer_hevc {
+        (None, Codec::Hevc)
+    } else {
+        (Some(DirectVideoCodec::H264), Codec::H264)
     }
 }
 
@@ -2760,17 +3537,40 @@ fn try_connect_direct_wayland_encoded(
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
     let gop_size = if max_frames.is_none() {
-        // Bounded 5-second GOP balances steady-state bitrate efficiency with fast client decoder
+        // Bounded 2-second GOP balances steady-state bitrate efficiency with fast client decoder
         // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
-        config.fps.saturating_mul(5).clamp(120, 300)
+        config.fps.saturating_mul(2).clamp(60, 120)
     } else {
         config.fps.saturating_mul(2).clamp(60, 180)
     };
+    let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
+        (config.width, config.height, 100)
+    } else {
+        // 0x0 signals the Wayland bridge to discover the native compositor display resolution
+        // and apply `scale_percent` (100% for Auto/Native, 75% for Scale75, 50% for Scale50)
+        // before selecting H.264 vs HEVC (>4096px).
+        (0, 0, config.resolution_scale.scale_percent())
+    };
+    let initial_codec = if req_width > 4096 || req_height > 4096 {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    };
+    let initial_bitrate_kbps = if config.explicit_bitrate {
+        config.bitrate_kbps
+    } else if req_width > 0 && req_height > 0 {
+        effective_host_bitrate_kbps(config, req_width, req_height, config.fps, initial_codec)
+    } else {
+        // Start with a generous bitrate before the bridge reports native stream dimensions;
+        // adjusted immediately via `set_bitrate_kbps` once `READY` reports the exact resolution.
+        effective_host_bitrate_kbps(config, 2560, 1440, config.fps, Codec::H264)
+    };
     let encoded_cfg = WaylandEncodedConfig {
-        width: config.width,
-        height: config.height,
+        width: req_width,
+        height: req_height,
+        scale_percent,
         fps: config.fps,
-        bitrate_kbps: config.bitrate_kbps,
+        bitrate_kbps: initial_bitrate_kbps,
         gop_size,
         max_frames,
         profile: config.profile.clone(),
@@ -2786,20 +3586,175 @@ fn try_connect_direct_wayland_encoded(
         encoder_preference,
         connector: None,
     };
-    Some(WaylandEncodedH264Source::connect(encoded_cfg))
+    Some(
+        WaylandEncodedH264Source::connect(encoded_cfg).inspect(|src| {
+            if !config.explicit_bitrate {
+                let actual_codec = match src.codec() {
+                    quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
+                    quickmote_capture::DirectVideoCodec::Hevc => Codec::Hevc,
+                };
+                let target_kbps = effective_host_bitrate_kbps(
+                    config,
+                    src.info().width,
+                    src.info().height,
+                    config.fps,
+                    actual_codec,
+                );
+                if target_kbps != initial_bitrate_kbps {
+                    if let Some(trigger) = src.bitrate_trigger() {
+                        let _ = trigger(target_kbps);
+                    }
+                }
+            }
+        }),
+    )
+}
+
+fn try_connect_direct_macos_encoded(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+) -> Option<Result<MacOsEncodedCaptureSource, CaptureError>> {
+    if Platform::current() != Platform::MacOs {
+        return None;
+    }
+    if !matches!(
+        config.source,
+        HostSourceChoice::Auto | HostSourceChoice::MacOs
+    ) {
+        return None;
+    }
+    if !matches!(
+        config.encoder,
+        EncoderChoice::Auto | EncoderChoice::VideoToolbox
+    ) {
+        return None;
+    }
+
+    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
+    let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
+        (config.width, config.height, 100)
+    } else {
+        (
+            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
+            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+            config.resolution_scale.scale_percent(),
+        )
+    };
+    let prefer_hevc = std::env::var("QUICKMOTE_PREFER_HEVC").map_or(true, |v| v.trim() != "0");
+    let (requested_codec, initial_codec) =
+        select_macos_encoded_codec_request(prefer_hevc, req_width, req_height);
+    let initial_bitrate_kbps = if config.explicit_bitrate {
+        config.bitrate_kbps
+    } else if config.explicit_dimensions && req_width > 0 && req_height > 0 {
+        effective_host_bitrate_kbps(config, req_width, req_height, config.fps, initial_codec)
+    } else {
+        effective_host_bitrate_kbps(config, 2560, 1440, config.fps, initial_codec)
+    };
+
+    let encoded_cfg = MacOsEncodedConfig {
+        width: req_width,
+        height: req_height,
+        scale_percent,
+        fps: config.fps,
+        codec: requested_codec,
+        bitrate_kbps: initial_bitrate_kbps,
+        gop_size,
+        display_id: config.display_id,
+        max_frames,
+        capture_bin: None,
+        start_timeout_secs: 10,
+        show_cursor: config.cursor == CursorModeChoice::Embedded,
+    };
+
+    Some(
+        MacOsEncodedCaptureSource::connect(encoded_cfg).inspect(|src| {
+            if !config.explicit_bitrate {
+                let actual_codec = match src.codec() {
+                    DirectVideoCodec::H264 => Codec::H264,
+                    DirectVideoCodec::Hevc => Codec::Hevc,
+                };
+                let target_kbps = effective_host_bitrate_kbps(
+                    config,
+                    src.info().width,
+                    src.info().height,
+                    config.fps,
+                    actual_codec,
+                );
+                if target_kbps != initial_bitrate_kbps {
+                    if let Some(trigger) = src.bitrate_trigger() {
+                        let _ = trigger(target_kbps);
+                    }
+                }
+            }
+        }),
+    )
 }
 
 const HOST_ABR_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_ABR_MIN_BITRATE_FLOOR_KBPS: u32 = 2_000;
 const HOST_ABR_BACKLOG_LOW_WATER_BYTES: usize = 1024 * 1024;
-const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 6;
+const HOST_ABR_CLEAN_INTERVALS_FOR_RAMP: u32 = 3;
+const HOST_ABR_SEVERE_BACKOFF_PCT: u64 = 78;
+const HOST_ABR_MILD_BACKOFF_PCT: u64 = 88;
+const HOST_ABR_BACKOFF_COOLDOWN_INTERVALS: u32 = 1;
 
-/// Live host-side AIMD bitrate controller for direct hardware H.264 streaming.
+const KEYFRAME_MIN_INTERVAL_NORMAL: Duration = Duration::from_millis(100);
+const KEYFRAME_MIN_INTERVAL_STORM: Duration = Duration::from_millis(250);
+const KEYFRAME_STORM_WINDOW: Duration = Duration::from_millis(1_000);
+const KEYFRAME_STORM_THRESHOLD: usize = 4;
+
+/// Storm-guarded forced-keyframe throttle.
 ///
-/// Reacts rapidly to QUIC packet loss, send-buffer backpressure, and client `KeyframeRequest`
-/// bursts over WAN/Wi-Fi links, then gradually recovers toward the configured maximum bitrate
-/// once consecutive intervals complete with zero loss.
-struct LiveHostAbrState {
+/// Permits snappy `100 ms` minimum spacing for isolated packet-loss recovery, and automatically
+/// widens to `250 ms` whenever `>= 4` keyframes have been forced within the last `1000 ms` to
+/// prevent IDR storm loops.
+struct KeyframeThrottle {
+    recent_forced: VecDeque<Instant>,
+}
+
+impl KeyframeThrottle {
+    fn new() -> Self {
+        Self {
+            recent_forced: VecDeque::with_capacity(8),
+        }
+    }
+
+    fn allow_and_record(&mut self, now: Instant) -> bool {
+        while let Some(&oldest) = self.recent_forced.front() {
+            if now.saturating_duration_since(oldest) >= KEYFRAME_STORM_WINDOW {
+                self.recent_forced.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let min_interval = if self.recent_forced.len() >= KEYFRAME_STORM_THRESHOLD {
+            KEYFRAME_MIN_INTERVAL_STORM
+        } else {
+            KEYFRAME_MIN_INTERVAL_NORMAL
+        };
+
+        let allowed = self
+            .recent_forced
+            .back()
+            .is_none_or(|&prev| now.saturating_duration_since(prev) >= min_interval);
+        if allowed {
+            self.recent_forced.push_back(now);
+        }
+        allowed
+    }
+}
+
+/// Live host-side AIMD bitrate controller for direct hardware H.264/HEVC streaming.
+///
+/// Reacts to QUIC packet loss, send-buffer backpressure, and network `PacketLoss` keyframe
+/// requests over WAN/Wi-Fi links (ignoring client-side `ClientBackpressure` skips) using gentle
+/// multiplicative backoff (`-22%` severe / `-12%` mild) with a 1-interval backoff cooldown so
+/// consecutive 500 ms ticks do not double-penalize the same in-flight congestion event, then
+/// recovers cleanly toward the configured maximum bitrate once consecutive intervals complete with
+/// zero loss.
+#[derive(Debug, Clone)]
+pub struct LiveHostAbrState {
     min_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     current_bitrate_kbps: u32,
@@ -2808,12 +3763,16 @@ struct LiveHostAbrState {
     prev_congestion_events: u64,
     prev_keyframe_requests: u64,
     clean_intervals: u32,
+    backoff_cooldown: u32,
 }
 
 impl LiveHostAbrState {
-    fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
+    /// Creates a new [`LiveHostAbrState`] anchored at `initial_bitrate_kbps` and `initial_stats`.
+    #[must_use]
+    pub fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
         let max_bitrate_kbps = initial_bitrate_kbps.max(500);
-        let min_bitrate_kbps = max_bitrate_kbps.min(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        let proportional_floor = (max_bitrate_kbps / 6).max(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+        let min_bitrate_kbps = max_bitrate_kbps.min(proportional_floor);
         Self {
             min_bitrate_kbps,
             max_bitrate_kbps,
@@ -2823,10 +3782,25 @@ impl LiveHostAbrState {
             prev_congestion_events: initial_stats.congestion_events,
             prev_keyframe_requests: 0,
             clean_intervals: 0,
+            backoff_cooldown: 0,
         }
     }
 
-    fn update(
+    /// Returns the current target bitrate in kilobits per second.
+    #[must_use]
+    pub const fn current_bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps
+    }
+
+    /// Returns the proportional minimum bitrate floor in kilobits per second.
+    #[must_use]
+    pub const fn min_bitrate_kbps(&self) -> u32 {
+        self.min_bitrate_kbps
+    }
+
+    /// Evaluates the latest transport counters and cumulative network keyframe requests, returning
+    /// `Some((prev_kbps, next_kbps, loss_pct, delta_kf))` whenever the target bitrate changes.
+    pub fn update(
         &mut self,
         stats: HostTransportStats,
         total_keyframe_requests: u64,
@@ -2858,27 +3832,41 @@ impl LiveHostAbrState {
 
         if severe_congestion || mild_congestion {
             self.clean_intervals = 0;
-            let scale_num = if severe_congestion { 65u64 } else { 80u64 };
-            next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
+            if self.backoff_cooldown > 0 {
+                self.backoff_cooldown -= 1;
+            } else {
+                let scale_num = if severe_congestion {
+                    HOST_ABR_SEVERE_BACKOFF_PCT
+                } else {
+                    HOST_ABR_MILD_BACKOFF_PCT
+                };
+                next = u32::try_from((u64::from(prev) * scale_num) / 100).unwrap_or(prev);
 
-            let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
-            if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
-                let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
-                if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
-                    let cap = bbr_kbps.round() as u32;
-                    next = next.min(cap);
+                let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
+                if (loss_pct >= 1.5 || send_backlog_high) && rtt_ms >= 2.0 && stats.cwnd_bytes > 0 {
+                    let bbr_kbps = ((stats.cwnd_bytes as f64) * 8.0 / rtt_ms) * 0.85;
+                    if bbr_kbps.is_finite() && bbr_kbps > 0.0 {
+                        let cap = bbr_kbps.round() as u32;
+                        next = next.min(cap);
+                    }
+                }
+                next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
+                if next < prev {
+                    self.backoff_cooldown = HOST_ABR_BACKOFF_COOLDOWN_INTERVALS;
                 }
             }
-            next = next.clamp(self.min_bitrate_kbps, self.max_bitrate_kbps);
         } else if delta_sent >= 10 && delta_lost == 0 && delta_kf == 0 && !send_backlog_high {
+            self.backoff_cooldown = 0;
             self.clean_intervals = self.clean_intervals.saturating_add(1);
             if self.clean_intervals >= HOST_ABR_CLEAN_INTERVALS_FOR_RAMP
                 && prev < self.max_bitrate_kbps
             {
                 self.clean_intervals = 0;
-                let step = ((self.max_bitrate_kbps - prev) / 6).clamp(500, 2_000);
+                let step = ((self.max_bitrate_kbps - prev) / 4).clamp(1_000, 4_000);
                 next = prev.saturating_add(step).min(self.max_bitrate_kbps);
             }
+        } else {
+            self.backoff_cooldown = self.backoff_cooldown.saturating_sub(1);
         }
 
         if next != prev {
@@ -2911,6 +3899,8 @@ pub async fn run_host_encoded_stream_with_input(
         video,
         max_frames,
         mut warnings,
+        quality_profile: _,
+        initial_bitrate_kbps: param_initial_bitrate_kbps,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
     let codec = session.negotiated().codec.as_str().to_string();
@@ -2948,27 +3938,24 @@ pub async fn run_host_encoded_stream_with_input(
     let encoder_backend = video.encoder_backend;
     let direct_keyframe_trigger = source.keyframe_trigger();
     let direct_bitrate_trigger = source.bitrate_trigger();
-    let initial_bitrate_kbps = source.initial_bitrate_kbps();
+    let initial_bitrate_kbps = param_initial_bitrate_kbps
+        .filter(|&kbps| kbps > 0)
+        .or_else(|| source.initial_bitrate_kbps());
     let direct_stop_trigger = source.stop_trigger();
     let mut source = source;
 
     let negotiated_codec = session.negotiated().codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
-        let mut last_forced_keyframe: Option<Instant> = None;
+        let mut keyframe_throttle = KeyframeThrottle::new();
 
         while !worker_stop.load(Ordering::Relaxed)
             && (max_frames == 0 || emitted_count < max_frames)
         {
-            if worker_keyframe.swap(false, Ordering::AcqRel) {
-                let now = Instant::now();
-                let should_force = last_forced_keyframe.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= Duration::from_millis(200)
-                });
-                if should_force {
-                    let _ = source.request_keyframe();
-                    last_forced_keyframe = Some(now);
-                }
+            if worker_keyframe.swap(false, Ordering::AcqRel)
+                && keyframe_throttle.allow_and_record(Instant::now())
+            {
+                let _ = source.request_keyframe();
             }
 
             match source.next_encoded_frame() {
@@ -3002,9 +3989,97 @@ pub async fn run_host_encoded_stream_with_input(
 
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
-    let mut keyframe_requests_handled = 0u64;
-    let mut last_direct_keyframe: Option<Instant> = None;
-    let mut client_ended = false;
+    let keyframe_requests_handled = Arc::new(AtomicU64::new(0));
+    let network_keyframe_requests = Arc::new(AtomicU64::new(0));
+    let mut direct_keyframe_throttle = KeyframeThrottle::new();
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let control_ended_notify = Arc::new(Notify::new());
+    let control_warnings = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (control_stop_tx, mut control_stop_rx) = watch::channel(false);
+    let control_task = session.take_control_session().map(|mut ctrl_session| {
+        let kf_handled = Arc::clone(&keyframe_requests_handled);
+        let net_kf_reqs = Arc::clone(&network_keyframe_requests);
+        let ctrl_stop_flag = Arc::clone(&stop_flag);
+        let ctrl_client_ended = Arc::clone(&client_ended);
+        let ctrl_ended_notify = Arc::clone(&control_ended_notify);
+        let ctrl_warnings = Arc::clone(&control_warnings);
+        let ctrl_kf_trigger = direct_keyframe_trigger.clone();
+        let ctrl_kf_flag = Arc::clone(&keyframe_requested);
+        tokio::spawn(async move {
+            let mut keyframe_throttle = KeyframeThrottle::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = control_stop_rx.changed() => {
+                        if changed.is_err() || *control_stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ctrl = ctrl_session.handle_control_once() => {
+                        match ctrl {
+                            Ok(HostControlEvent::KeyframeRequested { reason, .. }) => {
+                                kf_handled.fetch_add(1, Ordering::Relaxed);
+                                if reason == KeyframeRequestReason::PacketLoss {
+                                    net_kf_reqs.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(trigger) = ctrl_kf_trigger.as_ref() {
+                                    if keyframe_throttle.allow_and_record(Instant::now()) {
+                                        let trigger_fn = Arc::clone(trigger);
+                                        drop(tokio::task::spawn_blocking(move || {
+                                            let _ = trigger_fn();
+                                        }));
+                                    }
+                                } else {
+                                    ctrl_kf_flag.store(true, Ordering::Release);
+                                }
+                            }
+                            Ok(HostControlEvent::SessionEnded { reason })
+                            | Ok(HostControlEvent::Other(ControlMessage::SessionCancel {
+                                reason,
+                            })) => {
+                                let clean = sanitize_text(&reason);
+                                eprintln!("Host session ended by client: {clean}");
+                                if !is_expected_session_end_reason(&clean) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Client ended session: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                            Ok(HostControlEvent::PingReplied { .. }
+                                | HostControlEvent::NackRequested { .. }
+                                | HostControlEvent::Other(_)) => {}
+                            Err(err) => {
+                                let clean = sanitize_text(&err.to_string());
+                                eprintln!("Host session ended (control stream): {clean}");
+                                if !matches!(err, TransportError::SessionEnded(_)) {
+                                    let mut guard = ctrl_warnings
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    push_runtime_warning(
+                                        &mut guard,
+                                        &format!("Host control stream ended: {clean}"),
+                                    );
+                                }
+                                ctrl_client_ended.store(true, Ordering::Release);
+                                ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                ctrl_ended_notify.notify_one();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            ctrl_session
+        })
+    });
     let mut worker_error: Option<M2Error> = None;
     let mut live_abr = if max_frames == 0 {
         initial_bitrate_kbps.and_then(|kbps| {
@@ -3020,6 +4095,9 @@ pub async fn run_host_encoded_stream_with_input(
     abr_tick.tick().await;
 
     loop {
+        if client_ended.load(Ordering::Acquire) {
+            break;
+        }
         tokio::select! {
             maybe_pkt = rx.recv() => {
                 match maybe_pkt {
@@ -3037,13 +4115,7 @@ pub async fn run_host_encoded_stream_with_input(
                                     ),
                                 );
                                 if let Some(trigger) = direct_keyframe_trigger.as_ref() {
-                                    let now = Instant::now();
-                                    let should_force = last_direct_keyframe.is_none_or(|prev| {
-                                        now.saturating_duration_since(prev)
-                                            >= Duration::from_millis(200)
-                                    });
-                                    if should_force {
-                                        last_direct_keyframe = Some(now);
+                                    if direct_keyframe_throttle.allow_and_record(Instant::now()) {
                                         let trigger_fn = Arc::clone(trigger);
                                         drop(tokio::task::spawn_blocking(move || {
                                             let _ = trigger_fn();
@@ -3062,7 +4134,7 @@ pub async fn run_host_encoded_stream_with_input(
                                         &format!("Host video transport ended: {clean}"),
                                     );
                                 }
-                                client_ended = true;
+                                client_ended.store(true, Ordering::Release);
                                 stop_flag.store(true, Ordering::Relaxed);
                                 break;
                             }
@@ -3076,68 +4148,29 @@ pub async fn run_host_encoded_stream_with_input(
                     None => break,
                 }
             }
-            ctrl = session.handle_control_once() => {
-                match ctrl {
-                    Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                    Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                        keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        if let Some(trigger) = direct_keyframe_trigger.as_ref() {
-                            let now = Instant::now();
-                            let should_force = last_direct_keyframe.is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= Duration::from_millis(200)
-                            });
-                            if should_force {
-                                last_direct_keyframe = Some(now);
-                                let trigger_fn = Arc::clone(trigger);
-                                drop(tokio::task::spawn_blocking(move || {
-                                    let _ = trigger_fn();
-                                }));
-                            }
-                        } else {
-                            keyframe_requested.store(true, Ordering::Release);
-                        }
-                    }
-                    Ok(HostControlEvent::SessionEnded { reason }) => {
-                        let clean = sanitize_text(&reason);
-                        eprintln!("Host session ended by client: {clean}");
-                        if !is_expected_session_end_reason(&clean) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Client ended session: {clean}"),
-                            );
-                        }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    Err(err) => {
-                        let clean = sanitize_text(&err.to_string());
-                        eprintln!("Host session ended (control stream): {clean}");
-                        if !matches!(err, TransportError::SessionEnded(_)) {
-                            push_runtime_warning(
-                                &mut warnings,
-                                &format!("Host control stream ended: {clean}"),
-                            );
-                        }
-                        client_ended = true;
-                        stop_flag.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                }
+            () = control_ended_notify.notified() => {
+                break;
             }
             _ = abr_tick.tick(), if live_abr.is_some() => {
                 if let (Some(abr), Some(trigger)) = (live_abr.as_mut(), direct_bitrate_trigger.as_ref()) {
                     let stats = session.transport_stats();
                     if let Some((prev_kbps, next_kbps, loss_pct, delta_kf)) =
-                        abr.update(stats, keyframe_requests_handled)
+                        abr.update(stats, network_keyframe_requests.load(Ordering::Relaxed))
                     {
                         let rtt_ms = stats.rtt.as_secs_f64() * 1000.0;
                         eprintln!(
-                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
+                            "Host ABR bitrate adjusted: {prev_kbps} -> {next_kbps} kbps (loss={loss_pct:.1}%, net_kf_req={delta_kf}, rtt={rtt_ms:.1}ms)"
                         );
                         let trigger_fn = Arc::clone(trigger);
+                        let restored_full = next_kbps > prev_kbps && next_kbps >= abr.max_bitrate_kbps;
+                        let kf_trigger = restored_full
+                            .then(|| direct_keyframe_trigger.as_ref().map(Arc::clone))
+                            .flatten();
                         drop(tokio::task::spawn_blocking(move || {
                             let _ = trigger_fn(next_kbps);
+                            if let Some(kf_fn) = kf_trigger {
+                                let _ = kf_fn();
+                            }
                         }));
                     }
                 }
@@ -3161,8 +4194,13 @@ pub async fn run_host_encoded_stream_with_input(
     let _ = worker.await;
 
     if let Some(err) = worker_error {
+        let _ = control_stop_tx.send(true);
+        if let Some(handle) = control_task {
+            if let Ok(mut ctrl) = handle.await {
+                let _ = ctrl.send_session_end("host pipeline error").await;
+            }
+        }
         let _ = input_stop_tx.send(true);
-        let _ = session.send_session_end("host pipeline error").await;
         session.close();
         if let Some(handle) = input_task {
             let _ = handle.await;
@@ -3170,42 +4208,49 @@ pub async fn run_host_encoded_stream_with_input(
         return Err(err);
     }
 
-    if !client_ended {
+    if !client_ended.load(Ordering::Acquire) {
         let drain_deadline =
             tokio::time::Instant::now() + Duration::from_millis(HOST_PRE_END_DRAIN_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(drain_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
-                        }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => {
-                            client_ended = true;
-                            break;
-                        }
-                    }
-                }
-            }
+        tokio::select! {
+            () = tokio::time::sleep_until(drain_deadline) => {}
+            () = control_ended_notify.notified() => {}
         }
     }
 
-    if !client_ended {
-        let _ = session.send_session_end("stream complete").await;
-        let close_deadline =
-            tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
-        loop {
-            tokio::select! {
-                () = tokio::time::sleep_until(close_deadline) => break,
-                ctrl = session.handle_control_once() => {
-                    match ctrl {
-                        Ok(HostControlEvent::PingReplied { .. } | HostControlEvent::Other(_)) => {}
-                        Ok(HostControlEvent::KeyframeRequested { .. }) => {
-                            keyframe_requests_handled = keyframe_requests_handled.saturating_add(1);
+    let _ = control_stop_tx.send(true);
+    let recovered_control = if let Some(handle) = control_task {
+        handle.await.ok()
+    } else {
+        None
+    };
+
+    {
+        let extra = control_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for warning in extra.iter() {
+            push_runtime_warning(&mut warnings, warning);
+        }
+    }
+
+    if !client_ended.load(Ordering::Acquire) {
+        if let Some(mut ctrl) = recovered_control {
+            let _ = ctrl.send_session_end("stream complete").await;
+            let close_deadline =
+                tokio::time::Instant::now() + Duration::from_millis(HOST_POST_END_CLOSE_WAIT_MS);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(close_deadline) => break,
+                    res = ctrl.handle_control_once() => {
+                        match res {
+                            Ok(HostControlEvent::PingReplied { .. }
+                            | HostControlEvent::NackRequested { .. }
+                            | HostControlEvent::Other(_)) => {}
+                            Ok(HostControlEvent::KeyframeRequested { .. }) => {
+                                keyframe_requests_handled.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                         }
-                        Ok(HostControlEvent::SessionEnded { .. }) | Err(_) => break,
                     }
                 }
             }
@@ -3233,7 +4278,7 @@ pub async fn run_host_encoded_stream_with_input(
         target_fps: video.fps,
         frames_sent,
         datagrams_sent,
-        keyframe_requests_handled,
+        keyframe_requests_handled: keyframe_requests_handled.load(Ordering::Relaxed),
         rtt_ms,
         input_control_negotiated,
         input_backend,
@@ -3256,87 +4301,162 @@ pub async fn run_host_encoded_stream_with_input(
 ///
 /// Returns [`M2Error`] if capture, encoder setup, input injector setup, bind policy validation,
 /// or QUIC streaming fails.
-pub async fn run_host_cli(
+enum HostPipelineChoice {
+    DirectEncoded(Box<dyn EncodedFrameSource>),
+    RawAndEncoder {
+        source: Box<dyn FrameSource + Send>,
+        encoder: Box<dyn VideoEncoder + Send>,
+    },
+}
+
+struct PreparedHostPipeline {
+    pipeline: HostPipelineChoice,
+    injector: Box<dyn InputInjector>,
+    video_params: VideoStreamParams,
+    initial_bitrate_kbps: Option<u32>,
+    host_offer: NegotiationOffer,
+    active_codec: Codec,
+    pipeline_label: String,
+    offer_touchpad: bool,
+    warnings: Vec<String>,
+}
+
+fn build_host_offer_for_config(
     config: &HostCliConfig,
-    mut shutdown: Option<watch::Receiver<bool>>,
-) -> Result<HostRunReport, M2Error> {
-    let dimensions = VideoDimensions::new(config.width, config.height)?;
-    let max_frames = (config.frames > 0).then_some(config.frames);
-    let mut warnings = Vec::new();
-
-    enum HostPipelineChoice {
-        DirectEncoded(Box<dyn EncodedFrameSource>),
-        RawAndEncoder {
-            source: Box<dyn FrameSource + Send>,
-            encoder: Box<dyn VideoEncoder + Send>,
-        },
+    offer_touchpad: bool,
+    active_codec: Codec,
+) -> NegotiationOffer {
+    let offer_input = config.input != InputInjectorChoice::None;
+    let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
+    host_offer.features = host_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
+    if config.cursor != CursorModeChoice::Local {
+        host_offer.features = FeatureFlags::from_bits(
+            host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+        );
     }
+    host_offer
+}
 
-    let (pipeline, video_params, pipeline_label) = match try_connect_direct_wayland_encoded(
-        config, max_frames,
-    ) {
-        Some(Ok(direct_source)) => {
-            let kind = direct_source.encoder_kind();
-            let backend = direct_encoder_backend_kind(kind);
-            let video_params = VideoStreamParams {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
-                encoder_backend: backend,
-                hardware_accelerated: kind.is_hardware(),
-            };
-            (
-                HostPipelineChoice::DirectEncoded(Box::new(direct_source)),
-                video_params,
-                format!("direct-gst:{}", kind.as_str()),
-            )
-        }
-        Some(Err(err)) => {
-            warnings.push(sanitize_text(&format!(
+enum DirectEncodedAttempt {
+    Connected {
+        source: Box<dyn EncodedFrameSource>,
+        video_params: VideoStreamParams,
+        label: String,
+    },
+    Unavailable {
+        warning: String,
+        wayland_fallback: bool,
+    },
+    Skipped,
+}
+
+fn build_host_pipeline_for_session(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+) -> Result<PreparedHostPipeline, M2Error> {
+    let mut warnings = Vec::new();
+    let direct_attempt = if let Some(res) = try_connect_direct_wayland_encoded(config, max_frames) {
+        match res {
+            Ok(direct_source) => {
+                let kind = direct_source.encoder_kind();
+                let backend = direct_encoder_backend_kind(kind);
+                let actual_info = direct_source.info();
+                let video_params = VideoStreamParams {
+                    width: actual_info.width,
+                    height: actual_info.height,
+                    fps: actual_info.fps.max(1),
+                    encoder_backend: backend,
+                    hardware_accelerated: kind.is_hardware(),
+                };
+                DirectEncodedAttempt::Connected {
+                    source: Box::new(direct_source),
+                    video_params,
+                    label: format!("direct-gst:{}", kind.as_str()),
+                }
+            }
+            Err(err) => DirectEncodedAttempt::Unavailable {
+                warning: format!(
                     "Direct GStreamer H.264 pipeline unavailable ({err}); falling back to raw PipeWire + FFmpeg."
-                )));
-            let (source, src_warnings) = build_host_source(config)?;
-            warnings.extend(src_warnings);
-            let input_format = convert_pixel_format(source.source_info().pixel_format);
-            let enc_config = EncoderConfig {
-                dimensions,
-                fps: config.fps,
-                bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(config.fps),
-                input_format,
-                vaapi_device: None,
-            };
-            let BuiltEncoder {
-                encoder,
-                negotiated: negotiated_encoder,
-                warnings: enc_warnings,
-            } = build_encoder(config.encoder, enc_config)?;
-            warnings.extend(enc_warnings);
-            let video_params = VideoStreamParams {
-                width: config.width,
-                height: config.height,
-                fps: config.fps,
-                encoder_backend: negotiated_encoder.backend,
-                hardware_accelerated: negotiated_encoder.backend.is_hardware(),
-            };
-            let label = format!("ffmpeg:{}", negotiated_encoder.backend.as_str());
+                ),
+                wayland_fallback: true,
+            },
+        }
+    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames) {
+        match res {
+            Ok(direct_source) => {
+                let actual_info = direct_source.info();
+                let hardware_accelerated = direct_source.is_hardware_accelerated();
+                let video_params = VideoStreamParams {
+                    width: actual_info.width,
+                    height: actual_info.height,
+                    fps: actual_info.fps.max(1),
+                    encoder_backend: EncoderBackendKind::VideoToolbox,
+                    hardware_accelerated,
+                };
+                DirectEncodedAttempt::Connected {
+                    source: Box::new(direct_source),
+                    video_params,
+                    label: "direct-vt:videotoolbox".to_string(),
+                }
+            }
+            Err(err) => DirectEncodedAttempt::Unavailable {
+                warning: format!(
+                    "Direct macOS VideoToolbox capture-encode pipeline unavailable ({err}); falling back to raw ScreenCaptureKit + encoder."
+                ),
+                wayland_fallback: false,
+            },
+        }
+    } else {
+        DirectEncodedAttempt::Skipped
+    };
+
+    let (pipeline, video_params, pipeline_label, initial_bitrate_kbps) = match direct_attempt {
+        DirectEncodedAttempt::Connected {
+            source,
+            video_params,
+            label,
+        } => {
+            let direct_bitrate = source.initial_bitrate_kbps();
             (
-                HostPipelineChoice::RawAndEncoder { source, encoder },
+                HostPipelineChoice::DirectEncoded(source),
                 video_params,
                 label,
+                direct_bitrate,
             )
         }
-        None => {
+        fallback => {
+            let mut wayland_fallback = false;
+            if let DirectEncodedAttempt::Unavailable {
+                warning,
+                wayland_fallback: is_wayland,
+            } = fallback
+            {
+                warnings.push(sanitize_text(&warning));
+                wayland_fallback = is_wayland;
+            }
             let (source, src_warnings) = build_host_source(config)?;
             warnings.extend(src_warnings);
             let actual_info = source.source_info().clone();
             let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
             let input_format = convert_pixel_format(actual_info.pixel_format);
+            let target_fps = actual_info.fps.max(1);
+            let target_codec = if actual_info.width > 4096 || actual_info.height > 4096 {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            };
+            let bitrate_kbps = effective_host_bitrate_kbps(
+                config,
+                actual_info.width,
+                actual_info.height,
+                target_fps,
+                target_codec,
+            );
             let enc_config = EncoderConfig {
                 dimensions: actual_dimensions,
-                fps: actual_info.fps.max(1),
-                bitrate_kbps: config.bitrate_kbps,
-                keyframe_interval: host_keyframe_interval(actual_info.fps.max(1)),
+                fps: target_fps,
+                bitrate_kbps,
+                keyframe_interval: host_keyframe_interval(target_fps),
                 input_format,
                 vaapi_device: None,
             };
@@ -3349,19 +4469,24 @@ pub async fn run_host_cli(
             let video_params = VideoStreamParams {
                 width: actual_info.width,
                 height: actual_info.height,
-                fps: actual_info.fps.max(1),
+                fps: target_fps,
                 encoder_backend: negotiated_encoder.backend,
                 hardware_accelerated: negotiated_encoder.backend.is_hardware(),
             };
-            let label = format!(
-                "{}:{}",
-                actual_info.kind.as_str(),
-                negotiated_encoder.backend.as_str()
-            );
+            let label = if wayland_fallback {
+                format!("ffmpeg:{}", negotiated_encoder.backend.as_str())
+            } else {
+                format!(
+                    "{}:{}",
+                    actual_info.kind.as_str(),
+                    negotiated_encoder.backend.as_str()
+                )
+            };
             (
                 HostPipelineChoice::RawAndEncoder { source, encoder },
                 video_params,
                 label,
+                Some(bitrate_kbps),
             )
         }
     };
@@ -3370,20 +4495,21 @@ pub async fn run_host_cli(
         HostPipelineChoice::RawAndEncoder { source, .. } => {
             parse_macos_source_display_id(&source.source_info().display_id)
         }
-        HostPipelineChoice::DirectEncoded(_) => None,
+        HostPipelineChoice::DirectEncoded(src) => {
+            parse_macos_source_display_id(&src.info().display_id)
+        }
     };
 
-    let (injector, input_warnings) = build_host_input_injector(config, captured_macos_display_id)?;
+    let (injector, input_warnings) = build_host_input_injector(
+        config,
+        video_params.width,
+        video_params.height,
+        captured_macos_display_id,
+    )?;
     warnings.extend(input_warnings);
 
-    let network_policy = if config.allow_loopback {
-        NetworkPolicy::TailscaleOrLoopback
-    } else {
-        NetworkPolicy::TailscaleOnly
-    };
-    let offer_input = config.input != InputInjectorChoice::None;
-    let offer_touchpad = offer_input && injector.supports_touchpad_multitouch();
-
+    let offer_touchpad =
+        config.input != InputInjectorChoice::None && injector.supports_touchpad_multitouch();
     let active_codec = match &pipeline {
         HostPipelineChoice::DirectEncoded(src) => match src.codec() {
             quickmote_capture::DirectVideoCodec::H264 => Codec::H264,
@@ -3391,22 +4517,133 @@ pub async fn run_host_cli(
         },
         HostPipelineChoice::RawAndEncoder { encoder, .. } => encoder.codec(),
     };
+    let host_offer = build_host_offer_for_config(config, offer_touchpad, active_codec);
+
+    Ok(PreparedHostPipeline {
+        pipeline,
+        injector,
+        video_params,
+        initial_bitrate_kbps,
+        host_offer,
+        active_codec,
+        pipeline_label,
+        offer_touchpad,
+        warnings,
+    })
+}
+
+pub async fn run_host_cli(
+    config: &HostCliConfig,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    let _dimensions = VideoDimensions::new(config.width, config.height)?;
+    let max_frames = (config.frames > 0).then_some(config.frames);
+
+    let mut pending_pipeline: Option<PreparedHostPipeline>;
+    let (video_params, host_offer, pipeline_label, offer_touchpad, active_codec, startup_warnings) =
+        if config.serve {
+            // Lazy per-session capture in `--serve` mode: bind UDP immediately so 1-step QUIC
+            // pairing and incoming connections work with zero idle capture/GPU overhead. Actual
+            // capture/encoder parameters (resolution, codec, hardware backend) are resolved
+            // post-auth in `accept_session_or_pair_with_stream_resolver` BEFORE sending `Welcome`.
+            let codec = if config.width > 4096 || config.height > 4096 {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            };
+            let backend = match config.encoder {
+                EncoderChoice::VideoToolbox => EncoderBackendKind::VideoToolbox,
+                EncoderChoice::VaApi => EncoderBackendKind::VaApi,
+                EncoderChoice::Nvenc => EncoderBackendKind::Nvenc,
+                EncoderChoice::X264 => EncoderBackendKind::SoftwareX264,
+                EncoderChoice::Fake => EncoderBackendKind::Fake,
+                EncoderChoice::Auto => {
+                    if Platform::current() == Platform::MacOs {
+                        EncoderBackendKind::VideoToolbox
+                    } else {
+                        EncoderBackendKind::SoftwareX264
+                    }
+                }
+            };
+            let vp = VideoStreamParams {
+                width: config.width,
+                height: config.height,
+                fps: config.fps,
+                encoder_backend: backend,
+                hardware_accelerated: backend.is_hardware(),
+            };
+            let offer_tp = config.input != InputInjectorChoice::None;
+            let offer = build_host_offer_for_config(config, offer_tp, codec);
+            pending_pipeline = None;
+            (
+                vp,
+                offer,
+                format!("lazy-serve:{}", backend.as_str()),
+                offer_tp,
+                codec,
+                Vec::new(),
+            )
+        } else {
+            let prepared = build_host_pipeline_for_session(config, max_frames)?;
+            let vp = prepared.video_params.clone();
+            let offer = prepared.host_offer.clone();
+            let label = prepared.pipeline_label.clone();
+            let offer_tp = prepared.offer_touchpad;
+            let codec = prepared.active_codec;
+            let init_warnings = prepared.warnings.clone();
+            pending_pipeline = Some(prepared);
+            (vp, offer, label, offer_tp, codec, init_warnings)
+        };
+
+    let offer_input = config.input != InputInjectorChoice::None;
+    let network_policy = if config.allow_loopback {
+        NetworkPolicy::TailscaleOrLoopback
+    } else {
+        NetworkPolicy::TailscaleOnly
+    };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
-    let mut host_offer = negotiation_offer_for_codec(offer_input, offer_touchpad, active_codec);
-    if config.cursor != CursorModeChoice::Local {
-        host_offer.features = FeatureFlags::from_bits(
-            host_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
-        );
-    }
-    let server = QuicVideoServer::bind_with_timeouts(
-        config.bind,
-        HostStreamConfig {
-            offer: host_offer,
-            video: video_params.clone(),
-            network_policy,
-        },
-        timeouts,
-    )?;
+
+    let trust_enforced = config.require_trust || config.config_dir.is_some();
+    let trust_store_dir = if trust_enforced {
+        let dir = match config.config_dir.as_deref() {
+            Some(explicit) => explicit.to_path_buf(),
+            None => default_config_dir()?,
+        };
+        Some(dir)
+    } else {
+        None
+    };
+
+    let server = if let Some(ref cfg_dir) = trust_store_dir {
+        let identity = load_or_create_identity(
+            &StorageMode::Persistent {
+                dir: cfg_dir.clone(),
+            },
+            "quickmote-host",
+        )?;
+        let tls_id = EphemeralIdentity::from_der(identity.cert_der, identity.key_der)?;
+        QuicVideoServer::bind_with_identity(
+            config.bind,
+            HostStreamConfig {
+                offer: host_offer,
+                video: video_params.clone(),
+                network_policy,
+            },
+            timeouts,
+            tls_id,
+            ClientAuthPolicy::AcceptAnyClientCert,
+        )?
+    } else {
+        QuicVideoServer::bind_with_timeouts(
+            config.bind,
+            HostStreamConfig {
+                offer: host_offer,
+                video: video_params.clone(),
+                network_policy,
+            },
+            timeouts,
+        )?
+    };
 
     let bound_port = server.local_addr()?.port();
     let fingerprint = server.fingerprint();
@@ -3424,55 +4661,340 @@ pub async fn run_host_cli(
         CursorModeChoice::Embedded => "embedded",
     };
     let idle_label = format_idle_timeout_label(config.idle_timeout_secs);
+    let auth_label = if trust_enforced {
+        "mutual-tls-trust-store"
+    } else {
+        "ephemeral-prototype"
+    };
     eprintln!(
-        "Quickmote M2 host ready ({pipeline_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
+        "Quickmote M2 host ready ({pipeline_label}, auth={auth_label}, cursor={cursor_label}, touchpad={touchpad_label}, idle_timeout={idle_label})"
     );
-    for warning in &warnings {
+    for warning in &startup_warnings {
         eprintln!("warning: {warning}");
     }
     eprintln!("Listening on port {bound_port} (policy={network_policy})");
     eprintln!("TLS SHA-256 fingerprint: {fingerprint}");
+    eprintln!("QUICKMOTE_HOST_EVENT ready port={bound_port} fingerprint={fingerprint}");
 
-    let accept_res = tokio::select! {
-        res = server.accept_session() => Some(res),
-        () = wait_for_shutdown(&mut shutdown) => None,
-    };
+    let mut lifecycle = HostLifecycleManager::with_default_grace(
+        SafeLiveHostStateBackend::new(video_params.width, video_params.height, video_params.fps),
+        HostRestoreSettings::default(),
+    );
 
-    let Some(session_res) = accept_res else {
-        server.close();
-        return Err(M2Error::Transport(TransportError::SessionEnded(
-            "host interrupted before a client connected".to_string(),
-        )));
-    };
-    let session = session_res?;
+    let mut last_report: Option<HostRunReport> = None;
 
-    let run_params = HostStreamRunParams {
-        video: video_params,
-        max_frames: config.frames,
-        warnings,
-    };
-    let report = match pipeline {
-        HostPipelineChoice::DirectEncoded(mut direct_source) => {
-            if config.frames == 0 {
-                let _ = direct_source.request_keyframe();
-            }
-            run_host_encoded_stream_with_input(
-                session,
-                direct_source,
-                run_params,
-                injector,
-                shutdown,
-            )
-            .await
+    loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            break;
         }
-        HostPipelineChoice::RawAndEncoder { source, encoder } => {
-            run_host_stream_with_input(session, source, encoder, run_params, injector, shutdown)
+
+        let prebuilt_for_accept = pending_pipeline.take();
+        let cfg_for_accept = config.clone();
+        let resolve_stream = move |_peer_fp, _client_offer: &NegotiationOffer| async move {
+            let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                prebuilt
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    build_host_pipeline_for_session(&cfg_for_accept, max_frames)
+                })
                 .await
+                .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                .map_err(|err| sanitize_text(&err.to_string()))?
+            };
+            Ok((
+                prepared.host_offer.clone(),
+                prepared.video_params.clone(),
+                prepared,
+            ))
+        };
+
+        let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
+            let trust_path = cfg_dir.join("trust-store.json");
+            let pair_dir = cfg_dir.clone();
+            tokio::select! {
+                res = server.accept_session_or_pair_with_stream_resolver(
+                    move |peer_fp, offer| {
+                        let Some(fp) = peer_fp else {
+                            return Err("client did not present a mutual-TLS device certificate".to_string());
+                        };
+                        let store = FileTrustStore::open(&trust_path)
+                            .map_err(|err| format!("failed to open host trust store: {err}"))?;
+                        let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                            .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
+                        let authorized = store
+                            .authorize_connection(&dev_fp, offer.features)
+                            .map_err(|err| err.to_string())?;
+                        Ok(authorized.effective_features)
+                    },
+                    move |peer_fp, peer_remote_addr, code, client_name| {
+                        let Some(fp) = peer_fp else {
+                            return Err("client did not present a mutual-TLS device certificate".to_string());
+                        };
+                        let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
+                            .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
+                        crate::m6_mvp::redeem_pending_pairing_and_trust_client(
+                            &pair_dir,
+                            code,
+                            client_name,
+                            &dev_fp,
+                            Some(peer_remote_addr.ip()),
+                        )
+                    },
+                    resolve_stream,
+                ) => Some(res),
+                () = wait_for_shutdown(&mut shutdown) => None,
+            }
+        } else {
+            tokio::select! {
+                res = server.accept_session_or_pair_with_stream_resolver(
+                    |_peer_fp, _offer| Ok(FeatureFlags::from_bits(u32::MAX)),
+                    |_fp, _remote, _code, _name| {
+                        Err("in-band pairing is disabled on this host".to_string())
+                    },
+                    resolve_stream,
+                ) => Some(res),
+                () = wait_for_shutdown(&mut shutdown) => None,
+            }
+        };
+
+        let Some(incoming_res) = accept_res else {
+            if config.serve {
+                break;
+            }
+            server.close();
+            return Err(M2Error::Transport(TransportError::SessionEnded(
+                "host interrupted before a client connected".to_string(),
+            )));
+        };
+
+        let (session, prepared_pipeline) = match incoming_res {
+            Ok(IncomingPeerConnectionWithState::Session { session, state }) => (session, state),
+            Ok(IncomingPeerConnectionWithState::Paired { client_name, .. }) => {
+                let clean = sanitize_text(&client_name);
+                eprintln!("QUICKMOTE_HOST_EVENT paired peer={clean}");
+                continue;
+            }
+            Err(err) => {
+                let clean = sanitize_text(&err.to_string());
+                eprintln!("QUICKMOTE_HOST_EVENT rejected reason={clean}");
+                if config.serve {
+                    continue;
+                }
+                server.close();
+                return Err(M2Error::Transport(err));
+            }
+        };
+
+        eprintln!(
+            "QUICKMOTE_HOST_EVENT connected pipeline={} codec={} resolution={}x{} hw={}",
+            prepared_pipeline.pipeline_label,
+            prepared_pipeline.active_codec.as_str(),
+            prepared_pipeline.video_params.width,
+            prepared_pipeline.video_params.height,
+            prepared_pipeline.video_params.hardware_accelerated,
+        );
+
+        let PreparedHostPipeline {
+            pipeline: active_pipeline,
+            injector: active_injector,
+            video_params: active_video_params,
+            initial_bitrate_kbps: active_initial_bitrate_kbps,
+            warnings: active_warnings,
+            ..
+        } = prepared_pipeline;
+
+        let client_id = session
+            .peer_fingerprint()
+            .map_or_else(|| "ephemeral-client".to_string(), |fp| fp.to_hex_colon());
+        let _ = lifecycle.on_session_start(&client_id, None);
+
+        let clipboard_task = if let Ok(acceptor) = session.clipboard_acceptor() {
+            let host_origin_id =
+                u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x484F_5354;
+            Some(tokio::spawn(async move {
+                if let Ok(channel) = acceptor.accept().await {
+                    run_clipboard_sync_loop(channel, host_origin_id).await;
+                }
+            }))
+        } else {
+            None
+        };
+
+        let run_params = HostStreamRunParams {
+            video: active_video_params,
+            max_frames: config.frames,
+            warnings: active_warnings,
+            quality_profile: config.quality_profile,
+            initial_bitrate_kbps: active_initial_bitrate_kbps,
+        };
+        let report = match active_pipeline {
+            HostPipelineChoice::DirectEncoded(mut direct_source) => {
+                if config.frames == 0 {
+                    let _ = direct_source.request_keyframe();
+                }
+                run_host_encoded_stream_with_input(
+                    session,
+                    direct_source,
+                    run_params,
+                    active_injector,
+                    shutdown.clone(),
+                )
+                .await
+            }
+            HostPipelineChoice::RawAndEncoder { source, encoder } => {
+                run_host_stream_with_input(
+                    session,
+                    source,
+                    encoder,
+                    run_params,
+                    active_injector,
+                    shutdown.clone(),
+                )
+                .await
+            }
+        };
+
+        if let Some(task) = clipboard_task {
+            task.abort();
         }
-    };
+        let _ = lifecycle.on_client_cancelled();
+        eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+
+        match report {
+            Ok(rep) => {
+                last_report = Some(rep);
+                if !config.serve {
+                    break;
+                }
+            }
+            Err(err) => {
+                if !config.serve {
+                    server.close();
+                    return Err(err);
+                }
+            }
+        }
+    }
 
     server.close();
-    report
+    Ok(last_report.unwrap_or(HostRunReport {
+        schema_version: SCHEMA_VERSION,
+        platform: current_platform_id().to_string(),
+        protocol_version: ProtocolVersion::CURRENT.to_string(),
+        codec: active_codec.as_str().to_string(),
+        encoder_backend: video_params.encoder_backend.as_str().to_string(),
+        hardware_accelerated: video_params.hardware_accelerated,
+        width: video_params.width,
+        height: video_params.height,
+        target_fps: video_params.fps,
+        frames_sent: 0,
+        datagrams_sent: 0,
+        keyframe_requests_handled: 0,
+        rtt_ms: 0.0,
+        input_control_negotiated: offer_input,
+        input_backend: "serve-idle".to_string(),
+        pointer_events_received: 0,
+        input_events_received: 0,
+        warnings: Vec::new(),
+    }))
+}
+
+/// Safe, non-destructive [`HostStateBackend`] for live host sessions that snapshots the active
+/// stream dimensions and guarantees open applications and user sign-in are always preserved.
+struct SafeLiveHostStateBackend {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+impl SafeLiveHostStateBackend {
+    const fn new(width: u32, height: u32, fps: u32) -> Self {
+        Self { width, height, fps }
+    }
+}
+
+impl HostStateBackend for SafeLiveHostStateBackend {
+    fn capture_pre_session_state(&self) -> Result<PreSessionState, MvpError> {
+        Ok(PreSessionState {
+            was_locked: false,
+            display_layout: DisplayLayoutSnapshot {
+                displays: vec![DisplayMode {
+                    display_id: "active-display".to_string(),
+                    width: self.width,
+                    height: self.height,
+                    scale_percent: 100,
+                    refresh_hz: self.fps,
+                    primary: true,
+                }],
+            },
+            preserve_open_apps: true,
+            keep_user_signed_in: true,
+        })
+    }
+
+    fn apply_session_display_layout(
+        &mut self,
+        _layout: &DisplayLayoutSnapshot,
+    ) -> Result<(), MvpError> {
+        Ok(())
+    }
+
+    fn restore_display_layout(&mut self, _layout: &DisplayLayoutSnapshot) -> Result<(), MvpError> {
+        Ok(())
+    }
+
+    fn lock_screen(&mut self) -> Result<(), MvpError> {
+        Ok(())
+    }
+}
+
+/// Runs a bidirectional [`ClipboardSyncEngine`] loop over a live QUIC [`ClipboardChannel`].
+pub(crate) async fn run_clipboard_sync_loop(mut channel: ClipboardChannel, local_origin_id: u64) {
+    let (sender, receiver) = channel.split();
+    let engine = Arc::new(Mutex::new(ClipboardSyncEngine::new(
+        SystemClipboardBackend,
+        local_origin_id,
+        true,
+    )));
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        tokio::select! {
+            incoming = receiver.recv_message() => {
+                match incoming {
+                    Ok(ClipboardMessage::TextUpdate { seq, origin_id, text }) => {
+                        let eng = Arc::clone(&engine);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Ok(mut guard) = eng.lock() {
+                                let _ = guard.apply_remote_update(seq, origin_id, &text);
+                            }
+                        })
+                        .await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            _ = poll_interval.tick() => {
+                let eng = Arc::clone(&engine);
+                let outbound = tokio::task::spawn_blocking(move || {
+                    eng.lock()
+                        .ok()
+                        .and_then(|mut guard| guard.poll_local_change().ok().flatten())
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(update) = outbound {
+                    if sender
+                        .send_text_update(update.seq, update.origin_id, update.text)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Executes the `quickmote-m2 client` CLI workflow: connects to the configured QUIC host,
@@ -3499,7 +5021,7 @@ pub async fn run_client_cli(
     };
 
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
-    let mut session = ClientVideoSession::connect_with_timeouts(
+    let session = ClientVideoSession::connect_with_timeouts(
         config.connect,
         ClientConnectConfig {
             offer: negotiation_offer(config.enable_input),
@@ -3514,23 +5036,78 @@ pub async fn run_client_cli(
     )
     .await?;
 
+    run_connected_client_session(session, config, None, "client", shutdown).await
+}
+
+/// Runs an already-connected [`ClientVideoSession`] using the full native viewer presentation
+/// pipeline, hardware VideoToolbox passthrough (when enabled on macOS), and bidirectional
+/// [`ClientInputBridge`] forwarding (pointer datagrams, clicks, scroll, keyboard, and touchpad
+/// gestures). Shared by both `client` and `connect`.
+pub(crate) async fn run_connected_client_session(
+    mut session: ClientVideoSession,
+    config: &ClientCliConfig,
+    window_title: Option<&str>,
+    mode: &str,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
 
-    if should_use_native_h264_passthrough(config.render, config.decoder, cfg!(target_os = "macos"))
-    {
-        let (mac_sink, input_bridge) =
-            spawn_macos_window_with_input(config, &mut session, input_active)?;
+    let negotiated_codec = session.negotiated().codec;
+    let linux_gst_available = cfg!(target_os = "linux")
+        && crate::sink::is_linux_gst_decoder_available_for_codec(negotiated_codec);
+    if should_use_encoded_passthrough(
+        config.render,
+        config.decoder,
+        cfg!(target_os = "macos"),
+        linux_gst_available,
+    ) {
+        let (sink, input_bridge, passthrough_backend): (
+            Box<dyn FrameSink>,
+            Option<ClientInputBridge>,
+            DecoderBackendKind,
+        ) = match config.render {
+            RenderSinkChoice::StdioPipe => {
+                let (pipe_sink, bridge) =
+                    spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+                (
+                    Box::new(pipe_sink),
+                    bridge,
+                    DecoderBackendKind::VideoToolbox,
+                )
+            }
+            RenderSinkChoice::LinuxWindow => {
+                let (linux_sink, bridge) = spawn_linux_window_with_input(
+                    config,
+                    window_title,
+                    &mut session,
+                    input_active,
+                )?;
+                let hw_decoders =
+                    crate::sink::probe_linux_gst_hw_decoders_for_codec(negotiated_codec);
+                let backend = select_linux_passthrough_decoder_backend(&hw_decoders);
+                (Box::new(linux_sink), bridge, backend)
+            }
+            _ => {
+                let (mac_sink, bridge) = spawn_macos_window_with_input(
+                    config,
+                    window_title,
+                    &mut session,
+                    input_active,
+                )?;
+                (Box::new(mac_sink), bridge, DecoderBackendKind::VideoToolbox)
+            }
+        };
         let dimensions =
             VideoDimensions::new(session.video_params().width, session.video_params().height)?;
         return run_client_stream_inner(
             session,
             ClientDecodeStage::EncodedPassthrough {
-                backend: DecoderBackendKind::VideoToolbox,
+                backend: passthrough_backend,
                 dimensions,
             },
-            Box::new(mac_sink),
+            sink,
             ClientStreamOptions {
-                mode: "client",
+                mode,
                 max_frames: config.max_frames,
                 warnings: Vec::new(),
                 shutdown,
@@ -3541,19 +5118,29 @@ pub async fn run_client_cli(
     }
 
     let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
-    let decoder = build_decoder(config.decoder, dims)?;
+    let decoder = build_decoder_with_format_and_codec(
+        config.decoder,
+        dims,
+        PixelFormat::Bgra8,
+        session.negotiated().codec,
+    )?;
     let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
     {
         RenderSinkChoice::Headless => (Box::new(HeadlessBenchSink::new()), None),
         RenderSinkChoice::MacOsWindow => {
             let (mac_sink, bridge) =
-                spawn_macos_window_with_input(config, &mut session, input_active)?;
+                spawn_macos_window_with_input(config, window_title, &mut session, input_active)?;
             (Box::new(mac_sink), bridge)
         }
         RenderSinkChoice::LinuxWindow => {
             let (linux_sink, bridge) =
-                spawn_linux_window_with_input(config, &mut session, input_active)?;
+                spawn_linux_window_with_input(config, window_title, &mut session, input_active)?;
             (Box::new(linux_sink), bridge)
+        }
+        RenderSinkChoice::StdioPipe => {
+            let (pipe_sink, bridge) =
+                spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+            (Box::new(pipe_sink), bridge)
         }
     };
 
@@ -3562,7 +5149,7 @@ pub async fn run_client_cli(
         ClientDecodeStage::Decode(decoder),
         sink,
         ClientStreamOptions {
-            mode: "client",
+            mode,
             max_frames: config.max_frames,
             warnings: Vec::new(),
             shutdown,
@@ -4349,6 +5936,8 @@ async fn run_click_latency_bench_loopback(
             video: video_params,
             max_frames: 0,
             warnings: Vec::new(),
+            quality_profile: QualityProfile::Auto,
+            initial_bitrate_kbps: None,
         },
         host_injector,
         Some(host_stop_rx),
@@ -5037,7 +6626,7 @@ mod tests {
         };
         let mut abr = LiveHostAbrState::new(30_000, base_stats);
 
-        // Severe keyframe request burst + 10% packet loss triggers immediate steep backoff.
+        // Severe keyframe request burst + 10% packet loss triggers gentle -22% backoff.
         let congested = HostTransportStats {
             sent_packets: 200,
             lost_packets: 20,
@@ -5048,7 +6637,7 @@ mod tests {
             .update(congested, 2)
             .expect("congestion must trigger bitrate backoff");
         assert_eq!(prev, 30_000);
-        assert!(next <= 19_500);
+        assert!(next <= 23_400);
         assert!(loss_pct >= 9.9);
         assert_eq!(delta_kf, 2);
 
@@ -5081,5 +6670,131 @@ mod tests {
         assert!(next_up <= 30_000);
         assert!((loss_up - 0.0).abs() < 1e-6);
         assert_eq!(kf_up, 0);
+    }
+
+    #[test]
+    fn live_host_abr_preserves_proportional_floor_and_ignores_clean_non_network_state() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(8),
+            cwnd_bytes: 512_000,
+            sent_packets: 100,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 2 * 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(48_000, base_stats);
+        assert_eq!(abr.min_bitrate_kbps, 8_000);
+
+        // Clean network link with 0 network keyframe requests (e.g. client backpressure filtered out)
+        // must keep full 48 Mbps bitrate untouched.
+        let clean = HostTransportStats {
+            sent_packets: 400,
+            ..base_stats
+        };
+        assert!(abr.update(clean, 0).is_none());
+        assert_eq!(abr.current_bitrate_kbps, 48_000);
+    }
+
+    #[test]
+    fn live_host_abr_enforces_one_interval_backoff_cooldown() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(12),
+            cwnd_bytes: 512_000,
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 2 * 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(30_000, base_stats);
+
+        // Tick 1: mild congestion (-12% -> 26_400) sets 1-interval cooldown.
+        let mild_1 = HostTransportStats {
+            sent_packets: 100,
+            lost_packets: 2,
+            congestion_events: 1,
+            ..base_stats
+        };
+        let (prev1, next1, _, _) = abr
+            .update(mild_1, 1)
+            .expect("first mild congestion tick must back off");
+        assert_eq!(prev1, 30_000);
+        assert_eq!(next1, 26_400);
+
+        // Tick 2: consecutive congestion tick is absorbed by the 1-interval cooldown.
+        let mild_2 = HostTransportStats {
+            sent_packets: 200,
+            lost_packets: 12,
+            congestion_events: 3,
+            ..base_stats
+        };
+        assert!(
+            abr.update(mild_2, 3).is_none(),
+            "cooldown must prevent back-to-back double backoff"
+        );
+        assert_eq!(abr.current_bitrate_kbps(), 26_400);
+
+        // Tick 3: persistent congestion after cooldown expires backs off again (-22% severe).
+        let severe_3 = HostTransportStats {
+            sent_packets: 300,
+            lost_packets: 22,
+            congestion_events: 5,
+            ..base_stats
+        };
+        let (prev3, next3, _, _) = abr
+            .update(severe_3, 5)
+            .expect("persistent congestion after cooldown must back off again");
+        assert_eq!(prev3, 26_400);
+        assert_eq!(next3, (26_400 * 78) / 100);
+    }
+
+    #[test]
+    fn keyframe_throttle_allows_100ms_normal_and_widens_to_250ms_during_storm() {
+        let mut throttle = KeyframeThrottle::new();
+        let t0 = Instant::now();
+
+        // First 4 keyframes at 100 ms spacing all succeed.
+        assert!(throttle.allow_and_record(t0));
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(80)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(100)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(200)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(300)));
+
+        // Now 4 keyframes have been forced within the last 1000 ms -> storm guard widens to 250 ms.
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(450)));
+        assert!(!throttle.allow_and_record(t0 + Duration::from_millis(549)));
+        assert!(throttle.allow_and_record(t0 + Duration::from_millis(550)));
+
+        // Once older entries expire outside the 1000 ms window, normal 100 ms spacing resumes.
+        let t_later = t0 + Duration::from_millis(1_400);
+        assert!(throttle.allow_and_record(t_later));
+        assert!(throttle.allow_and_record(t_later + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn macos_encoded_codec_request_uses_auto_when_prefer_hevc_within_4096() {
+        assert_eq!(
+            select_macos_encoded_codec_request(true, 2560, 1440),
+            (None, Codec::Hevc)
+        );
+        assert_eq!(
+            select_macos_encoded_codec_request(true, 4096, 4096),
+            (None, Codec::Hevc)
+        );
+        assert_eq!(
+            select_macos_encoded_codec_request(true, 5120, 1440),
+            (Some(DirectVideoCodec::Hevc), Codec::Hevc)
+        );
+        assert_eq!(
+            select_macos_encoded_codec_request(false, 5120, 1440),
+            (Some(DirectVideoCodec::Hevc), Codec::Hevc)
+        );
+        assert_eq!(
+            select_macos_encoded_codec_request(false, 2560, 1440),
+            (Some(DirectVideoCodec::H264), Codec::H264)
+        );
+        assert_eq!(
+            direct_encoder_backend_kind(DirectEncoderKind::VideoToolbox),
+            EncoderBackendKind::VideoToolbox
+        );
     }
 }

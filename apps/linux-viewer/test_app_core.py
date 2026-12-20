@@ -1,0 +1,1092 @@
+"""Unit tests for Quickmote's Linux desktop application core (zero-GTK stdlib)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import app_core
+from app_core import (
+    AppCliConfig,
+    AppCoreError,
+    AppLocalization,
+    AppSettings,
+    CliCommandBuilder,
+    DeviceEntry,
+    DiagnosticsSnapshot,
+    HostEvent,
+    PairAcceptResult,
+    PairChallengeView,
+    PairRemoteResult,
+    QrPairingInfo,
+    StatusSnapshot,
+    TailscaleSummary,
+    is_loopback_address,
+    load_settings,
+    normalize_remote_address,
+    parse_app_cli_args,
+    parse_devices_json,
+    parse_diagnostics_json,
+    parse_host_event_line,
+    parse_pair_accept_json,
+    parse_pair_challenge_json,
+    parse_pair_remote_json,
+    parse_qr_pairing_uri,
+    parse_status_json,
+    resolve_quickmote_binary,
+    run_self_test,
+    save_settings,
+    split_and_filter_devices,
+)
+
+
+def _sample_tailnet_addr(host_octet: int = 20, port: int = 4433) -> str:
+    """Dynamically constructs a synthetic CGNAT address for offline tests."""
+    return f"{100}.{64}.10.{host_octet}:{port}"
+
+
+SAMPLE_FP_PLAIN = "0123456789abcdef" * 4
+SAMPLE_FP_COLON = ":".join(
+    SAMPLE_FP_PLAIN[i : i + 2].upper() for i in range(0, len(SAMPLE_FP_PLAIN), 2)
+)
+
+
+class TestDeviceParsers(unittest.TestCase):
+    """Tests for DeviceEntry, devices JSON parsing, and Favorites/Other filtering."""
+
+    def test_parse_devices_json_full_payload(self) -> None:
+        addr_mac = _sample_tailnet_addr(12, 4433)
+        addr_linux = _sample_tailnet_addr(34, 4433)
+        payload = {
+            "schema_version": 1,
+            "command": "devices",
+            "action": "list",
+            "count": 2,
+            "devices": [
+                {
+                    "device_id": "qm-mac-01",
+                    "name": "Mac Studio",
+                    "address": addr_mac,
+                    "paired": True,
+                    "favorite": True,
+                    "online": True,
+                    "connection_type": "direct",
+                    "permissions": "view,control,clipboard",
+                    "can_connect": True,
+                    "can_wake": False,
+                },
+                {
+                    "device_id": "qm-ubu-02",
+                    "name": "Ubuntu Lab",
+                    "address": addr_linux,
+                    "paired": False,
+                    "favorite": False,
+                    "online": False,
+                    "connection_type": "relayed",
+                    "permissions": None,
+                    "can_connect": False,
+                    "can_wake": False,
+                },
+            ],
+        }
+
+        devices = parse_devices_json(json.dumps(payload))
+        self.assertEqual(len(devices), 2)
+
+        mac = devices[0]
+        self.assertIsInstance(mac, DeviceEntry)
+        self.assertEqual(mac.device_id, "qm-mac-01")
+        self.assertEqual(mac.name, "Mac Studio")
+        self.assertEqual(mac.address, addr_mac)
+        self.assertTrue(mac.paired)
+        self.assertTrue(mac.favorite)
+        self.assertTrue(mac.online)
+        self.assertEqual(mac.connection_type, "direct")
+        self.assertEqual(mac.permissions, "view,control,clipboard")
+        self.assertEqual(mac.permission_set(), frozenset({"view", "control", "clipboard"}))
+        self.assertTrue(mac.has_permission("control"))
+        self.assertTrue(mac.can_connect)
+        self.assertFalse(mac.can_wake)
+
+        ubu = devices[1]
+        self.assertIsNone(ubu.permissions)
+        self.assertEqual(ubu.permission_set(), frozenset())
+        self.assertFalse(ubu.has_permission("view"))
+
+    def test_parse_devices_json_rejects_malformed_input(self) -> None:
+        with self.assertRaises(AppCoreError):
+            parse_devices_json("{not valid json")
+        with self.assertRaises(AppCoreError):
+            parse_devices_json(json.dumps({"devices": "not-a-list"}))
+        with self.assertRaises(AppCoreError):
+            parse_devices_json(json.dumps({"devices": [{"device_id": 123}]}))
+
+    def test_split_and_filter_devices(self) -> None:
+        addr_a = _sample_tailnet_addr(1, 4433)
+        addr_b = _sample_tailnet_addr(2, 4433)
+        addr_c = _sample_tailnet_addr(3, 4433)
+        entries = [
+            DeviceEntry("id-1", "MacBook Pro", addr_a, True, True, True, "direct", "view,control", True, False),
+            DeviceEntry("id-2", "Workstation", addr_b, True, False, True, "relayed", "view", True, False),
+            DeviceEntry("id-3", "Media Mac", addr_c, False, False, False, "manual", None, False, False),
+        ]
+
+        favs, others = split_and_filter_devices(entries, "")
+        self.assertEqual([d.device_id for d in favs], ["id-1"])
+        self.assertEqual([d.device_id for d in others], ["id-2", "id-3"])
+
+        favs_mac, others_mac = split_and_filter_devices(entries, "mac")
+        self.assertEqual([d.device_id for d in favs_mac], ["id-1"])
+        self.assertEqual([d.device_id for d in others_mac], ["id-3"])
+
+        favs_rel, others_rel = split_and_filter_devices(entries, "RELAYED")
+        self.assertEqual(favs_rel, [])
+        self.assertEqual([d.device_id for d in others_rel], ["id-2"])
+
+    def test_device_filters_preserve_live_sessions_and_search_fields(self) -> None:
+        live = DeviceEntry(
+            "test", "Łódź", "192.0.2.1:4433", True, True, False, "relayed", "view", True, False
+        )
+        online = DeviceEntry(
+            "online", "Laptop", None, False, False, True, "direct", None, False, False
+        )
+        entries = [online, live]
+        self.assertEqual(split_and_filter_devices(entries, online_only=True), ([], [online]))
+        self.assertEqual(
+            split_and_filter_devices(entries, online_only=True, active_ids={"test"}),
+            ([live], [online]),
+        )
+        for needle in (" łÓDŹ ", "TEST", "192.0.2.", "RELAYED", "VIEW"):
+            self.assertEqual(split_and_filter_devices(entries, needle), ([live], []))
+        self.assertEqual(split_and_filter_devices(entries, "missing"), ([], []))
+        self.assertEqual(split_and_filter_devices(entries, "  "), ([live], [online]))
+
+
+class TestStatusPairAndDiagnosticsParsers(unittest.TestCase):
+    """Tests for StatusSnapshot, PairChallengeView, PairAcceptResult, and DiagnosticsSnapshot."""
+
+    def test_parse_status_json_initialized_and_uninitialized(self) -> None:
+        raw_init = json.dumps(
+            {
+                "schema_version": 1,
+                "command": "status",
+                "device_id": "qm-dev-abc",
+                "fingerprint": SAMPLE_FP_COLON,
+                "storage_mode": "persistent",
+                "paired_devices_active": 3,
+                "active_sessions": 1,
+                "tailscale": {
+                    "available": True,
+                    "status": "available",
+                    "peer_count": 4,
+                    "online_peers": 2,
+                    "direct_peers": 2,
+                    "relayed_peers": 0,
+                },
+            }
+        )
+        status = parse_status_json(raw_init)
+        self.assertIsInstance(status, StatusSnapshot)
+        self.assertEqual(status.device_id, "qm-dev-abc")
+        self.assertEqual(status.fingerprint, SAMPLE_FP_COLON)
+        self.assertEqual(status.storage_mode, "persistent")
+        self.assertEqual(status.paired_devices_active, 3)
+        self.assertEqual(status.active_sessions, 1)
+        self.assertIsInstance(status.tailscale, TailscaleSummary)
+        self.assertTrue(status.tailscale.available)
+        self.assertEqual(status.tailscale.online_peers, 2)
+
+        raw_uninit = json.dumps(
+            {
+                "schema_version": 1,
+                "command": "status",
+                "device_id": None,
+                "fingerprint": None,
+                "storage_mode": "portable",
+                "paired_devices_active": 0,
+                "active_sessions": 0,
+                "tailscale": {
+                    "available": False,
+                    "status": "unavailable",
+                    "peer_count": 0,
+                    "online_peers": 0,
+                    "direct_peers": 0,
+                    "relayed_peers": 0,
+                },
+            }
+        )
+        status_uninit = parse_status_json(raw_uninit)
+        self.assertIsNone(status_uninit.device_id)
+        self.assertIsNone(status_uninit.fingerprint)
+        self.assertEqual(status_uninit.storage_mode, "portable")
+        self.assertFalse(status_uninit.tailscale.available)
+
+    def test_parse_pair_challenge_and_accept_json(self) -> None:
+        addr = _sample_tailnet_addr(44, 4433)
+        qr_uri = f"quickmote://pair?host=qm-host-1&fp={SAMPLE_FP_PLAIN}&code=ABCD-EFGH&addr={addr}&name=Ubuntu%20Desk"
+        challenge = parse_pair_challenge_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "command": "pair",
+                    "action": "generate",
+                    "portable": False,
+                    "host_device_id": "qm-host-1",
+                    "host_name": "Ubuntu Desk",
+                    "host_fingerprint": SAMPLE_FP_COLON,
+                    "code": "ABCD-EFGH",
+                    "qr_uri": qr_uri,
+                    "ttl_secs": 300,
+                    "expires_at_secs": 1700000300,
+                }
+            )
+        )
+        self.assertIsInstance(challenge, PairChallengeView)
+        self.assertEqual(challenge.code, "ABCD-EFGH")
+        self.assertEqual(challenge.ttl_secs, 300)
+        self.assertEqual(challenge.remaining_secs(now_secs=1700000100), 200)
+        self.assertEqual(challenge.remaining_secs(now_secs=1700000999), 0)
+
+        accepted = parse_pair_accept_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "command": "pair",
+                    "action": "accept",
+                    "paired": True,
+                    "confirmation_code": "482910",
+                    "peer_device_id": "qm-peer-9",
+                    "peer_name": "Mac Client",
+                    "peer_fingerprint": SAMPLE_FP_COLON,
+                    "permissions": "view,control,clipboard",
+                }
+            )
+        )
+        self.assertIsInstance(accepted, PairAcceptResult)
+        self.assertTrue(accepted.paired)
+        self.assertEqual(accepted.confirmation_code, "482910")
+        self.assertEqual(accepted.peer_name, "Mac Client")
+
+    def test_parse_pair_remote_json(self) -> None:
+        addr = _sample_tailnet_addr(55, 4433)
+        res = parse_pair_remote_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "command": "pair",
+                    "action": "remote",
+                    "paired": True,
+                    "host_device_id": "qm-host-55",
+                    "host_name": "Mac Studio",
+                    "host_fingerprint": SAMPLE_FP_COLON,
+                    "address": addr,
+                    "permissions": "view,control,clipboard",
+                }
+            )
+        )
+        self.assertIsInstance(res, PairRemoteResult)
+        self.assertTrue(res.paired)
+        self.assertEqual(res.host_device_id, "qm-host-55")
+        self.assertEqual(res.host_name, "Mac Studio")
+        self.assertEqual(res.host_fingerprint, SAMPLE_FP_COLON)
+        self.assertEqual(res.address, addr)
+        self.assertEqual(res.permissions, "view,control,clipboard")
+
+        with self.assertRaises(AppCoreError):
+            parse_pair_remote_json("{bad json")
+
+    def test_parse_diagnostics_json(self) -> None:
+        diag = parse_diagnostics_json(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "command": "diagnostics",
+                    "platform": "linux-x86_64",
+                    "encoder_capabilities": ["h264_vaapi", "libx264"],
+                    "decoder_capabilities": ["h264_vaapi", "software"],
+                    "tailscale": {
+                        "available": True,
+                        "status": "available",
+                        "peer_count": 3,
+                        "online_peers": 2,
+                        "direct_peers": 1,
+                        "relayed_peers": 1,
+                    },
+                    "process_rss_mb": 24.5,
+                    "binary_size_mb": 12.75,
+                    "paired_devices_active": 2,
+                }
+            )
+        )
+        self.assertIsInstance(diag, DiagnosticsSnapshot)
+        self.assertEqual(diag.platform, "linux-x86_64")
+        self.assertEqual(diag.encoder_capabilities, ("h264_vaapi", "libx264"))
+        self.assertEqual(diag.decoder_capabilities, ("h264_vaapi", "software"))
+        self.assertAlmostEqual(diag.process_rss_mb or 0.0, 24.5)
+        self.assertAlmostEqual(diag.binary_size_mb, 12.75)
+        self.assertEqual(diag.paired_devices_active, 2)
+
+
+class TestQrPairingUriParser(unittest.TestCase):
+    """Tests for quickmote://pair?... QR URI parsing."""
+
+    def test_parse_valid_qr_pairing_uri_with_encoded_name(self) -> None:
+        addr = _sample_tailnet_addr(55, 4433)
+        uri = (
+            f"quickmote://pair?host=qm-mac-host&fp={SAMPLE_FP_PLAIN}"
+            f"&code=WXYZ-2345&addr={addr.replace(':', '%3A')}&name=Marcin%20MacBook%20Pro"
+        )
+        parsed = parse_qr_pairing_uri(uri)
+        self.assertIsInstance(parsed, QrPairingInfo)
+        self.assertEqual(parsed.host_device_id, "qm-mac-host")
+        self.assertEqual(parsed.host_fingerprint, SAMPLE_FP_PLAIN)
+        self.assertEqual(parsed.code, "WXYZ-2345")
+        self.assertEqual(parsed.host_addr, addr)
+        self.assertEqual(parsed.host_name, "Marcin MacBook Pro")
+
+    def test_parse_valid_qr_pairing_uri_without_name_and_with_colon_fp(self) -> None:
+        uri = (
+            f"  quickmote://pair?host=dev-1&fp={SAMPLE_FP_COLON}"
+            "&code=2345-6789&addr=127.0.0.1%3A4433  "
+        )
+        parsed = parse_qr_pairing_uri(uri)
+        self.assertIsNone(parsed.host_name)
+        self.assertEqual(parsed.host_addr, "127.0.0.1:4433")
+        self.assertEqual(parsed.host_fingerprint, SAMPLE_FP_COLON)
+
+    def test_parse_qr_pairing_uri_rejects_invalid_inputs(self) -> None:
+        for bad in (
+            "",
+            "https://example.com/pair?host=a&fp=b&code=c&addr=d",
+            "quickmote://pair?host=a&code=2345-6789&addr=127.0.0.1:4433",  # missing fp
+            f"quickmote://pair?host=a&fp=deadbeef&code=2345-6789&addr=127.0.0.1:4433",  # bad fp len
+            f"quickmote://pair?host=a&fp={SAMPLE_FP_PLAIN}&addr=127.0.0.1:4433",  # missing code
+            f"quickmote://pair?host=a&fp={SAMPLE_FP_PLAIN}&code=2345-6789",  # missing addr
+            "quickmote://pair?malformed_pair_without_equals",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AppCoreError):
+                    parse_qr_pairing_uri(bad)
+
+
+class TestHostEventParser(unittest.TestCase):
+    """Tests for QUICKMOTE_HOST_EVENT stderr line parsing."""
+
+    def test_parse_all_host_events(self) -> None:
+        ev_ready = parse_host_event_line(
+            f"QUICKMOTE_HOST_EVENT ready port=4433 fingerprint={SAMPLE_FP_COLON}\n"
+        )
+        self.assertEqual(
+            ev_ready,
+            HostEvent(kind="ready", port=4433, fingerprint=SAMPLE_FP_COLON),
+        )
+
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT connected"),
+            HostEvent(kind="connected"),
+        )
+        self.assertEqual(
+            parse_host_event_line(
+                "QUICKMOTE_HOST_EVENT connected pipeline=direct-gst:nvenc-cuda codec=hevc resolution=5120x1440 hw=true"
+            ),
+            HostEvent(kind="connected"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT disconnected"),
+            HostEvent(kind="disconnected"),
+        )
+        self.assertEqual(
+            parse_host_event_line(
+                "QUICKMOTE_HOST_EVENT rejected reason=access denied: revoked peer"
+            ),
+            HostEvent(kind="rejected", reason="access denied: revoked peer"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer=MacBook Pro\n"),
+            HostEvent(kind="paired", detail="MacBook Pro"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer=ubuntu-client"),
+            HostEvent(kind="paired", detail="ubuntu-client"),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired peer="),
+            HostEvent(kind="paired", detail=None),
+        )
+        self.assertEqual(
+            parse_host_event_line("QUICKMOTE_HOST_EVENT paired"),
+            HostEvent(kind="paired", detail=None),
+        )
+
+    def test_ignores_non_event_stderr_lines(self) -> None:
+        self.assertIsNone(parse_host_event_line("Listening on port 4433"))
+        self.assertIsNone(parse_host_event_line(""))
+        self.assertIsNone(parse_host_event_line("QUICKMOTE_HOST_EVENT unknown_event"))
+
+
+class TestAppSettingsPersistence(unittest.TestCase):
+    """Tests for AppSettings serialization, 0600 file permissions, and portable mode."""
+
+    def test_save_and_load_settings_with_0600_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "quickmote-cfg"
+            settings = AppSettings(
+                lang="pl",
+                host_port=4444,
+                cursor_mode="embedded",
+                input_mode="physical",
+                portable=False,
+                allow_loopback=True,
+                host_fps=60,
+                reconnect_window_secs=120,
+            )
+            saved_path = save_settings(settings, config_dir=cfg_dir)
+            self.assertIsNotNone(saved_path)
+            assert saved_path is not None
+            self.assertEqual(saved_path, cfg_dir / "gui-settings.json")
+            self.assertTrue(saved_path.is_file())
+
+            mode = stat.S_IMODE(os.stat(saved_path).st_mode)
+            self.assertEqual(mode, 0o600)
+
+            loaded = load_settings(config_dir=cfg_dir)
+            self.assertEqual(loaded, settings)
+
+    def test_portable_mode_writes_zero_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "should-not-exist"
+            settings = AppSettings(lang="pl", portable=True)
+            saved_path = save_settings(settings, config_dir=cfg_dir)
+            self.assertIsNone(saved_path)
+            self.assertFalse(cfg_dir.exists())
+
+            # Also when explicit portable=True override is passed even if settings.portable is False
+            saved_override = save_settings(
+                AppSettings(lang="en", portable=False),
+                config_dir=cfg_dir,
+                portable=True,
+            )
+            self.assertIsNone(saved_override)
+            self.assertFalse(cfg_dir.exists())
+
+    def test_load_settings_returns_defaults_on_missing_or_corrupt_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp)
+            self.assertEqual(load_settings(config_dir=cfg_dir), AppSettings())
+
+            (cfg_dir / "gui-settings.json").write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(load_settings(config_dir=cfg_dir), AppSettings())
+
+    def test_settings_quality_profile_resolution_scale_and_bitrate_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "qm-m7-cfg"
+
+            # Legacy JSON without quality_profile / resolution_scale / max_bitrate_kbps loads cleanly
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            legacy_json = {
+                "lang": "pl",
+                "host_port": 4433,
+                "cursor_mode": "local",
+                "input_mode": "auto-translate",
+                "portable": False,
+                "allow_loopback": False,
+                "host_fps": 60,
+                "reconnect_window_secs": 120,
+            }
+            (cfg_dir / "gui-settings.json").write_text(
+                json.dumps(legacy_json), encoding="utf-8"
+            )
+            loaded_legacy = load_settings(config_dir=cfg_dir)
+            self.assertEqual(loaded_legacy.lang, "pl")
+            self.assertEqual(loaded_legacy.quality_profile, "auto")
+            self.assertEqual(loaded_legacy.resolution_scale, "auto")
+            self.assertIsNone(loaded_legacy.max_bitrate_kbps)
+
+            # Invalid values fall back to safe defaults
+            invalid_settings = AppSettings.from_dict(
+                {
+                    "quality_profile": "turbo-invalid",
+                    "resolution_scale": "200",
+                    "max_bitrate_kbps": -500,
+                }
+            )
+            self.assertEqual(invalid_settings.quality_profile, "auto")
+            self.assertEqual(invalid_settings.resolution_scale, "auto")
+            self.assertIsNone(invalid_settings.max_bitrate_kbps)
+
+            bool_bitrate = AppSettings.from_dict({"max_bitrate_kbps": True})
+            self.assertIsNone(bool_bitrate.max_bitrate_kbps)
+
+            # Round-trip save & load with valid M7 settings
+            custom = AppSettings(
+                lang="en",
+                host_port=4455,
+                cursor_mode="embedded",
+                input_mode="physical",
+                portable=False,
+                allow_loopback=True,
+                host_fps=60,
+                reconnect_window_secs=120,
+                quality_profile="coding",
+                resolution_scale="75",
+                max_bitrate_kbps=25000,
+            )
+            save_settings(custom, config_dir=cfg_dir)
+            reloaded = load_settings(config_dir=cfg_dir)
+            self.assertEqual(reloaded, custom)
+
+
+class TestAppLocalization(unittest.TestCase):
+    """Tests for complete English and Polish UI string dictionaries."""
+
+    def test_en_and_pl_have_identical_non_empty_keys(self) -> None:
+        en = AppLocalization.for_language("en")
+        pl = AppLocalization.for_language("pl")
+
+        self.assertEqual(en.lang, "en")
+        self.assertEqual(pl.lang, "pl")
+        self.assertEqual(set(en.strings.keys()), set(pl.strings.keys()))
+        self.assertGreaterEqual(len(en.strings), 60)
+
+        for key in en.strings:
+            self.assertTrue(en.strings[key].strip(), f"Empty EN string for {key}")
+            self.assertTrue(pl.strings[key].strip(), f"Empty PL string for {key}")
+
+        # Verify distinct Polish localization for key labels
+        self.assertNotEqual(en.t("tab_devices"), pl.t("tab_devices"))
+        self.assertNotEqual(en.t("tab_settings"), pl.t("tab_settings"))
+        self.assertNotEqual(en.t("btn_connect"), pl.t("btn_connect"))
+        self.assertNotEqual(en.t("wake_planned_tooltip"), pl.t("wake_planned_tooltip"))
+
+        # Verify 1-step pairing and paired host event EN/PL strings
+        self.assertEqual(en.t("btn_pair_device"), "Pair")
+        self.assertEqual(pl.t("btn_pair_device"), "Paruj")
+        self.assertEqual(en.t("host_event_paired_generic"), "Paired new client")
+        self.assertEqual(pl.t("host_event_paired_generic"), "Sparowano nowego klienta")
+        self.assertIn("Paired new client", en.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", en.t("host_event_paired", peer="Mac"))
+        self.assertIn("Sparowano nowego klienta", pl.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", pl.t("host_event_paired", peer="Mac"))
+        self.assertIn("Mac", en.t("dialog_pair_remote_instructions", name="Mac"))
+        self.assertIn("Mac", pl.t("dialog_pair_remote_instructions", name="Mac"))
+        self.assertTrue(en.t("dialog_pair_remote_code_placeholder").strip())
+        self.assertTrue(pl.t("dialog_pair_remote_code_placeholder").strip())
+
+    def test_unknown_language_falls_back_to_english(self) -> None:
+        loc = AppLocalization.for_language("de")
+        self.assertEqual(loc.lang, "en")
+
+
+class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
+    """Tests for quickmote-m2 binary resolution and exact CLI command construction."""
+
+    def test_resolve_quickmote_binary_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            rel_bin = repo / "target" / "release" / "quickmote-m2"
+            dbg_bin = repo / "target" / "debug" / "quickmote-m2"
+            env_bin = Path(tmp) / "custom-quickmote-m2"
+            path_bin = Path(tmp) / "path-quickmote-m2"
+
+            for p in (rel_bin, dbg_bin, env_bin, path_bin):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.chmod(p, 0o755)
+
+            # 1. QUICKMOTE_BIN wins
+            self.assertEqual(
+                resolve_quickmote_binary(
+                    env={"QUICKMOTE_BIN": str(env_bin)},
+                    repo_root=repo,
+                    which_fn=lambda _: str(path_bin),
+                ),
+                env_bin,
+            )
+
+            # 2. release wins over debug & PATH
+            self.assertEqual(
+                resolve_quickmote_binary(
+                    env={},
+                    repo_root=repo,
+                    which_fn=lambda _: str(path_bin),
+                ),
+                rel_bin,
+            )
+
+            # 3. debug wins over PATH when release missing
+            rel_bin.unlink()
+            self.assertEqual(
+                resolve_quickmote_binary(
+                    env={},
+                    repo_root=repo,
+                    which_fn=lambda _: str(path_bin),
+                ),
+                dbg_bin,
+            )
+
+            # 4. PATH fallback
+            dbg_bin.unlink()
+            self.assertEqual(
+                resolve_quickmote_binary(
+                    env={},
+                    repo_root=repo,
+                    which_fn=lambda _: str(path_bin),
+                ),
+                path_bin,
+            )
+
+            # 5. None if unavailable everywhere
+            self.assertIsNone(
+                resolve_quickmote_binary(env={}, repo_root=repo, which_fn=lambda _: None)
+            )
+
+    def test_is_loopback_address(self) -> None:
+        self.assertTrue(is_loopback_address("127.0.0.1:4433"))
+        self.assertTrue(is_loopback_address("[::1]:4433"))
+        self.assertTrue(is_loopback_address("::1"))
+        self.assertTrue(is_loopback_address("localhost:4433"))
+        self.assertFalse(is_loopback_address(_sample_tailnet_addr(10, 4433)))
+        self.assertFalse(is_loopback_address("192.0.2.10:4433"))
+
+    def test_normalize_remote_address(self) -> None:
+        bare_tailnet = f"{100}.{64}.10.22"
+        self.assertEqual(normalize_remote_address(bare_tailnet), f"{bare_tailnet}:4433")
+        self.assertEqual(normalize_remote_address(f"{bare_tailnet}:5555"), f"{bare_tailnet}:5555")
+        self.assertEqual(normalize_remote_address("127.0.0.1"), "127.0.0.1:4433")
+        self.assertEqual(normalize_remote_address("::1"), "[::1]:4433")
+        self.assertEqual(normalize_remote_address("[::1]"), "[::1]:4433")
+        self.assertEqual(normalize_remote_address("[::1]:5432"), "[::1]:5432")
+        self.assertEqual(normalize_remote_address("localhost"), "localhost:4433")
+        self.assertEqual(normalize_remote_address(""), "")
+
+    def test_command_builder_pair_remote(self) -> None:
+        bare_tailnet = f"{100}.{64}.10.88"
+        addr_with_port = _sample_tailnet_addr(88, 5443)
+        builder = CliCommandBuilder(
+            binary="/opt/quickmote-m2",
+            config_dir="/tmp/qm-cfg",
+            viewer_bin="/opt/quickmote_linux_viewer.py",
+        )
+
+        # Bare Tailscale IP auto-appends :4433 and does not include --allow-loopback
+        self.assertEqual(
+            builder.pair_remote(remote_address=bare_tailnet, code="ABCD-EFGH"),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--remote",
+                f"{bare_tailnet}:4433",
+                "--code",
+                "ABCD-EFGH",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+
+        # Full options with custom port and explicit allow_loopback=True
+        self.assertEqual(
+            builder.pair_remote(
+                remote_address=addr_with_port,
+                code=" WXYZ-2345 ",
+                client_name="Ubuntu Laptop",
+                peer_name="Mac Studio",
+                expected_fingerprint=SAMPLE_FP_PLAIN,
+                favorite=True,
+                allow_loopback=True,
+            ),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--remote",
+                addr_with_port,
+                "--code",
+                "WXYZ-2345",
+                "--name",
+                "Ubuntu Laptop",
+                "--peer-name",
+                "Mac Studio",
+                "--fingerprint",
+                SAMPLE_FP_PLAIN,
+                "--favorite",
+                "--allow-loopback",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+
+        # Loopback IPv4 without port auto-appends :4433 and --allow-loopback
+        loop_v4 = builder.pair_remote(remote_address="127.0.0.1", code="1234-5678")
+        self.assertIn("127.0.0.1:4433", loop_v4)
+        self.assertIn("--allow-loopback", loop_v4)
+
+        # Loopback IPv6 without port auto-brackets and appends :4433 and --allow-loopback
+        loop_v6 = builder.pair_remote(remote_address="::1", code="1234-5678")
+        self.assertIn("[::1]:4433", loop_v6)
+        self.assertIn("--allow-loopback", loop_v6)
+
+    def test_command_builder_all_subcommands(self) -> None:
+        addr = _sample_tailnet_addr(77, 4433)
+        builder = CliCommandBuilder(
+            binary="/opt/quickmote-m2",
+            config_dir="/tmp/qm-cfg",
+            viewer_bin="/opt/quickmote_linux_viewer.py",
+        )
+
+        self.assertEqual(
+            builder.devices_list_cmd(),
+            ["/opt/quickmote-m2", "devices", "--config-dir", "/tmp/qm-cfg", "--json"],
+        )
+        self.assertEqual(
+            builder.devices_add_cmd(
+                name="Mac Host",
+                addr=addr,
+                fingerprint=SAMPLE_FP_PLAIN,
+                permissions=["view", "control", "clipboard"],
+                favorite=True,
+            ),
+            [
+                "/opt/quickmote-m2",
+                "devices",
+                "--add",
+                "Mac Host",
+                "--addr",
+                addr,
+                "--fingerprint",
+                SAMPLE_FP_PLAIN,
+                "--permissions",
+                "view,control,clipboard",
+                "--favorite",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.devices_set_permissions_cmd("dev-1", ["view", "clipboard"]),
+            [
+                "/opt/quickmote-m2",
+                "devices",
+                "--set-permissions",
+                "dev-1",
+                "view,clipboard",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.devices_set_favorite_cmd("dev-1", True),
+            [
+                "/opt/quickmote-m2",
+                "devices",
+                "--favorite-set",
+                "dev-1",
+                "true",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.devices_revoke_cmd("dev-1"),
+            [
+                "/opt/quickmote-m2",
+                "devices",
+                "--revoke",
+                "dev-1",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.pair_generate_cmd(
+                host_name="Ubuntu Desk",
+                addr=addr,
+                ttl_secs=300,
+                portable=True,
+            ),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--name",
+                "Ubuntu Desk",
+                "--addr",
+                addr,
+                "--ttl-secs",
+                "300",
+                "--portable",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.pair_accept_cmd(
+                code="ABCD-EFGH",
+                peer_name="Mac Client",
+                peer_fingerprint=SAMPLE_FP_COLON,
+                permissions="view,control,clipboard",
+            ),
+            [
+                "/opt/quickmote-m2",
+                "pair",
+                "--accept-code",
+                "ABCD-EFGH",
+                "--peer-name",
+                "Mac Client",
+                "--peer-fingerprint",
+                SAMPLE_FP_COLON,
+                "--permissions",
+                "view,control,clipboard",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.status_cmd(portable=True),
+            [
+                "/opt/quickmote-m2",
+                "status",
+                "--portable",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+        self.assertEqual(
+            builder.diagnostics_cmd(),
+            ["/opt/quickmote-m2", "diagnostics", "--config-dir", "/tmp/qm-cfg", "--json"],
+        )
+
+        # Host command on tailnet address (no --allow-loopback)
+        self.assertEqual(
+            builder.host_cmd(bind_addr=addr, cursor_mode="local", fps=60),
+            [
+                "/opt/quickmote-m2",
+                "host",
+                "--bind",
+                addr,
+                "--require-trust",
+                "--serve",
+                "--source",
+                "wayland",
+                "--unattended",
+                "--input",
+                "auto",
+                "--encoder",
+                "auto",
+                "--cursor",
+                "local",
+                "--fps",
+                "60",
+                "--config-dir",
+                "/tmp/qm-cfg",
+            ],
+        )
+
+        # Host command on loopback automatically adds --allow-loopback and omits
+        # hardcoded --width/--height/--bitrate-kbps so the host uses native display resolution.
+        host_loop = builder.host_cmd(
+            bind_addr="127.0.0.1:4433", cursor_mode="embedded", fps=60
+        )
+        self.assertIn("--allow-loopback", host_loop)
+        self.assertIn("embedded", host_loop)
+        self.assertNotIn("--width", host_loop)
+        self.assertNotIn("--height", host_loop)
+        self.assertNotIn("--bitrate-kbps", host_loop)
+
+        # Explicit resolution and bitrate overrides are forwarded cleanly when provided.
+        host_custom = builder.host_cmd(
+            bind_addr="127.0.0.1:4433",
+            cursor_mode="local",
+            fps=60,
+            width=3840,
+            height=1080,
+            bitrate_kbps=36000,
+        )
+        self.assertIn("--width", host_custom)
+        self.assertIn("3840", host_custom)
+        self.assertIn("--height", host_custom)
+        self.assertIn("1080", host_custom)
+        self.assertIn("--bitrate-kbps", host_custom)
+        self.assertIn("36000", host_custom)
+        self.assertNotIn("--quality-profile", host_custom)
+        self.assertNotIn("--resolution-scale", host_custom)
+
+        # Non-default quality_profile and resolution_scale are forwarded; defaults are omitted.
+        host_m7 = builder.host_cmd(
+            bind_addr=addr,
+            cursor_mode="local",
+            fps=60,
+            bitrate_kbps=18000,
+            quality_profile="ultra-low-latency",
+            resolution_scale="75",
+        )
+        self.assertIn("--bitrate-kbps", host_m7)
+        self.assertIn("18000", host_m7)
+        self.assertIn("--quality-profile", host_m7)
+        self.assertEqual(host_m7[host_m7.index("--quality-profile") + 1], "ultra-low-latency")
+        self.assertIn("--resolution-scale", host_m7)
+        self.assertEqual(host_m7[host_m7.index("--resolution-scale") + 1], "75")
+
+        host_defaults = builder.host_cmd(
+            bind_addr=addr,
+            quality_profile="auto",
+            resolution_scale="auto",
+            bitrate_kbps=None,
+        )
+        self.assertNotIn("--quality-profile", host_defaults)
+        self.assertNotIn("--resolution-scale", host_defaults)
+        self.assertNotIn("--bitrate-kbps", host_defaults)
+
+        # Connect command
+        self.assertEqual(
+            builder.connect_cmd(
+                target="Mac Studio",
+                lang="pl",
+                input_mode="auto-translate",
+                reconnect_window_secs=120,
+                portable=True,
+                remember_pairing=True,
+                allow_loopback=True,
+            ),
+            [
+                "/opt/quickmote-m2",
+                "connect",
+                "Mac Studio",
+                "--render",
+                "linux-window",
+                "--viewer-bin",
+                "/opt/quickmote_linux_viewer.py",
+                "--lang",
+                "pl",
+                "--input-mode",
+                "auto-translate",
+                "--reconnect-window-secs",
+                "120",
+                "--portable",
+                "--remember-pairing",
+                "--allow-loopback",
+                "--config-dir",
+                "/tmp/qm-cfg",
+            ],
+        )
+
+        # Disconnect command
+        self.assertEqual(
+            builder.disconnect_cmd("Mac Studio"),
+            [
+                "/opt/quickmote-m2",
+                "disconnect",
+                "Mac Studio",
+                "--config-dir",
+                "/tmp/qm-cfg",
+                "--json",
+            ],
+        )
+
+
+class TestAppCliAndSelfTest(unittest.TestCase):
+    """Tests for CLI option parsing, core self-test, and zero-GTK app --self-test."""
+
+    def test_parse_app_cli_args(self) -> None:
+        cfg = parse_app_cli_args(
+            ["--lang", "pl", "--self-test", "--config-dir", "/tmp/qm", "--portable"]
+        )
+        self.assertEqual(
+            cfg,
+            AppCliConfig(
+                lang="pl",
+                self_test=True,
+                config_dir="/tmp/qm",
+                portable=True,
+            ),
+        )
+
+        default_cfg = parse_app_cli_args([])
+        self.assertEqual(default_cfg, AppCliConfig())
+
+    def test_run_self_test_returns_pass_summary(self) -> None:
+        summary = run_self_test()
+        self.assertIn("SELF_TEST_OK", summary)
+
+    def test_app_core_has_zero_gtk_imports(self) -> None:
+        self.assertNotIn("gi", sys.modules)
+        self.assertIsNotNone(app_core)
+
+    def test_linux_app_script_self_test_runs_without_gtk(self) -> None:
+        app_script = Path(__file__).resolve().parent / "quickmote_linux_app.py"
+        if not app_script.exists():
+            self.fail(f"Expected GUI script at {app_script}")
+        proc = subprocess.run(
+            [sys.executable, str(app_script), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
+        self.assertIn("SELF_TEST_OK", proc.stdout)
+
+    def test_extract_error_message_preserves_full_multiline_stderr(self) -> None:
+        import quickmote_linux_app
+
+        proc = subprocess.CompletedProcess(
+            args=["quickmote-m2", "host"],
+            returncode=1,
+            stdout="",
+            stderr="Error: Wayland portal capture failed\nHint: grant ScreenCast permission\n",
+        )
+        msg = quickmote_linux_app._extract_error_message(proc)
+        self.assertIn("Error: Wayland portal capture failed", msg)
+        self.assertIn("Hint: grant ScreenCast permission", msg)
+
+    def test_touchpad_diagnostics_strings_and_formatter_en_pl(self) -> None:
+        import evdev_touchpad as ev
+
+        self.assertEqual(
+            app_core.AppLocalization.for_language("en").t("diag_touchpad_gestures"),
+            "Trackpad Gestures",
+        )
+        self.assertEqual(
+            app_core.AppLocalization.for_language("pl").t("diag_touchpad_gestures"),
+            "Gesty gładzika",
+        )
+
+        perm = ev.TouchpadCaptureStatus(
+            mode="permission-denied",
+            needs_input_group=True,
+            needs_uinput_access=True,
+        )
+        en_text = app_core.format_app_touchpad_status("en", perm)
+        pl_text = app_core.format_app_touchpad_status("pl", perm)
+        self.assertIn("usermod -aG input", en_text)
+        self.assertIn("usermod -aG input", pl_text)
+        self.assertIn("setup-linux-touchpad-udev.sh", en_text)
+        self.assertIn("setup-linux-touchpad-udev.sh", pl_text)
+
+        relogin = ev.TouchpadCaptureStatus(
+            mode="permission-denied",
+            needs_input_group=True,
+            needs_uinput_access=False,
+            in_input_group_pending_relogin=True,
+        )
+        self.assertIn("setup-linux-touchpad-udev.sh", app_core.format_app_touchpad_status("en", relogin))
+        self.assertIn("setup-linux-touchpad-udev.sh", app_core.format_app_touchpad_status("pl", relogin))
+
+        proxy = ev.TouchpadCaptureStatus(mode="uinput-proxy", device_name="ELAN Touchpad")
+        self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("en", proxy))
+        self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("pl", proxy))
+
+
+if __name__ == "__main__":
+    unittest.main()

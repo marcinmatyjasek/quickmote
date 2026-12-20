@@ -1,6 +1,6 @@
-import AppKit
 import Foundation
 import QuickmoteViewerCore
+import QuickmoteViewerUI
 
 private func writeStderr(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
@@ -41,10 +41,5 @@ if options.selfTest {
 }
 
 MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    let delegate = ViewerAppDelegate(options: options)
-    app.delegate = delegate
-    withExtendedLifetime(delegate) {
-        app.run()
-    }
+    QuickmoteViewerEntry.run(options: options)
 }

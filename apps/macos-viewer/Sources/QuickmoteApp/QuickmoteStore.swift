@@ -1,0 +1,847 @@
+import AppKit
+import ApplicationServices
+import Combine
+import CoreGraphics
+import Darwin
+import Foundation
+import QuickmoteAppCore
+import QuickmoteViewerCore
+import QuickmoteViewerUI
+
+/// Errors raised when orchestrating the `quickmote-m2` CLI engine.
+enum QuickmoteEngineError: LocalizedError {
+    case cliNotFound
+    case commandFailed(status: Int32, message: String)
+    case invalidJson(String)
+    case noBindAddress
+
+    var errorDescription: String? {
+        switch self {
+        case .cliNotFound:
+            return "Could not locate quickmote-m2 executable. Build with scripts/build-macos-app.sh or cargo build --release."
+        case .commandFailed(let status, let message):
+            let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? "Command failed with exit code \(status)." : clean
+        case .invalidJson(let detail):
+            return "Unexpected CLI JSON response: \(detail)"
+        case .noBindAddress:
+            return "Tailscale IPv4 address not detected. Enable Tailscale or allow loopback (127.0.0.1) in Settings."
+        }
+    }
+}
+
+/// Raw stdout/stderr result of a short-lived `Process` execution.
+private struct ProcessOutput: Sendable {
+    let exitCode: Int32
+    let stdout: String
+    let stderr: String
+}
+
+/// Central `@MainActor` state store orchestrating `quickmote-m2` CLI commands,
+/// the background `host --serve` listener, and per-device `connect` viewer sessions.
+@MainActor
+final class QuickmoteStore: ObservableObject {
+    @Published var settings: AppSettings {
+        didSet {
+            settings.save()
+        }
+    }
+    @Published var devices: [DeviceEntry] = []
+    @Published var status: StatusResponse?
+    @Published var diagnostics: DiagnosticsResponse?
+    @Published var localTailscaleIp: String?
+    @Published var hostState: HostRuntimeState = .stopped {
+        didSet {
+            if case .error(let detail) = hostState {
+                errorMessage = detail
+            }
+        }
+    }
+    @Published var hostNotice: HostNotice?
+    @Published var activeSessionIds: Set<String> = []
+    @Published var isRefreshing: Bool = false
+    @Published var errorMessage: String?
+    @Published var cliBinaryPath: String?
+    @Published var viewerBinaryPath: String?
+    @Published var permissions: MacPermissionsSnapshot = .unknown
+    @Published private(set) var missingGesturePermission: GesturePermission?
+    @Published var dismissedGesturePermission: GesturePermission?
+
+    private let resolver = BinaryPathResolver()
+    private var hostProcess: Process?
+    private var hostBindIp: String = "127.0.0.1"
+    private var hostStoppingIntentionally: Bool = false
+    private var hostStderrLines: [String] = []
+    private var activeConnections: [String: Process] = [:]
+    private var activeViewers: [String: ViewerSessionWindowController] = [:]
+    private var intentionallyDisconnectedIds: Set<String> = []
+    private var refreshTimer: Timer?
+
+    init(initialLanguage: AppLanguage? = nil) {
+        var loaded = AppSettings.load()
+        if let initialLanguage {
+            loaded.language = initialLanguage
+        }
+        self.settings = loaded
+        self.cliBinaryPath = resolver.resolveQuickmoteCli()
+        self.viewerBinaryPath = resolveEffectiveViewerBinary()
+        refreshPermissions()
+    }
+
+    private func resolveEffectiveViewerBinary() -> String? {
+        resolver.resolveBundledAppViewerBinary(bundleExecutablePath: Bundle.main.executablePath)
+            ?? resolver.resolveViewerBinary()
+    }
+
+    func refreshPermissions() {
+        let updated = MacPermissionsSnapshot(
+            accessibilityGranted: AXIsProcessTrusted(),
+            inputMonitoringGranted: CGPreflightListenEventAccess(),
+            screenRecordingGranted: CGPreflightScreenCaptureAccess()
+        )
+        if let notice = hostNotice, notice.refreshed(from: permissions, to: updated) == nil {
+            hostNotice = nil
+        }
+        permissions = updated
+        for viewer in activeViewers.values {
+            viewer.refreshGestureCapture()
+        }
+    }
+
+    private func updateGesturePermission() {
+        let missing = activeViewers.values.compactMap(\.missingGesturePermission).first
+        if missingGesturePermission != missing {
+            missingGesturePermission = missing
+            dismissedGesturePermission = nil
+        }
+    }
+
+    func requestAccessibilityPermission() {
+        if let url = URL(string: MacPermissionSettingsURL.accessibility) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    func requestInputMonitoringPermission() {
+        if let url = URL(string: MacPermissionSettingsURL.inputMonitoring) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: MacPermissionSettingsURL.screenRecording) {
+            NSWorkspace.shared.open(url)
+        }
+        refreshPermissions()
+    }
+
+    var strings: AppStrings {
+        AppStrings.forLanguage(settings.language)
+    }
+
+    var hostDisplayName: String {
+        if let localized = Host.current().localizedName, !localized.isEmpty {
+            return localized
+        }
+        return ProcessInfo.processInfo.hostName
+    }
+
+    var effectiveBindIp: String? {
+        if let tsIp = localTailscaleIp, !tsIp.isEmpty {
+            return tsIp
+        }
+        if settings.allowLoopback {
+            return "127.0.0.1"
+        }
+        return nil
+    }
+
+    var advertisedHostAddress: String {
+        let ip = localTailscaleIp ?? "127.0.0.1"
+        return "\(ip):\(settings.hostPort)"
+    }
+
+    var favoriteDevices: [DeviceEntry] {
+        devices.filter { $0.favorite }
+    }
+
+    var pairedDevices: [DeviceEntry] {
+        devices.filter { $0.paired }
+    }
+
+    func startAutoRefresh() {
+        refreshAll()
+        refreshTimer?.invalidate()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshAll(silent: true)
+            }
+        }
+    }
+
+    func refreshAll(silent: Bool = false) {
+        cliBinaryPath = resolver.resolveQuickmoteCli()
+        viewerBinaryPath = resolveEffectiveViewerBinary()
+        refreshPermissions()
+
+        if !silent {
+            isRefreshing = true
+        }
+        Task {
+            defer {
+                if !silent {
+                    self.isRefreshing = false
+                }
+            }
+            async let tsIpTask = Self.detectTailscaleIPv4()
+            let detectedIp = await tsIpTask
+            self.localTailscaleIp = detectedIp
+
+            guard cliBinaryPath != nil else {
+                if !silent {
+                    self.errorMessage = QuickmoteEngineError.cliNotFound.localizedDescription
+                }
+                return
+            }
+
+            do {
+                async let devicesResult: DevicesListResponse = runCliJson(
+                    CliCommandBuilder.devicesList()
+                )
+                async let statusResult: StatusResponse = runCliJson(
+                    CliCommandBuilder.status(portable: settings.portableMode)
+                )
+                async let diagResult: DiagnosticsResponse = runCliJson(
+                    CliCommandBuilder.diagnostics()
+                )
+                let (d, s, diag) = try await (devicesResult, statusResult, diagResult)
+                self.devices = d.devices
+                self.status = s
+                self.diagnostics = diag
+                if !silent {
+                    self.errorMessage = nil
+                }
+            } catch {
+                if !silent {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    // MARK: - Host (`host --serve`) lifecycle
+
+    func setHostEnabled(_ enabled: Bool) {
+        if enabled {
+            startHost()
+        } else {
+            stopHost()
+        }
+    }
+
+    func toggleHost() {
+        setHostEnabled(!hostState.isRunning)
+    }
+
+    private func startHost() {
+        guard !hostState.isRunning else { return }
+        guard let cliPath = resolver.resolveQuickmoteCli() else {
+            hostState = .error(QuickmoteEngineError.cliNotFound.localizedDescription)
+            return
+        }
+        guard let bindIp = effectiveBindIp else {
+            hostState = .error(QuickmoteEngineError.noBindAddress.localizedDescription)
+            errorMessage = QuickmoteEngineError.noBindAddress.localizedDescription
+            return
+        }
+
+        hostBindIp = bindIp
+        hostStoppingIntentionally = false
+        hostStderrLines = []
+        hostNotice = nil
+        errorMessage = nil
+        hostState = .starting
+
+        let bindAddress = "\(bindIp):\(settings.hostPort)"
+        let args = CliCommandBuilder.hostServe(
+            bindAddress: bindAddress,
+            cursorMode: settings.cursorMode,
+            fps: settings.hostFps,
+            allowLoopback: settings.allowLoopback,
+            bitrateKbps: settings.maxBitrateKbps,
+            qualityProfile: settings.qualityProfile,
+            resolutionScale: settings.resolutionScale
+        )
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cliPath)
+        process.arguments = args
+
+        let stderrPipe = Pipe()
+        let stdoutPipe = Pipe()
+        process.standardError = stderrPipe
+        process.standardOutput = stdoutPipe
+
+        let lineAccumulator = HostLineBuffer()
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = lineAccumulator.append(data)
+            guard !lines.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for line in lines {
+                    self.handleHostStderrLine(line)
+                }
+            }
+        }
+
+        // Drain stdout so the child process never blocks on a full pipe.
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            }
+        }
+
+        process.terminationHandler = { [weak self] proc in
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            let remainingData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            var trailingLines = lineAccumulator.append(remainingData)
+            trailingLines.append(contentsOf: lineAccumulator.flushRemaining())
+            let exitCode = proc.terminationStatus
+            let reason = proc.terminationReason
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for line in trailingLines {
+                    self.handleHostStderrLine(line)
+                }
+                if self.hostProcess === proc {
+                    self.hostProcess = nil
+                }
+                if self.hostStoppingIntentionally || (reason == .exit && exitCode == 0) {
+                    self.hostState = .stopped
+                } else {
+                    let detail = self.hostStderrLines.isEmpty
+                        ? "Host exited with code \(exitCode)"
+                        : self.hostStderrLines.joined(separator: "\n")
+                    self.hostState = .error(detail)
+                }
+            }
+        }
+
+        do {
+            try process.run()
+            self.hostProcess = process
+        } catch {
+            hostState = .error(error.localizedDescription)
+        }
+    }
+
+    func stopHost() {
+        hostStoppingIntentionally = true
+        hostNotice = nil
+        if let proc = hostProcess {
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGINT)
+            }
+            hostProcess = nil
+        }
+        hostState = .stopped
+    }
+
+    private func handleHostStderrLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let event = HostEventParser.parse(line: trimmed) {
+            switch event {
+            case .ready(let port, let fingerprint):
+                hostState = .listening(address: "\(hostBindIp):\(port)", fingerprint: fingerprint)
+            case .connected:
+                let addr = hostState.listeningAddress ?? "\(hostBindIp):\(settings.hostPort)"
+                let fp = hostState.fingerprint ?? status?.fingerprint ?? ""
+                hostNotice = nil
+                hostState = .clientConnected(address: addr, fingerprint: fp)
+            case .disconnected:
+                let addr = hostState.listeningAddress ?? "\(hostBindIp):\(settings.hostPort)"
+                let fp = hostState.fingerprint ?? status?.fingerprint ?? ""
+                hostState = .listening(address: addr, fingerprint: fp)
+            case .rejected(let reason):
+                hostNotice = HostNotice(rejectionReason: reason)
+            case .paired(let peer):
+                hostNotice = .message("\(strings.hostPairedNotice): \(peer)")
+                refreshAll()
+            }
+        } else {
+            hostStderrLines.append(trimmed)
+            if hostStderrLines.count > 12 {
+                hostStderrLines.removeFirst(hostStderrLines.count - 12)
+            }
+        }
+    }
+
+    // MARK: - Outgoing remote viewer sessions (`connect` / `disconnect`)
+
+    func isConnected(deviceId: String) -> Bool {
+        activeSessionIds.contains(deviceId)
+    }
+
+    func connect(to device: DeviceEntry) {
+        guard !activeSessionIds.contains(device.deviceId) else { return }
+        guard let cliPath = resolver.resolveQuickmoteCli() else {
+            errorMessage = QuickmoteEngineError.cliNotFound.localizedDescription
+            return
+        }
+
+        let deviceIsLoopback = device.address?.hasPrefix("127.0.0.1:") == true
+            || device.address?.hasPrefix("[::1]:") == true
+
+        // Run the viewer window directly IN-PROCESS inside Quickmote.app via `--render stdio-pipe`
+        // so CGEventTap executes inside the main LaunchServices `io.quickmote.app` process (which
+        // holds Accessibility & Input Monitoring TCC permissions) without spawning a second Dock icon.
+        let args = CliCommandBuilder.connect(
+            target: device.deviceId,
+            viewerBin: nil,
+            language: settings.language,
+            inputMode: settings.inputMode,
+            reconnectWindowSecs: settings.reconnectWindowSecs,
+            portable: settings.portableMode,
+            rememberPairing: settings.rememberPairing,
+            allowLoopback: settings.allowLoopback || deviceIsLoopback,
+            useStdioPipe: true
+        )
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: cliPath)
+        process.arguments = args
+
+        let videoPipe = Pipe()
+        let inputPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = videoPipe
+        process.standardInput = inputPipe
+        process.standardError = stderrPipe
+
+        let deviceId = device.deviceId
+        let viewerLanguage: ViewerLanguage = (settings.language == .pl) ? .pl : .en
+        let viewerOptions = ViewerCliOptions(
+            language: viewerLanguage,
+            windowTitle: device.name,
+            hudVisible: false,
+            enableInput: true,
+            inputModeLabel: settings.inputMode.rawValue,
+            touchpadPassthrough: true,
+            showLocalCursor: settings.cursorMode == .local
+        )
+        let viewerController = ViewerSessionWindowController(
+            options: viewerOptions,
+            videoReadHandle: videoPipe.fileHandleForReading,
+            inputWriteHandle: inputPipe.fileHandleForWriting
+        )
+        viewerController.onGesturePermissionChanged = { [weak self] in
+            self?.updateGesturePermission()
+        }
+        viewerController.onWindowClosed = { [weak self] in
+            self?.disconnect(deviceId: deviceId)
+        }
+
+        let lineAccumulator = HostLineBuffer()
+        let stderrCollector = TextCollector()
+        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = lineAccumulator.append(data)
+            for line in lines {
+                if let negotiated = ClientEventParser.parse(line: line) {
+                    Task { @MainActor [weak self] in
+                        self?.activeViewers[deviceId]?.applyNegotiatedFeatures(
+                            inputEnabled: negotiated.inputEnabled,
+                            touchpadPassthrough: negotiated.touchpadPassthrough,
+                            showLocalCursor: negotiated.clientCursorEnabled
+                        )
+                    }
+                } else {
+                    stderrCollector.append(Data((line + "\n").utf8))
+                }
+            }
+        }
+
+        process.terminationHandler = { [weak self] proc in
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            let remaining = lineAccumulator.flushRemaining()
+            for line in remaining where ClientEventParser.parse(line: line) == nil {
+                stderrCollector.append(Data((line + "\n").utf8))
+            }
+            let exitCode = proc.terminationStatus
+            let reason = proc.terminationReason
+            let errText = stderrCollector.snapshot()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasIntentional = self.intentionallyDisconnectedIds.remove(deviceId) != nil
+                self.activeConnections.removeValue(forKey: deviceId)
+                self.activeSessionIds.remove(deviceId)
+                if let viewer = self.activeViewers.removeValue(forKey: deviceId) {
+                    viewer.onWindowClosed = nil
+                    viewer.close()
+                }
+                if !wasIntentional && reason == .exit && exitCode != 0 && exitCode != 130 {
+                    let trimmed = errText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        self.errorMessage = trimmed
+                    }
+                }
+                self.refreshAll(silent: true)
+            }
+        }
+
+        do {
+            intentionallyDisconnectedIds.remove(deviceId)
+            try process.run()
+            // Close the child-owned pipe ends in the parent so EOF propagates cleanly on exit.
+            try? videoPipe.fileHandleForWriting.close()
+            try? inputPipe.fileHandleForReading.close()
+            activeConnections[deviceId] = process
+            activeViewers[deviceId] = viewerController
+            activeSessionIds.insert(deviceId)
+            errorMessage = nil
+            viewerController.show()
+        } catch {
+            viewerController.cleanup()
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func disconnect(deviceId: String) {
+        intentionallyDisconnectedIds.insert(deviceId)
+        if let viewer = activeViewers.removeValue(forKey: deviceId) {
+            viewer.onWindowClosed = nil
+            viewer.close()
+        }
+        if let proc = activeConnections[deviceId] {
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGINT)
+            }
+            activeConnections.removeValue(forKey: deviceId)
+            activeSessionIds.remove(deviceId)
+            return
+        }
+        Task {
+            _ = try? await runCliRaw(CliCommandBuilder.disconnect(target: deviceId))
+            self.activeSessionIds.remove(deviceId)
+            self.refreshAll(silent: true)
+        }
+    }
+
+    // MARK: - Device & Pairing Mutations
+
+    func addDevice(
+        name: String,
+        address: String,
+        fingerprint: String,
+        permissions: PermissionSet,
+        favorite: Bool
+    ) async throws {
+        _ = try await runCliRaw(
+            CliCommandBuilder.devicesAdd(
+                name: name,
+                address: address,
+                fingerprint: fingerprint,
+                permissions: permissions,
+                favorite: favorite
+            )
+        )
+        refreshAll(silent: true)
+    }
+
+    func updatePermissions(deviceId: String, permissions: PermissionSet) async throws {
+        _ = try await runCliRaw(
+            CliCommandBuilder.devicesSetPermissions(deviceId: deviceId, permissions: permissions)
+        )
+        refreshAll(silent: true)
+    }
+
+    func toggleFavorite(device: DeviceEntry) {
+        Task {
+            do {
+                _ = try await runCliRaw(
+                    CliCommandBuilder.devicesSetFavorite(
+                        deviceId: device.deviceId,
+                        favorite: !device.favorite
+                    )
+                )
+                self.refreshAll(silent: true)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func revoke(deviceId: String) {
+        if activeSessionIds.contains(deviceId) {
+            disconnect(deviceId: deviceId)
+        }
+        Task {
+            do {
+                _ = try await runCliRaw(CliCommandBuilder.devicesRevoke(deviceId: deviceId))
+                self.refreshAll(silent: true)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func generatePairingCode() async throws -> PairGenerateResponse {
+        let addr = hostState.listeningAddress ?? advertisedHostAddress
+        let response: PairGenerateResponse = try await runCliJson(
+            CliCommandBuilder.pairGenerate(
+                hostName: hostDisplayName,
+                address: addr,
+                ttlSecs: 300,
+                portable: settings.portableMode
+            )
+        )
+        refreshAll(silent: true)
+        return response
+    }
+
+    func acceptPairing(
+        code: String,
+        peerName: String,
+        peerFingerprint: String,
+        permissions: PermissionSet
+    ) async throws -> PairAcceptResponse {
+        let response: PairAcceptResponse = try await runCliJson(
+            CliCommandBuilder.pairAccept(
+                code: code,
+                peerName: peerName,
+                peerFingerprint: peerFingerprint,
+                permissions: permissions
+            )
+        )
+        refreshAll(silent: true)
+        return response
+    }
+
+    func pairRemote(
+        remoteAddress: String,
+        code: String,
+        peerName: String? = nil,
+        expectedFingerprint: String? = nil,
+        favorite: Bool = false
+    ) async -> Bool {
+        do {
+            let _: PairRemoteResponse = try await runCliJson(
+                CliCommandBuilder.pairRemote(
+                    remoteAddress: remoteAddress,
+                    code: code,
+                    clientName: hostDisplayName,
+                    peerName: peerName,
+                    expectedFingerprint: expectedFingerprint,
+                    favorite: favorite,
+                    allowLoopback: settings.allowLoopback
+                )
+            )
+            errorMessage = nil
+            refreshAll()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    func shutdownAllProcesses() {
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+
+        hostStoppingIntentionally = true
+        if let hostProc = hostProcess, hostProc.isRunning {
+            kill(hostProc.processIdentifier, SIGINT)
+        }
+        hostProcess = nil
+        hostState = .stopped
+
+        for (_, viewer) in activeViewers {
+            viewer.onWindowClosed = nil
+            viewer.cleanup()
+        }
+        activeViewers.removeAll()
+
+        for (deviceId, proc) in activeConnections {
+            intentionallyDisconnectedIds.insert(deviceId)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGINT)
+            }
+        }
+        activeConnections.removeAll()
+        activeSessionIds.removeAll()
+    }
+
+    func copyToPasteboard(_ text: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    // MARK: - Async Process Execution Helpers
+
+    private func runCliJson<T: Decodable & Sendable>(_ arguments: [String]) async throws -> T {
+        let output = try await runCliRaw(arguments)
+        do {
+            return try JSONDecoder().decode(T.self, from: Data(output.stdout.utf8))
+        } catch {
+            throw QuickmoteEngineError.invalidJson(error.localizedDescription)
+        }
+    }
+
+    private func runCliRaw(_ arguments: [String]) async throws -> ProcessOutput {
+        guard let cliPath = resolver.resolveQuickmoteCli() else {
+            throw QuickmoteEngineError.cliNotFound
+        }
+        let output = try await Self.executeProcess(executable: cliPath, arguments: arguments)
+        if output.exitCode != 0 {
+            let errText = output.stderr.isEmpty ? output.stdout : output.stderr
+            throw QuickmoteEngineError.commandFailed(status: output.exitCode, message: errText)
+        }
+        return output
+    }
+
+    private nonisolated static func detectTailscaleIPv4() async -> String? {
+        let candidates = [
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            "/opt/homebrew/bin/tailscale",
+            "/usr/local/bin/tailscale",
+            "/usr/bin/tailscale",
+        ]
+        for binary in candidates where FileManager.default.isExecutableFile(atPath: binary) {
+            if let result = try? await executeProcess(executable: binary, arguments: ["ip", "-4"]),
+               result.exitCode == 0
+            {
+                let firstLine = result.stdout
+                    .split(whereSeparator: \.isNewline)
+                    .first
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                if let ip = firstLine, !ip.isEmpty {
+                    return ip
+                }
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func executeProcess(
+        executable: String,
+        arguments: [String]
+    ) async throws -> ProcessOutput {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let result = try runProcessSynchronously(executable: executable, arguments: arguments)
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func runProcessSynchronously(
+        executable: String,
+        arguments: [String]
+    ) throws -> ProcessOutput {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        try process.run()
+
+        // Read stdout and stderr concurrently to avoid pipe deadlocks on large outputs.
+        let group = DispatchGroup()
+        var stdoutData = Data()
+        var stderrData = Data()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+
+        process.waitUntilExit()
+        group.wait()
+
+        return ProcessOutput(
+            exitCode: process.terminationStatus,
+            stdout: String(decoding: stdoutData, as: UTF8.self),
+            stderr: String(decoding: stderrData, as: UTF8.self)
+        )
+    }
+}
+
+/// Thread-safe incremental UTF-8 line buffer for streaming child process stderr.
+private final class HostLineBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func append(_ data: Data) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer.append(data)
+        var lines: [String] = []
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = buffer[..<newlineIndex]
+            buffer.removeSubrange(...newlineIndex)
+            lines.append(String(decoding: lineData, as: UTF8.self))
+        }
+        return lines
+    }
+
+    func flushRemaining() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !buffer.isEmpty else { return [] }
+        let trailing = String(decoding: buffer, as: UTF8.self)
+        buffer.removeAll()
+        return trailing.isEmpty ? [] : [trailing]
+    }
+}
+
+/// Thread-safe bounded text collector for child process stderr error capture.
+private final class TextCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var text = ""
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if text.count < 8192 {
+            text.append(String(decoding: data, as: UTF8.self))
+        }
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return text
+    }
+}

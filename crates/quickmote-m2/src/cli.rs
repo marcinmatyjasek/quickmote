@@ -4,9 +4,81 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use quickmote_capture::DEFAULT_PORTAL_PROFILE;
+use quickmote_media::{Codec, QualityProfile};
+use quickmote_mvp::{
+    DeviceFingerprint, DevicePermissions, DEFAULT_PAIRING_TTL_SECS, DEFAULT_RECONNECT_WINDOW,
+};
 use quickmote_transport::{CertificateFingerprint, DEFAULT_MAX_IDLE_TIMEOUT};
 
 use crate::error::M2Error;
+
+/// Piecewise-linear 60 FPS bitrate anchors `(pixels, kbps)` for HEVC and AV1.
+const HEVC_BITRATE_ANCHORS_60FPS: [(u64, u32); 5] = [
+    (921_600, 7_000),
+    (2_073_600, 14_000),
+    (3_686_400, 24_000),
+    (7_372_800, 46_000),
+    (8_294_400, 52_000),
+];
+
+/// Piecewise-linear 60 FPS bitrate anchors `(pixels, kbps)` for H.264.
+const H264_BITRATE_ANCHORS_60FPS: [(u64, u32); 5] = [
+    (921_600, 10_000),
+    (2_073_600, 20_000),
+    (3_686_400, 32_000),
+    (7_372_800, 52_000),
+    (8_294_400, 60_000),
+];
+
+/// Interpolates a smooth 60 FPS target bitrate (in kbps) across piecewise-linear pixel anchors.
+fn interpolate_60fps_bitrate_kbps(pixels: u64, anchors: &[(u64, u32); 5]) -> u32 {
+    let (first_px, first_kbps) = anchors[0];
+    if pixels <= first_px {
+        let scaled = (u128::from(first_kbps) * u128::from(pixels) + u128::from(first_px) / 2)
+            / u128::from(first_px);
+        return u32::try_from(scaled)
+            .unwrap_or(first_kbps)
+            .clamp(4_000, 90_000);
+    }
+
+    for window in anchors.windows(2) {
+        let (p0, b0) = window[0];
+        let (p1, b1) = window[1];
+        if pixels <= p1 {
+            let span_px = u128::from(p1 - p0);
+            let offset_px = u128::from(pixels - p0);
+            let span_kbps = u128::from(b1 - b0);
+            let interp = u128::from(b0) + (span_kbps * offset_px + span_px / 2) / span_px;
+            return u32::try_from(interp).unwrap_or(b1).clamp(4_000, 90_000);
+        }
+    }
+
+    let (p_prev, b_prev) = anchors[anchors.len() - 2];
+    let (p_last, b_last) = anchors[anchors.len() - 1];
+    let span_px = u128::from(p_last - p_prev);
+    let extra_px = u128::from(pixels - p_last);
+    let span_kbps = u128::from(b_last - b_prev);
+    let extrap = u128::from(b_last) + (span_kbps * extra_px + span_px / 2) / span_px;
+    u32::try_from(extrap).unwrap_or(90_000).clamp(4_000, 90_000)
+}
+
+/// Computes an appropriate default average video bitrate (in kbps) for desktop/coding workloads
+/// based on capture resolution, target frame rate, and codec when `--bitrate-kbps` is not
+/// explicitly specified on the command line.
+#[must_use]
+pub fn recommended_bitrate_kbps(width: u32, height: u32, fps: u32, codec: Codec) -> u32 {
+    let pixels = u64::from(width.max(1)).saturating_mul(u64::from(height.max(1)));
+    let anchors = match codec {
+        Codec::Hevc | Codec::Av1 => &HEVC_BITRATE_ANCHORS_60FPS,
+        Codec::H264 => &H264_BITRATE_ANCHORS_60FPS,
+    };
+    let base_60fps_kbps = interpolate_60fps_bitrate_kbps(pixels, anchors);
+    let effective_fps = fps.clamp(15, 120);
+    let scaled = (u64::from(base_60fps_kbps) * u64::from(effective_fps) + 30) / 60;
+    u32::try_from(scaled)
+        .unwrap_or(base_60fps_kbps)
+        .clamp(4_000, 90_000)
+}
 
 /// Output serialization format selected on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +141,9 @@ pub enum RenderSinkChoice {
     MacOsWindow,
     /// Native Linux GTK4 viewer window spawned over `QM2F`/`QM2M`/`QM2E` stdin pipe (`apps/linux-viewer`).
     LinuxWindow,
+    /// Binary `QM2F`/`QM2H`/`QM2M`/`QM2E` video stream on stdout and `QM3P`/`QM3I`/`QM3T` input on stdin
+    /// for in-process desktop app hosting (e.g. `Quickmote.app` on macOS).
+    StdioPipe,
 }
 
 /// UI language for the native macOS viewer window.
@@ -178,6 +253,67 @@ impl CursorModeChoice {
     }
 }
 
+/// Resolution scaling policy for host video capture when explicit `--width`/`--height` are not set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResolutionScaleChoice {
+    /// Platform default automatic resolution selection.
+    #[default]
+    Auto,
+    /// Native display resolution (100%).
+    Native,
+    /// Scale capture dimensions to 75% (even dimensions >= 2).
+    Scale75,
+    /// Scale capture dimensions to 50% (even dimensions >= 2).
+    Scale50,
+}
+
+impl ResolutionScaleChoice {
+    /// Returns the canonical lowercase CLI identifier (`"auto"`, `"native"`, `"75"`, or `"50"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Scale75 => "75",
+            Self::Scale50 => "50",
+        }
+    }
+
+    /// Returns the scaling percentage (`100` for `Auto`/`Native`, `75` for `Scale75`, `50` for `Scale50`).
+    #[must_use]
+    pub const fn scale_percent(self) -> u32 {
+        match self {
+            Self::Auto | Self::Native => 100,
+            Self::Scale75 => 75,
+            Self::Scale50 => 50,
+        }
+    }
+
+    /// Scales `(width, height)` according to this policy while guaranteeing even dimensions >= 2.
+    #[must_use]
+    pub const fn scale_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        let (scaled_w, scaled_h) = match self {
+            Self::Auto | Self::Native => (width, height),
+            Self::Scale75 => (
+                ((width as u64).saturating_mul(3) / 4) as u32,
+                ((height as u64).saturating_mul(3) / 4) as u32,
+            ),
+            Self::Scale50 => (width / 2, height / 2),
+        };
+        let even_w = if (scaled_w & !1) < 2 {
+            2
+        } else {
+            scaled_w & !1
+        };
+        let even_h = if (scaled_h & !1) < 2 {
+            2
+        } else {
+            scaled_h & !1
+        };
+        (even_w, even_h)
+    }
+}
+
 /// Parsed options for the `host` subcommand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCliConfig {
@@ -207,8 +343,16 @@ pub struct HostCliConfig {
     pub display_id: Option<u32>,
     /// Target frame rate in frames per second (default: `60`).
     pub fps: u32,
-    /// Target average encoding bitrate in kilobits per second (default: `12000`).
+    /// Target average encoding bitrate in kilobits per second (default: `12000`; automatically
+    /// scaled by capture resolution, frame rate, and codec when `--bitrate-kbps` is not explicitly specified).
     pub bitrate_kbps: u32,
+    /// Whether `--bitrate-kbps` was explicitly specified on the command line.
+    pub explicit_bitrate: bool,
+    /// High-level streaming quality profile (default: [`QualityProfile::Auto`]).
+    pub quality_profile: QualityProfile,
+    /// Capture resolution scaling policy when `--width`/`--height` are not explicitly set
+    /// (default: [`ResolutionScaleChoice::Auto`]).
+    pub resolution_scale: ResolutionScaleChoice,
     /// Maximum frames to stream (`0` = stream continuously until client disconnects or Ctrl+C).
     pub frames: u64,
     /// Pace synthetic frame generation to real-time `fps` intervals (default: `false`).
@@ -221,6 +365,13 @@ pub struct HostCliConfig {
     pub cursor: CursorModeChoice,
     /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
     pub idle_timeout_secs: u64,
+    /// Optional Quickmote configuration directory for persistent host identity and trust store.
+    pub config_dir: Option<PathBuf>,
+    /// When `true` (or when `config_dir` is explicitly provided), enforce persistent mutual-TLS
+    /// identity, trust-store pairing/permissions/revocation, host state restoration, and clipboard sync.
+    pub require_trust: bool,
+    /// When `true`, stay listening across sequential client sessions until interrupted (used by the desktop app host toggle).
+    pub serve: bool,
     /// Output format for the final host summary report (default: [`OutputFormat::Text`]).
     pub output_format: OutputFormat,
 }
@@ -455,6 +606,232 @@ impl Default for VerifyMacOsConfig {
     }
 }
 
+/// Operation requested under the `devices` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevicesAction {
+    /// List paired, favorite, and discovered Tailscale devices.
+    List {
+        /// Optional case-insensitive substring search filter.
+        search: Option<String>,
+        /// When `true`, restrict listing to favorite devices only.
+        favorites_only: bool,
+    },
+    /// Manually register or update a paired device in the trust store.
+    Add {
+        /// Human-readable device display name.
+        name: String,
+        /// Target host socket address (`ip:port`).
+        addr: String,
+        /// Pinned SHA-256 certificate fingerprint.
+        fingerprint: DeviceFingerprint,
+        /// Granted per-device permissions.
+        permissions: DevicePermissions,
+        /// Whether to mark the device as a favorite.
+        favorite: bool,
+    },
+    /// Update permissions for an existing paired device.
+    SetPermissions {
+        /// Stable device identifier (`device_id`).
+        device_id: String,
+        /// New permission bitmask.
+        permissions: DevicePermissions,
+    },
+    /// Set or clear the favorite flag for an existing paired device.
+    SetFavorite {
+        /// Stable device identifier (`device_id`).
+        device_id: String,
+        /// Target favorite state.
+        favorite: bool,
+    },
+    /// Immediately revoke trust for an existing paired device.
+    Revoke {
+        /// Stable device identifier (`device_id`).
+        device_id: String,
+    },
+}
+
+/// Parsed options for the `devices` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicesCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Selected device management action.
+    pub action: DevicesAction,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Operation requested under the `pair` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairAction {
+    /// Generate a single-use pairing code and `quickmote://pair?...` QR payload URI on the host.
+    Generate {
+        /// Human-readable host name advertised in the pairing challenge.
+        name: String,
+        /// Reachable host socket address (`ip:port`) advertised in the pairing challenge.
+        addr: String,
+        /// Challenge lifetime in seconds (default: `300`).
+        ttl_secs: u64,
+    },
+    /// Redeem an active pairing code on the host and register the peer in the trust store.
+    Accept {
+        /// Single-use pairing code to redeem.
+        code: String,
+        /// Human-readable display name for the newly paired peer.
+        peer_name: String,
+        /// Pinned SHA-256 certificate fingerprint of the peer.
+        peer_fingerprint: DeviceFingerprint,
+        /// Granted permissions for the peer (default: [`DevicePermissions::mvp_default`]).
+        permissions: DevicePermissions,
+    },
+    /// Perform one-step mutual-TLS pairing with a remote Quickmote host over QUIC using its
+    /// single-use pairing code (`quickmote-m2 pair --remote <ip:port> --code <XXXX-XXXX>`).
+    Remote {
+        /// Remote host QUIC socket address (`ip:port`).
+        remote_addr: SocketAddr,
+        /// Single-use pairing code shown by the host.
+        code: String,
+        /// Human-readable name for this client device sent to the host.
+        client_name: String,
+        /// Optional friendly override name to store for the host in this client's trust store.
+        host_name_override: Option<String>,
+        /// Optional expected host SHA-256 fingerprint (e.g. from QR URI).
+        expected_fingerprint: Option<CertificateFingerprint>,
+        /// Whether to mark the paired host as a favorite immediately.
+        favorite: bool,
+        /// Permit loopback target addresses for local testing.
+        allow_loopback: bool,
+    },
+}
+
+/// Parsed options for the `pair` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// When `true`, operate strictly in memory without writing files to disk.
+    pub portable: bool,
+    /// Selected pairing action (generate or accept).
+    pub action: PairAction,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `connect <target>` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectCliConfig {
+    /// Target paired device name, device ID, or direct `ip:port` socket address.
+    pub target: String,
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Run client in portable mode (no persistent files unless `remember_pairing` is also set).
+    pub portable: bool,
+    /// Persist portable pairing credentials into `config_dir` when `--portable` is set.
+    pub remember_pairing: bool,
+    /// Maximum automatic reconnection window in seconds (default: `120`).
+    pub reconnect_window_secs: u64,
+    /// Permit explicit loopback target addresses (`127.0.0.1` / `::1`) in addition to Tailscale IPs.
+    pub allow_loopback: bool,
+    /// Optional explicit pinned server TLS SHA-256 fingerprint for direct `ip:port` connections.
+    pub fingerprint: Option<CertificateFingerprint>,
+    /// Video decoder backend selection (default: [`DecoderChoice::Auto`]).
+    pub decoder: DecoderChoice,
+    /// Frame presentation sink selection (default: [`RenderSinkChoice::Headless`]).
+    pub render: RenderSinkChoice,
+    /// Optional explicit path to the native viewer binary or script.
+    pub viewer_bin: Option<PathBuf>,
+    /// Viewer UI language (`en` or `pl`; default: [`ViewerLang::En`]).
+    pub lang: ViewerLang,
+    /// Maximum frames to render (`0` = continue until the host ends the stream or Ctrl+C).
+    pub max_frames: u64,
+    /// Whether remote input forwarding is enabled (default: `true`).
+    pub enable_input: bool,
+    /// Keyboard mapping mode (default: [`InputModeChoice::AutoTranslate`]).
+    pub input_mode: InputModeChoice,
+    /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
+    pub idle_timeout_secs: u64,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `status` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// When `true`, inspect ephemeral portable identity without persisting files.
+    pub portable: bool,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `disconnect [target]` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisconnectCliConfig {
+    /// Optional target session ID, device name, device ID, or address.
+    pub target: Option<String>,
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `diagnostics` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticsCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `wake <target>` MVP subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeCliConfig {
+    /// Target paired device name or device ID to look up.
+    pub target: String,
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Parsed options for the `verify-mvp` Milestone M6 end-to-end verification subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyMvpConfig {
+    /// Video stream width in pixels for loopback performance verification (default: `1280`).
+    pub width: u32,
+    /// Video stream height in pixels for loopback performance verification (default: `720`).
+    pub height: u32,
+    /// Target frame rate in frames per second (default: `60`).
+    pub fps: u32,
+    /// Number of frames streamed during time-to-usable and drop-rate measurement (default: `20`).
+    pub frames: u64,
+    /// Number of click-to-display latency probes (default: `8`).
+    pub clicks: u32,
+    /// Target average encoding bitrate in kilobits per second (default: `6000`).
+    pub bitrate_kbps: u32,
+    /// Pace synthetic capture at target FPS (default: `false`).
+    pub pace_realtime: bool,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+impl Default for VerifyMvpConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            frames: 20,
+            clicks: 8,
+            bitrate_kbps: 6000,
+            pace_realtime: false,
+            output_format: OutputFormat::Text,
+        }
+    }
+}
+
 /// Parsed top-level CLI action for `quickmote-m2`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
@@ -476,6 +853,22 @@ pub enum CliAction {
     CompareRustDesk(CompareRustDeskConfig),
     /// Run the Milestone M5 macOS host capture, input, QUIC loopback, and 5-state feasibility audit.
     VerifyMacOs(VerifyMacOsConfig),
+    /// Manage and list paired, favorite, and Tailscale-discovered devices.
+    Devices(DevicesCliConfig),
+    /// Generate or redeem a single-use host pairing code and QR payload URI.
+    Pair(PairCliConfig),
+    /// Connect to a paired device or direct address with automatic reconnection.
+    Connect(ConnectCliConfig),
+    /// Display local device identity, trust/session counts, and sanitized Tailscale reachability.
+    Status(StatusCliConfig),
+    /// End an active recorded Quickmote session (requires a target if multiple are active).
+    Disconnect(DisconnectCliConfig),
+    /// Display sanitized local diagnostics (platform, codecs, Tailscale, RSS, binary size).
+    Diagnostics(DiagnosticsCliConfig),
+    /// Check a paired device and report Wake-on-LAN post-MVP 0.3 availability.
+    Wake(WakeCliConfig),
+    /// Run live Milestone M6 end-to-end MVP verification over Quinn QUIC loopback.
+    VerifyMvp(VerifyMvpConfig),
 }
 
 /// Returns formatted CLI help text.
@@ -494,6 +887,14 @@ SUBCOMMANDS:\n\
     m4-matrix-bench      Run the M4 isolated 4-scenario benchmark matrix (clean, loss, bandwidth, bulk)\n\
     compare-rustdesk     Emit a RustDesk measurement template or compare Quickmote vs RustDesk JSON reports\n\
     verify-macos         Run the M5 macOS host ScreenCaptureKit, CGEvent, QUIC loopback, and 5-state audit\n\
+    devices              List, search, add, update permissions/favorites, or revoke paired devices\n\
+    pair                 Generate a single-use 5-minute pairing code/QR URI or redeem a pending code\n\
+    connect <target>     Connect to a paired device or ip:port with automatic 2-minute reconnection\n\
+    status               Show local fingerprint, storage mode, paired/session counts, and Tailscale status\n\
+    disconnect [target]  End an active session (target required when multiple sessions are active)\n\
+    diagnostics          Show sanitized platform, codec, Tailscale, process RSS, and binary size diagnostics\n\
+    wake <target>        Check target device and report Wake-on-LAN status (planned post-MVP 0.3)\n\
+    verify-mvp           Run live Milestone M6 end-to-end MVP verification over QUIC loopback\n\
 \n\
 HOST OPTIONS:\n\
     --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
@@ -508,6 +909,8 @@ HOST OPTIONS:\n\
     --display <u32>                                  Explicit macOS CGDirectDisplayID to capture and inject input on\n\
     --fps <u32>                                      Target FPS (default: 60)\n\
     --bitrate-kbps <u32>                             Target bitrate in kbps (default: 12000)\n\
+    --quality-profile <auto|coding|balanced|ultra-low-latency|max-quality>  Streaming quality profile (default: auto)\n\
+    --resolution-scale <auto|native|75|50>           Capture resolution scaling policy (default: auto)\n\
     --frames <u64>                                   Max frames to send (default: 0 = until disconnect)\n\
     --pace-realtime                                  Pace synthetic capture at target FPS\n\
     --input <auto|wayland|macos|fake|none>           Remote input injector (default: auto)\n\
@@ -587,6 +990,13 @@ VERIFY-MACOS OPTIONS:\n\
     --capture-bin <path>                             Explicit path to QuickmoteMacCapture executable\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
+MVP CLI OPTIONS (`devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, `verify-mvp`):\n\
+    --config-dir <dir>                               Override Quickmote configuration directory\n\
+    --portable                                       Ephemeral portable mode (zero files persisted)\n\
+    --remember-pairing                               Persist credentials when using --portable connect\n\
+    --reconnect-window-secs <u64>                    Auto-reconnection window in seconds (default: 120)\n\
+    --text | --json                                  Output format (default: --text)\n\
+\n\
 GLOBAL OPTIONS:\n\
     -h, --help                                       Print help information and exit\n\
     -V, --version                                    Print version information and exit\n"
@@ -607,7 +1017,7 @@ pub fn version_text() -> String {
 pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
     let Some(first) = args.first().map(String::as_str) else {
         return Err(M2Error::Cli(
-            "missing subcommand (`host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, or `compare-rustdesk`; run with `--help`)"
+            "missing subcommand (`host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, `verify-macos`, `devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, or `verify-mvp`; run with `--help`)"
                 .to_string(),
         ));
     };
@@ -622,8 +1032,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
         "m4-matrix-bench" => parse_m4_matrix_bench_args(&args[1..]),
         "compare-rustdesk" => parse_compare_rustdesk_args(&args[1..]),
         "verify-macos" => parse_verify_macos_args(&args[1..]),
+        "devices" => parse_devices_args(&args[1..]),
+        "pair" => parse_pair_args(&args[1..]),
+        "connect" => parse_connect_args(&args[1..]),
+        "status" => parse_status_args(&args[1..]),
+        "disconnect" => parse_disconnect_args(&args[1..]),
+        "diagnostics" => parse_diagnostics_args(&args[1..]),
+        "wake" => parse_wake_args(&args[1..]),
+        "verify-mvp" => parse_verify_mvp_args(&args[1..]),
         unknown => Err(M2Error::Cli(format!(
-            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, or `verify-macos`; run with `--help`)"
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, `verify-macos`, `devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, or `verify-mvp`; run with `--help`)"
         ))),
     }
 }
@@ -643,12 +1061,18 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut display_id: Option<u32> = None;
     let mut fps = 60u32;
     let mut bitrate_kbps = 12_000u32;
+    let mut explicit_bitrate = false;
+    let mut quality_profile = QualityProfile::Auto;
+    let mut resolution_scale = ResolutionScaleChoice::Auto;
     let mut frames = 0u64;
     let mut pace_realtime = false;
     let mut input = InputInjectorChoice::Auto;
     let mut input_backend = InputBackendChoice::Auto;
     let mut cursor = CursorModeChoice::Local;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
+    let mut config_dir: Option<PathBuf> = None;
+    let mut require_trust = false;
+    let mut serve = false;
     let mut selected_format: Option<OutputFormat> = None;
 
     let mut idx = 0;
@@ -733,6 +1157,29 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
             "--bitrate-kbps" => {
                 let val = next_value(args, &mut idx, "--bitrate-kbps")?;
                 bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+                explicit_bitrate = true;
+            }
+            "--quality-profile" => {
+                let val = next_value(args, &mut idx, "--quality-profile")?;
+                quality_profile = QualityProfile::parse_str(val).ok_or_else(|| {
+                    M2Error::Cli(format!(
+                        "invalid `--quality-profile` value `{val}` (expected auto|coding|balanced|ultra-low-latency|max-quality)"
+                    ))
+                })?;
+            }
+            "--resolution-scale" => {
+                let val = next_value(args, &mut idx, "--resolution-scale")?;
+                resolution_scale = match val.to_ascii_lowercase().as_str() {
+                    "auto" => ResolutionScaleChoice::Auto,
+                    "native" => ResolutionScaleChoice::Native,
+                    "75" => ResolutionScaleChoice::Scale75,
+                    "50" => ResolutionScaleChoice::Scale50,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--resolution-scale` value `{other}` (expected auto|native|75|50)"
+                        )));
+                    }
+                };
             }
             "--frames" => {
                 let val = next_value(args, &mut idx, "--frames")?;
@@ -783,6 +1230,13 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                 let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
                 idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
             }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+                require_trust = true;
+            }
+            "--require-trust" => require_trust = true,
+            "--serve" => serve = true,
             "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
             "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
             unknown => {
@@ -813,12 +1267,18 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         display_id,
         fps,
         bitrate_kbps,
+        explicit_bitrate,
+        quality_profile,
+        resolution_scale,
         frames,
         pace_realtime,
         input,
         input_backend,
         cursor,
         idle_timeout_secs,
+        config_dir,
+        require_trust,
+        serve,
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }
@@ -863,9 +1323,10 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                     "headless" => RenderSinkChoice::Headless,
                     "macos-window" => RenderSinkChoice::MacOsWindow,
                     "linux-window" => RenderSinkChoice::LinuxWindow,
+                    "stdio-pipe" => RenderSinkChoice::StdioPipe,
                     other => {
                         return Err(M2Error::Cli(format!(
-                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window)"
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window|stdio-pipe)"
                         )));
                     }
                 };
@@ -1265,6 +1726,715 @@ fn parse_verify_macos_args(args: &[String]) -> Result<CliAction, M2Error> {
     Ok(CliAction::VerifyMacOs(cfg))
 }
 
+fn parse_devices_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut search: Option<String> = None;
+    let mut favorites_only = false;
+    let mut add_name: Option<String> = None;
+    let mut add_addr: Option<String> = None;
+    let mut add_fp: Option<DeviceFingerprint> = None;
+    let mut add_perms: Option<DevicePermissions> = None;
+    let mut add_favorite = false;
+    let mut set_perms: Option<(String, DevicePermissions)> = None;
+    let mut set_favorite: Option<(String, bool)> = None;
+    let mut revoke_id: Option<String> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--search" => {
+                let val = next_value(args, &mut idx, "--search")?;
+                search = Some(val.to_string());
+            }
+            "--favorites" => favorites_only = true,
+            "--add" => {
+                let val = next_value(args, &mut idx, "--add")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--add` name must not be empty".to_string()));
+                }
+                add_name = Some(val.to_string());
+            }
+            "--addr" => {
+                let val = next_value(args, &mut idx, "--addr")?;
+                let parsed = parse_socket_addr(val, "--addr")?;
+                add_addr = Some(parsed.to_string());
+            }
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                let parsed = DeviceFingerprint::parse_hex(val)
+                    .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint` value: {err}")))?;
+                add_fp = Some(parsed);
+            }
+            "--permissions" => {
+                let val = next_value(args, &mut idx, "--permissions")?;
+                let parsed = DevicePermissions::parse_list(val)
+                    .map_err(|err| M2Error::Cli(format!("invalid `--permissions` value: {err}")))?;
+                add_perms = Some(parsed);
+            }
+            "--favorite" => add_favorite = true,
+            "--set-permissions" => {
+                let id = next_value(args, &mut idx, "--set-permissions")?.to_string();
+                let csv = next_value(args, &mut idx, "--set-permissions")?;
+                if id.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--set-permissions` device ID must not be empty".to_string(),
+                    ));
+                }
+                let perms = DevicePermissions::parse_list(csv).map_err(|err| {
+                    M2Error::Cli(format!("invalid `--set-permissions` list: {err}"))
+                })?;
+                set_perms = Some((id, perms));
+            }
+            "--favorite-set" => {
+                let id = next_value(args, &mut idx, "--favorite-set")?.to_string();
+                let flag = next_value(args, &mut idx, "--favorite-set")?;
+                if id.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--favorite-set` device ID must not be empty".to_string(),
+                    ));
+                }
+                let value = parse_bool_str(flag, "--favorite-set")?;
+                set_favorite = Some((id, value));
+            }
+            "--revoke" => {
+                let id = next_value(args, &mut idx, "--revoke")?;
+                if id.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--revoke` device ID must not be empty".to_string(),
+                    ));
+                }
+                revoke_id = Some(id.to_string());
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `devices` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let mutation_count = usize::from(add_name.is_some())
+        + usize::from(set_perms.is_some())
+        + usize::from(set_favorite.is_some())
+        + usize::from(revoke_id.is_some());
+    if mutation_count > 1 {
+        return Err(M2Error::Cli(
+            "`devices` accepts at most one of `--add`, `--set-permissions`, `--favorite-set`, or `--revoke`"
+                .to_string(),
+        ));
+    }
+
+    if mutation_count > 0 && (search.is_some() || favorites_only) {
+        return Err(M2Error::Cli(
+            "`--search` and `--favorites` can only be used when listing devices".to_string(),
+        ));
+    }
+
+    let has_add_only_flags =
+        add_addr.is_some() || add_fp.is_some() || add_perms.is_some() || add_favorite;
+    let action = if let Some(name) = add_name {
+        let addr = add_addr.ok_or_else(|| {
+            M2Error::Cli("`devices --add` requires `--addr <ip:port>`".to_string())
+        })?;
+        let fingerprint = add_fp.ok_or_else(|| {
+            M2Error::Cli("`devices --add` requires `--fingerprint <hex>`".to_string())
+        })?;
+        DevicesAction::Add {
+            name,
+            addr,
+            fingerprint,
+            permissions: add_perms.unwrap_or_else(DevicePermissions::mvp_default),
+            favorite: add_favorite,
+        }
+    } else if has_add_only_flags {
+        return Err(M2Error::Cli(
+            "`--addr`, `--fingerprint`, `--permissions`, and `--favorite` require `--add <name>`"
+                .to_string(),
+        ));
+    } else if let Some((device_id, permissions)) = set_perms {
+        DevicesAction::SetPermissions {
+            device_id,
+            permissions,
+        }
+    } else if let Some((device_id, favorite)) = set_favorite {
+        DevicesAction::SetFavorite {
+            device_id,
+            favorite,
+        }
+    } else if let Some(device_id) = revoke_id {
+        DevicesAction::Revoke { device_id }
+    } else {
+        DevicesAction::List {
+            search,
+            favorites_only,
+        }
+    };
+
+    Ok(CliAction::Devices(DevicesCliConfig {
+        config_dir,
+        action,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut addr: Option<String> = None;
+    let mut ttl_secs: Option<u64> = None;
+    let mut portable = false;
+    let mut accept_code: Option<String> = None;
+    let mut peer_name: Option<String> = None;
+    let mut peer_fp: Option<DeviceFingerprint> = None;
+    let mut permissions: Option<DevicePermissions> = None;
+    let mut remote_addr: Option<SocketAddr> = None;
+    let mut remote_code: Option<String> = None;
+    let mut expected_fp: Option<CertificateFingerprint> = None;
+    let mut favorite = false;
+    let mut allow_loopback = false;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--name" => {
+                let val = next_value(args, &mut idx, "--name")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--name` must not be empty".to_string()));
+                }
+                name = Some(val.to_string());
+            }
+            "--addr" => {
+                let val = next_value(args, &mut idx, "--addr")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--addr` must not be empty".to_string()));
+                }
+                addr = Some(val.to_string());
+            }
+            "--ttl-secs" => {
+                let val = next_value(args, &mut idx, "--ttl-secs")?;
+                ttl_secs = Some(parse_positive_u64(val, "--ttl-secs")?);
+            }
+            "--portable" => portable = true,
+            "--accept-code" => {
+                let val = next_value(args, &mut idx, "--accept-code")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`--accept-code` must not be empty".to_string(),
+                    ));
+                }
+                accept_code = Some(val.to_string());
+            }
+            "--peer-name" => {
+                let val = next_value(args, &mut idx, "--peer-name")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--peer-name` must not be empty".to_string()));
+                }
+                peer_name = Some(val.to_string());
+            }
+            "--peer-fingerprint" => {
+                let val = next_value(args, &mut idx, "--peer-fingerprint")?;
+                let parsed = DeviceFingerprint::parse_hex(val).map_err(|err| {
+                    M2Error::Cli(format!("invalid `--peer-fingerprint` value: {err}"))
+                })?;
+                peer_fp = Some(parsed);
+            }
+            "--permissions" => {
+                let val = next_value(args, &mut idx, "--permissions")?;
+                let parsed = DevicePermissions::parse_list(val)
+                    .map_err(|err| M2Error::Cli(format!("invalid `--permissions` value: {err}")))?;
+                permissions = Some(parsed);
+            }
+            "--remote" => {
+                let val = next_value(args, &mut idx, "--remote")?;
+                remote_addr = Some(parse_socket_addr(val, "--remote")?);
+            }
+            "--code" => {
+                let val = next_value(args, &mut idx, "--code")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--code` must not be empty".to_string()));
+                }
+                remote_code = Some(val.to_string());
+            }
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                expected_fp = Some(
+                    CertificateFingerprint::parse_hex(val)
+                        .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint`: {err}")))?,
+                );
+            }
+            "--favorite" => favorite = true,
+            "--allow-loopback" => allow_loopback = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `pair` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let action = if let Some(remote_addr) = remote_addr {
+        if accept_code.is_some() || addr.is_some() || ttl_secs.is_some() || peer_fp.is_some() {
+            return Err(M2Error::Cli(
+                "`--remote` cannot be combined with `--accept-code`, `--addr`, `--ttl-secs`, or `--peer-fingerprint`"
+                    .to_string(),
+            ));
+        }
+        let code = remote_code.ok_or_else(|| {
+            M2Error::Cli("`pair --remote <ip:port>` requires `--code <XXXX-XXXX>`".to_string())
+        })?;
+        PairAction::Remote {
+            remote_addr,
+            code,
+            client_name: name.unwrap_or_else(default_local_device_name),
+            host_name_override: peer_name,
+            expected_fingerprint: expected_fp,
+            favorite,
+            allow_loopback,
+        }
+    } else if let Some(code) = accept_code {
+        if name.is_some()
+            || addr.is_some()
+            || ttl_secs.is_some()
+            || remote_code.is_some()
+            || expected_fp.is_some()
+            || favorite
+            || allow_loopback
+        {
+            return Err(M2Error::Cli(
+                "`--name`, `--addr`, `--ttl-secs`, `--code`, `--fingerprint`, `--favorite`, and `--allow-loopback` cannot be combined with `--accept-code`"
+                    .to_string(),
+            ));
+        }
+        let peer_name = peer_name.ok_or_else(|| {
+            M2Error::Cli("`pair --accept-code` requires `--peer-name <name>`".to_string())
+        })?;
+        let peer_fingerprint = peer_fp.ok_or_else(|| {
+            M2Error::Cli("`pair --accept-code` requires `--peer-fingerprint <hex>`".to_string())
+        })?;
+        PairAction::Accept {
+            code,
+            peer_name,
+            peer_fingerprint,
+            permissions: permissions.unwrap_or_else(DevicePermissions::mvp_default),
+        }
+    } else {
+        if peer_name.is_some()
+            || peer_fp.is_some()
+            || permissions.is_some()
+            || remote_code.is_some()
+            || expected_fp.is_some()
+            || favorite
+            || allow_loopback
+        {
+            return Err(M2Error::Cli(
+                "`--peer-name`, `--peer-fingerprint`, `--permissions`, `--code`, `--fingerprint`, `--favorite`, and `--allow-loopback` require `--accept-code` or `--remote`"
+                    .to_string(),
+            ));
+        }
+        PairAction::Generate {
+            name: name.unwrap_or_else(default_local_device_name),
+            addr: addr.unwrap_or_else(|| "127.0.0.1:4433".to_string()),
+            ttl_secs: ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS),
+        }
+    };
+
+    Ok(CliAction::Pair(PairCliConfig {
+        config_dir,
+        portable,
+        action,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut portable = false;
+    let mut remember_pairing = false;
+    let mut reconnect_window_secs = DEFAULT_RECONNECT_WINDOW.as_secs();
+    let mut allow_loopback = false;
+    let mut fingerprint: Option<CertificateFingerprint> = None;
+    let mut decoder = DecoderChoice::Auto;
+    let mut render = RenderSinkChoice::Headless;
+    let mut viewer_bin: Option<PathBuf> = None;
+    let mut lang = ViewerLang::En;
+    let mut max_frames = 0u64;
+    let mut selected_input: Option<bool> = None;
+    let mut input_mode = InputModeChoice::AutoTranslate;
+    let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--portable" => portable = true,
+            "--remember-pairing" => remember_pairing = true,
+            "--reconnect-window-secs" => {
+                let val = next_value(args, &mut idx, "--reconnect-window-secs")?;
+                reconnect_window_secs = parse_u64(val, "--reconnect-window-secs")?;
+            }
+            "--allow-loopback" => allow_loopback = true,
+            "--fingerprint" => {
+                let val = next_value(args, &mut idx, "--fingerprint")?;
+                fingerprint = Some(
+                    CertificateFingerprint::parse_hex(val)
+                        .map_err(|err| M2Error::Cli(format!("invalid `--fingerprint`: {err}")))?,
+                );
+            }
+            "--decoder" => {
+                let val = next_value(args, &mut idx, "--decoder")?;
+                decoder = parse_decoder_choice(val)?;
+            }
+            "--render" => {
+                let val = next_value(args, &mut idx, "--render")?;
+                render = match val {
+                    "headless" => RenderSinkChoice::Headless,
+                    "macos-window" => RenderSinkChoice::MacOsWindow,
+                    "linux-window" => RenderSinkChoice::LinuxWindow,
+                    "stdio-pipe" => RenderSinkChoice::StdioPipe,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window|stdio-pipe)"
+                        )));
+                    }
+                };
+            }
+            "--viewer-bin" => {
+                let val = next_value(args, &mut idx, "--viewer-bin")?;
+                viewer_bin = Some(parse_non_empty_path(val, "--viewer-bin")?);
+            }
+            "--lang" => {
+                let val = next_value(args, &mut idx, "--lang")?;
+                lang = match val.to_ascii_lowercase().as_str() {
+                    "en" => ViewerLang::En,
+                    "pl" => ViewerLang::Pl,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--lang` value `{other}` (expected en|pl)"
+                        )));
+                    }
+                };
+            }
+            "--max-frames" => {
+                let val = next_value(args, &mut idx, "--max-frames")?;
+                max_frames = parse_u64(val, "--max-frames")?;
+            }
+            "--input" => select_bool_flag(&mut selected_input, true, "--input", "--no-input")?,
+            "--no-input" => select_bool_flag(&mut selected_input, false, "--input", "--no-input")?,
+            "--input-mode" => {
+                let val = next_value(args, &mut idx, "--input-mode")?;
+                input_mode = match val {
+                    "auto-translate" => InputModeChoice::AutoTranslate,
+                    "physical" => InputModeChoice::Physical,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--input-mode` value `{other}` (expected auto-translate|physical)"
+                        )));
+                    }
+                };
+            }
+            "--idle-timeout-secs" => {
+                let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
+                idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            other if other.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{other}` for `connect` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `connect`"
+                    )));
+                }
+                if positional.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`connect` target must not be empty".to_string(),
+                    ));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        M2Error::Cli(
+            "`connect` requires `<target>` (paired device name/ID or ip:port; run with `--help`)"
+                .to_string(),
+        )
+    })?;
+
+    Ok(CliAction::Connect(ConnectCliConfig {
+        target,
+        config_dir,
+        portable,
+        remember_pairing,
+        reconnect_window_secs,
+        allow_loopback,
+        fingerprint,
+        decoder,
+        render,
+        viewer_bin,
+        lang,
+        max_frames,
+        enable_input: selected_input.unwrap_or(true),
+        input_mode,
+        idle_timeout_secs,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_status_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut portable = false;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--portable" => portable = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `status` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Status(StatusCliConfig {
+        config_dir,
+        portable,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_disconnect_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            other if other.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{other}` for `disconnect` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `disconnect`"
+                    )));
+                }
+                if positional.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`disconnect` target must not be empty".to_string(),
+                    ));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Disconnect(DisconnectCliConfig {
+        target,
+        config_dir,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_diagnostics_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `diagnostics` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Diagnostics(DiagnosticsCliConfig {
+        config_dir,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_wake_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            other if other.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{other}` for `wake` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `wake`"
+                    )));
+                }
+                if positional.trim().is_empty() {
+                    return Err(M2Error::Cli("`wake` target must not be empty".to_string()));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        M2Error::Cli("`wake` requires `<target>` (run with `--help`)".to_string())
+    })?;
+
+    Ok(CliAction::Wake(WakeCliConfig {
+        target,
+        config_dir,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_verify_mvp_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut cfg = VerifyMvpConfig::default();
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--width" => {
+                let val = next_value(args, &mut idx, "--width")?;
+                cfg.width = parse_positive_u32(val, "--width")?;
+            }
+            "--height" => {
+                let val = next_value(args, &mut idx, "--height")?;
+                cfg.height = parse_positive_u32(val, "--height")?;
+            }
+            "--fps" => {
+                let val = next_value(args, &mut idx, "--fps")?;
+                cfg.fps = parse_positive_u32(val, "--fps")?;
+            }
+            "--frames" => {
+                let val = next_value(args, &mut idx, "--frames")?;
+                cfg.frames = parse_positive_u64(val, "--frames")?;
+            }
+            "--clicks" => {
+                let val = next_value(args, &mut idx, "--clicks")?;
+                cfg.clicks = parse_positive_u32(val, "--clicks")?;
+            }
+            "--bitrate-kbps" => {
+                let val = next_value(args, &mut idx, "--bitrate-kbps")?;
+                cfg.bitrate_kbps = parse_positive_u32(val, "--bitrate-kbps")?;
+            }
+            "--pace-realtime" => cfg.pace_realtime = true,
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `verify-mvp` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    cfg.output_format = selected_format.unwrap_or(OutputFormat::Text);
+    Ok(CliAction::VerifyMvp(cfg))
+}
+
+fn parse_non_empty_path(val: &str, flag: &str) -> Result<PathBuf, M2Error> {
+    if val.trim().is_empty() {
+        return Err(M2Error::Cli(format!("`{flag}` path must not be empty")));
+    }
+    Ok(PathBuf::from(val))
+}
+
+fn parse_bool_str(val: &str, flag: &str) -> Result<bool, M2Error> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(M2Error::Cli(format!(
+            "invalid boolean `{other}` for `{flag}` (expected true|false)"
+        ))),
+    }
+}
+
 fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, M2Error> {
     *idx += 1;
     args.get(*idx)
@@ -1367,4 +2537,13 @@ fn select_format(slot: &mut Option<OutputFormat>, next: OutputFormat) -> Result<
     }
     *slot = Some(next);
     Ok(())
+}
+
+fn default_local_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "quickmote-host".to_string())
 }

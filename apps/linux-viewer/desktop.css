@@ -1,0 +1,102 @@
+/* Colors come from the light/dark pairs in the shared desktop palette. */
+.qm-root {
+    background: @qm_canvas;
+    color: @qm_ink;
+    font-family: Inter, Cantarell, sans-serif;
+    font-size: 13px;
+}
+.qm-sidebar {
+    background: @qm_sidebar;
+    padding: 26px 14px 22px;
+    border-right: 1px solid @qm_line;
+    min-width: 196px;
+}
+.qm-logo { margin: 0 0 24px 9px; font-size: 20px; font-weight: 700; }
+.qm-heading { font-size: 26px; font-weight: 700; }
+.qm-title { font-size: 15px; font-weight: 600; }
+.qm-strong { font-size: 14px; font-weight: 600; }
+.qm-small { font-size: 12px; }
+.qm-dim { color: @qm_muted; font-size: 12px; }
+.qm-panel, .qm-card {
+    background: @qm_surface;
+    border: 1px solid @qm_line;
+    border-radius: 12px;
+}
+.qm-card { padding: 14px; }
+.qm-row { padding: 0 16px; min-height: 76px; }
+.qm-row + .qm-row { border-top: 1px solid @qm_line; }
+.qm-root separator { background: @qm_line; min-height: 1px; }
+.qm-root switch:checked { background: @qm_primary; }
+.qm-root switch { min-height: 20px; min-width: 39px; }
+.qm-root switch:checked slider { background: white; }
+.qm-root switch slider { min-width: 18px; min-height: 18px; }
+.qm-root .qm-search {
+    background: @qm_surface;
+    border: 1px solid @qm_line;
+    box-shadow: none;
+    color: @qm_ink;
+    border-radius: 9px;
+    padding: 0 12px;
+    min-height: 36px;
+    font-size: 14px;
+}
+.qm-root .qm-search:focus-within { border-color: @qm_accent; outline: none; }
+.qm-root .qm-search image, .qm-root .qm-search placeholder { color: @qm_muted; }
+button.qm-action, .qm-more > button, button.qm-nav, button.qm-copy, .qm-choice button {
+    background: none;
+    color: @qm_muted;
+    font-size: 13px;
+    font-weight: 600;
+    border: none;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    padding: 0;
+    min-height: 0;
+    min-width: 0;
+    border-radius: 8px;
+}
+button.qm-nav { padding: 0 12px; min-height: 40px; font-size: 14px; font-weight: 500; }
+button.qm-nav:hover, button.qm-icon:hover, .qm-more > button:hover { background: @qm_hover; }
+button.qm-nav:checked { color: @qm_accent; background: @qm_selected; font-weight: 600; }
+button.qm-action { min-height: 32px; }
+button.qm-primary { background: @qm_primary; color: white; padding: 0 14px; min-height: 36px; }
+button.qm-secondary { background: @qm_surface; color: @qm_ink; box-shadow: inset 0 0 0 1px @qm_line; }
+button.qm-connect { background: @qm_soft; color: @qm_accent; }
+button.qm-disconnect { background: @qm_dangerSoft; color: @qm_danger; }
+button.qm-action:hover { box-shadow: inset 0 0 0 1px alpha(@qm_accent, 0.4); }
+button.qm-action:disabled { background: @qm_sidebar; color: @qm_muted; }
+button.qm-star { color: @qm_star; }
+button.qm-copy { font-size: 12px; font-weight: 400; }
+button.qm-copy:hover { color: @qm_accent; }
+.qm-choice { background: @qm_hover; padding: 3px; border-radius: 9px; }
+.qm-choice button { font-size: 12px; border-radius: 6px; }
+.qm-choice button:hover { color: @qm_ink; }
+.qm-choice button:checked { background: @qm_surface; color: @qm_ink; }
+.qm-empty-title { font-size: 20px; font-weight: 700; }
+.qm-message { font-size: 14px; color: @qm_muted; }
+.qm-dot { min-width: 7px; min-height: 7px; background: @qm_muted; border-radius: 50%; }
+.qm-dot.badge-ok { background: @qm_dot; }
+.qm-dot.badge-info { background: @qm_primary; }
+.qm-dot.badge-err { background: @qm_danger; }
+.qm-dot.badge-warn { background: @qm_star; }
+.qm-online { color: @qm_green; }
+.qm-connected { color: @qm_accent; }
+.qm-offline { color: @qm_muted; }
+.qm-status-bar { padding: 6px 14px; color: @qm_muted; font-size: 12px; }
+.qm-banner { padding: 10px 14px; font-size: 13px; }
+.qm-banner-info { background: @qm_soft; color: @qm_accent; }
+.qm-banner-error { background: @qm_dangerSoft; color: @qm_danger; }
+.qm-mono { font-family: monospace; }
+.qm-code-large {
+    font-family: monospace;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: 3px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: alpha(currentColor, 0.07);
+}
+label.badge-err { color: @qm_danger; }
+.qm-dialog { padding: 18px; }
+.qm-search placeholder { opacity: 1; }

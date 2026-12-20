@@ -33,6 +33,12 @@ pub enum TransportError {
     InputDisabled,
     /// Reliable `InputEvents` stream I/O or protocol state error.
     InputStream(String),
+    /// Bidirectional text clipboard synchronization was not negotiated for this session.
+    ClipboardDisabled,
+    /// Reliable `Clipboard` stream I/O or protocol state error.
+    ClipboardStream(String),
+    /// Host rejected the session with an explicit access-denied reason.
+    AccessDenied(String),
     /// Sending or receiving an unreliable QUIC datagram failed.
     Datagram(String),
     /// Wire protocol framing, parsing, fragmentation, or reassembly failed.
@@ -94,6 +100,14 @@ impl fmt::Display for TransportError {
                 )
             }
             Self::InputStream(msg) => write!(f, "input stream error: {msg}"),
+            Self::ClipboardDisabled => {
+                write!(
+                    f,
+                    "clipboard synchronization was not negotiated for this session"
+                )
+            }
+            Self::ClipboardStream(msg) => write!(f, "clipboard stream error: {msg}"),
+            Self::AccessDenied(reason) => write!(f, "access denied: {reason}"),
             Self::Datagram(msg) => write!(f, "QUIC datagram error: {msg}"),
             Self::Protocol(err) => write!(f, "protocol error: {err}"),
             Self::VersionMismatch { message, .. } => write!(f, "{message}"),

@@ -13,6 +13,7 @@ use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -319,18 +320,21 @@ def candidate_encoders(pref, codec="h264"):
 
 
 def choose_codec_and_candidates(encoder_pref, width, height):
-    wants_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
-    if wants_hevc and has_element("h265parse"):
+    needs_hevc = width > H264_MAX_HARDWARE_DIMENSION or height > H264_MAX_HARDWARE_DIMENSION
+    prefer_hevc = os.environ.get("QUICKMOTE_PREFER_HEVC", "1").strip() != "0"
+    if (needs_hevc or prefer_hevc) and has_element("h265parse"):
         hevc_candidates = candidate_encoders(encoder_pref, codec="hevc")
+        if prefer_hevc and not needs_hevc:
+            hevc_candidates = [c for c in hevc_candidates if c != "x264"]
         if hevc_candidates:
             return "hevc", hevc_candidates
     return "h264", candidate_encoders(encoder_pref, codec="h264")
 
 
 def nvenc_vbv_kbits(bitrate_kbps):
-    # Bound VBV to ~200 ms of bitrate capped at 2400 kbits (~300 KB) so 4K/ultrawide IDR keyframes
-    # stay crisp without overflowing WAN QUIC datagram budgets and triggering loss cascades.
-    return min(2400, max(600, bitrate_kbps // 5))
+    # Bound VBV to ~2 frames at 60 FPS (200..=1200 kbits, ~25..=150 KB) to prevent 135-300 KB
+    # frame bursts on complex high-detail scenes from overflowing Wi-Fi/QUIC buffers.
+    return max(200, min(1200, (bitrate_kbps * 2) // 60))
 
 
 def nvenc_max_bitrate_kbps(bitrate_kbps):
@@ -346,12 +350,12 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
         ["low-latency-hq", "p4", "p3", "hq", "low-latency", "p2", "low-latency-hp"],
     )
     set_prop_if_supported(enc, "zerolatency", True)
-    set_enum_candidates(enc, "rc-mode", ["vbr", "cbr-hq", "cbr-ld-hq", "cbr"])
+    set_enum_candidates(enc, "rc-mode", ["cbr-ld-hq", "cbr-hq", "cbr", "vbr"])
     set_prop_if_supported(enc, "bitrate", bitrate_kbps)
     set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
     set_prop_if_supported(enc, "qp-min", 10)
-    set_prop_if_supported(enc, "qp-max", 32)
+    set_prop_if_supported(enc, "qp-max", 44)
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
@@ -360,6 +364,9 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
     set_prop_if_supported(enc, "temporal-aq", False)
     set_prop_if_supported(enc, "aud", False)
     set_prop_if_supported(enc, "repeat-sequence-header", True)
+    if os.environ.get("QUICKMOTE_INTRA_REFRESH", "0").strip() == "1":
+        set_prop_if_supported(enc, "intra-refresh", True)
+        set_prop_if_supported(enc, "intra-refresh-period", gop_size)
 
 
 def configure_nvh265enc(enc, bitrate_kbps, gop_size):
@@ -401,7 +408,15 @@ def build_pipeline_for_encoder(
     src.set_property("path", str(int(node_id)))
     set_prop_if_supported(src, "do-timestamp", True)
 
-    elements = [src]
+    pre_enc_q = Gst.ElementFactory.make("queue", "pre_enc_q")
+    if pre_enc_q is None:
+        raise RuntimeError("failed to create pre-encoder queue element")
+    set_prop_if_supported(pre_enc_q, "max-size-buffers", 1)
+    set_prop_if_supported(pre_enc_q, "max-size-bytes", 0)
+    set_prop_if_supported(pre_enc_q, "max-size-time", 0)
+    set_enum_candidates(pre_enc_q, "leaky", [2, "downstream"])
+
+    elements = [src, pre_enc_q]
     src_caps_str = (
         f"video/x-raw,width={width},height={height};video/x-raw"
         if prefer_src_size
@@ -557,8 +572,8 @@ def build_pipeline_for_encoder(
     )
     set_prop_if_supported(sink, "emit-signals", False)
     set_prop_if_supported(sink, "sync", False)
-    set_prop_if_supported(sink, "max-buffers", 2)
-    set_prop_if_supported(sink, "drop", True)
+    set_prop_if_supported(sink, "max-buffers", 8)
+    set_prop_if_supported(sink, "drop", False)
 
     elements.extend([parser, encoded_caps, sink])
 
@@ -702,6 +717,7 @@ def main():
     allow_interactive = os.environ.get("QUICKMOTE_ALLOW_INTERACTIVE", "1") == "1"
     start_timeout_secs = int(os.environ.get("QUICKMOTE_START_TIMEOUT_SECS", "60"))
     requested_connector = os.environ.get("QUICKMOTE_CONNECTOR", "").strip()
+    scale_percent = max(50, min(100, int(os.environ.get("QUICKMOTE_SCALE_PERCENT", "100"))))
 
     restore_token = sys.stdin.readline().strip()
     used_token = bool(restore_token)
@@ -716,20 +732,28 @@ def main():
             )
             return 1
 
-    active_codec, candidates = choose_codec_and_candidates(encoder_pref, width, height)
-    required_parser = "h265parse" if active_codec == "hevc" else "h264parse"
-    if not has_element(required_parser):
-        emit_error(
-            "encoder_unavailable",
-            f"missing required GStreamer element: {required_parser}",
+    def resolve_effective_pipeline(stream_w, stream_h):
+        if width > 0 and height > 0:
+            eff_w = max(2, width - (width % 2))
+            eff_h = max(2, height - (height % 2))
+        else:
+            raw_w = stream_w if stream_w >= 2 else 1920
+            raw_h = stream_h if stream_h >= 2 else 1080
+            scaled_w = (raw_w * scale_percent) // 100
+            scaled_h = (raw_h * scale_percent) // 100
+            eff_w = max(2, scaled_w - (scaled_w % 2))
+            eff_h = max(2, scaled_h - (scaled_h % 2))
+        stream_codec, stream_candidates = choose_codec_and_candidates(
+            encoder_pref, eff_w, eff_h
         )
-        return 1
-    if not candidates:
-        emit_error(
-            "encoder_unavailable",
-            f"no GStreamer {active_codec.upper()} encoder plugin available for preference '{encoder_pref}'",
-        )
-        return 1
+        req_parser = "h265parse" if stream_codec == "hevc" else "h264parse"
+        if not has_element(req_parser):
+            raise RuntimeError(f"missing required GStreamer element: {req_parser}")
+        if not stream_candidates:
+            raise RuntimeError(
+                f"no GStreamer {stream_codec.upper()} encoder plugin available for preference '{encoder_pref}'"
+            )
+        return eff_w, eff_h, stream_codec, stream_candidates
 
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     sender = bus.get_unique_name().lstrip(":").replace(".", "_")
@@ -827,7 +851,15 @@ def main():
         ctrl_thread.start()
 
     def stream_encoded_frames(
-        node_id, pw_fd, ready_builder, reacquire_fn=None, same_dimensions=False
+        node_id,
+        pw_fd,
+        ready_builder,
+        target_w,
+        target_h,
+        stream_codec,
+        stream_candidates,
+        reacquire_fn=None,
+        same_dimensions=False,
     ):
         current_node_id = node_id
         current_pw_fd = pw_fd
@@ -843,15 +875,15 @@ def main():
                     cur_bitrate_kbps = active_pipeline_refs["bitrate"]
                 try:
                     active_encoder, pipeline, src_elem, enc_elem, appsink = start_best_pipeline(
-                        candidates,
+                        stream_candidates,
                         current_node_id,
                         current_pw_fd,
-                        width,
-                        height,
+                        target_w,
+                        target_h,
                         cur_bitrate_kbps,
                         gop_size,
                         prefer_src_size=(types_mask == 4),
-                        codec=active_codec,
+                        codec=stream_codec,
                         same_dimensions=same_dimensions,
                     )
                 except Exception as exc:
@@ -947,7 +979,7 @@ def main():
                         now_ns = time.monotonic_ns()
                         is_keyframe = not buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
                         flags = ENCODED_FRAME_FLAG_KEYFRAME if is_keyframe else 0
-                        if active_codec == "hevc":
+                        if stream_codec == "hevc":
                             flags |= ENCODED_FRAME_FLAG_HEVC
 
                         capture_us = 0
@@ -1073,7 +1105,8 @@ def main():
         try:
             virtual_only = types_mask == 4
             if virtual_only:
-                stream_w, stream_h = width, height
+                stream_w = width if width >= 2 else 1920
+                stream_h = height if height >= 2 else 1080
                 stream_path = bus.call_sync(
                     MUTTER_SC_BUS,
                     sess_path,
@@ -1183,10 +1216,19 @@ def main():
             cleanup_fn[0] = new_stop
             return new_node_id, None
 
+        try:
+            eff_w, eff_h, stream_codec, stream_candidates = resolve_effective_pipeline(
+                stream_w, stream_h
+            )
+        except Exception as exc:
+            stop_mutter()
+            emit_error("encoder_unavailable", str(exc))
+            return 1
+
         def build_ready(enc_name):
             return (
-                f"READY backend=mutter-screencast encoder={enc_name} codec={active_codec} "
-                f"node_id={node_id} stream_width={stream_w} stream_height={stream_h} "
+                f"READY backend=mutter-screencast encoder={enc_name} codec={stream_codec} "
+                f"node_id={node_id} stream_width={eff_w} stream_height={eff_h} "
                 f"used_restore_token=false display_picker_shown=false restore_token="
             )
 
@@ -1194,8 +1236,12 @@ def main():
             node_id,
             None,
             build_ready,
+            eff_w,
+            eff_h,
+            stream_codec,
+            stream_candidates,
             reacquire_fn=reacquire_mutter,
-            same_dimensions=(stream_w == width and stream_h == height),
+            same_dimensions=(stream_w == eff_w and stream_h == eff_h),
         )
 
     def run_xdg_portal():
@@ -1503,10 +1549,23 @@ def main():
         fd_index = reply_fd.unpack()[0]
         pw_fd = fd_list.steal_fds()[fd_index]
 
+        try:
+            eff_w, eff_h, stream_codec, stream_candidates = resolve_effective_pipeline(
+                stream_w, stream_h
+            )
+        except Exception as exc:
+            try:
+                os.close(pw_fd)
+            except Exception:
+                pass
+            close_portal()
+            emit_error("encoder_unavailable", str(exc))
+            return 1
+
         def build_ready(enc_name):
             return (
-                f"READY backend=xdg-desktop-portal encoder={enc_name} codec={active_codec} "
-                f"node_id={int(node_id)} stream_width={stream_w} stream_height={stream_h} "
+                f"READY backend=xdg-desktop-portal encoder={enc_name} codec={stream_codec} "
+                f"node_id={int(node_id)} stream_width={eff_w} stream_height={eff_h} "
                 f"used_restore_token={'true' if used_token else 'false'} "
                 f"display_picker_shown={'true' if display_picker_shown else 'false'} "
                 f"restore_token={new_token}"
@@ -1516,7 +1575,11 @@ def main():
             int(node_id),
             pw_fd,
             build_ready,
-            same_dimensions=(stream_w == width and stream_h == height),
+            eff_w,
+            eff_h,
+            stream_codec,
+            stream_candidates,
+            same_dimensions=(stream_w == eff_w and stream_h == eff_h),
         )
 
     try:
@@ -1727,10 +1790,27 @@ fn read_next_qmeh_frame_with_clock<R: Read, F: FnOnce() -> u64>(
 /// silently masking the failure as a clean [`CaptureError::EndOfStream`].
 #[must_use]
 pub fn classify_unexpected_bridge_eof(exit_code: Option<i32>, stderr_log: &str) -> CaptureError {
+    classify_unexpected_bridge_eof_with_name("Wayland encoded bridge", exit_code, stderr_log)
+}
+
+/// Classifies an unexpected stdout EOF from a named direct encoded capture bridge subprocess.
+///
+/// If the subprocess exited with a non-zero exit code or emitted a `GST_ERROR` / `ERROR ` line on
+/// `stderr`, returns [`CaptureError::Io`] prefixed with `bridge_name` and carrying the sanitized
+/// diagnostic tail rather than silently masking the failure as a clean
+/// [`CaptureError::EndOfStream`].
+#[must_use]
+pub fn classify_unexpected_bridge_eof_with_name(
+    bridge_name: &str,
+    exit_code: Option<i32>,
+    stderr_log: &str,
+) -> CaptureError {
     let relevant: Vec<&str> = stderr_log
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("READY "))
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with("READY ") && !line.starts_with("READY_ENCODED ")
+        })
         .collect();
     let has_error_marker = relevant
         .iter()
@@ -1751,11 +1831,11 @@ pub fn classify_unexpected_bridge_eof(exit_code: Option<i32>, stderr_log: &str) 
         let code_str = exit_code.map_or_else(|| "unknown".to_string(), |c| c.to_string());
         if tail.is_empty() {
             CaptureError::Io(format!(
-                "Wayland encoded bridge exited unexpectedly (exit_code={code_str})"
+                "{bridge_name} exited unexpectedly (exit_code={code_str})"
             ))
         } else {
             CaptureError::Io(format!(
-                "Wayland encoded bridge exited unexpectedly (exit_code={code_str}): {tail}"
+                "{bridge_name} exited unexpectedly (exit_code={code_str}): {tail}"
             ))
         }
     } else {
@@ -1815,16 +1895,18 @@ impl fmt::Display for DirectEncoderPreference {
     }
 }
 
-/// Concrete GStreamer H.264 encoder pipeline selected for direct PipeWire capture.
+/// Concrete direct capture-and-encode hardware or software encoder kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectEncoderKind {
     /// NVIDIA NVENC fed via `cudaupload` and `cudaconvertscale` (or `cudaconvert ! cudascale`) in `memory:CUDAMemory`.
     NvencCuda,
     /// NVIDIA NVENC fed via `videoconvert ! videoscale` with zero-copy `BGRx`/`BGRA`/`NV12` passthrough when dimensions match.
     Nvenc,
-    /// VA-API hardware H.264 encoder (`vah264enc` / `vaapih264enc`).
+    /// VA-API hardware H.264/HEVC encoder (`vah264enc` / `vaapih264enc` / `vah265enc` / `vaapih265enc`).
     VaApi,
-    /// Software `x264enc` tuned for zero latency.
+    /// Apple VideoToolbox hardware H.264/HEVC encoder driven directly from `ScreenCaptureKit`.
+    VideoToolbox,
+    /// Software `x264enc`/`x265enc` (or CPU fallback) tuned for zero latency.
     X264,
 }
 
@@ -1836,6 +1918,7 @@ impl DirectEncoderKind {
             Self::NvencCuda => "nvenc-cuda",
             Self::Nvenc => "nvenc",
             Self::VaApi => "vaapi",
+            Self::VideoToolbox => "videotoolbox",
             Self::X264 => "x264",
         }
     }
@@ -1844,7 +1927,7 @@ impl DirectEncoderKind {
     #[must_use]
     pub const fn is_hardware(self) -> bool {
         match self {
-            Self::NvencCuda | Self::Nvenc | Self::VaApi => true,
+            Self::NvencCuda | Self::Nvenc | Self::VaApi | Self::VideoToolbox => true,
             Self::X264 => false,
         }
     }
@@ -1854,6 +1937,7 @@ impl DirectEncoderKind {
             "nvenc-cuda" => Some(Self::NvencCuda),
             "nvenc" => Some(Self::Nvenc),
             "vaapi" => Some(Self::VaApi),
+            "videotoolbox" => Some(Self::VideoToolbox),
             "x264" => Some(Self::X264),
             _ => None,
         }
@@ -2019,10 +2103,12 @@ pub fn parse_encoded_bridge_control_line(line: &str) -> Result<WaylandEncodedRea
 /// Configuration for direct single-process Wayland PipeWire-to-H.264 capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaylandEncodedConfig {
-    /// Target encoded video width in pixels (must be >= 2 and even).
+    /// Target encoded video width in pixels (`0` enables auto-native discovery; otherwise >= 2 and even).
     pub width: u32,
-    /// Target encoded video height in pixels (must be >= 2 and even).
+    /// Target encoded video height in pixels (`0` enables auto-native discovery; otherwise >= 2 and even).
     pub height: u32,
+    /// Native display scale percentage when `width == 0 || height == 0` (`0` defaults to `100`, valid `50..=100`).
+    pub scale_percent: u32,
     /// Target capture/encoding frame rate hint in frames per second.
     pub fps: u32,
     /// Target H.264 bitrate in kilobits per second.
@@ -2137,30 +2223,37 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
         Some(fd) => format!("pipewiresrc fd={fd} path={node_id} do-timestamp=true"),
         None => format!("pipewiresrc path={node_id} do-timestamp=true"),
     };
+    let pre_enc_queue =
+        "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream";
 
     let (nvenc_elem, va_elem, sink) = match codec {
         DirectVideoCodec::H264 => (
             "nvh264enc",
             "vah264enc",
-            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false",
         ),
         DirectVideoCodec::Hevc => (
             "nvh265enc",
             "vah265enc",
-            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=2 drop=true",
+            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au ! appsink name=sink emit-signals=false sync=false max-buffers=8 drop=false",
         ),
     };
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=vbr bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=32 temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! {va_elem} rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"
         ),
+        DirectEncoderKind::VideoToolbox => {
+            return Err(CaptureError::InvalidConfig(
+                "videotoolbox is not a GStreamer Wayland direct encoder".into(),
+            ));
+        }
         DirectEncoderKind::X264 => match codec {
             DirectVideoCodec::H264 => format!(
                 "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=I420,width={width},height={height} ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={gop_size} bframes=0 byte-stream=true"
@@ -2171,7 +2264,7 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
         },
     };
 
-    Ok(format!("{src} ! {middle} ! {sink}"))
+    Ok(format!("{src} ! {pre_enc_queue} ! {middle} ! {sink}"))
 }
 
 /// Thread-safe callback that updates the active direct encoder's target bitrate (in kbps).
@@ -2231,7 +2324,7 @@ pub struct WaylandEncodedH264Source {
     active_backend: String,
     encoder_kind: DirectEncoderKind,
     codec: DirectVideoCodec,
-    initial_bitrate_kbps: u32,
+    current_bitrate_kbps: Arc<AtomicU32>,
     max_frames: Option<u64>,
     frames_emitted: u64,
     stopped: bool,
@@ -2304,12 +2397,27 @@ impl WaylandEncodedH264Source {
                 "Wayland encoded capture fps must be greater than zero".into(),
             ));
         }
-        // Validate dimensions, bitrate, and GOP parameters up front.
+        let scale_percent = if config.scale_percent == 0 {
+            100
+        } else {
+            config.scale_percent
+        };
+        if !(50..=100).contains(&scale_percent) {
+            return Err(CaptureError::InvalidConfig(format!(
+                "Wayland encoded scale_percent {scale_percent} must be between 50 and 100"
+            )));
+        }
+        // Validate dimensions (0x0 = auto-native compositor resolution), bitrate, and GOP parameters up front.
+        let (validate_w, validate_h) = if config.width == 0 && config.height == 0 {
+            (1920, 1080)
+        } else {
+            (config.width, config.height)
+        };
         let _ = build_direct_gst_pipeline_desc(
             1,
             None,
-            config.width,
-            config.height,
+            validate_w,
+            validate_h,
             config.bitrate_kbps,
             config.gop_size,
             DirectEncoderKind::Nvenc,
@@ -2364,6 +2472,7 @@ impl WaylandEncodedH264Source {
             if config.allow_interactive { "1" } else { "0" },
         )
         .env("QUICKMOTE_START_TIMEOUT_SECS", timeout_secs.to_string())
+        .env("QUICKMOTE_SCALE_PERCENT", scale_percent.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2488,10 +2597,28 @@ impl WaylandEncodedH264Source {
             CaptureSourceKind::WaylandPortalPipeWire
         };
 
+        let resolved_width = if config.width == 0 {
+            if ready.stream_width >= 2 {
+                ready.stream_width & !1
+            } else {
+                1920
+            }
+        } else {
+            config.width
+        };
+        let resolved_height = if config.height == 0 {
+            if ready.stream_height >= 2 {
+                ready.stream_height & !1
+            } else {
+                1080
+            }
+        } else {
+            config.height
+        };
         let info = CaptureSourceInfo {
             kind,
-            width: config.width,
-            height: config.height,
+            width: resolved_width,
+            height: resolved_height,
             fps: config.fps,
             pixel_format: CapturePixelFormat::Nv12,
             display_id: format!(
@@ -2511,7 +2638,7 @@ impl WaylandEncodedH264Source {
             active_backend: ready.backend,
             encoder_kind: ready.encoder,
             codec: ready.codec,
-            initial_bitrate_kbps: config.bitrate_kbps,
+            current_bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
             max_frames: config.max_frames,
             frames_emitted: 0,
             stopped: false,
@@ -2591,7 +2718,7 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
     }
 
     fn initial_bitrate_kbps(&self) -> Option<u32> {
-        Some(self.initial_bitrate_kbps)
+        Some(self.current_bitrate_kbps.load(Ordering::Relaxed))
     }
 
     fn next_encoded_frame(&mut self) -> Result<EncodedCaptureFrame, CaptureError> {
@@ -2649,15 +2776,15 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
                         .take(),
                 );
                 drop(self.stdout.take());
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 let detail = self
                     .stderr_thread
                     .take()
                     .and_then(|h| h.join().ok())
                     .unwrap_or_default();
-                if let Some(mut child) = self.child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
                 let extra = detail
                     .lines()
                     .filter(|line| !line.starts_with("READY "))
@@ -2723,6 +2850,7 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 
     fn bitrate_trigger(&self) -> Option<BitrateTrigger> {
         let stdin_shared = Arc::clone(&self.stdin);
+        let current_bitrate = Arc::clone(&self.current_bitrate_kbps);
         Some(Arc::new(move |bitrate_kbps: u32| {
             if bitrate_kbps == 0 {
                 return Err(CaptureError::InvalidConfig(
@@ -2745,7 +2873,9 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
                 CaptureError::Io(format!(
                     "failed flushing BITRATE command to Wayland encoded bridge: {err}"
                 ))
-            })
+            })?;
+            current_bitrate.store(bitrate_kbps, Ordering::Relaxed);
+            Ok(())
         }))
     }
 
@@ -2774,5 +2904,46 @@ impl EncodedFrameSource for WaylandEncodedH264Source {
 impl Drop for WaylandEncodedH264Source {
     fn drop(&mut self) {
         self.shutdown_child();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_encoder_kind_videotoolbox_metadata_and_bridge_name_eof_errors() {
+        assert_eq!(DirectEncoderKind::VideoToolbox.as_str(), "videotoolbox");
+        assert!(DirectEncoderKind::VideoToolbox.is_hardware());
+        assert_eq!(
+            DirectEncoderKind::from_wire_str("videotoolbox"),
+            Some(DirectEncoderKind::VideoToolbox)
+        );
+        assert!(matches!(
+            build_direct_gst_pipeline_desc_for_codec(
+                1,
+                None,
+                1920,
+                1080,
+                8_000,
+                60,
+                DirectEncoderKind::VideoToolbox,
+                DirectVideoCodec::H264,
+            ),
+            Err(CaptureError::InvalidConfig(_))
+        ));
+
+        let mac_err = classify_unexpected_bridge_eof_with_name(
+            "macOS encoded bridge",
+            Some(1),
+            "READY_ENCODED width=1920\nERROR code=backend_unavailable msg=vt failed\n",
+        );
+        let msg = mac_err.to_string();
+        assert!(
+            msg.contains("macOS encoded bridge exited unexpectedly"),
+            "expected macOS bridge name in error: {msg}"
+        );
+        assert!(!msg.contains("READY_ENCODED"));
+        assert!(msg.contains("vt failed"));
     }
 }

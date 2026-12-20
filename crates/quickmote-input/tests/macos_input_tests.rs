@@ -553,6 +553,59 @@ fn planner_translates_three_and_four_finger_swipes_to_mission_control_and_spaces
 }
 
 #[test]
+fn planner_does_not_double_fire_swipe_when_finger_count_changes_during_staggered_lift() {
+    let bounds = CgDisplayBounds::new(0.0, 0.0, 3440.0, 1440.0).expect("valid bounds");
+    let mut planner = MacOsEventPlanner::new(bounds).expect("planner");
+
+    // 4-finger swipe up fires Mission Control once.
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.60))
+        .is_empty());
+    let up = planner.plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.48));
+    assert_eq!(up.len(), 4);
+    assert!(matches!(
+        up[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_UP_ARROW,
+            key_down: true,
+            ..
+        }
+    ));
+
+    // Staggered lift: 4 -> 3 contacts while fingers still travel upward must NOT re-trigger.
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(3, 0.5, 0.45))
+        .is_empty());
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(3, 0.5, 0.30))
+        .is_empty());
+
+    // Staggered brush back up 3 -> 4 before lifting must also NOT re-trigger.
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.28))
+        .is_empty());
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(4, 0.5, 0.14))
+        .is_empty());
+
+    // After full lift, a fresh 3-finger swipe fires cleanly.
+    assert!(planner.plan_touchpad_frame(&[]).is_empty());
+    assert!(planner
+        .plan_touchpad_frame(&make_cluster_contacts(3, 0.5, 0.50))
+        .is_empty());
+    let fresh_left = planner.plan_touchpad_frame(&make_cluster_contacts(3, 0.38, 0.50));
+    assert_eq!(fresh_left.len(), 4);
+    assert!(matches!(
+        fresh_left[1],
+        MacOsPlannedEvent::Key {
+            mac_keycode: mac::VK_RIGHT_ARROW,
+            key_down: true,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn planner_translates_two_finger_pinch_to_cmd_zoom_steps() {
     let bounds = CgDisplayBounds::new(0.0, 0.0, 3440.0, 1440.0).expect("valid bounds");
     let mut planner = MacOsEventPlanner::new(bounds).expect("planner");

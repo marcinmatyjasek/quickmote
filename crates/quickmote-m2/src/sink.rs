@@ -1,10 +1,12 @@
 //! Client frame presentation sinks: headless benchmark validator, binary pipe protocol writer,
 //! and native macOS SwiftUI viewer subprocess bridge.
 
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use quickmote_media::{Codec, DecodedFrame, EncodedPacket, PixelFormat, VideoDimensions};
@@ -87,6 +89,40 @@ pub struct ViewerTelemetry {
     pub input_events_sent: Option<u64>,
     /// Optional median click-to-display latency in milliseconds.
     pub click_to_display_p50_ms: Option<f64>,
+    /// Optional host encoder backend identifier (e.g. `"videotoolbox"`, `"nvenc"`, `"vaapi"`).
+    pub encoder_backend: Option<String>,
+    /// Optional flag indicating whether the host encoder is hardware-accelerated.
+    pub encoder_hardware_accelerated: Option<bool>,
+    /// Optional median client receive-to-consumer queue wait latency in milliseconds.
+    pub queue_wait_p50_ms: Option<f64>,
+    /// Optional cumulative frames dropped due to incomplete network reassembly.
+    pub network_dropped_frames: Option<u64>,
+    /// Optional cumulative frames skipped on the client before rendering due to backpressure.
+    pub render_skipped_frames: Option<u64>,
+    /// Optional cumulative keyframe (IDR/PLI) requests sent to the host.
+    pub keyframe_requests: Option<u64>,
+    /// Optional active streaming quality mode/profile label (e.g. `"auto"`, `"coding"`).
+    pub quality_mode: Option<String>,
+    /// Optional flag indicating compressed `QM2H` passthrough handoff rather than in-client decode+render.
+    pub passthrough_handoff: Option<bool>,
+    /// Optional cumulative frames skipped while waiting for an IDR keyframe dependency.
+    pub dependency_dropped_frames: Option<u64>,
+    /// Optional 95th percentile client inter-frame presentation interval in milliseconds.
+    pub frame_interval_p95_ms: Option<f64>,
+    /// Optional 99th percentile client inter-frame presentation interval in milliseconds.
+    pub frame_interval_p99_ms: Option<f64>,
+    /// Optional cumulative count of inter-frame presentation gaps exceeding `100 ms`.
+    pub stutter_count_100ms: Option<u64>,
+    /// Subset of long gaps also present between consecutive host capture timestamps.
+    pub source_pause_count_100ms: Option<u64>,
+    /// Optional automatic content-aware streaming mode (`"desktop"`, `"motion"`, `"video"`).
+    pub content_mode: Option<String>,
+    /// Optional cumulative selective retransmission (`Nack`) requests sent to the host.
+    pub nack_requests_sent: Option<u64>,
+    /// Optional cumulative frames recovered via selective NACK retransmission on the client.
+    pub nack_recovered_frames: Option<u64>,
+    /// Optional cumulative frames recovered via XOR FEC parity on the client.
+    pub fec_recovered_frames: Option<u64>,
 }
 
 impl ViewerTelemetry {
@@ -151,6 +187,69 @@ impl ViewerTelemetry {
                 ",\"click_to_display_p50_ms\":{}",
                 format_json_f64(click_p50)
             );
+        }
+        if let Some(ref encoder_backend) = self.encoder_backend {
+            let _ = write!(out, ",\"encoder_backend\":{}", json_quote(encoder_backend));
+        }
+        if let Some(encoder_hw) = self.encoder_hardware_accelerated {
+            let _ = write!(out, ",\"encoder_hardware_accelerated\":{encoder_hw}");
+        }
+        if let Some(queue_wait_p50) = self.queue_wait_p50_ms {
+            let _ = write!(
+                out,
+                ",\"queue_wait_p50_ms\":{}",
+                format_json_f64(queue_wait_p50)
+            );
+        }
+        if let Some(network_dropped) = self.network_dropped_frames {
+            let _ = write!(out, ",\"network_dropped_frames\":{network_dropped}");
+        }
+        if let Some(render_skipped) = self.render_skipped_frames {
+            let _ = write!(out, ",\"render_skipped_frames\":{render_skipped}");
+        }
+        if let Some(keyframe_requests) = self.keyframe_requests {
+            let _ = write!(out, ",\"keyframe_requests\":{keyframe_requests}");
+        }
+        if let Some(ref quality_mode) = self.quality_mode {
+            let _ = write!(out, ",\"quality_mode\":{}", json_quote(quality_mode));
+        }
+        if let Some(passthrough_handoff) = self.passthrough_handoff {
+            let _ = write!(out, ",\"passthrough_handoff\":{passthrough_handoff}");
+        }
+        if let Some(dependency_dropped) = self.dependency_dropped_frames {
+            let _ = write!(out, ",\"dependency_dropped_frames\":{dependency_dropped}");
+        }
+        if let Some(p95_ms) = self.frame_interval_p95_ms {
+            let _ = write!(
+                out,
+                ",\"frame_interval_p95_ms\":{}",
+                format_json_f64(p95_ms)
+            );
+        }
+        if let Some(p99_ms) = self.frame_interval_p99_ms {
+            let _ = write!(
+                out,
+                ",\"frame_interval_p99_ms\":{}",
+                format_json_f64(p99_ms)
+            );
+        }
+        if let Some(stutter_count) = self.stutter_count_100ms {
+            let _ = write!(out, ",\"stutter_count_100ms\":{stutter_count}");
+        }
+        if let Some(source_pauses) = self.source_pause_count_100ms {
+            let _ = write!(out, ",\"source_pause_count_100ms\":{source_pauses}");
+        }
+        if let Some(ref content_mode) = self.content_mode {
+            let _ = write!(out, ",\"content_mode\":{}", json_quote(content_mode));
+        }
+        if let Some(nack_requests) = self.nack_requests_sent {
+            let _ = write!(out, ",\"nack_requests_sent\":{nack_requests}");
+        }
+        if let Some(nack_recovered) = self.nack_recovered_frames {
+            let _ = write!(out, ",\"nack_recovered_frames\":{nack_recovered}");
+        }
+        if let Some(fec_recovered) = self.fec_recovered_frames {
+            let _ = write!(out, ",\"fec_recovered_frames\":{fec_recovered}");
         }
         out.push('}');
         out
@@ -553,6 +652,16 @@ pub fn resolve_viewer_binary(explicit: Option<&Path>) -> Result<PathBuf, M2Error
         ));
     }
 
+    // Check sibling binary next to the current executable first (e.g. Quickmote.app/Contents/MacOS/).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let sibling = exe_dir.join("QuickmoteViewer");
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+
     let relative_candidates = [
         "apps/macos-viewer/.build/release/QuickmoteViewer",
         "apps/macos-viewer/.build/debug/QuickmoteViewer",
@@ -841,6 +950,16 @@ pub fn resolve_linux_viewer_script(explicit: Option<&Path>) -> Result<PathBuf, M
         ));
     }
 
+    // Check relative to current executable's repo root if launched from a desktop shortcut.
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("apps/linux-viewer/quickmote_linux_viewer.py");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
     let relative = "apps/linux-viewer/quickmote_linux_viewer.py";
     let direct = PathBuf::from(relative);
     if direct.is_file() {
@@ -971,6 +1090,24 @@ impl LinuxWindowSink {
     pub fn take_input_stdout(&mut self) -> Option<ChildStdout> {
         self.input_stdout.take()
     }
+
+    /// Writes a compressed H.264 or HEVC Annex-B Access Unit (`QM2H`) directly to the Linux GTK4
+    /// viewer's stdin pipe for in-process GStreamer hardware or software decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if the pipe is already closed, validation fails, or writing fails.
+    pub fn present_h264(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("Linux GTK4 viewer pipe is already closed".to_string()))?;
+        pipe.present_h264(packet, dimensions)
+    }
 }
 
 impl FrameSink for LinuxWindowSink {
@@ -984,6 +1121,18 @@ impl FrameSink for LinuxWindowSink {
             .as_mut()
             .ok_or_else(|| M2Error::Sink("Linux GTK4 viewer pipe is already closed".to_string()))?;
         pipe.present(frame)
+    }
+
+    fn supports_encoded_h264(&self) -> bool {
+        true
+    }
+
+    fn present_encoded(
+        &mut self,
+        packet: &EncodedPacket,
+        dimensions: VideoDimensions,
+    ) -> Result<Duration, M2Error> {
+        self.present_h264(packet, dimensions)
     }
 
     fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
@@ -1022,4 +1171,213 @@ impl Drop for LinuxWindowSink {
             }
         }
     }
+}
+
+/// Parses available GStreamer element factory names from either `gst-inspect-1.0` listing lines
+/// (`plugin:  element: description`) or plain newline-delimited element names.
+#[must_use]
+pub fn parse_gst_inspect_elements(output: &str) -> Vec<String> {
+    let mut elements = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let candidate = if let Some((plugin, rest)) = line.split_once(':') {
+            // Skip summary lines such as "Total count: ..." where the prefix contains whitespace.
+            if plugin.contains(char::is_whitespace) {
+                continue;
+            }
+            let Some((element, _desc)) = rest.split_once(':') else {
+                continue;
+            };
+            element.trim()
+        } else if !line.contains(char::is_whitespace) {
+            line
+        } else {
+            continue;
+        };
+
+        if !candidate.is_empty()
+            && !candidate.contains(char::is_whitespace)
+            && !elements.iter().any(|existing| existing == candidate)
+        {
+            elements.push(candidate.to_string());
+        }
+    }
+    elements
+}
+
+/// Returns `true` when `elements` contains the required GStreamer pipeline elements (`appsrc`,
+/// `appsink`, `capsfilter`) plus a matching parser and decoder for `codec` (including
+/// `videoconvert` when only a libav software decoder is available).
+#[must_use]
+pub fn linux_gst_passthrough_supported_for_codec(elements: &HashSet<String>, codec: Codec) -> bool {
+    if !elements.contains("appsrc")
+        || !elements.contains("appsink")
+        || !elements.contains("capsfilter")
+    {
+        return false;
+    }
+
+    match codec {
+        Codec::H264 => {
+            if !elements.contains("h264parse") {
+                return false;
+            }
+            let has_hw = ["nvh264dec", "vah264dec", "vulkanh264dec"]
+                .iter()
+                .any(|dec| elements.contains(*dec));
+            let has_sw = elements.contains("avdec_h264") && elements.contains("videoconvert");
+            has_hw || has_sw
+        }
+        Codec::Hevc => {
+            if !elements.contains("h265parse") {
+                return false;
+            }
+            let has_hw = ["nvh265dec", "vah265dec", "vulkanh265dec"]
+                .iter()
+                .any(|dec| elements.contains(*dec));
+            let has_sw = elements.contains("avdec_h265") && elements.contains("videoconvert");
+            has_hw || has_sw
+        }
+        Codec::Av1 => false,
+    }
+}
+
+/// Returns `true` when the provided GStreamer element list contains `appsrc`, `appsink`, and
+/// `capsfilter` plus at least one matching parser and decoder pair for H.264 (`h264parse` + H.264
+/// decoder) or HEVC (`h265parse` + H.265 decoder).
+#[must_use]
+pub fn linux_gst_passthrough_supported<S: AsRef<str>>(available_elements: &[S]) -> bool {
+    let elements: HashSet<String> = available_elements
+        .iter()
+        .map(|entry| entry.as_ref().to_string())
+        .collect();
+    linux_gst_passthrough_supported_for_codec(&elements, Codec::H264)
+        || linux_gst_passthrough_supported_for_codec(&elements, Codec::Hevc)
+}
+
+/// Extracts canonical hardware GStreamer decoder capability labels (`gst-nvdec`, `gst-vaapi`,
+/// `gst-vulkan`) from a list of discovered GStreamer element factory names for any supported
+/// codec.
+#[must_use]
+pub fn linux_gst_hw_decoders_from_elements<S: AsRef<str>>(available_elements: &[S]) -> Vec<String> {
+    let has = |target: &str| available_elements.iter().any(|e| e.as_ref() == target);
+    let mut caps = Vec::new();
+    if has("nvh264dec") || has("nvh265dec") {
+        caps.push("gst-nvdec".to_string());
+    }
+    if has("vah264dec") || has("vah265dec") {
+        caps.push("gst-vaapi".to_string());
+    }
+    if has("vulkanh264dec") || has("vulkanh265dec") {
+        caps.push("gst-vulkan".to_string());
+    }
+    caps
+}
+
+/// Extracts canonical hardware GStreamer decoder capability labels (`gst-nvdec`, `gst-vaapi`,
+/// `gst-vulkan`) matching a specific video `codec`.
+#[must_use]
+pub fn linux_gst_hw_decoders_from_elements_for_codec<S: AsRef<str>>(
+    available_elements: &[S],
+    codec: Codec,
+) -> Vec<String> {
+    let has = |target: &str| available_elements.iter().any(|e| e.as_ref() == target);
+    let mut caps = Vec::new();
+    match codec {
+        Codec::H264 => {
+            if has("nvh264dec") {
+                caps.push("gst-nvdec".to_string());
+            }
+            if has("vah264dec") {
+                caps.push("gst-vaapi".to_string());
+            }
+            if has("vulkanh264dec") {
+                caps.push("gst-vulkan".to_string());
+            }
+        }
+        Codec::Hevc => {
+            if has("nvh265dec") {
+                caps.push("gst-nvdec".to_string());
+            }
+            if has("vah265dec") {
+                caps.push("gst-vaapi".to_string());
+            }
+            if has("vulkanh265dec") {
+                caps.push("gst-vulkan".to_string());
+            }
+        }
+        Codec::Av1 => {}
+    }
+    caps
+}
+
+fn probe_linux_gst_elements() -> &'static [String] {
+    static ELEMENTS: OnceLock<Vec<String>> = OnceLock::new();
+    ELEMENTS.get_or_init(|| {
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            const PY_PROBE: &str = "\
+import gi
+gi.require_version('Gst', '1.0')
+from gi.repository import Gst
+Gst.init(None)
+for name in ('appsrc', 'appsink', 'capsfilter', 'videoconvert', 'h264parse', 'h265parse', 'nvh264dec', 'nvh265dec', 'vah264dec', 'vah265dec', 'vulkanh264dec', 'vulkanh265dec', 'avdec_h264', 'avdec_h265'):
+    if Gst.ElementFactory.find(name) is not None:
+        print(name)
+";
+            // Only probe through Python PyGObject (`gi.repository.Gst`): if Python cannot load
+            // GStreamer bindings, the Linux GTK4 viewer cannot use GStreamer passthrough either.
+            if let Ok(output) = Command::new("python3").args(["-c", PY_PROBE]).output() {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    return parse_gst_inspect_elements(&stdout);
+                }
+            }
+            Vec::new()
+        }
+    })
+}
+
+fn probe_linux_gst_element_set() -> &'static HashSet<String> {
+    static ELEMENT_SET: OnceLock<HashSet<String>> = OnceLock::new();
+    ELEMENT_SET.get_or_init(|| probe_linux_gst_elements().iter().cloned().collect())
+}
+
+/// Returns `true` when the local Linux host can decode `codec` via Python PyGObject GStreamer
+/// in-process `QM2H` passthrough.
+#[must_use]
+pub fn is_linux_gst_decoder_available_for_codec(codec: Codec) -> bool {
+    linux_gst_passthrough_supported_for_codec(probe_linux_gst_element_set(), codec)
+}
+
+/// Returns `true` when the local Linux host has GStreamer `appsrc`, `appsink`, `capsfilter`, an
+/// H.264/HEVC parser, and at least one matching video decoder element available for in-process
+/// `QM2H` passthrough.
+///
+/// The probe result is cached once per process via [`OnceLock`].
+#[must_use]
+pub fn is_linux_gst_decoder_available() -> bool {
+    is_linux_gst_decoder_available_for_codec(Codec::H264)
+        || is_linux_gst_decoder_available_for_codec(Codec::Hevc)
+}
+
+/// Returns cached GStreamer hardware decoder capability identifiers (`gst-nvdec`, `gst-vaapi`,
+/// `gst-vulkan`) discovered on the local Linux host across H.264 and HEVC.
+#[must_use]
+pub fn probe_linux_gst_hw_decoders() -> Vec<String> {
+    linux_gst_hw_decoders_from_elements(probe_linux_gst_elements())
+}
+
+/// Returns cached GStreamer hardware decoder capability identifiers (`gst-nvdec`, `gst-vaapi`,
+/// `gst-vulkan`) discovered on the local Linux host for a specific video `codec`.
+#[must_use]
+pub fn probe_linux_gst_hw_decoders_for_codec(codec: Codec) -> Vec<String> {
+    linux_gst_hw_decoders_from_elements_for_codec(probe_linux_gst_elements(), codec)
 }

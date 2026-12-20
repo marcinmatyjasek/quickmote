@@ -1,7 +1,36 @@
+use quickmote_media::videotoolbox::compute_vt_data_rate_limits;
 use quickmote_media::{
     annexb_to_avcc, avcc_to_annexb, is_native_videotoolbox_available, parse_annex_b_nals,
     AvccAccessUnit, MediaError, NalUnitType,
 };
+
+#[test]
+fn compute_vt_data_rate_limits_caps_bursts_at_125_percent_over_half_second() {
+    let (bytes_8m, window_8m) = compute_vt_data_rate_limits(8_000);
+    assert_eq!(bytes_8m, 625_000);
+    assert!((window_8m - 0.5).abs() < f64::EPSILON);
+
+    let (bytes_2m, window_2m) = compute_vt_data_rate_limits(2_000);
+    assert_eq!(bytes_2m, 156_250);
+    assert!((window_2m - 0.5).abs() < f64::EPSILON);
+
+    let (bytes_20m, window_20m) = compute_vt_data_rate_limits(20_000);
+    assert_eq!(bytes_20m, 1_562_500);
+    assert!((window_20m - 0.5).abs() < f64::EPSILON);
+
+    // Zero and tiny bitrates clamp to a sane positive byte floor over 0.5 s
+    let (bytes_zero, window_zero) = compute_vt_data_rate_limits(0);
+    assert!(bytes_zero >= 1_024);
+    assert!((window_zero - 0.5).abs() < f64::EPSILON);
+
+    let (bytes_one, _) = compute_vt_data_rate_limits(1);
+    assert!(bytes_one >= 1_024);
+
+    // Extreme u32::MAX must not overflow i64
+    let (bytes_max, window_max) = compute_vt_data_rate_limits(u32::MAX);
+    assert!(bytes_max > 0);
+    assert!((window_max - 0.5).abs() < f64::EPSILON);
+}
 
 #[test]
 fn native_videotoolbox_availability_matches_target_os() {

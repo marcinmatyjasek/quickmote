@@ -535,3 +535,175 @@ fn qm3i_linux_key_round_trips_and_translates_linux_to_macos() {
         }
     );
 }
+
+#[test]
+fn linux_evdev_and_gtk_gestures_flow_end_to_end_through_qm3t_to_macos_planner() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use quickmote_input::{
+        mac, CgDisplayBounds, LinuxKeyMappingMode, LinuxToMacInputTranslator, MacOsEventPlanner,
+        MacOsModifierMask, MacOsPlannedEvent,
+    };
+    use quickmote_m2::translate_linux_viewer_input;
+    use quickmote_protocol::{decode_input_event, encode_input_event, InputEvent};
+
+    let linux_viewer_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../apps/linux-viewer")
+        .canonicalize()
+        .expect("apps/linux-viewer directory must exist");
+
+    // Drive the actual Linux Python modules (evdev_touchpad + viewer_core) and emit raw QM3T bytes:
+    // 1. 2-slot touchpad BTN_TOOL_TRIPLETAP upward swipe -> Mission Control (Ctrl + Up)
+    // 2. 4-finger swipe left with staggered 4 -> 3 lift -> Move right a space (Ctrl + Right) ONCE
+    // 3. GTK4 2-finger pinch update(1.25) without prior begin -> Cmd + '=' zoom in
+    let py_script = r#"
+import sys
+import evdev_touchpad as ev
+import viewer_core as vc
+
+out = sys.stdout.buffer
+ts = 1000
+
+def emit(contacts):
+    global ts
+    if contacts is None:
+        return
+    ts += 1000
+    out.write(vc.InputPipeEncoder.encode_touchpad_frame(contacts, ts))
+
+# 1. 2-slot semi-MT touchpad with held BTN_TOOL_TRIPLETAP swiping up
+tracker = ev.EvdevTouchpadTracker(0, 1000, 0, 1000, proxy_mode=True)
+tracker.set_active(True)
+for slot, x in ((0, 400), (1, 600)):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 1)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 700)
+tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_TRIPLETAP, 1)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+for slot in (0, 1):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+tracker.feed_event(ev.EV_KEY, ev.BTN_TOOL_TRIPLETAP, 0)
+for slot in (0, 1):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+# 2. 4-finger swipe left followed by staggered 4 -> 3 lift continuing left
+for slot, x in ((0, 600), (1, 650), (2, 700), (3, 750)):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, slot + 10)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+for slot, x in ((0, 450), (1, 500), (2, 550), (3, 600)):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+# Staggered lift: slot 3 lifts while slots 0..2 continue left
+tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 3)
+tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+for slot, x in ((0, 250), (1, 300), (2, 350)):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, x)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+for slot in (0, 1, 2):
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, slot)
+    tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+_, _, c = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+emit(c)
+
+# 3. GTK4 pinch update(1.25) arriving without prior begin
+synth = vc.TouchpadGestureSynthesizer()
+for frame in synth.on_pinch_frames("update", 1.25):
+    emit(frame)
+for frame in synth.on_pinch_frames("end", 1.25):
+    emit(frame)
+out.flush()
+"#;
+
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(py_script)
+        .env("PYTHONPATH", &linux_viewer_dir)
+        .output()
+        .expect("python3 must run Linux viewer gesture modules");
+    assert!(
+        output.status.success(),
+        "python3 gesture generator failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.stdout.is_empty(),
+        "expected non-empty QM3T binary stream from Linux viewer modules"
+    );
+
+    let mut cursor = std::io::Cursor::new(output.stdout);
+    let mut translator = LinuxToMacInputTranslator::new(LinuxKeyMappingMode::AutoTranslate);
+    let bounds = CgDisplayBounds::new(0.0, 0.0, 3440.0, 1440.0).expect("valid bounds");
+    let mut planner = MacOsEventPlanner::new(bounds).expect("macOS event planner");
+
+    let mut seq = 1u64;
+    let mut planned_keydowns: Vec<(u16, u64)> = Vec::new();
+    while let Some(msg) = read_next_viewer_input(&mut cursor).expect("decode QM3T pipe packet") {
+        let TranslatedViewerInput::Events {
+            client_ts_us,
+            payloads,
+        } = translate_linux_viewer_input(msg, &mut translator)
+        else {
+            panic!("expected discrete TouchpadFrame events");
+        };
+        for payload in payloads {
+            let wire = encode_input_event(&InputEvent {
+                sequence: seq,
+                client_ts_us,
+                payload,
+            })
+            .expect("encode QUIC InputEvent");
+            seq += 1;
+            let decoded = decode_input_event(&wire).expect("decode QUIC InputEvent");
+            let InputEventPayload::TouchpadFrame { contacts } = decoded.payload else {
+                panic!("expected TouchpadFrame after wire roundtrip");
+            };
+            for ev in planner.plan_touchpad_frame(&contacts) {
+                if let MacOsPlannedEvent::Key {
+                    mac_keycode,
+                    key_down: true,
+                    flags,
+                } = ev
+                {
+                    if mac_keycode != mac::VK_CONTROL && mac_keycode != mac::VK_COMMAND {
+                        planned_keydowns.push((mac_keycode, flags));
+                    }
+                }
+            }
+        }
+    }
+
+    let arrow_ctrl_flags = MacOsModifierMask::CONTROL.0
+        | MacOsModifierMask::NUMERIC_PAD.0
+        | MacOsModifierMask::SECONDARY_FN.0;
+    assert_eq!(
+        planned_keydowns,
+        vec![
+            (mac::VK_UP_ARROW, arrow_ctrl_flags),
+            (mac::VK_RIGHT_ARROW, arrow_ctrl_flags),
+            (mac::VK_ANSI_EQUAL, MacOsModifierMask::COMMAND.0),
+        ],
+        "expected exactly one Mission Control, one Space-Right (no staggered-lift double-fire), and one Cmd+= zoom-in"
+    );
+}

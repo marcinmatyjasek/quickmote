@@ -50,6 +50,9 @@ final class ViewerState: ObservableObject {
     @Published private(set) var renderStats: RenderLatencyStats?
     @Published private(set) var localDecodeStats: RenderLatencyStats?
     @Published private(set) var coalescedFrames: UInt64 = 0
+    @Published var gestureInterception: GestureInterceptionState = .unavailable
+    @Published var touchpadPassthroughEnabled: Bool
+    @Published var showLocalCursor: Bool
 
     /// Latest presented frame kept outside `@Published` so steady-state 60/120 FPS frames
     /// render directly onto `CALayer.contents` without re-evaluating SwiftUI.
@@ -58,16 +61,17 @@ final class ViewerState: ObservableObject {
 
     let customTitle: String?
     let inputModeLabel: String
-    let touchpadPassthroughEnabled: Bool
-    let showLocalCursor: Bool
     var localShortcuts: LocalShortcutProfile = .default
     var onRequestClose: (() -> Void)?
     var onToggleFullscreen: (() -> Void)?
     var onTrackpadTouches: (([RawTrackpadTouch]) -> Void)?
-    var onInputCaptureDeactivated: (() -> Void)?
+    var onInputCaptureChanged: (() -> Void)?
+    var onRetryGestureCapture: (() -> Void)?
 
     private weak var videoView: VideoLayerNSView?
     private let mailbox = LatestFrameMailbox()
+    private let videoReadHandle: FileHandle?
+    private let videoReadFd: Int32
     private let inputWriter: InputPipeWriter?
     private var latencyTracker = RenderLatencyTracker()
     private var lastStatsPublishNs: UInt64 = 0
@@ -85,6 +89,20 @@ final class ViewerState: ObservableObject {
         LocalizedStrings.forLanguage(language)
     }
 
+    var gestureStatus: String {
+        guard inputEnabled else { return strings.inputDisabled }
+        guard inputCaptureActive else { return strings.inputReleased }
+        let filter: String
+        switch gestureInterception {
+        case .hidTap: filter = strings.gesturesExclusiveHid
+        case .sessionTap: filter = strings.gesturesExclusiveSession
+        case .needsPermission(.accessibility): filter = strings.gesturesSharedNeedsAccessibility
+        case .needsPermission(.inputMonitoring): filter = strings.gesturesSharedNeedsMonitoring
+        case .unavailable: filter = strings.gesturesUnavailable
+        }
+        return (touchpadPassthroughEnabled ? "Multitouch" : strings.gesturesShortcuts) + " · " + filter
+    }
+
     var effectiveWindowTitle: String {
         if let customTitle, !customTitle.isEmpty {
             return customTitle
@@ -92,7 +110,11 @@ final class ViewerState: ObservableObject {
         return strings.windowTitle
     }
 
-    init(options: ViewerCliOptions) {
+    init(
+        options: ViewerCliOptions,
+        videoReadHandle: FileHandle? = nil,
+        inputWriteHandle: FileHandle? = nil
+    ) {
         self.language = options.language
         self.hudVisible = options.hudVisible
         self.customTitle = options.windowTitle
@@ -101,7 +123,17 @@ final class ViewerState: ObservableObject {
         self.inputModeLabel = options.inputModeLabel
         self.touchpadPassthroughEnabled = options.touchpadPassthrough
         self.showLocalCursor = options.showLocalCursor
-        self.inputWriter = options.enableInput ? InputPipeWriter(fileDescriptor: STDOUT_FILENO) : nil
+        self.videoReadHandle = videoReadHandle
+        self.videoReadFd = videoReadHandle?.fileDescriptor ?? STDIN_FILENO
+        if options.enableInput {
+            if let inputWriteHandle {
+                self.inputWriter = InputPipeWriter(fileHandle: inputWriteHandle)
+            } else {
+                self.inputWriter = InputPipeWriter(fileDescriptor: STDOUT_FILENO)
+            }
+        } else {
+            self.inputWriter = nil
+        }
     }
 
     func toggleHud() {
@@ -116,11 +148,11 @@ final class ViewerState: ObservableObject {
         guard inputEnabled else { return }
         if inputCaptureActive {
             inputCaptureActive = false
-            onInputCaptureDeactivated?()
             emitReleaseAll()
         } else {
             inputCaptureActive = true
         }
+        onInputCaptureChanged?()
     }
 
     func requestToggleFullscreen() {
@@ -271,8 +303,15 @@ final class ViewerState: ObservableObject {
 
         let mailbox = self.mailbox
         let stopFlag = self.stopFlag
+        let readFd = self.videoReadFd
+        let retainedReadHandle = self.videoReadHandle
 
         readerQueue.async { [weak self] in
+            defer {
+                if let retainedReadHandle {
+                    try? retainedReadHandle.close()
+                }
+            }
             var decoder = PipeFrameDecoder()
             let vtDecoder = VideoToolboxH264Decoder()
             defer { vtDecoder.invalidate() }
@@ -283,7 +322,7 @@ final class ViewerState: ObservableObject {
             while !stopFlag.isSet {
                 let bytesRead = readBuffer.withUnsafeMutableBytes { rawBuf -> Int in
                     guard let base = rawBuf.baseAddress else { return 0 }
-                    return Darwin.read(STDIN_FILENO, base, rawBuf.count)
+                    return Darwin.read(readFd, base, rawBuf.count)
                 }
 
                 if bytesRead > 0 {
@@ -419,6 +458,7 @@ final class ViewerState: ObservableObject {
 
     func stopPipeReader() {
         stopFlag.set()
+        inputWriter?.close()
     }
 
     private func drainLatestFrame() {
@@ -472,6 +512,7 @@ final class ViewerState: ObservableObject {
 /// preserving strict ordering ahead of discrete input events (clicks, keys, scrolls, release_all).
 final class InputPipeWriter: @unchecked Sendable {
     private let fileDescriptor: Int32
+    private let retainedHandle: FileHandle?
     private let lock = NSLock()
     private let writerQueue = DispatchQueue(
         label: "quickmote.viewer.stdout-input-writer",
@@ -484,8 +525,30 @@ final class InputPipeWriter: @unchecked Sendable {
 
     init(fileDescriptor: Int32 = STDOUT_FILENO) {
         self.fileDescriptor = fileDescriptor
+        self.retainedHandle = nil
         // Prevent SIGPIPE from terminating the viewer if the parent closes stdout.
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }
+
+    init(fileHandle: FileHandle) {
+        self.fileDescriptor = fileHandle.fileDescriptor
+        self.retainedHandle = fileHandle
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }
+
+    func close() {
+        lock.lock()
+        let alreadyClosed = isClosed
+        isClosed = true
+        discreteQueue.removeAll(keepingCapacity: false)
+        pendingPointer = nil
+        lock.unlock()
+
+        if !alreadyClosed, let handle = retainedHandle {
+            writerQueue.async {
+                try? handle.close()
+            }
+        }
     }
 
     func enqueuePointer(_ message: InputPipeMessage) {

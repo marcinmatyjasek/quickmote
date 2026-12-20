@@ -62,6 +62,29 @@ pub struct AvccAccessUnit {
     pub is_keyframe: bool,
 }
 
+/// Minimum byte ceiling returned by [`compute_vt_data_rate_limits`] so tiny or zero bitrates
+/// never produce an invalid zero-byte VideoToolbox rate-limit window.
+const MIN_VT_DATA_RATE_LIMIT_BYTES: i64 = 1_024;
+
+/// Burst window duration (seconds) used for `kVTCompressionPropertyKey_DataRateLimits`.
+const VT_DATA_RATE_LIMIT_WINDOW_SECS: f64 = 0.5;
+
+/// Computes VideoToolbox `kVTCompressionPropertyKey_DataRateLimits` parameters
+/// `(bytes_limit, window_secs)` capping short-term bitrate bursts at `1.25x` the target
+/// `bitrate_kbps` over a `0.5` second window (`(bitrate_kbps * 1000 / 8) * 5 / 4 / 2`), clamped to
+/// a positive minimum byte floor.
+#[must_use]
+pub const fn compute_vt_data_rate_limits(bitrate_kbps: u32) -> (i64, f64) {
+    let bytes_per_sec = (bitrate_kbps as i64) * 1_000 / 8;
+    let bytes_limit = bytes_per_sec * 5 / 4 / 2;
+    let clamped = if bytes_limit < MIN_VT_DATA_RATE_LIMIT_BYTES {
+        MIN_VT_DATA_RATE_LIMIT_BYTES
+    } else {
+        bytes_limit
+    };
+    (clamped, VT_DATA_RATE_LIMIT_WINDOW_SECS)
+}
+
 /// Returns `true` when the in-process Apple VideoToolbox H.264 encoder and decoder are available
 /// on the current target platform (`target_os = "macos"`).
 #[must_use]
@@ -367,8 +390,8 @@ mod macos {
         VideoDimensions,
     };
     use crate::videotoolbox::{
-        annexb_to_avcc, avcc_to_annexb, hevc_annexb_to_hvcc, hvcc_to_annexb,
-        recommended_videotoolbox_codec,
+        annexb_to_avcc, avcc_to_annexb, compute_vt_data_rate_limits, hevc_annexb_to_hvcc,
+        hvcc_to_annexb, recommended_videotoolbox_codec,
     };
 
     type OsStatus = i32;
@@ -410,6 +433,7 @@ mod macos {
     const CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
     const CF_NUMBER_SINT32_TYPE: CfNumberType = 3;
     const CF_NUMBER_SINT64_TYPE: CfNumberType = 4;
+    const CF_NUMBER_FLOAT64_TYPE: CfNumberType = 6;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -479,6 +503,13 @@ mod macos {
             key: *const c_void,
             value: *const c_void,
         );
+        #[link_name = "CFArrayCreate"]
+        fn cf_array_create(
+            allocator: CfAllocatorRef,
+            values: *const *const c_void,
+            num_values: CfIndex,
+            callbacks: *const c_void,
+        ) -> CfArrayRef;
         #[link_name = "CFArrayGetCount"]
         fn cf_array_get_count(array: CfArrayRef) -> CfIndex;
         #[link_name = "CFArrayGetValueAtIndex"]
@@ -490,6 +521,8 @@ mod macos {
         static CF_BOOLEAN_TRUE: CfBooleanRef;
         #[link_name = "kCFBooleanFalse"]
         static CF_BOOLEAN_FALSE: CfBooleanRef;
+        #[link_name = "kCFTypeArrayCallBacks"]
+        static CF_TYPE_ARRAY_CALLBACKS: u8;
         #[link_name = "kCFTypeDictionaryKeyCallBacks"]
         static CF_TYPE_DICTIONARY_KEY_CALLBACKS: u8;
         #[link_name = "kCFTypeDictionaryValueCallBacks"]
@@ -734,6 +767,8 @@ mod macos {
         static VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_ConstantBitRate"]
         static VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE: CfStringRef;
+        #[link_name = "kVTCompressionPropertyKey_DataRateLimits"]
+        static VT_COMPRESSION_PROPERTY_KEY_DATA_RATE_LIMITS: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality"]
         static VT_COMPRESSION_PROPERTY_KEY_PRIORITIZE_SPEED: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_MaxKeyFrameInterval"]
@@ -882,6 +917,64 @@ mod macos {
         unsafe { OwnedCf::from_raw(raw) }.ok_or_else(|| MediaError::EncoderProcess {
             message: "CFNumberCreate(i64) returned null".to_string(),
         })
+    }
+
+    fn make_cf_number_f64(value: f64) -> Result<OwnedCf, MediaError> {
+        // SAFETY: `CFNumberCreate` reads `sizeof(f64)` bytes from `&value` and returns a retained
+        // `CFNumberRef` (or null on allocation failure).
+        let raw = unsafe {
+            cf_number_create(
+                ptr::null(),
+                CF_NUMBER_FLOAT64_TYPE,
+                ptr::addr_of!(value).cast(),
+            )
+        };
+        // SAFETY: `raw` is a freshly created retained `CFNumberRef`.
+        unsafe { OwnedCf::from_raw(raw) }.ok_or_else(|| MediaError::EncoderProcess {
+            message: "CFNumberCreate(f64) returned null".to_string(),
+        })
+    }
+
+    fn make_cf_array(values: &[*const c_void]) -> Result<OwnedCf, MediaError> {
+        let count = CfIndex::try_from(values.len()).map_err(|_| MediaError::InvalidConfig {
+            reason: "CFArray entry count overflow".to_string(),
+        })?;
+        // SAFETY: `values` points to `count` valid CFTypeRef pointers and
+        // `CF_TYPE_ARRAY_CALLBACKS` is CoreFoundation's standard CFType array callbacks struct.
+        let raw = unsafe {
+            cf_array_create(
+                ptr::null(),
+                values.as_ptr(),
+                count,
+                ptr::addr_of!(CF_TYPE_ARRAY_CALLBACKS).cast(),
+            )
+        };
+        // SAFETY: `raw` is a freshly created retained `CFArrayRef`.
+        unsafe { OwnedCf::from_raw(raw) }.ok_or_else(|| MediaError::EncoderProcess {
+            message: "CFArrayCreate returned null".to_string(),
+        })
+    }
+
+    fn apply_vt_data_rate_limits(
+        session: VtCompressionSessionRef,
+        bitrate_kbps: u32,
+    ) -> Result<(), MediaError> {
+        let (bytes_limit, window_secs) = compute_vt_data_rate_limits(bitrate_kbps);
+        let cf_bytes = make_cf_number_i64(bytes_limit)?;
+        let cf_window = make_cf_number_f64(window_secs)?;
+        let cf_limits = make_cf_array(&[cf_bytes.as_const_ptr(), cf_window.as_const_ptr()])?;
+        // Best-effort burst cap: some VideoToolbox encoders/CBR modes return
+        // `kVTPropertyNotSupportedErr` for `DataRateLimits`, which we ignore cleanly.
+        // SAFETY: `session`, `VT_COMPRESSION_PROPERTY_KEY_DATA_RATE_LIMITS`, and `cf_limits` are
+        // valid VideoToolbox/CoreFoundation references.
+        unsafe {
+            let _ = vt_session_set_property(
+                session,
+                VT_COMPRESSION_PROPERTY_KEY_DATA_RATE_LIMITS,
+                cf_limits.as_const_ptr(),
+            );
+        }
+        Ok(())
     }
 
     fn make_cf_dictionary(
@@ -1686,19 +1779,20 @@ mod macos {
                     reason: "bitrate_kbps must be greater than zero".to_string(),
                 });
             }
-            let session = self
+            let session_ptr = self
                 .session
                 .as_ref()
                 .ok_or_else(|| MediaError::EncoderProcess {
                     message: "VideoToolbox compression session is not active".to_string(),
-                })?;
+                })?
+                .as_ptr();
             let bitrate_bps = i64::from(bitrate_kbps) * 1_000;
             let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
             let status = if self.use_constant_bitrate {
-                // SAFETY: `session` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
+                // SAFETY: `session_ptr` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
                 let cbr_status = unsafe {
                     vt_session_set_property(
-                        session.as_ptr(),
+                        session_ptr,
                         VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE,
                         cf_bitrate.as_const_ptr(),
                     )
@@ -1706,20 +1800,21 @@ mod macos {
                 if cbr_status == NO_ERR {
                     cbr_status
                 } else {
-                    // SAFETY: `session` and `cf_bitrate` are valid references.
+                    self.use_constant_bitrate = false;
+                    // SAFETY: `session_ptr` and `cf_bitrate` are valid references.
                     unsafe {
                         vt_session_set_property(
-                            session.as_ptr(),
+                            session_ptr,
                             VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
                             cf_bitrate.as_const_ptr(),
                         )
                     }
                 }
             } else {
-                // SAFETY: `session` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
+                // SAFETY: `session_ptr` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
                 unsafe {
                     vt_session_set_property(
-                        session.as_ptr(),
+                        session_ptr,
                         VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
                         cf_bitrate.as_const_ptr(),
                     )
@@ -1731,6 +1826,9 @@ mod macos {
                         "failed updating VideoToolbox bitrate to {bitrate_kbps} kbps (OSStatus {status})"
                     ),
                 });
+            }
+            if !self.use_constant_bitrate {
+                apply_vt_data_rate_limits(session_ptr, bitrate_kbps)?;
             }
             self.config.bitrate_kbps = bitrate_kbps;
             Ok(())
@@ -1856,24 +1954,14 @@ mod macos {
 
         let bitrate_bps = i64::from(config.bitrate_kbps) * 1_000;
         let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
-        let use_constant_bitrate = if codec == Codec::Hevc {
-            // Single-pass hardware CBR cuts Apple Silicon HEVC 5120x1440 encode latency to ~9 ms
-            // (>100 FPS) with tight frame-to-frame stability; fall back to AverageBitRate if
-            // unsupported on older macOS hardware.
-            // SAFETY: `session`, `key_cbr`, and `cf_bitrate` are valid references.
-            let cbr_status =
-                unsafe { vt_session_set_property(session, key_cbr, cf_bitrate.as_const_ptr()) };
-            if cbr_status == NO_ERR {
-                true
-            } else {
-                set_vt_property_required(
-                    session,
-                    key_bitrate,
-                    cf_bitrate.as_const_ptr(),
-                    "AverageBitRate",
-                )?;
-                false
-            }
+        // Try hardware CBR for both H.264 and HEVC so neither codec emits uncapped IDR bursts;
+        // fall back to AverageBitRate + DataRateLimits if CBR is unsupported on older macOS
+        // hardware (ConstantBitRate and DataRateLimits are mutually exclusive in VideoToolbox).
+        // SAFETY: `session`, `key_cbr`, and `cf_bitrate` are valid references.
+        let cbr_status =
+            unsafe { vt_session_set_property(session, key_cbr, cf_bitrate.as_const_ptr()) };
+        let use_constant_bitrate = if cbr_status == NO_ERR {
+            true
         } else {
             set_vt_property_required(
                 session,
@@ -1883,6 +1971,10 @@ mod macos {
             )?;
             false
         };
+
+        if !use_constant_bitrate {
+            apply_vt_data_rate_limits(session, config.bitrate_kbps)?;
+        }
 
         let gop = i32::try_from(config.keyframe_interval).unwrap_or(i32::MAX);
         let cf_gop = make_cf_number_i32(gop)?;

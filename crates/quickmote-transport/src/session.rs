@@ -4,42 +4,57 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
     classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
-    negotiate_session, ControlMessage, DatagramChannel, DropReason, FeatureFlags, FrameReassembler,
-    FrameReassemblerConfig, KeyframeRequestReason, NegotiatedSession, NegotiationError,
-    NegotiationOffer, ReassembledFrame, TrafficClass,
+    negotiate_session, parse_video_datagram, ControlMessage, DatagramChannel, DropReason,
+    FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason, NackRequest,
+    NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame, TrafficClass,
+    FLAG_FEC_PARITY,
 };
 
+use rustls::pki_types::CertificateDer;
+
+use crate::clipboard::{
+    accept_clipboard_stream, open_clipboard_stream, ClipboardChannel, ClipboardChannelAcceptor,
+};
 use crate::error::TransportError;
 use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
+use crate::pacing::{nack_grace_us, VideoPacer};
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
-    write_control_message, ControlStreamReader, TransportTimeouts, TAILSCALE_SAFE_DATAGRAM_BYTES,
+    write_control_message, ControlStreamReader, TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL,
+    TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
-use crate::tailscale::{validate_socket_addr, NetworkPolicy};
+use crate::tailscale::{is_tailscale_ip, validate_socket_addr, NetworkPolicy};
 use crate::tls::{
-    build_client_crypto_config, build_server_crypto_config, CertificateFingerprint,
-    EphemeralIdentity, TrustPolicy,
+    build_client_crypto_config_with_identity, build_server_crypto_config_with_client_auth,
+    CertificateFingerprint, ClientAuthPolicy, EphemeralIdentity, TrustPolicy,
 };
 
 const QUICKMOTE_SERVER_NAME: &str = "quickmote.local";
+// Short idle gaps between interactions can delay the next input by several frames.
+// Quinn only needs to probe when ordinary traffic is not keeping the path active.
+const INTERACTIVE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(50);
 const REJECTION_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const COOPERATIVE_YIELD_FRAGMENTS: usize = 64;
-const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(2);
-const WAN_PACING_BURST_FRAGMENTS: usize = 32;
+const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
+const WAN_PACING_BURST_FRAGMENTS: usize = 64;
 const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
+const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
+const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
+const RETRANSMIT_CACHE_CAPACITY: usize = 16;
 
-/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on WAN
-/// paths (`rtt >= 2 ms`), or `None` on sub-2 ms loopback/LAN paths where user-space sleeps would
-/// waste throughput without preventing router queue overflow.
+/// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
+/// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links.
+/// The separate loss and send-buffer policies apply on either path.
 #[must_use]
 pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
     if rtt.as_micros() >= WAN_PACING_RTT_THRESHOLD.as_micros() {
@@ -47,6 +62,48 @@ pub const fn wan_pacing_burst_fragments(rtt: Duration) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Returns `true` when the WAN or local send-buffer policy calls for a brief 1 ms
+/// pacing pause after transmitting `sent_fragments` of a frame, based on both observed QUIC `rtt`
+/// and Quinn's remaining `datagram_send_buffer_space` bytes.
+///
+/// - On `< 40 ms` Direct/LAN links with healthy send-buffer headroom (`>= 256 KiB`), returns
+///   `false`. A separate pacing schedule handles recent burst loss.
+/// - On `>= 40 ms` high-RTT WAN/DERP links, or whenever send-buffer headroom drops below
+///   `256 KiB`, returns `true` every 64 fragments.
+#[must_use]
+pub const fn should_pace_video_burst(
+    rtt: Duration,
+    datagram_send_buffer_space: usize,
+    sent_fragments: usize,
+) -> bool {
+    if sent_fragments == 0 {
+        return false;
+    }
+    if let Some(burst) = wan_pacing_burst_fragments(rtt) {
+        sent_fragments.is_multiple_of(burst)
+    } else {
+        datagram_send_buffer_space < SEND_BUFFER_LOW_WATER_BYTES
+            && sent_fragments.is_multiple_of(WAN_PACING_BURST_FRAGMENTS)
+    }
+}
+
+/// Returns `true` when [`HostVideoSession::send_video_packet_paced`] should reinforce an IDR
+/// keyframe by transmitting a second pass of its XOR FEC parity datagrams.
+///
+/// - Returns `true` for keyframes on Wi-Fi, elevated-RTT (`rtt >= 15 ms`), or lossy
+///   (`lost_packets > 0`) links so a multi-packet burst drop hitting a parity datagram does not
+///   defeat XOR recovery.
+/// - Returns `false` for delta frames and for clean `< 15 ms` LAN links with zero observed packet
+///   loss, avoiding unnecessary overhead on lossless LAN paths.
+#[must_use]
+pub const fn should_reinforce_keyframe_fec(
+    is_keyframe: bool,
+    rtt: Duration,
+    lost_packets: u64,
+) -> bool {
+    is_keyframe && (rtt.as_millis() >= KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS || lost_packets > 0)
 }
 
 /// Snapshot of live QUIC path and congestion metrics for host adaptive bitrate control.
@@ -72,7 +129,7 @@ pub struct HostTransportStats {
 pub fn effective_reassembly_age_us(base_age_us: u64, rtt: Duration) -> u64 {
     let rtt_us = u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX);
     let rtt_budget = rtt_us
-        .saturating_mul(3)
+        .saturating_mul(2)
         .saturating_add(RTT_REASSEMBLY_JITTER_MARGIN_US)
         .min(RTT_REASSEMBLY_AGE_CAP_US);
     base_age_us.max(rtt_budget)
@@ -123,6 +180,65 @@ pub struct ClientConnectConfig {
     pub reassembler: FrameReassemblerConfig,
 }
 
+/// Result returned by a host pairing callback when approving a [`ControlMessage::PairRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicPairApproval {
+    /// Stable host device identifier returned to the client.
+    pub host_device_id: String,
+    /// Human-readable host name returned to the client.
+    pub host_name: String,
+    /// Permission bitmask granted to the newly paired client.
+    pub permissions_bits: u32,
+}
+
+/// Outcome of an incoming connection handled by [`QuicVideoServer::accept_session_or_pair`].
+#[derive(Debug)]
+pub enum IncomingPeerConnection {
+    /// Normal authorized streaming session ready for video, input, and clipboard traffic.
+    Session(HostVideoSession),
+    /// One-step mutual-TLS pairing completed and persisted; host should stay listening.
+    Paired {
+        /// Cryptographically verified SHA-256 certificate fingerprint of the newly paired client.
+        peer_fingerprint: CertificateFingerprint,
+        /// Human-readable name advertised by the client.
+        client_name: String,
+    },
+}
+
+/// Outcome of an incoming connection handled by
+/// [`QuicVideoServer::accept_session_or_pair_with_stream_resolver`], carrying host-prepared
+/// session state resolved after authorization and before `Welcome` negotiation.
+#[derive(Debug)]
+pub enum IncomingPeerConnectionWithState<T> {
+    /// Normal authorized streaming session paired with its post-auth resolved capture/encoder state.
+    Session {
+        /// Negotiated QUIC video session whose `Welcome` reflects the actual capture/encoder params.
+        session: HostVideoSession,
+        /// Host-defined session state created by the stream resolver.
+        state: T,
+    },
+    /// One-step mutual-TLS pairing completed and persisted; host should stay listening.
+    Paired {
+        /// Cryptographically verified SHA-256 certificate fingerprint of the newly paired client.
+        peer_fingerprint: CertificateFingerprint,
+        /// Human-readable name advertised by the client.
+        client_name: String,
+    },
+}
+
+/// Result returned to the client by [`pair_over_quic`] after redeeming a single-use code with a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuicPairResult {
+    /// Stable device identifier of the paired host.
+    pub host_device_id: String,
+    /// Human-readable name of the paired host.
+    pub host_name: String,
+    /// Cryptographically verified SHA-256 TLS certificate fingerprint of the paired host.
+    pub host_fingerprint: CertificateFingerprint,
+    /// Permission bitmask granted by the host.
+    pub permissions_bits: u32,
+}
+
 /// Control events processed by [`HostVideoSession::handle_control_once`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostControlEvent {
@@ -138,6 +254,15 @@ pub enum HostControlEvent {
         /// Last frame sequence successfully reassembled/decoded before recovery, if any.
         last_good_sequence: Option<u64>,
     },
+    /// Client requested selective retransmission of missing data fragments for an in-flight frame.
+    NackRequested {
+        /// Monotonic frame sequence number requested by the client.
+        frame_seq: u64,
+        /// Zero-based missing data fragment indices requested by the client.
+        missing_fragments: Vec<u16>,
+        /// Number of requested fragments found in the host retransmit cache and re-sent.
+        retransmitted: usize,
+    },
     /// Client requested graceful session termination.
     SessionEnded {
         /// Human-readable termination reason.
@@ -145,6 +270,18 @@ pub enum HostControlEvent {
     },
     /// Any other control message received from the client.
     Other(ControlMessage),
+}
+
+impl HostControlEvent {
+    /// Returns the cancellation reason when this event represents an explicit client
+    /// [`ControlMessage::SessionCancel`] (distinct from [`Self::SessionEnded`]).
+    #[must_use]
+    pub fn session_cancel_reason(&self) -> Option<&str> {
+        match self {
+            Self::Other(ControlMessage::SessionCancel { reason }) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// Events yielded by [`ClientVideoSession::recv_next_frame`].
@@ -203,7 +340,8 @@ impl QuicVideoServer {
         Self::bind_with_timeouts(addr, config, TransportTimeouts::default())
     }
 
-    /// Binds a new QUIC server endpoint on `addr` with explicit [`TransportTimeouts`].
+    /// Binds a new QUIC server endpoint on `addr` with explicit [`TransportTimeouts`] using a fresh
+    /// ephemeral TLS identity and [`ClientAuthPolicy::Disabled`].
     ///
     /// # Errors
     ///
@@ -215,11 +353,30 @@ impl QuicVideoServer {
         config: HostStreamConfig,
         timeouts: TransportTimeouts,
     ) -> Result<Self, TransportError> {
+        let identity = EphemeralIdentity::generate(QUICKMOTE_SERVER_NAME)?;
+        Self::bind_with_identity(addr, config, timeouts, identity, ClientAuthPolicy::Disabled)
+    }
+
+    /// Binds a new QUIC server endpoint on `addr` using a caller-supplied TLS `identity` (for
+    /// example loaded from persistent storage via [`EphemeralIdentity::from_der`]) and enforcing
+    /// `client_auth` during the TLS 1.3 handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `addr` violates `config.network_policy`,
+    /// [`TransportError::Tls`] if TLS configuration fails, or [`TransportError::Io`] if the UDP
+    /// socket cannot be bound.
+    pub fn bind_with_identity(
+        addr: SocketAddr,
+        config: HostStreamConfig,
+        timeouts: TransportTimeouts,
+        identity: EphemeralIdentity,
+        client_auth: ClientAuthPolicy,
+    ) -> Result<Self, TransportError> {
         validate_socket_addr(addr, config.network_policy)?;
 
-        let identity = EphemeralIdentity::generate(QUICKMOTE_SERVER_NAME)?;
         let fingerprint = identity.fingerprint();
-        let server_crypto = build_server_crypto_config(&identity)?;
+        let server_crypto = build_server_crypto_config_with_client_auth(&identity, client_auth)?;
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
         server_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
 
@@ -266,6 +423,136 @@ impl QuicVideoServer {
     /// [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on transport
     /// failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
     pub async fn accept_session(&self) -> Result<HostVideoSession, TransportError> {
+        self.accept_session_with_authorizer(|_peer_fp, _offer| {
+            Ok(FeatureFlags::from_bits(u32::MAX))
+        })
+        .await
+    }
+
+    /// Accepts the next incoming QUIC connection and runs `authorizer` against the peer's
+    /// optional mutual-TLS leaf certificate fingerprint and [`NegotiationOffer`] before completing
+    /// `Hello`/`Welcome` negotiation.
+    ///
+    /// Returning `Ok(allowed_features)` intersects `allowed_features` with the host's configured
+    /// [`FeatureFlags`] so unauthorized capabilities (such as [`FeatureFlags::INPUT_CONTROL`] or
+    /// [`FeatureFlags::CLIPBOARD_TEXT`]) are stripped cleanly before sending `Welcome`. Returning
+    /// `Err(reason)` transmits [`ControlMessage::AccessDenied`] to the client, closes the
+    /// handshake, and returns [`TransportError::AccessDenied`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::AccessDenied`] when `authorizer` rejects the peer,
+    /// [`TransportError::SessionEnded`] if the server endpoint is closed,
+    /// [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on transport
+    /// failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session_with_authorizer<F>(
+        &self,
+        authorizer: F,
+    ) -> Result<HostVideoSession, TransportError>
+    where
+        F: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+        ) -> Result<FeatureFlags, String>,
+    {
+        match self
+            .accept_session_or_pair(authorizer, |_fp, _remote, _code, _name| {
+                Err("in-band pairing is disabled on this host".to_string())
+            })
+            .await?
+        {
+            IncomingPeerConnection::Session(session) => Ok(session),
+            IncomingPeerConnection::Paired { .. } => Err(TransportError::ControlStream(
+                "unexpected pairing outcome when pairing is disabled".to_string(),
+            )),
+        }
+    }
+
+    /// Accepts the next incoming QUIC connection, handling either a normal authorized `Hello`
+    /// session or a one-step mutual-TLS [`ControlMessage::PairRequest`] redeeming a single-use
+    /// pairing code on the same host port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::AccessDenied`] when authorization or pairing is rejected,
+    /// [`TransportError::SessionEnded`] if the server endpoint is closed,
+    /// [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on transport
+    /// failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session_or_pair<FAuth, FPair>(
+        &self,
+        authorizer: FAuth,
+        pair_handler: FPair,
+    ) -> Result<IncomingPeerConnection, TransportError>
+    where
+        FAuth: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+        ) -> Result<FeatureFlags, String>,
+        FPair: FnOnce(
+            Option<CertificateFingerprint>,
+            SocketAddr,
+            &str,
+            &str,
+        ) -> Result<QuicPairApproval, String>,
+    {
+        let offer = self.config.offer.clone();
+        let video = self.config.video.clone();
+        match self
+            .accept_session_or_pair_with_stream_resolver(
+                authorizer,
+                pair_handler,
+                |_peer_fp, _client_offer| async move { Ok((offer, video, ())) },
+            )
+            .await?
+        {
+            IncomingPeerConnectionWithState::Session { session, .. } => {
+                Ok(IncomingPeerConnection::Session(session))
+            }
+            IncomingPeerConnectionWithState::Paired {
+                peer_fingerprint,
+                client_name,
+            } => Ok(IncomingPeerConnection::Paired {
+                peer_fingerprint,
+                client_name,
+            }),
+        }
+    }
+
+    /// Accepts the next incoming QUIC connection, running `authorizer` first and then invoking
+    /// `stream_resolver` to start capture/encoding and resolve the **actual** host
+    /// [`NegotiationOffer`] and [`VideoStreamParams`] before completing `Hello`/`Welcome`
+    /// negotiation.
+    ///
+    /// This prevents lazy `--serve` hosts from advertising pre-capture guessed dimensions,
+    /// codecs, or software encoder fallbacks in `Welcome` while keeping idle GPU usage at zero
+    /// until an authorized client connects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::AccessDenied`] when authorization or pairing is rejected,
+    /// [`TransportError::SessionEnded`] if the server endpoint is closed or `stream_resolver`
+    /// fails, [`TransportError::QuicConnection`] or [`TransportError::ControlStream`] on
+    /// transport failures, or [`TransportError::Negotiation`] if handshake negotiation fails.
+    pub async fn accept_session_or_pair_with_stream_resolver<FAuth, FPair, FResolve, Fut, T>(
+        &self,
+        authorizer: FAuth,
+        pair_handler: FPair,
+        stream_resolver: FResolve,
+    ) -> Result<IncomingPeerConnectionWithState<T>, TransportError>
+    where
+        FAuth: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+        ) -> Result<FeatureFlags, String>,
+        FPair: FnOnce(
+            Option<CertificateFingerprint>,
+            SocketAddr,
+            &str,
+            &str,
+        ) -> Result<QuicPairApproval, String>,
+        FResolve: FnOnce(Option<CertificateFingerprint>, &NegotiationOffer) -> Fut,
+        Fut: std::future::Future<Output = Result<(NegotiationOffer, VideoStreamParams, T), String>>,
+    {
         let incoming =
             self.endpoint.accept().await.ok_or_else(|| {
                 TransportError::SessionEnded("server endpoint closed".to_string())
@@ -282,11 +569,76 @@ impl QuicVideoServer {
 
         apply_control_stream_priority(&control_send)?;
 
-        let hello = read_control_message(&mut control_recv).await?;
-        let client_offer = match hello {
+        let peer_fp = extract_peer_fingerprint(&connection);
+        let peer_remote_addr = connection.remote_address();
+        let first_msg = read_control_message(&mut control_recv).await?;
+        let client_offer = match first_msg {
             ControlMessage::Hello { offer, .. } => offer,
+            ControlMessage::PairRequest { code, client_name } => {
+                match pair_handler(peer_fp, peer_remote_addr, &code, &client_name) {
+                    Ok(approval) => {
+                        let Some(verified_fp) = peer_fp else {
+                            let reason = "client did not present a mutual-TLS device certificate"
+                                .to_string();
+                            let _ = write_control_message(
+                                &mut control_send,
+                                &ControlMessage::PairResponse {
+                                    accepted: false,
+                                    host_device_id: String::new(),
+                                    host_name: String::new(),
+                                    permissions_bits: 0,
+                                    reason: reason.clone(),
+                                },
+                            )
+                            .await;
+                            let _ = control_send.finish();
+                            let _ =
+                                tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                                    .await;
+                            return Err(TransportError::AccessDenied(reason));
+                        };
+                        let _ = write_control_message(
+                            &mut control_send,
+                            &ControlMessage::PairResponse {
+                                accepted: true,
+                                host_device_id: approval.host_device_id,
+                                host_name: approval.host_name,
+                                permissions_bits: approval.permissions_bits,
+                                reason: "paired".to_string(),
+                            },
+                        )
+                        .await;
+                        let _ = control_send.finish();
+                        let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                            .await;
+                        return Ok(IncomingPeerConnectionWithState::Paired {
+                            peer_fingerprint: verified_fp,
+                            client_name,
+                        });
+                    }
+                    Err(reason) => {
+                        let _ = write_control_message(
+                            &mut control_send,
+                            &ControlMessage::PairResponse {
+                                accepted: false,
+                                host_device_id: String::new(),
+                                host_name: String::new(),
+                                permissions_bits: 0,
+                                reason: reason.clone(),
+                            },
+                        )
+                        .await;
+                        let _ = control_send.finish();
+                        let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed())
+                            .await;
+                        return Err(TransportError::AccessDenied(reason));
+                    }
+                }
+            }
             other => {
-                let err_msg = format!("expected Hello as first control message, got {other:?}");
+                let err_msg = format!(
+                    "expected Hello or PairRequest as first control message, got {other:?}"
+                );
                 let _ = write_control_message(
                     &mut control_send,
                     &ControlMessage::SessionEnd {
@@ -300,7 +652,45 @@ impl QuicVideoServer {
             }
         };
 
-        let negotiated = match negotiate_session(&client_offer, &self.config.offer) {
+        let allowed_features = match authorizer(peer_fp, &client_offer) {
+            Ok(features) => features,
+            Err(reason) => {
+                let _ = write_control_message(
+                    &mut control_send,
+                    &ControlMessage::AccessDenied {
+                        reason: reason.clone(),
+                    },
+                )
+                .await;
+                let _ = control_send.finish();
+                let _ = tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed()).await;
+                return Err(TransportError::AccessDenied(reason));
+            }
+        };
+
+        let (resolved_host_offer, resolved_video, resolved_state) =
+            match stream_resolver(peer_fp, &client_offer).await {
+                Ok(resolved) => resolved,
+                Err(reason) => {
+                    let _ = write_control_message(
+                        &mut control_send,
+                        &ControlMessage::SessionEnd {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                    let _ = control_send.finish();
+                    let _ =
+                        tokio::time::timeout(REJECTION_FLUSH_TIMEOUT, connection.closed()).await;
+                    return Err(TransportError::SessionEnded(reason));
+                }
+            };
+
+        let mut effective_host_offer = resolved_host_offer;
+        effective_host_offer.features =
+            effective_host_offer.features.intersection(allowed_features);
+
+        let negotiated = match negotiate_session(&client_offer, &effective_host_offer) {
             Ok(negotiated) => negotiated,
             Err(err) => {
                 let rejection_msg = match &err {
@@ -337,21 +727,36 @@ impl QuicVideoServer {
 
         let welcome = ControlMessage::Welcome {
             negotiated: negotiated.clone(),
-            width: self.config.video.width,
-            height: self.config.video.height,
-            fps: self.config.video.fps,
-            encoder_backend: self.config.video.encoder_backend,
-            hardware_accelerated: self.config.video.hardware_accelerated,
+            width: resolved_video.width,
+            height: resolved_video.height,
+            fps: resolved_video.fps,
+            encoder_backend: resolved_video.encoder_backend,
+            hardware_accelerated: resolved_video.hardware_accelerated,
         };
         write_control_message(&mut control_send, &welcome).await?;
 
-        Ok(HostVideoSession {
-            connection,
+        let retransmit_cache = Arc::new(Mutex::new(RetransmitCache::default()));
+        let nack_retransmit_enabled = Arc::new(AtomicBool::new(true));
+        let control = HostControlSession {
+            connection: connection.clone(),
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
-            negotiated,
-            started_at: Instant::now(),
-            input_receiver_taken: false,
+            retransmit_cache: Arc::clone(&retransmit_cache),
+            nack_retransmit_enabled: Arc::clone(&nack_retransmit_enabled),
+        };
+
+        Ok(IncomingPeerConnectionWithState::Session {
+            session: HostVideoSession {
+                connection,
+                control: Some(control),
+                negotiated,
+                started_at: Instant::now(),
+                input_receiver_taken: false,
+                video_pacer: Mutex::new(VideoPacer::new(resolved_video.fps)),
+                retransmit_cache,
+                nack_retransmit_enabled,
+            },
+            state: resolved_state,
         })
     }
 
@@ -361,14 +766,209 @@ impl QuicVideoServer {
     }
 }
 
-/// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
-pub struct HostVideoSession {
+/// Bounded ring buffer of recently transmitted non-FEC data fragment datagrams for selective NACK
+/// retransmission.
+#[derive(Debug, Default)]
+struct RetransmitCache {
+    frames: VecDeque<(u64, Vec<Vec<u8>>)>,
+}
+
+impl RetransmitCache {
+    fn insert_frame(&mut self, frame_seq: u64, fragments: &[Vec<u8>]) {
+        let data_fragments: Vec<Vec<u8>> = fragments
+            .iter()
+            .filter(|frag| !is_fec_parity_datagram(frag))
+            .cloned()
+            .collect();
+        if data_fragments.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.frames.iter_mut().find(|(seq, _)| *seq == frame_seq) {
+            existing.1 = data_fragments;
+            return;
+        }
+        if self.frames.len() >= RETRANSMIT_CACHE_CAPACITY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((frame_seq, data_fragments));
+    }
+
+    fn get_fragments(&self, frame_seq: u64, missing_fragments: &[u16]) -> Vec<Vec<u8>> {
+        let Some((_, data_fragments)) = self.frames.iter().rev().find(|(seq, _)| *seq == frame_seq)
+        else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::with_capacity(missing_fragments.len());
+        missing_fragments
+            .iter()
+            .filter(|&&frag_idx| seen.insert(frag_idx))
+            .filter_map(|&frag_idx| data_fragments.get(usize::from(frag_idx)).cloned())
+            .collect()
+    }
+}
+
+/// Dedicated host-side `SessionControl` handler split out of [`HostVideoSession`].
+///
+/// Running [`HostControlSession::handle_control_once`] on an independent Tokio task allows
+/// selective NACK retransmissions, `Ping`/`Pong`, and `KeyframeRequest` events to be serviced
+/// immediately without waiting behind paced video datagram transmission.
+pub struct HostControlSession {
     connection: quinn::Connection,
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
+    retransmit_cache: Arc<Mutex<RetransmitCache>>,
+    nack_retransmit_enabled: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for HostControlSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostControlSession")
+            .field("remote_addr", &self.connection.remote_address())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostControlSession {
+    /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
+    /// [`TransportError::ControlStream`] if reading fails.
+    pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control_reader.read_message().await
+    }
+
+    /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding or
+    /// stream write failure.
+    pub async fn send_control_message(
+        &mut self,
+        msg: &ControlMessage,
+    ) -> Result<(), TransportError> {
+        write_control_message(&mut self.control_send, msg).await
+    }
+
+    /// Reads and handles one control message from the client.
+    ///
+    /// Automatically replies to [`ControlMessage::Ping`] with a matching [`ControlMessage::Pong`],
+    /// selectively retransmits cached data fragments for [`ControlMessage::Nack`], and surfaces
+    /// keyframe requests, session termination, or other control messages as [`HostControlEvent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError`] if reading from or replying on the control stream fails.
+    pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
+        match self.recv_control_message().await? {
+            ControlMessage::Ping { nonce, sent_at_us } => {
+                self.send_control_message(&ControlMessage::Pong {
+                    nonce,
+                    echoed_sent_at_us: sent_at_us,
+                })
+                .await?;
+                Ok(HostControlEvent::PingReplied { nonce })
+            }
+            ControlMessage::KeyframeRequest {
+                reason,
+                last_good_sequence,
+            } => Ok(HostControlEvent::KeyframeRequested {
+                reason,
+                last_good_sequence,
+            }),
+            ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            } => {
+                let to_resend = if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
+                    self.retransmit_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_fragments(frame_seq, &missing_fragments)
+                } else {
+                    Vec::new()
+                };
+                let mut retransmitted = 0usize;
+                for bytes in to_resend {
+                    if self.connection.send_datagram(bytes.into()).is_ok() {
+                        retransmitted += 1;
+                    }
+                }
+                Ok(HostControlEvent::NackRequested {
+                    frame_seq,
+                    missing_fragments,
+                    retransmitted,
+                })
+            }
+            ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
+            other => Ok(HostControlEvent::Other(other)),
+        }
+    }
+
+    /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
+    /// stream without immediately tearing down in-flight video datagrams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// termination frame fails.
+    pub async fn send_session_end(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::SessionEnd {
+            reason: reason.into(),
+        })
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Sends a [`ControlMessage::AccessDenied`] notice and finishes the outbound control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// rejection frame fails.
+    pub async fn send_access_denied(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::AccessDenied {
+            reason: reason.into(),
+        })
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
+    /// Pushes a live [`ControlMessage::PermissionUpdate`] over the reliable control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// control frame fails.
+    pub async fn send_permission_update(
+        &mut self,
+        permissions_bits: u32,
+    ) -> Result<(), TransportError> {
+        self.send_control_message(&ControlMessage::PermissionUpdate { permissions_bits })
+            .await
+    }
+}
+
+/// Active host-side QUIC session streaming fragmented video datagrams to a single connected client.
+pub struct HostVideoSession {
+    connection: quinn::Connection,
+    control: Option<HostControlSession>,
     negotiated: NegotiatedSession,
     started_at: Instant,
     input_receiver_taken: bool,
+    video_pacer: Mutex<VideoPacer>,
+    retransmit_cache: Arc<Mutex<RetransmitCache>>,
+    nack_retransmit_enabled: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -381,6 +981,24 @@ impl fmt::Debug for HostVideoSession {
 }
 
 impl HostVideoSession {
+    /// Enables or disables automatic selective NACK fragment retransmission on this host session.
+    ///
+    /// Enabled by default (`true`) for all live sessions; impaired-loss benchmarks can disable it
+    /// to measure unrecovered packet-loss keyframe fallback behavior in isolation.
+    pub fn set_nack_retransmit_enabled(&mut self, enabled: bool) {
+        self.nack_retransmit_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Takes exclusive ownership of the host-side [`HostControlSession`] so `SessionControl`
+    /// messages (including selective NACK retransmissions and `KeyframeRequest`s) can be serviced
+    /// concurrently on a dedicated Tokio task without waiting behind video datagram pacing.
+    ///
+    /// Returns `None` if the control session was already taken.
+    pub fn take_control_session(&mut self) -> Option<HostControlSession> {
+        self.control.take()
+    }
+
     /// Returns the negotiated protocol version, active feature mask, and video codec.
     #[must_use]
     pub const fn negotiated(&self) -> &NegotiatedSession {
@@ -404,6 +1022,51 @@ impl HostVideoSession {
             .contains(FeatureFlags::CLIENT_CURSOR)
     }
 
+    /// Returns `true` when [`FeatureFlags::CLIPBOARD_TEXT`] was negotiated for this session.
+    #[must_use]
+    pub const fn clipboard_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::CLIPBOARD_TEXT)
+    }
+
+    /// Returns `true` when [`FeatureFlags::VIDEO_FEC`] was negotiated for this session.
+    #[must_use]
+    pub const fn fec_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
+    }
+
+    /// Accepts the client-initiated bidirectional QUIC clipboard stream configured at
+    /// [`TrafficClass::Clipboard`] stream priority (`10`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ClipboardDisabled`] if [`FeatureFlags::CLIPBOARD_TEXT`] was not
+    /// negotiated, [`TransportError::SessionEnded`] if the peer closed the connection cleanly, or
+    /// [`TransportError::ClipboardStream`] if stream setup fails.
+    pub async fn accept_clipboard_channel(&self) -> Result<ClipboardChannel, TransportError> {
+        if !self.clipboard_enabled() {
+            return Err(TransportError::ClipboardDisabled);
+        }
+        accept_clipboard_stream(&self.connection).await
+    }
+
+    /// Returns a cloneable [`ClipboardChannelAcceptor`] so a background task can accept the
+    /// client's bidirectional clipboard stream concurrently with video streaming.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ClipboardDisabled`] if [`FeatureFlags::CLIPBOARD_TEXT`] was not
+    /// negotiated for this session.
+    pub fn clipboard_acceptor(&self) -> Result<ClipboardChannelAcceptor, TransportError> {
+        if !self.clipboard_enabled() {
+            return Err(TransportError::ClipboardDisabled);
+        }
+        Ok(ClipboardChannelAcceptor::new(self.connection.clone()))
+    }
+
     /// Takes exclusive ownership of the host-side [`HostInputReceiver`] for this session.
     ///
     /// Taking the receiver allows remote input handling to run concurrently with video streaming
@@ -424,6 +1087,13 @@ impl HostVideoSession {
         }
         self.input_receiver_taken = true;
         Ok(HostInputReceiver::new(self.connection.clone(), true))
+    }
+
+    /// Returns the SHA-256 fingerprint of the client's mutual-TLS leaf certificate, if one was
+    /// presented during the TLS 1.3 handshake.
+    #[must_use]
+    pub fn peer_fingerprint(&self) -> Option<CertificateFingerprint> {
+        extract_peer_fingerprint(&self.connection)
     }
 
     /// Returns the remote peer's socket address.
@@ -486,6 +1156,7 @@ impl HostVideoSession {
     /// [`TransportError::Protocol`] if the packet cannot be fragmented.
     pub fn send_video_packet(&self, packet: &EncodedPacket) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
+        self.cache_retransmit_fragments(packet.sequence, &fragments);
         let count = fragments.len();
         for fragment in fragments {
             self.connection
@@ -498,11 +1169,17 @@ impl HostVideoSession {
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
     /// [`TAILSCALE_SAFE_DATAGRAM_BYTES`]) and transmits fragments over unreliable QUIC datagrams.
     ///
-    /// Uses Quinn's backpressure-aware `send_datagram_wait` paired with Quinn's built-in BBR
-    /// packet pacer so saturated WAN links never silently evict mid-frame fragments and large
-    /// ultrawide frames (`5120x1440` keyframes / motion bursts) never suffer Tokio 1 ms
-    /// timer-wheel sleep stalls. On multi-hundred-fragment frames, cooperatively yields every
-    /// 64 fragments so concurrent control and input tasks remain immediately responsive.
+    /// Uses Quinn's backpressure-aware `send_datagram_wait` and BBR pacer. On large frames,
+    /// yields at least every 64 fragments so control and input tasks can run.
+    ///
+    /// Spaces opening bursts on paths with at least 4 ms RTT, then probes larger bursts.
+    /// After QUIC reports clustered loss, leaves room for repairs even when the local send
+    /// queue is empty. Clean paths gradually return to native pacing.
+    ///
+    /// When [`FeatureFlags::VIDEO_FEC`] is active and [`should_reinforce_keyframe_fec`] returns
+    /// `true` (keyframes over `>= 15 ms` RTT or lossy paths), appends a second pass of only the
+    /// `FLAG_FEC_PARITY` datagrams after the frame's fragments for wire-compatible burst-loss
+    /// resilience.
     ///
     /// Returns the number of datagram fragments transmitted.
     ///
@@ -516,25 +1193,51 @@ impl HostVideoSession {
         packet: &EncodedPacket,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
-        let count = fragments.len();
-        let wan_burst = wan_pacing_burst_fragments(self.connection.rtt());
-        for (idx, fragment) in fragments.into_iter().enumerate() {
+        self.cache_retransmit_fragments(packet.sequence, &fragments);
+        let stats = self.transport_stats();
+        let parity_reinforcements: Vec<Vec<u8>> = if self.fec_enabled()
+            && should_reinforce_keyframe_fec(packet.is_keyframe, stats.rtt, stats.lost_packets)
+        {
+            fragments
+                .iter()
+                .filter(|frag| is_fec_parity_datagram(frag))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let total_count = fragments.len() + parity_reinforcements.len();
+        let rtt = stats.rtt;
+        let schedule = self
+            .video_pacer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_frame(Instant::now(), stats.lost_packets, total_count, rtt);
+        for (idx, fragment) in fragments
+            .into_iter()
+            .chain(parity_reinforcements)
+            .enumerate()
+        {
             self.connection
                 .send_datagram_wait(fragment.into())
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
-            if sent < count {
-                if let Some(burst) = wan_burst {
-                    if sent.is_multiple_of(burst) {
-                        tokio::time::sleep(WAN_PACING_INTERVAL).await;
-                    }
-                } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
-                    tokio::task::yield_now().await;
-                }
+            if sent == total_count {
+                break;
+            }
+            let deadline = schedule.as_ref().and_then(|plan| plan.deadline_after(sent));
+            if let Some(deadline) = deadline.filter(|&when| when > Instant::now()) {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else if sent.is_multiple_of(WAN_PACING_BURST_FRAGMENTS)
+                && should_pace_video_burst(rtt, self.connection.datagram_send_buffer_space(), sent)
+            {
+                tokio::time::sleep(WAN_PACING_INTERVAL).await;
+            } else if sent.is_multiple_of(COOPERATIVE_YIELD_FRAGMENTS) {
+                tokio::task::yield_now().await;
             }
         }
-        Ok(count)
+        Ok(total_count)
     }
 
     /// Fragments `packet` identically to [`Self::send_video_packet_paced`] (including XOR FEC
@@ -558,6 +1261,9 @@ impl HostVideoSession {
         shaper: &mut ImpairedDatagramShaper,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
+        if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
+            self.cache_retransmit_fragments(packet.sequence, &fragments);
+        }
         let mut sent_count = 0usize;
         for (frag_idx, fragment) in fragments.into_iter().enumerate() {
             match shaper.decide(frag_idx, fragment.len(), self.elapsed_us()) {
@@ -595,6 +1301,13 @@ impl HostVideoSession {
         Ok(send)
     }
 
+    fn cache_retransmit_fragments(&self, frame_seq: u64, fragments: &[Vec<u8>]) {
+        self.retransmit_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_frame(frame_seq, fragments);
+    }
+
     fn elapsed_us(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
@@ -613,16 +1326,18 @@ impl HostVideoSession {
             })?
             .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
 
-        if self
-            .negotiated
-            .active_features
-            .contains(FeatureFlags::VIDEO_FEC)
-        {
+        if self.fec_enabled() {
             fragment_encoded_packet_with_fec(packet, max_datagram_bytes)
                 .map_err(TransportError::from)
         } else {
             fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
         }
+    }
+
+    fn control_mut(&mut self) -> Result<&mut HostControlSession, TransportError> {
+        self.control
+            .as_mut()
+            .ok_or_else(|| TransportError::SessionEnded("control session taken".to_string()))
     }
 
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
@@ -632,7 +1347,7 @@ impl HostVideoSession {
     /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
     /// [`TransportError::ControlStream`] if reading fails.
     pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
-        self.control_reader.read_message().await
+        self.control_mut()?.recv_control_message().await
     }
 
     /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
@@ -645,7 +1360,7 @@ impl HostVideoSession {
         &mut self,
         msg: &ControlMessage,
     ) -> Result<(), TransportError> {
-        write_control_message(&mut self.control_send, msg).await
+        self.control_mut()?.send_control_message(msg).await
     }
 
     /// Reads and handles one control message from the client.
@@ -658,25 +1373,7 @@ impl HostVideoSession {
     ///
     /// Returns [`TransportError`] if reading from or replying on the control stream fails.
     pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
-        match self.recv_control_message().await? {
-            ControlMessage::Ping { nonce, sent_at_us } => {
-                self.send_control_message(&ControlMessage::Pong {
-                    nonce,
-                    echoed_sent_at_us: sent_at_us,
-                })
-                .await?;
-                Ok(HostControlEvent::PingReplied { nonce })
-            }
-            ControlMessage::KeyframeRequest {
-                reason,
-                last_good_sequence,
-            } => Ok(HostControlEvent::KeyframeRequested {
-                reason,
-                last_good_sequence,
-            }),
-            ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
-            other => Ok(HostControlEvent::Other(other)),
-        }
+        self.control_mut()?.handle_control_once().await
     }
 
     /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
@@ -690,12 +1387,35 @@ impl HostVideoSession {
         &mut self,
         reason: impl Into<String>,
     ) -> Result<(), TransportError> {
-        self.send_control_message(&ControlMessage::SessionEnd {
-            reason: reason.into(),
-        })
-        .await?;
-        let _ = self.control_send.finish();
-        Ok(())
+        self.control_mut()?.send_session_end(reason).await
+    }
+
+    /// Sends a [`ControlMessage::AccessDenied`] notice and finishes the outbound control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// rejection frame fails.
+    pub async fn send_access_denied(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        self.control_mut()?.send_access_denied(reason).await
+    }
+
+    /// Pushes a live [`ControlMessage::PermissionUpdate`] over the reliable control stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] if writing the
+    /// control frame fails.
+    pub async fn send_permission_update(
+        &mut self,
+        permissions_bits: u32,
+    ) -> Result<(), TransportError> {
+        self.control_mut()?
+            .send_permission_update(permissions_bits)
+            .await
     }
 
     /// Closes the underlying QUIC connection immediately.
@@ -705,6 +1425,10 @@ impl HostVideoSession {
 }
 
 /// Active client-side QUIC session receiving and reassembling video datagrams from a Quickmote host.
+///
+/// Clients offering input control to a Tailscale peer use a 50 ms idle probe in place of
+/// the default 5 s keep-alive. Disabled and non-default keep-alives and the configured
+/// disconnect timeout are preserved. The offer precedes host permission negotiation.
 pub struct ClientVideoSession {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
@@ -717,7 +1441,9 @@ pub struct ClientVideoSession {
     ready_frames: VecDeque<ReassembledFrame>,
     started_at: Instant,
     pending_end_reason: Option<String>,
+    latest_permissions_bits: Option<u32>,
     input_sender_taken: bool,
+    nack_requests_sent: u64,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -751,7 +1477,7 @@ impl ClientVideoSession {
 
     /// Connects to a Quickmote QUIC host at `remote` with explicit [`TransportTimeouts`],
     /// enforces `config.network_policy` and `config.trust_policy`, and completes the
-    /// `Hello`/`Welcome` handshake.
+    /// `Hello`/`Welcome` handshake without presenting a client certificate.
     ///
     /// Must be called from within a Tokio runtime context.
     ///
@@ -759,6 +1485,7 @@ impl ClientVideoSession {
     ///
     /// Returns [`TransportError::DisallowedAddress`] if `remote` violates `config.network_policy`,
     /// [`TransportError::Tls`] or [`TransportError::QuicConnect`] if QUIC/TLS connection fails,
+    /// [`TransportError::AccessDenied`] if the host rejects the peer,
     /// [`TransportError::VersionMismatch`] if the host rejects the offered protocol version range,
     /// or [`TransportError::ControlStream`] / [`TransportError::SessionEnded`] on handshake failure.
     pub async fn connect_with_timeouts(
@@ -766,9 +1493,33 @@ impl ClientVideoSession {
         config: ClientConnectConfig,
         timeouts: TransportTimeouts,
     ) -> Result<Self, TransportError> {
+        Self::connect_with_identity(remote, config, timeouts, None).await
+    }
+
+    /// Connects to a Quickmote QUIC host at `remote` with explicit [`TransportTimeouts`] and an
+    /// optional mutual-TLS `client_identity`, enforces `config.network_policy` and
+    /// `config.trust_policy`, and completes the `Hello`/`Welcome` handshake.
+    ///
+    /// Must be called from within a Tokio runtime context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::DisallowedAddress`] if `remote` violates `config.network_policy`,
+    /// [`TransportError::Tls`] or [`TransportError::QuicConnect`] if QUIC/TLS connection fails,
+    /// [`TransportError::AccessDenied`] if the host rejects the peer,
+    /// [`TransportError::VersionMismatch`] if the host rejects the offered protocol version range,
+    /// or [`TransportError::ControlStream`] / [`TransportError::SessionEnded`] on handshake failure.
+    pub async fn connect_with_identity(
+        remote: SocketAddr,
+        config: ClientConnectConfig,
+        timeouts: TransportTimeouts,
+        client_identity: Option<&EphemeralIdentity>,
+    ) -> Result<Self, TransportError> {
         validate_socket_addr(remote, config.network_policy)?;
 
-        let client_crypto = build_client_crypto_config(config.trust_policy)?;
+        let timeouts = video_client_timeouts(remote.ip(), config.offer.features, timeouts);
+        let client_crypto =
+            build_client_crypto_config_with_identity(config.trust_policy, client_identity)?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
         client_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
 
@@ -830,7 +1581,9 @@ impl ClientVideoSession {
                 ready_frames: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
+                latest_permissions_bits: None,
                 input_sender_taken: false,
+                nack_requests_sent: 0,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -847,7 +1600,12 @@ impl ClientVideoSession {
                     message,
                 })
             }
-            ControlMessage::SessionEnd { reason } => {
+            ControlMessage::AccessDenied { reason } => {
+                connection.close(0u32.into(), b"access denied");
+                endpoint.close(0u32.into(), b"access denied");
+                Err(TransportError::AccessDenied(reason))
+            }
+            ControlMessage::SessionEnd { reason } | ControlMessage::SessionCancel { reason } => {
                 connection.close(0u32.into(), b"session rejected");
                 endpoint.close(0u32.into(), b"session rejected");
                 Err(TransportError::SessionEnded(reason))
@@ -885,6 +1643,57 @@ impl ClientVideoSession {
             .contains(FeatureFlags::CLIENT_CURSOR)
     }
 
+    /// Returns `true` when [`FeatureFlags::CLIPBOARD_TEXT`] was negotiated for this session.
+    #[must_use]
+    pub const fn clipboard_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::CLIPBOARD_TEXT)
+    }
+
+    /// Returns `true` when [`FeatureFlags::VIDEO_FEC`] was negotiated for this session.
+    #[must_use]
+    pub const fn fec_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::VIDEO_FEC)
+    }
+
+    /// Returns the cumulative number of selective retransmission [`ControlMessage::Nack`] requests
+    /// sent by this client session.
+    #[must_use]
+    pub const fn nack_requests_sent(&self) -> u64 {
+        self.nack_requests_sent
+    }
+
+    /// Returns the cumulative number of frames recovered via selective NACK retransmission by this
+    /// client session's reassembler.
+    #[must_use]
+    pub const fn nack_recovered_frames(&self) -> u64 {
+        self.reassembler.nack_recovered_frames()
+    }
+
+    /// Returns the cumulative number of frames recovered via XOR FEC parity by this client
+    /// session's reassembler.
+    #[must_use]
+    pub const fn fec_recovered_frames(&self) -> u64 {
+        self.reassembler.fec_recovered_frames()
+    }
+
+    /// Opens a dedicated bidirectional QUIC clipboard stream configured at
+    /// [`TrafficClass::Clipboard`] stream priority (`10`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::ClipboardDisabled`] if [`FeatureFlags::CLIPBOARD_TEXT`] was not
+    /// negotiated, or [`TransportError::ClipboardStream`] if opening the stream fails.
+    pub async fn open_clipboard_channel(&self) -> Result<ClipboardChannel, TransportError> {
+        if !self.clipboard_enabled() {
+            return Err(TransportError::ClipboardDisabled);
+        }
+        open_clipboard_stream(&self.connection).await
+    }
+
     /// Takes exclusive ownership of the client-side [`ClientInputSender`] for this session.
     ///
     /// Taking the sender allows remote input transmission to run concurrently with video frame
@@ -905,6 +1714,13 @@ impl ClientVideoSession {
         }
         self.input_sender_taken = true;
         Ok(ClientInputSender::new(self.connection.clone(), true))
+    }
+
+    /// Returns the most recent live permission bitmask pushed by the host via
+    /// [`ControlMessage::PermissionUpdate`], if any.
+    #[must_use]
+    pub const fn latest_permissions_bits(&self) -> Option<u32> {
+        self.latest_permissions_bits
     }
 
     /// Returns the host's active video stream parameters advertised in `Welcome`.
@@ -974,6 +1790,28 @@ impl ClientVideoSession {
         .await
     }
 
+    /// Sends a selective retransmission [`ControlMessage::Nack`] to the host over `SessionControl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on write failure.
+    pub async fn send_nack(
+        &mut self,
+        frame_seq: u64,
+        missing_fragments: Vec<u16>,
+    ) -> Result<(), TransportError> {
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            },
+        )
+        .await?;
+        self.nack_requests_sent = self.nack_requests_sent.saturating_add(1);
+        Ok(())
+    }
+
     /// Sends a [`ControlMessage::Ping`] with `nonce` and waits for the matching
     /// [`ControlMessage::Pong`], returning the measured control-stream round-trip duration.
     ///
@@ -1008,8 +1846,15 @@ impl ClientVideoSession {
                     )
                     .await?;
                 }
-                ControlMessage::SessionEnd { reason } => {
+                ControlMessage::SessionEnd { reason }
+                | ControlMessage::SessionCancel { reason } => {
                     return Err(TransportError::SessionEnded(reason));
+                }
+                ControlMessage::AccessDenied { reason } => {
+                    return Err(TransportError::AccessDenied(reason));
+                }
+                ControlMessage::PermissionUpdate { permissions_bits } => {
+                    self.latest_permissions_bits = Some(permissions_bits);
                 }
                 _ => {}
             }
@@ -1050,12 +1895,18 @@ impl ClientVideoSession {
             effective_reassembly_age_us(self.base_max_frame_age_us, self.connection.rtt());
         self.reassembler.set_max_frame_age_us(effective_age);
 
-        // Reuse a single pinned expiry timer across all datagrams of a frame so multi-hundred-
-        // fragment ultrawide frames do not allocate and cancel a Tokio timer on every fragment.
+        // Reuse single pinned expiry and NACK timers across all datagrams of a frame so
+        // multi-hundred-fragment ultrawide frames do not allocate and cancel Tokio timers on every
+        // fragment.
         let expiry_timer = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(expiry_timer);
         let mut expiry_armed = false;
         let mut armed_deadline_us = 0u64;
+
+        let nack_timer = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(nack_timer);
+        let mut nack_armed = false;
+        let mut armed_nack_deadline_us = 0u64;
 
         loop {
             let now_us = self.elapsed_us();
@@ -1080,6 +1931,31 @@ impl ClientVideoSession {
                 }
             }
 
+            let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
+            match self.reassembler.next_nack_delay_with_rtt_us(
+                now_us,
+                nack_grace_us(rtt_us),
+                rtt_us,
+            ) {
+                Some(delay_us) => {
+                    let effective_delay_us = delay_us.max(1_000);
+                    let target_us = now_us.saturating_add(effective_delay_us);
+                    if !nack_armed
+                        || target_us < armed_nack_deadline_us
+                        || target_us.saturating_sub(armed_nack_deadline_us) >= 2_000
+                    {
+                        nack_timer.as_mut().reset(
+                            tokio::time::Instant::now() + Duration::from_micros(effective_delay_us),
+                        );
+                        nack_armed = true;
+                        armed_nack_deadline_us = target_us;
+                    }
+                }
+                None => {
+                    nack_armed = false;
+                }
+            }
+
             tokio::select! {
                 biased;
 
@@ -1097,6 +1973,21 @@ impl ClientVideoSession {
                             let recv_now_us = self.elapsed_us();
                             let output = self.reassembler.push_datagram(&bytes, recv_now_us)?;
                             dropped.extend(output.dropped);
+
+                            let rtt_us = u64::try_from(self.connection.rtt().as_micros())
+                                .unwrap_or(25_000);
+                            let nacks = self.reassembler.collect_nacks_with_rtt(
+                                recv_now_us,
+                                nack_grace_us(rtt_us),
+                                rtt_us,
+                            );
+                            for NackRequest {
+                                frame_seq,
+                                missing_fragments,
+                            } in nacks
+                            {
+                                let _ = self.send_nack(frame_seq, missing_fragments).await;
+                            }
 
                             if output.request_keyframe {
                                 keyframe_requested = true;
@@ -1150,7 +2041,10 @@ impl ClientVideoSession {
 
                 ctrl_res = self.control_reader.read_message() => {
                     match ctrl_res {
-                        Ok(ControlMessage::SessionEnd { reason }) => {
+                        Ok(
+                            ControlMessage::SessionEnd { reason }
+                            | ControlMessage::SessionCancel { reason },
+                        ) => {
                             if let Some(frame) = self.ready_frames.pop_front() {
                                 self.pending_end_reason = Some(reason);
                                 return Ok(ClientRecvEvent::Frame {
@@ -1162,6 +2056,12 @@ impl ClientVideoSession {
                                 });
                             }
                             return Ok(ClientRecvEvent::Ended { reason });
+                        }
+                        Ok(ControlMessage::AccessDenied { reason }) => {
+                            return Err(TransportError::AccessDenied(reason));
+                        }
+                        Ok(ControlMessage::PermissionUpdate { permissions_bits }) => {
+                            self.latest_permissions_bits = Some(permissions_bits);
                         }
                         Ok(ControlMessage::Ping { nonce, sent_at_us }) => {
                             write_control_message(
@@ -1188,6 +2088,24 @@ impl ClientVideoSession {
                             return Ok(ClientRecvEvent::Ended { reason });
                         }
                         Err(err) => return Err(err),
+                    }
+                }
+
+                () = &mut nack_timer, if nack_armed => {
+                    nack_armed = false;
+                    let nack_now_us = self.elapsed_us();
+                    let rtt_us = u64::try_from(self.connection.rtt().as_micros()).unwrap_or(25_000);
+                    let nacks = self.reassembler.collect_nacks_with_rtt(
+                        nack_now_us,
+                        nack_grace_us(rtt_us),
+                        rtt_us,
+                    );
+                    for NackRequest {
+                        frame_seq,
+                        missing_fragments,
+                    } in nacks
+                    {
+                        let _ = self.send_nack(frame_seq, missing_fragments).await;
                     }
                 }
 
@@ -1235,6 +2153,28 @@ impl ClientVideoSession {
         Ok(())
     }
 
+    /// Sends an explicit [`ControlMessage::SessionCancel`] notice to the host and finishes the
+    /// outbound control stream so the host restores pre-session state immediately instead of
+    /// waiting for a reconnect grace window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on write failure.
+    pub async fn send_session_cancel(
+        &mut self,
+        reason: impl Into<String>,
+    ) -> Result<(), TransportError> {
+        write_control_message(
+            &mut self.control_send,
+            &ControlMessage::SessionCancel {
+                reason: reason.into(),
+            },
+        )
+        .await?;
+        let _ = self.control_send.finish();
+        Ok(())
+    }
+
     /// Closes the underlying QUIC connection and client endpoint immediately.
     pub fn close(self) {
         self.connection.close(0u32.into(), b"client closed");
@@ -1244,6 +2184,20 @@ impl ClientVideoSession {
     fn elapsed_us(&self) -> u64 {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
+}
+
+fn is_fec_parity_datagram(bytes: &[u8]) -> bool {
+    parse_video_datagram(bytes).is_ok_and(|(header, _)| (header.flags & FLAG_FEC_PARITY) != 0)
+}
+
+fn extract_peer_fingerprint(connection: &quinn::Connection) -> Option<CertificateFingerprint> {
+    let identity = connection.peer_identity()?;
+    let certs = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    let leaf = certs.first()?;
+    if leaf.as_ref().is_empty() {
+        return None;
+    }
+    Some(CertificateFingerprint::from_der(leaf.as_ref()))
 }
 
 fn map_send_datagram_error(err: quinn::SendDatagramError) -> TransportError {
@@ -1303,6 +2257,113 @@ fn map_connection_error(err: quinn::ConnectionError) -> TransportError {
     }
 }
 
+/// Performs a one-step mutual-TLS pairing handshake with a Quickmote host over QUIC by redeeming a
+/// single-use pairing code (`code`) while presenting the client's device certificate (`client_identity`).
+///
+/// On success, returns the host's cryptographically verified TLS 1.3 leaf certificate fingerprint,
+/// device ID, name, and granted permissions so both sides immediately trust each other across restarts.
+///
+/// # Errors
+///
+/// Returns [`TransportError::DisallowedAddress`] if `remote` violates `network_policy`,
+/// [`TransportError::AccessDenied`] if the host rejects the pairing code, or
+/// [`TransportError::QuicConnect`] / [`TransportError::ControlStream`] on transport failure.
+pub async fn pair_over_quic(
+    remote: SocketAddr,
+    network_policy: NetworkPolicy,
+    trust_policy: TrustPolicy,
+    timeouts: TransportTimeouts,
+    client_identity: &EphemeralIdentity,
+    code: &str,
+    client_name: &str,
+) -> Result<QuicPairResult, TransportError> {
+    validate_socket_addr(remote, network_policy)?;
+
+    let client_crypto =
+        build_client_crypto_config_with_identity(trust_policy, Some(client_identity))?;
+    let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
+    client_config.transport_config(Arc::new(build_transport_config_with_timeouts(timeouts)));
+
+    let bind_addr = client_bind_addr_for(remote);
+    let udp_socket = bind_tuned_udp_socket(bind_addr)?;
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        udp_socket,
+        Arc::new(quinn::TokioRuntime),
+    )?;
+    endpoint.set_default_client_config(client_config);
+
+    let connecting = endpoint
+        .connect(remote, QUICKMOTE_SERVER_NAME)
+        .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+    let connection = connecting
+        .await
+        .map_err(|err| TransportError::QuicConnect(err.to_string()))?;
+
+    let host_fingerprint = extract_peer_fingerprint(&connection).ok_or_else(|| {
+        TransportError::Tls("host did not present a verifiable TLS leaf certificate".to_string())
+    })?;
+
+    let (mut control_send, mut control_recv) = connection
+        .open_bi()
+        .await
+        .map_err(|err| TransportError::ControlStream(err.to_string()))?;
+    apply_control_stream_priority(&control_send)?;
+
+    write_control_message(
+        &mut control_send,
+        &ControlMessage::PairRequest {
+            code: code.to_string(),
+            client_name: client_name.to_string(),
+        },
+    )
+    .await?;
+
+    let response = read_control_message(&mut control_recv).await?;
+    let _ = control_send.finish();
+    connection.close(0u32.into(), b"pair done");
+    endpoint.close(0u32.into(), b"pair done");
+
+    match response {
+        ControlMessage::PairResponse {
+            accepted: true,
+            host_device_id,
+            host_name,
+            permissions_bits,
+            ..
+        } => Ok(QuicPairResult {
+            host_device_id,
+            host_name,
+            host_fingerprint,
+            permissions_bits,
+        }),
+        ControlMessage::PairResponse {
+            accepted: false,
+            reason,
+            ..
+        }
+        | ControlMessage::AccessDenied { reason } => Err(TransportError::AccessDenied(reason)),
+        other => Err(TransportError::ControlStream(format!(
+            "expected PairResponse from host, got {other:?}"
+        ))),
+    }
+}
+
+fn video_client_timeouts(
+    peer: IpAddr,
+    features: FeatureFlags,
+    mut timeouts: TransportTimeouts,
+) -> TransportTimeouts {
+    if features.contains(FeatureFlags::INPUT_CONTROL)
+        && is_tailscale_ip(peer)
+        && timeouts.keep_alive_interval == Some(DEFAULT_KEEP_ALIVE_INTERVAL)
+    {
+        timeouts.keep_alive_interval = Some(INTERACTIVE_KEEP_ALIVE_INTERVAL);
+    }
+    timeouts
+}
+
 const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
     match remote.ip() {
         IpAddr::V4(v4) => {
@@ -1318,6 +2379,35 @@ const fn client_bind_addr_for(remote: SocketAddr) -> SocketAddr {
             } else {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_interactive_tailscale_clients_shorten_default_idle_pings() {
+        let peer = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let view = FeatureFlags::VIDEO_HEVC;
+        let input = view.union(FeatureFlags::INPUT_CONTROL);
+        let defaults = TransportTimeouts::with_idle_timeout_secs(8);
+        let interactive = video_client_timeouts(peer, input, defaults);
+        assert_eq!(
+            interactive.keep_alive_interval,
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(interactive.max_idle_timeout, defaults.max_idle_timeout);
+        assert_eq!(video_client_timeouts(peer, view, defaults), defaults);
+        assert_eq!(video_client_timeouts(local, input, defaults), defaults);
+        for keep_alive_interval in [None, Some(Duration::from_secs(2))] {
+            let custom = TransportTimeouts {
+                keep_alive_interval,
+                ..defaults
+            };
+            assert_eq!(video_client_timeouts(peer, input, custom), custom);
         }
     }
 }

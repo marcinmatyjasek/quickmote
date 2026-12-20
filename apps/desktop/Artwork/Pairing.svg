@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="120" viewBox="0 0 264 120">
+  <defs>
+    <linearGradient id="sky" x2=".8" y2="1">
+      <stop stop-color="#b0e8ff"/><stop offset="1" stop-color="#3672f5"/>
+    </linearGradient>
+    <linearGradient id="hills" x2=".85" y2=".6">
+      <stop stop-color="#368fff"/><stop offset="1" stop-color="#1539ae"/>
+    </linearGradient>
+  </defs>
+  <path d="M18 99h228" fill="none" stroke="#96afd8" stroke-linecap="round" opacity=".55"/>
+  <path d="M105 20C148-7 192 4 200 44" fill="none" stroke="#6c97ef" stroke-width="2.5" stroke-dasharray="2 7" stroke-linecap="round"/>
+  <circle cx="158" cy="8" r="6" fill="#2361e5"/><circle cx="158" cy="8" r="2" fill="white"/>
+  <path d="M70 78h21l3 18H67z" fill="#98abc4"/>
+  <rect x="54" y="94" width="53" height="5" rx="2.5" fill="#b2c2d9"/>
+  <rect x="20" y="17" width="121" height="70" rx="7" fill="#243858" stroke="#839cc3"/>
+  <rect x="25" y="22" width="111" height="60" rx="3" fill="url(#sky)"/>
+  <path d="M25 64c49-9 53-48 111-31v46q0 3-3 3H28q-3 0-3-3z" fill="#519bfd"/>
+  <path d="M25 76c45-1 67-57 111-34v37q0 3-3 3H28q-3 0-3-3z" fill="url(#hills)"/>
+  <path d="M51 82c41-19 48-38 85-29v26q0 3-3 3z" fill="#1e48c0"/>
+  <rect x="146" y="42" width="93" height="57" rx="5" fill="#243858" stroke="#839cc3"/>
+  <rect x="150" y="46" width="85" height="49" rx="2" fill="url(#sky)"/>
+  <path d="M150 80c33 0 41-35 85-26v41h-85z" fill="url(#hills)"/>
+  <path d="M150 94c44-4 39-35 85-30v31h-85z" fill="#163faa"/>
+  <path d="M136 94h113q-1 7-11 7h-91q-10 0-11-7z" fill="#b1c3de"/>
+  <path d="M180 94h25l-3 3h-19z" fill="#788eb0"/>
+</svg>

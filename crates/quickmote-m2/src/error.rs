@@ -6,6 +6,7 @@ use std::fmt;
 use quickmote_capture::CaptureError;
 use quickmote_input::InputError;
 use quickmote_media::MediaError;
+use quickmote_mvp::MvpError;
 use quickmote_transport::TransportError;
 
 /// Top-level error type for `quickmote-m2` operations.
@@ -21,6 +22,8 @@ pub enum M2Error {
     Media(MediaError),
     /// QUIC transport, TLS trust, address policy, or control-stream failure.
     Transport(TransportError),
+    /// Milestone M6 MVP identity, pairing, trust, discovery, reconnect, host-state, or clipboard error.
+    Mvp(MvpError),
     /// Frame sink, binary viewer pipe, or native viewer subprocess error.
     Sink(String),
     /// Underlying operating-system I/O error.
@@ -35,6 +38,7 @@ impl fmt::Display for M2Error {
             Self::Input(err) => write!(f, "input error: {err}"),
             Self::Media(err) => write!(f, "media error: {err}"),
             Self::Transport(err) => write!(f, "transport error: {err}"),
+            Self::Mvp(err) => write!(f, "MVP error: {err}"),
             Self::Sink(msg) => write!(f, "sink error: {msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -48,6 +52,7 @@ impl Error for M2Error {
             Self::Input(err) => Some(err),
             Self::Media(err) => Some(err),
             Self::Transport(err) => Some(err),
+            Self::Mvp(err) => Some(err),
             Self::Io(err) => Some(err),
             Self::Cli(_) | Self::Sink(_) => None,
         }
@@ -75,6 +80,12 @@ impl From<MediaError> for M2Error {
 impl From<TransportError> for M2Error {
     fn from(err: TransportError) -> Self {
         Self::Transport(err)
+    }
+}
+
+impl From<MvpError> for M2Error {
+    fn from(err: MvpError) -> Self {
+        Self::Mvp(err)
     }
 }
 

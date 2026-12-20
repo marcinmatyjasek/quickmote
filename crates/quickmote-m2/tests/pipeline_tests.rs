@@ -262,14 +262,16 @@ impl std::io::Write for SharedVecWriter {
 }
 
 struct SlowBenchSink {
+    startup_delay: Duration,
     delay: Duration,
     presented: u64,
     finished: bool,
 }
 
 impl SlowBenchSink {
-    fn new(delay: Duration) -> Self {
+    fn new(delay: Duration, startup_delay: Duration) -> Self {
         Self {
+            startup_delay,
             delay,
             presented: 0,
             finished: false,
@@ -284,6 +286,9 @@ impl FrameSink for SlowBenchSink {
 
     fn present(&mut self, frame: &DecodedFrame) -> Result<Duration, M2Error> {
         frame.validate()?;
+        if self.presented == 0 {
+            std::thread::sleep(self.startup_delay);
+        }
         std::thread::sleep(self.delay);
         self.presented = self.presented.saturating_add(1);
         Ok(self.delay)
@@ -311,6 +316,21 @@ fn native_h264_passthrough_selection_matrix() {
         RenderSinkChoice::MacOsWindow,
         DecoderChoice::VideoToolbox,
         true
+    ));
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::Auto,
+        true
+    ));
+    assert!(should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::VideoToolbox,
+        true
+    ));
+    assert!(!should_use_native_h264_passthrough(
+        RenderSinkChoice::StdioPipe,
+        DecoderChoice::Auto,
+        false
     ));
 
     // Software, Fake, Headless, or non-macOS must NOT bypass the client decoder.
@@ -530,6 +550,7 @@ async fn client_passthrough_stream_emits_qm2h_without_decoding_over_quic() {
 
     let wire = shared_buf.lock().expect("lock buffer");
     assert!(wire.starts_with(PIPE_MAGIC_H264));
+    assert!(String::from_utf8_lossy(&wire).contains(r#""source_pause_count_100ms":0"#));
     assert!(wire.ends_with(&[
         PIPE_MAGIC_END_OF_STREAM[0],
         PIPE_MAGIC_END_OF_STREAM[1],
@@ -542,8 +563,11 @@ async fn client_passthrough_stream_emits_qm2h_without_decoding_over_quic() {
     ]));
 }
 
-#[tokio::test]
-async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip() {
+async fn stream_unpaced_burst(
+    total_frames: u64,
+    sink_delay: Duration,
+    startup_delay: Duration,
+) -> quickmote_m2::M2SessionReport {
     let dimensions = VideoDimensions::new(160, 90).expect("valid dimensions");
     let offer = NegotiationOffer {
         min_version: ProtocolVersion::CURRENT,
@@ -573,9 +597,6 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
     let addr = server.local_addr().expect("server local addr");
     let fingerprint = server.fingerprint();
 
-    // Send 40 unpaced frames rapidly against a slow 12ms/frame sink so the capacity-16
-    // consumer queue fills and triggers non-blocking RenderSkip drops on stale non-keyframes.
-    let total_frames = 40u64;
     let source = SyntheticFrameSource::new(SyntheticSourceConfig {
         width: 160,
         height: 90,
@@ -618,7 +639,7 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
     )
     .expect("handshake succeeds");
 
-    let slow_sink = SlowBenchSink::new(Duration::from_millis(12));
+    let slow_sink = SlowBenchSink::new(sink_delay, startup_delay);
 
     let (host_report, client_report) = tokio::try_join!(
         run_host_stream(
@@ -646,6 +667,33 @@ async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_rend
 
     assert_eq!(host_report.frames_sent, total_frames);
     assert_eq!(client_report.metrics.frames_received, total_frames);
+    client_report
+}
+
+#[tokio::test]
+async fn client_stream_preserves_dependencies_across_a_short_burst() {
+    // Recovery can release several complete frames at once to a healthy decoder.
+    let report = stream_unpaced_burst(10, Duration::from_millis(1), Duration::ZERO).await;
+    assert_eq!(report.metrics.frames_dropped_dependency, 0);
+    assert_eq!(report.metrics.frames_dropped_total, 0);
+    assert_eq!(report.metrics.frames_rendered, 10);
+    assert_eq!(report.metrics.keyframe_requests_sent, 0);
+}
+
+#[tokio::test]
+async fn client_stream_preserves_opening_chain_while_decoder_starts() {
+    // Delay only the first presentation, with more deltas than the live queue can hold.
+    let report = stream_unpaced_burst(14, Duration::ZERO, Duration::from_millis(90)).await;
+    assert_eq!(report.metrics.frames_rendered, 14);
+    assert_eq!(report.metrics.frames_dropped_total, 0);
+    assert_eq!(report.metrics.keyframe_requests_sent, 0);
+}
+
+#[tokio::test]
+async fn client_stream_decouples_slow_sink_and_drops_stale_non_keyframes_as_render_skip() {
+    let total_frames = 40;
+    let client_report =
+        stream_unpaced_burst(total_frames, Duration::from_millis(12), Duration::ZERO).await;
     assert!(
         client_report.metrics.frames_dropped_render > 0,
         "expected RenderSkip drops when slow sink falls behind bounded consumer channel; got render_drops={}, rendered={}",
@@ -1139,6 +1187,8 @@ async fn host_encoded_stream_streams_h264_and_handles_direct_keyframe_trigger() 
             video,
             max_frames: 0,
             warnings: Vec::new(),
+            quality_profile: quickmote_media::QualityProfile::Auto,
+            initial_bitrate_kbps: None,
         },
         Box::new(quickmote_input::NoopInputInjector::new()),
         None,

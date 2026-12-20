@@ -8,6 +8,7 @@ members = [
     "crates/quickmote-protocol",
     "crates/quickmote-input",
     "crates/quickmote-transport",
+    "crates/quickmote-mvp",
     "crates/quickmote-m2",
 ]
 

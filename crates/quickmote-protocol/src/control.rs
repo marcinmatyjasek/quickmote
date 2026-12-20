@@ -8,6 +8,9 @@ use crate::version::{FeatureFlags, NegotiatedSession, NegotiationOffer, Protocol
 /// Maximum permitted byte length of a single control message payload (excluding the 4-byte length prefix).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 
+/// Maximum number of missing fragment indices carried in a single [`ControlMessage::Nack`].
+pub const MAX_NACK_FRAGMENTS: usize = 64;
+
 const TAG_HELLO: u8 = 1;
 const TAG_WELCOME: u8 = 2;
 const TAG_VERSION_MISMATCH: u8 = 3;
@@ -15,6 +18,12 @@ const TAG_KEYFRAME_REQUEST: u8 = 4;
 const TAG_PING: u8 = 5;
 const TAG_PONG: u8 = 6;
 const TAG_SESSION_END: u8 = 7;
+const TAG_SESSION_CANCEL: u8 = 8;
+const TAG_ACCESS_DENIED: u8 = 9;
+const TAG_PERMISSION_UPDATE: u8 = 10;
+const TAG_PAIR_REQUEST: u8 = 11;
+const TAG_PAIR_RESPONSE: u8 = 12;
+const TAG_NACK: u8 = 13;
 
 /// Reason a receiver is requesting an immediate IDR keyframe from the host encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +36,9 @@ pub enum KeyframeRequestReason {
     DecoderError,
     /// Operator or diagnostic tool manually triggered a keyframe refresh.
     Manual,
+    /// Client decode/render queue fell behind and skipped stale frames; needs a fresh IDR
+    /// sync point without signalling network packet loss to the host ABR controller.
+    ClientBackpressure,
 }
 
 /// Messages exchanged over the reliable `SessionControl` QUIC stream.
@@ -94,6 +106,50 @@ pub enum ControlMessage {
     SessionEnd {
         /// Human-readable shutdown reason.
         reason: String,
+    },
+    /// Explicit user-initiated session cancellation so the host restores pre-session state
+    /// immediately rather than waiting for the reconnect grace window.
+    SessionCancel {
+        /// Human-readable cancellation reason.
+        reason: String,
+    },
+    /// Host rejection of an untrusted, revoked, busy, or non-view-permitted peer.
+    AccessDenied {
+        /// Human-readable explanation suitable for display to the user.
+        reason: String,
+    },
+    /// Host push notification carrying live permission changes or revocation updates.
+    PermissionUpdate {
+        /// Updated active permission bitmask.
+        permissions_bits: u32,
+    },
+    /// Client one-step pairing request over mutual-TLS QUIC presenting a single-use pairing code.
+    PairRequest {
+        /// Single-use pairing code displayed by the host (e.g. `"ABCD-2345"`).
+        code: String,
+        /// Human-readable client device name to record in the host trust store.
+        client_name: String,
+    },
+    /// Host reply to [`ControlMessage::PairRequest`] confirming pairing and granted permissions.
+    PairResponse {
+        /// `true` when the pairing code was redeemed and the client was trusted.
+        accepted: bool,
+        /// Host's stable device identifier.
+        host_device_id: String,
+        /// Host's human-readable device name.
+        host_name: String,
+        /// Granted permission bitmask for this newly paired client.
+        permissions_bits: u32,
+        /// Human-readable status or rejection reason.
+        reason: String,
+    },
+    /// Selective retransmission request from client to host naming specific missing data
+    /// fragment indices for an in-flight video frame before its reassembly deadline expires.
+    Nack {
+        /// Monotonic frame sequence number with missing fragments.
+        frame_seq: u64,
+        /// Zero-based missing data fragment indices (non-empty, at most [`MAX_NACK_FRAGMENTS`]).
+        missing_fragments: Vec<u16>,
     },
 }
 
@@ -189,6 +245,58 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
         ControlMessage::SessionEnd { reason } => {
             payload.push(TAG_SESSION_END);
             write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::SessionCancel { reason } => {
+            payload.push(TAG_SESSION_CANCEL);
+            write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::AccessDenied { reason } => {
+            payload.push(TAG_ACCESS_DENIED);
+            write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::PermissionUpdate { permissions_bits } => {
+            payload.push(TAG_PERMISSION_UPDATE);
+            payload.extend_from_slice(&permissions_bits.to_be_bytes());
+        }
+        ControlMessage::PairRequest { code, client_name } => {
+            payload.push(TAG_PAIR_REQUEST);
+            write_string(&mut payload, "code", code)?;
+            write_string(&mut payload, "client_name", client_name)?;
+        }
+        ControlMessage::PairResponse {
+            accepted,
+            host_device_id,
+            host_name,
+            permissions_bits,
+            reason,
+        } => {
+            payload.push(TAG_PAIR_RESPONSE);
+            payload.push(u8::from(*accepted));
+            write_string(&mut payload, "host_device_id", host_device_id)?;
+            write_string(&mut payload, "host_name", host_name)?;
+            payload.extend_from_slice(&permissions_bits.to_be_bytes());
+            write_string(&mut payload, "reason", reason)?;
+        }
+        ControlMessage::Nack {
+            frame_seq,
+            missing_fragments,
+        } => {
+            if missing_fragments.is_empty() {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if missing_fragments.len() > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: missing_fragments.len(),
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            payload.push(TAG_NACK);
+            payload.extend_from_slice(&frame_seq.to_be_bytes());
+            write_u16_len(&mut payload, "missing_fragments", missing_fragments.len())?;
+            for &frag_idx in missing_fragments {
+                payload.extend_from_slice(&frag_idx.to_be_bytes());
+            }
         }
     }
 
@@ -375,6 +483,59 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
             let reason = reader.read_string("reason")?;
             ControlMessage::SessionEnd { reason }
         }
+        TAG_SESSION_CANCEL => {
+            let reason = reader.read_string("reason")?;
+            ControlMessage::SessionCancel { reason }
+        }
+        TAG_ACCESS_DENIED => {
+            let reason = reader.read_string("reason")?;
+            ControlMessage::AccessDenied { reason }
+        }
+        TAG_PERMISSION_UPDATE => {
+            let permissions_bits = reader.read_u32()?;
+            ControlMessage::PermissionUpdate { permissions_bits }
+        }
+        TAG_PAIR_REQUEST => {
+            let code = reader.read_string("code")?;
+            let client_name = reader.read_string("client_name")?;
+            ControlMessage::PairRequest { code, client_name }
+        }
+        TAG_PAIR_RESPONSE => {
+            let accepted = reader.read_bool("accepted")?;
+            let host_device_id = reader.read_string("host_device_id")?;
+            let host_name = reader.read_string("host_name")?;
+            let permissions_bits = reader.read_u32()?;
+            let reason = reader.read_string("reason")?;
+            ControlMessage::PairResponse {
+                accepted,
+                host_device_id,
+                host_name,
+                permissions_bits,
+                reason,
+            }
+        }
+        TAG_NACK => {
+            let frame_seq = reader.read_u64()?;
+            let count = usize::from(reader.read_u16()?);
+            if count == 0 {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if count > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: count,
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            let mut missing_fragments = Vec::with_capacity(count);
+            for _ in 0..count {
+                missing_fragments.push(reader.read_u16()?);
+            }
+            ControlMessage::Nack {
+                frame_seq,
+                missing_fragments,
+            }
+        }
         other => {
             return Err(ProtocolError::InvalidTag {
                 kind: "control_message",
@@ -463,6 +624,7 @@ const fn encode_keyframe_reason(reason: KeyframeRequestReason) -> u8 {
         KeyframeRequestReason::PacketLoss => 2,
         KeyframeRequestReason::DecoderError => 3,
         KeyframeRequestReason::Manual => 4,
+        KeyframeRequestReason::ClientBackpressure => 5,
     }
 }
 
@@ -472,6 +634,7 @@ const fn decode_keyframe_reason(value: u8) -> Result<KeyframeRequestReason, Prot
         2 => Ok(KeyframeRequestReason::PacketLoss),
         3 => Ok(KeyframeRequestReason::DecoderError),
         4 => Ok(KeyframeRequestReason::Manual),
+        5 => Ok(KeyframeRequestReason::ClientBackpressure),
         _ => Err(ProtocolError::InvalidTag {
             kind: "keyframe_request_reason",
             value,

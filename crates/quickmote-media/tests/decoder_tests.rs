@@ -1,10 +1,14 @@
+use std::thread;
+use std::time::{Duration, Instant};
+
+use quickmote_media::decoder::probe_ffmpeg_decoder_usable_for_codec;
 use quickmote_media::{
-    build_ffmpeg_decoder_args, parse_ffmpeg_hwaccels_output, probe_ffmpeg_decoder_usable,
-    probe_ffmpeg_encoders, probe_ffmpeg_hwaccels, select_decoder_backend, Codec, DecodedFrame,
-    DecoderBackendKind, DecoderConfig, DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind,
-    EncoderConfig, FakeVideoDecoder, FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder,
-    FrameTimestamps, MediaError, PixelFormat, RawFrame, VideoDecoder, VideoDimensions,
-    VideoEncoder,
+    build_ffmpeg_decoder_args, build_ffmpeg_decoder_args_for_codec, parse_ffmpeg_hwaccels_output,
+    probe_ffmpeg_decoder_usable, probe_ffmpeg_encoders, probe_ffmpeg_hwaccels,
+    select_decoder_backend, Codec, DecodedFrame, DecoderBackendKind, DecoderConfig,
+    DecoderSelectionPolicy, EncodedPacket, EncoderBackendKind, EncoderConfig, FakeVideoDecoder,
+    FakeVideoEncoder, FfmpegH264Decoder, FfmpegH264Encoder, FrameTimestamps, MediaError,
+    PixelFormat, RawFrame, VideoDecoder, VideoDimensions, VideoEncoder,
 };
 
 fn base_decoder_config(policy: DecoderSelectionPolicy) -> DecoderConfig {
@@ -377,6 +381,160 @@ fn fake_video_decoder_waits_for_idr_validates_payload_and_encodes_sequence_in_pi
     }
 
     assert!(decoder.flush().expect("flush").is_empty());
+    assert!(!decoder.has_pending_frames());
+    assert!(decoder
+        .try_recv_decoded()
+        .expect("default try_recv_decoded")
+        .is_empty());
+}
+
+#[test]
+fn build_ffmpeg_decoder_args_includes_slice_threading_and_passthrough_fps_mode() {
+    let cfg = base_decoder_config(DecoderSelectionPolicy::SoftwareOnly);
+
+    for (codec, codec_str) in [(Codec::H264, "h264"), (Codec::Hevc, "hevc")] {
+        let args =
+            build_ffmpeg_decoder_args_for_codec(DecoderBackendKind::SoftwareH264, &cfg, codec)
+                .expect("codec args");
+
+        let thread_type_pos = args
+            .windows(2)
+            .position(|w| w == ["-thread_type", "slice"])
+            .expect("args must include -thread_type slice");
+        let input_fmt_pos = args
+            .windows(2)
+            .position(|w| w == ["-f", codec_str])
+            .expect("args must include -f <codec>");
+        assert!(
+            thread_type_pos < input_fmt_pos,
+            "-thread_type slice must appear before -f {codec_str}: {args:?}"
+        );
+
+        let fps_mode_pos = args
+            .windows(2)
+            .position(|w| w == ["-fps_mode", "passthrough"])
+            .expect("args must include -fps_mode passthrough");
+        let rawvideo_pos = args
+            .windows(2)
+            .position(|w| w == ["-f", "rawvideo"])
+            .expect("args must include -f rawvideo");
+        assert!(
+            fps_mode_pos < rawvideo_pos,
+            "-fps_mode passthrough must appear before -f rawvideo: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn probe_ffmpeg_decoder_usable_for_codec_supports_h264_and_hevc_and_rejects_invalid() {
+    assert!(matches!(
+        probe_ffmpeg_decoder_usable_for_codec(DecoderBackendKind::Fake, Codec::H264),
+        Err(MediaError::NoSuitableBackend { .. })
+    ));
+    assert!(matches!(
+        probe_ffmpeg_decoder_usable_for_codec(DecoderBackendKind::Fake, Codec::Hevc),
+        Err(MediaError::NoSuitableBackend { .. })
+    ));
+    assert!(matches!(
+        probe_ffmpeg_decoder_usable_for_codec(DecoderBackendKind::SoftwareH264, Codec::Av1),
+        Err(MediaError::InvalidConfig { .. })
+    ));
+
+    let caps = probe_ffmpeg_encoders();
+    if caps.available_backends.is_empty() {
+        return;
+    }
+
+    probe_ffmpeg_decoder_usable_for_codec(DecoderBackendKind::SoftwareH264, Codec::H264)
+        .expect("software H.264 probe should succeed when ffmpeg is available");
+    probe_ffmpeg_decoder_usable_for_codec(DecoderBackendKind::SoftwareH264, Codec::Hevc)
+        .expect("software HEVC probe should succeed when ffmpeg is available");
+}
+
+#[test]
+fn ffmpeg_decoder_try_recv_decoded_delivers_frames_asynchronously_without_flush() {
+    let caps = probe_ffmpeg_encoders();
+    if !caps
+        .available_backends
+        .contains(&EncoderBackendKind::SoftwareX264)
+    {
+        return;
+    }
+
+    let dims = VideoDimensions::new(320, 180).expect("valid 320x180");
+    let enc_cfg = EncoderConfig {
+        dimensions: dims,
+        fps: 30,
+        bitrate_kbps: 800,
+        keyframe_interval: 30,
+        input_format: PixelFormat::Bgra8,
+        vaapi_device: None,
+    };
+
+    let mut encoder = FfmpegH264Encoder::new(EncoderBackendKind::SoftwareX264, enc_cfg)
+        .expect("start libx264 encoder");
+    let mut packets = Vec::new();
+    for seq in 0u64..4 {
+        let raw = synthetic_raw_frame(
+            seq,
+            dims,
+            PixelFormat::Bgra8,
+            seq * 33_333,
+            seq * 33_333 + 1_500,
+        );
+        packets.extend(encoder.encode(&raw).expect("encode frame"));
+    }
+    packets.extend(encoder.finish().expect("finish encoder"));
+    assert_eq!(packets.len(), 4);
+    assert!(packets[0].is_keyframe);
+
+    let dec_cfg = DecoderConfig {
+        dimensions: dims,
+        output_format: PixelFormat::Bgra8,
+        policy: DecoderSelectionPolicy::SoftwareOnly,
+    };
+    let mut decoder = FfmpegH264Decoder::new(dec_cfg).expect("create software decoder");
+    assert!(!decoder.has_pending_frames());
+
+    // Submit packets 0..3 and do NOT call flush(). Because ffmpeg decodes asynchronously in its
+    // subprocess, decode() may return before stdout_thread receives the raw frames; polling
+    // try_recv_decoded() must drain them without waiting for more packets or flush().
+    let mut decoded = Vec::new();
+    for pkt in &packets {
+        decoded.extend(decoder.decode(pkt).expect("submit packet"));
+    }
+    assert!(
+        decoder.has_pending_frames() || !decoded.is_empty(),
+        "decoder must either have emitted frames or track pending frames"
+    );
+
+    let mut polled_via_try_recv = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while decoded.is_empty() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+        let batch = decoder.try_recv_decoded().expect("poll try_recv_decoded");
+        polled_via_try_recv += batch.len();
+        decoded.extend(batch);
+    }
+
+    assert!(
+        !decoded.is_empty(),
+        "try_recv_decoded must deliver decoded frames asynchronously without flush() (got {} total, {} via try_recv_decoded)",
+        decoded.len(),
+        polled_via_try_recv
+    );
+    assert_eq!(decoded[0].sequence, 0);
+    assert!(decoded[0].is_keyframe);
+    assert!(decoded[0].validate().is_ok());
+    assert!(decoded[0].data.iter().any(|&b| b != 0));
+
+    // Flushing drains any remaining in-flight frame and clears pending state.
+    decoded.extend(decoder.flush().expect("clean flush after async drain"));
+    assert_eq!(decoded.len(), 4);
+    for (idx, frame) in decoded.iter().enumerate() {
+        assert_eq!(frame.sequence, idx as u64);
+    }
+    assert!(!decoder.has_pending_frames());
 }
 
 #[test]

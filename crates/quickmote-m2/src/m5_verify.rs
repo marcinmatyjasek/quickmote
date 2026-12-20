@@ -597,6 +597,7 @@ fn run_live_macos_capture_encode(
     let capture_cfg = MacOsCaptureConfig {
         width: config.width,
         height: config.height,
+        scale_percent: 100,
         fps: config.fps,
         pixel_format,
         display_id: None,

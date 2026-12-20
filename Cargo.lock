@@ -410,6 +410,7 @@ dependencies = [
  "quickmote-capture",
  "quickmote-input",
  "quickmote-media",
+ "quickmote-mvp",
  "quickmote-probe",
  "quickmote-protocol",
  "quickmote-transport",
@@ -419,6 +420,16 @@ dependencies = [
 [[package]]
 name = "quickmote-media"
 version = "0.1.0"
+
+[[package]]
+name = "quickmote-mvp"
+version = "0.1.0"
+dependencies = [
+ "quickmote-probe",
+ "quickmote-protocol",
+ "rcgen",
+ "sha2",
+]
 
 [[package]]
 name = "quickmote-probe"
