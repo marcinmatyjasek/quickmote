@@ -2,6 +2,7 @@
 name = "quickmote-media"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Core video frame model, codec negotiation, hardware-first H.264 encoding, and latency telemetry for Quickmote"
 

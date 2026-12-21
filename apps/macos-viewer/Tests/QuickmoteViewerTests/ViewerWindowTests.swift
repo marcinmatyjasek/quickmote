@@ -6,6 +6,21 @@ import XCTest
 
 final class ViewerWindowTests: XCTestCase {
     @MainActor
+    func testFrameNotificationWaitsForRenderAndCanRearmAfterRetry() {
+        let controller = ViewerSessionWindowController(options: ViewerCliOptions(language: .en))
+        defer { controller.cleanup() }
+        var count = 0
+        controller.onNextFrame { count += 1 }
+        XCTAssertEqual(count, 0)
+        controller.state.recordRenderCommit(durationUs: 1)
+        controller.state.recordRenderCommit(durationUs: 1)
+        XCTAssertEqual(count, 1)
+        controller.onNextFrame { count += 1 }
+        controller.state.recordRenderCommit(durationUs: 1)
+        XCTAssertEqual(count, 2)
+    }
+
+    @MainActor
     func testGesturePipeForwardsContactsAndOneSwipeWithoutNativeSupport() async throws {
         let pipe = Pipe()
         let fd = pipe.fileHandleForReading.fileDescriptor
@@ -21,6 +36,10 @@ final class ViewerWindowTests: XCTestCase {
             })
         }
 
+        controller.captureGestures = false
+        move(3, 0.2)
+        move(0, 0)
+        controller.captureGestures = true
         move(3, 0.4)
         move(4, 0.6)
         controller.applyNegotiatedFeatures(inputEnabled: true, touchpadPassthrough: false, showLocalCursor: false)

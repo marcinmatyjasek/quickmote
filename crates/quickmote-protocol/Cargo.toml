@@ -2,6 +2,7 @@
 name = "quickmote-protocol"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Versioned Quickmote wire protocol, QUIC traffic priority mapping, video datagram fragmentation, and dependency-aware frame reassembly"
 

@@ -24,6 +24,7 @@ struct AddDeviceSheetView: View {
     @State private var deviceFingerprint: String = ""
     @State private var permissions: PermissionSet = .mvpDefault
     @State private var favorite: Bool = false
+    @State private var pairingTask: Task<Void, Never>?
     @State private var isSaving: Bool = false
     @State private var localError: String?
 
@@ -58,7 +59,7 @@ struct AddDeviceSheetView: View {
             }
             .padding(16)
 
-            if prefillDevice == nil {
+            if prefillDevice == nil && !store.guest {
                 DesktopChoice(labels: [s.pairWithCodeTab, s.manualAddTab], selection: mode == .pairWithCode ? 0 : 1) {
                     mode = $0 == 0 ? .pairWithCode : .manual
                 }
@@ -89,39 +90,17 @@ struct AddDeviceSheetView: View {
                     }
 
                     if mode == .pairWithCode {
-                        Text(s.pairWithCodeInstructions)
+                        Text(store.setup.pairHelp)
                             .font(.callout)
                             .foregroundColor(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    // Quick fill from QR URI
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(s.pasteQrUriLabel)
-                            .font(.subheadline.weight(.semibold))
-                        HStack(spacing: 8) {
-                            TextField(s.pasteQrUriPlaceholder, text: $qrUriInput)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(.callout, design: .monospaced))
-                                .onChange(of: qrUriInput) { newValue in
-                                    if newValue.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("quickmote://pair?") {
-                                        applyQrUri(silentErrors: true)
-                                    }
-                                }
-                            Button(s.parseQrUriButton) {
-                                applyQrUri(silentErrors: false)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        if let notice = qrParseNotice {
-                            Label(notice, systemImage: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundColor(.green)
-                        }
+                    if mode == .manual {
+                        TextField(store.setup.pasteLink, text: $qrUriInput)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: qrUriInput) { _ in applyQrUri(silentErrors: false) }
                     }
-                    .padding(12)
-                    .desktopPanel()
-
                     if mode == .pairWithCode {
                         pairWithCodeFields
                     } else {
@@ -135,7 +114,7 @@ struct AddDeviceSheetView: View {
 
             HStack {
                 Spacer()
-                Button(s.cancel) { dismiss() }
+                Button(s.cancel) { pairingTask?.cancel(); dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(DesktopButton(.secondary))
 
@@ -146,7 +125,7 @@ struct AddDeviceSheetView: View {
                         if isSaving {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label(s.pairButton, systemImage: "link")
+                            Label(store.setup.pairNow, systemImage: "link")
                         }
                     }
                     .buttonStyle(DesktopButton(.primary))
@@ -178,54 +157,67 @@ struct AddDeviceSheetView: View {
             }
             .padding(14)
         }
+        .onDisappear { pairingTask?.cancel() }
         .frame(width: 540, height: 600)
         .background(Desktop.canvas)
     }
 
     private var pairWithCodeFields: some View {
         VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(s.pairingCodeFieldLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                TextField(s.pairingCodePlaceholder, text: $pairingCode)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.title3, design: .monospaced))
-                    .onChange(of: pairingCode) { newValue in
-                        if newValue.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("quickmote://pair?") {
-                            qrUriInput = newValue
-                            applyQrUri(silentErrors: true)
-                        }
+            Menu {
+                ForEach(store.pairingChoices) { peer in
+                    Button(peer.name) {
+                        deviceName = peer.name
+                        deviceAddress = CliCommandBuilder.normalizeRemoteAddress(peer.address ?? "")
+                        deviceFingerprint = ""
+                        pairingCode = ""
+                        qrParseNotice = nil
+                        localError = nil
                     }
+                }
+            } label: {
+                Label(deviceName.isEmpty ? store.setup.choose : deviceName, systemImage: "desktopcomputer")
             }
+            TextField(store.setup.paste, text: $pairingCode)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.title3, design: .monospaced))
+                .onChange(of: pairingCode) { value in
+                    if value.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("quickmote://") {
+                        qrUriInput = value
+                        applyQrUri(silentErrors: false)
+                    }
+                }
+            if let notice = qrParseNotice { Text(notice).foregroundStyle(.green) }
+            Text(store.setup.confirm).font(.callout)
+            DisclosureGroup(store.setup.details) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(s.deviceAddressLabel)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    TextField("127.0.0.1:4433", text: $deviceAddress)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(s.deviceAddressLabel)
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                TextField("127.0.0.1:4433", text: $deviceAddress)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(s.deviceNameLabel) (\(s.optionalLabel))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    TextField("Ubuntu Workstation", text: $deviceName)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(s.deviceFingerprintLabel) (\(s.optionalLabel))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                    TextField("SHA-256 hex", text: $deviceFingerprint)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
+                }
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(s.deviceNameLabel) (\(s.optionalLabel))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                TextField("Ubuntu Workstation", text: $deviceName)
-                    .textFieldStyle(.roundedBorder)
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(s.deviceFingerprintLabel) (\(s.optionalLabel))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.secondary)
-                TextField("SHA-256 hex", text: $deviceFingerprint)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-            }
-
             Toggle(s.markFavoriteToggle, isOn: $favorite)
+                .disabled(store.guest)
                 .padding(.top, 4)
         }
         .padding(12)
@@ -271,6 +263,7 @@ struct AddDeviceSheetView: View {
             }
 
             Toggle(s.markFavoriteToggle, isOn: $favorite)
+                .disabled(store.guest)
                 .padding(.top, 4)
         }
         .padding(12)
@@ -295,6 +288,11 @@ struct AddDeviceSheetView: View {
     }
 
     private func pairWithCode() {
+        guard !pairingCode.contains("://"), pairingCode.utf8.count <= 16,
+              !pairingCode.contains(where: { $0.isNewline }) else {
+            localError = store.setup.failed
+            return
+        }
         isSaving = true
         localError = nil
         let cleanAddress = deviceAddress.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -302,8 +300,9 @@ struct AddDeviceSheetView: View {
         let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanFingerprint = deviceFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        Task {
+        pairingTask = Task {
             defer { isSaving = false }
+            guard !Task.isCancelled else { return }
             let ok = await store.pairRemote(
                 remoteAddress: cleanAddress,
                 code: cleanCode,
@@ -314,7 +313,7 @@ struct AddDeviceSheetView: View {
             if ok {
                 dismiss()
             } else {
-                localError = store.errorMessage
+                localError = store.errorMessage ?? store.setup.failed
             }
         }
     }

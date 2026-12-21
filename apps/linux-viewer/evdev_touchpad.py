@@ -899,19 +899,10 @@ class EvdevTouchpadReader:
                 in_input_group_pending_relogin=pending_relogin,
             )
             if had_perm_error:
-                if pending_relogin:
-                    self._err_stream.write(
-                        "Note: your user is already in the 'input' group in /etc/group, but this "
-                        "desktop session has not picked it up yet. For immediate 3/4-finger "
-                        "touchpad gesture capture without logging out, run: "
-                        "sudo ./scripts/setup-linux-touchpad-udev.sh (or log out and back in).\n"
-                    )
-                else:
-                    self._err_stream.write(
-                        "Note: 3/4-finger touchpad gesture capture over GNOME Wayland requires "
-                        "touchpad evdev access. Run: sudo ./scripts/setup-linux-touchpad-udev.sh "
-                        "(instant, no logout) or sudo usermod -aG input $USER and log out/in.\n"
-                    )
+                self._err_stream.write(
+                    "Optional three- and four-finger gestures require touchpad access. "
+                    "See Diagnostics for details.\n"
+                )
                 self._err_stream.flush()
             return False
 

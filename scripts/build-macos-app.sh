@@ -194,7 +194,11 @@ else
 fi
 
 sign_component() {
-    codesign --force --timestamp=none --sign "${identity}" -i "$1" "$2"
+    if [[ "$identity" == "Developer ID Application:"* ]]; then
+        codesign --force --options runtime --timestamp --sign "$identity" -i "$1" "$2"
+    else
+        codesign --force --timestamp=none --sign "$identity" -i "$1" "$2"
+    fi
 }
 sign_component "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-m2"
 sign_component "io.quickmote.app.viewer" "${MACOS_DIR}/QuickmoteViewer"

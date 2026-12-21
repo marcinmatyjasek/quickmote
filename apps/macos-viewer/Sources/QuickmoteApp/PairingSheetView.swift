@@ -9,6 +9,8 @@ struct PairingSheetView: View {
     @ObservedObject var store: QuickmoteStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var testInput = ""
+    @State private var approved = false
     @State private var challenge: PairGenerateResponse?
     @State private var isGenerating: Bool = false
     @State private var nowUnixSecs: UInt64 = UInt64(Date().timeIntervalSince1970)
@@ -54,159 +56,189 @@ struct PairingSheetView: View {
                         .cornerRadius(8)
                     }
 
-                    // Section 1: Generated single-use code & QR
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 16) {
-                            qrImageBox
+                    if !store.permissions.screenRecordingGranted {
+                        Button(s.openPrivacySettings) { store.openScreenRecordingSettings() }
+                    }
+                    if !store.permissions.accessibilityGranted {
+                        Button(s.openAccessibilitySettings) { store.requestAccessibilityPermission() }
+                    }
+                    if let error = store.errorMessage { Text(error).foregroundStyle(.red) }
+                    if let peer = store.pairedPeer {
+                        Text(store.setup.pairDone + " " + peer)
+                        Text(store.setup.check)
+                        TextField(store.setup.testInput, text: $testInput).textFieldStyle(.roundedBorder)
+                        Text(store.setup.backgroundHelp).font(.callout)
+                    } else if store.canInvite {
+                        // Section 1: Generated single-use code & QR
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 16) {
+                                qrImageBox
 
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(s.pairingCodeLabel)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(.secondary)
-
-                                if let challenge {
-                                    Text(challenge.code)
-                                        .font(.system(size: 28, weight: .bold, design: .monospaced))
-                                        .textSelection(.enabled)
-
-                                    countdownView(expiresAt: challenge.expiresAtSecs)
-
-                                    Text("\(s.hostAddressUsedLabel): \(store.hostState.listeningAddress ?? store.advertisedHostAddress)")
-                                        .font(.caption)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(s.pairingCodeLabel)
+                                        .font(.caption.weight(.semibold))
                                         .foregroundColor(.secondary)
 
-                                    HStack(spacing: 8) {
-                                        Button {
-                                            store.copyToPasteboard(challenge.code)
-                                            flashCopied("code")
-                                        } label: {
-                                            Label(
-                                                copiedKind == "code" ? s.copiedFeedback : s.copyCode,
-                                                systemImage: copiedKind == "code" ? "checkmark" : "doc.on.doc"
-                                            )
-                                        }
-                                        .buttonStyle(.bordered)
+                                    if let challenge, challenge.expiresAtSecs > nowUnixSecs {
+                                        Text(challenge.code)
+                                            .font(.system(size: 28, weight: .bold, design: .monospaced))
+                                            .textSelection(.enabled)
 
+                                        countdownView(expiresAt: challenge.expiresAtSecs)
+                                        if approved {
+                                            Label(store.setup.ready, systemImage: "checkmark.circle")
+                                        } else {
+                                            Text(store.setup.confirm).font(.callout)
+                                            Button(store.setup.approve) {
+                                                isGenerating = true
+                                                Task {
+                                                    defer { isGenerating = false }
+                                                    do {
+                                                        try await store.approveInvitation(challenge.code)
+                                                        approved = true
+                                                        localError = nil
+                                                    } catch { localError = store.setup.renew }
+                                                }
+                                            }.buttonStyle(.borderedProminent).disabled(isGenerating)
+                                        }
+
+                                        Text("\(s.hostAddressUsedLabel): \(store.hostState.listeningAddress ?? store.advertisedHostAddress)")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+
+                                        HStack(spacing: 8) {
+                                            Button {
+                                                store.copyToPasteboard(challenge.code)
+                                                flashCopied("code")
+                                            } label: {
+                                                Label(
+                                                    copiedKind == "code" ? s.copiedFeedback : s.copyCode,
+                                                    systemImage: copiedKind == "code" ? "checkmark" : "doc.on.doc"
+                                                )
+                                            }
+                                            .buttonStyle(.bordered)
+
+                                            Button {
+                                                store.copyToPasteboard(challenge.qrUri)
+                                                flashCopied("qr")
+                                            } label: {
+                                                Label(
+                                                    copiedKind == "qr" ? s.copiedFeedback : store.setup.copyLink,
+                                                    systemImage: copiedKind == "qr" ? "checkmark" : "link"
+                                                )
+                                            }
+                                            .buttonStyle(.bordered)
+                                        }
+                                        .padding(.top, 4)
                                         Button {
-                                            store.copyToPasteboard(challenge.qrUri)
-                                            flashCopied("qr")
+                                            generateCode()
                                         } label: {
-                                            Label(
-                                                copiedKind == "qr" ? s.copiedFeedback : s.copyQrUri,
-                                                systemImage: copiedKind == "qr" ? "checkmark" : "link"
-                                            )
+                                            Label(s.regenerateCodeButton, systemImage: "arrow.clockwise")
                                         }
                                         .buttonStyle(.bordered)
+                                        .disabled(isGenerating)
+                                    } else {
+                                        if challenge != nil {
+                                            Button(s.expiredLabel) { generateCode() }.disabled(isGenerating)
+                                        } else if isGenerating { ProgressView() }
+                                        else { Button(s.regenerateCodeButton) { generateCode() } }
                                     }
-                                    .padding(.top, 4)
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .desktopPanel()
+
+                        DisclosureGroup(store.setup.details) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(s.acceptClientSectionTitle)
+                                    .font(.headline)
+
+                                if let accepted = acceptedResult {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Label(s.pairingAcceptedBanner, systemImage: "checkmark.seal.fill")
+                                            .font(.callout.weight(.semibold))
+                                            .foregroundColor(.green)
+                                        Text("\(accepted.peerName) · \(s.confirmationCodeLabel): \(accepted.confirmationCode)")
+                                            .font(.system(.caption, design: .monospaced))
+                                    }
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.green.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+
+                                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                                    GridRow {
+                                        Text(s.acceptClientCodeField)
+                                            .font(.callout)
+                                            .foregroundColor(.secondary)
+                                        TextField("ABCD-EFGH", text: $acceptCode)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(.body, design: .monospaced))
+                                    }
+                                    GridRow {
+                                        Text(s.acceptClientNameField)
+                                            .font(.callout)
+                                            .foregroundColor(.secondary)
+                                        TextField("Ubuntu Desktop", text: $peerName)
+                                            .textFieldStyle(.roundedBorder)
+                                    }
+                                    GridRow {
+                                        Text(s.acceptClientFingerprintField)
+                                            .font(.callout)
+                                            .foregroundColor(.secondary)
+                                        TextField("SHA-256 hex", text: $peerFingerprint)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(.body, design: .monospaced))
+                                    }
+                                }
+
+                                HStack(spacing: 16) {
+                                    Toggle(s.permissionView, isOn: $permissions.view)
+                                    Toggle(s.permissionControl, isOn: $permissions.control)
+                                    Toggle(s.permissionClipboard, isOn: $permissions.clipboard)
+                                }
+                                .padding(.top, 4)
+
+                                HStack {
+                                    Spacer()
                                     Button {
-                                        generateCode()
+                                        acceptClient()
                                     } label: {
-                                        Label(s.regenerateCodeButton, systemImage: "arrow.clockwise")
+                                        if isAccepting {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Label(s.acceptClientButton, systemImage: "checkmark.shield")
+                                        }
                                     }
-                                    .buttonStyle(.bordered)
-                                    .disabled(isGenerating)
-                                } else {
-                                    ProgressView()
-                                        .controlSize(.small)
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(
+                                        !approved || isAccepting
+                                            || acceptCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            || peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                            || peerFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    )
                                 }
                             }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .desktopPanel()
-
-                    // Section 2: Authorize Connecting Client (--accept-code)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(s.acceptClientSectionTitle)
-                            .font(.headline)
-
-                        if let accepted = acceptedResult {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Label(s.pairingAcceptedBanner, systemImage: "checkmark.seal.fill")
-                                    .font(.callout.weight(.semibold))
-                                    .foregroundColor(.green)
-                                Text("\(accepted.peerName) · \(s.confirmationCodeLabel): \(accepted.confirmationCode)")
-                                    .font(.system(.caption, design: .monospaced))
-                            }
-                            .padding(10)
+                            .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.green.opacity(0.12))
-                            .cornerRadius(8)
+                            .desktopPanel()
                         }
-
-                        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                            GridRow {
-                                Text(s.acceptClientCodeField)
-                                    .font(.callout)
-                                    .foregroundColor(.secondary)
-                                TextField("ABCD-EFGH", text: $acceptCode)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(.body, design: .monospaced))
-                            }
-                            GridRow {
-                                Text(s.acceptClientNameField)
-                                    .font(.callout)
-                                    .foregroundColor(.secondary)
-                                TextField("Ubuntu Desktop", text: $peerName)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            GridRow {
-                                Text(s.acceptClientFingerprintField)
-                                    .font(.callout)
-                                    .foregroundColor(.secondary)
-                                TextField("SHA-256 hex", text: $peerFingerprint)
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(.body, design: .monospaced))
-                            }
-                        }
-
-                        HStack(spacing: 16) {
-                            Toggle(s.permissionView, isOn: $permissions.view)
-                            Toggle(s.permissionControl, isOn: $permissions.control)
-                            Toggle(s.permissionClipboard, isOn: $permissions.clipboard)
-                        }
-                        .padding(.top, 4)
-
-                        HStack {
-                            Spacer()
-                            Button {
-                                acceptClient()
-                            } label: {
-                                if isAccepting {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Label(s.acceptClientButton, systemImage: "checkmark.shield")
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(
-                                isAccepting
-                                    || acceptCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    || peerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    || peerFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            )
-                        }
+                    } else {
+                        Text(store.hostState.isRunning ? s.hostStarting : store.setup.networkStart)
+                        Button(store.setup.retry) { store.setHostEnabled(true) }
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .desktopPanel()
                 }
                 .padding(16)
             }
         }
         .frame(width: 640, height: 540)
         .background(Desktop.canvas)
-        .onAppear {
-            // Ensure the QUIC host listener is active on port 4433 so the remote device can
-            // complete 1-step code pairing immediately after entering the displayed code.
-            if !store.hostState.isRunning {
-                store.setHostEnabled(true)
-            }
-            if challenge == nil {
-                generateCode()
-            }
+        .onAppear { if store.canInvite { generateCode() } }
+        .onChange(of: store.canInvite) { ready in
+            if ready && challenge == nil && !isGenerating { generateCode() }
         }
         .onReceive(timer) { date in
             nowUnixSecs = UInt64(date.timeIntervalSince1970)
@@ -221,14 +253,15 @@ struct PairingSheetView: View {
                 .frame(width: 170, height: 170)
                 .shadow(color: .black.opacity(0.08), radius: 3)
 
-            if let qrUri = challenge?.qrUri, let nsImage = QrCodeRenderer.render(text: qrUri, size: 156) {
+            if let challenge, challenge.expiresAtSecs > nowUnixSecs,
+               let nsImage = QrCodeRenderer.render(text: challenge.qrUri, size: 156) {
                 Image(nsImage: nsImage)
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 154, height: 154)
             } else {
-                ProgressView()
+                Image(systemName: "qrcode")
             }
         }
     }
@@ -255,6 +288,8 @@ struct PairingSheetView: View {
 
     private func generateCode() {
         isGenerating = true
+        approved = false
+        challenge = nil
         localError = nil
         Task {
             defer { isGenerating = false }
@@ -281,6 +316,9 @@ struct PairingSheetView: View {
                     peerFingerprint: peerFingerprint.trimmingCharacters(in: .whitespacesAndNewlines),
                     permissions: permissions
                 )
+                challenge = nil
+                acceptCode = ""
+                approved = false
                 acceptedResult = result
             } catch {
                 localError = error.localizedDescription

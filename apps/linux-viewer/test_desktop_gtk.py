@@ -2,9 +2,12 @@
 
 from pathlib import Path
 import sys
+import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
+from app_core import StatusSnapshot, TailscaleSummary
 import quickmote_linux_app as desktop
 import quickmote_linux_viewer as viewer
 
@@ -31,9 +34,43 @@ class DesktopGtkTests(unittest.TestCase):
         self.GLib.timeout_add(100, loop.quit)
         loop.run()
 
+    def test_network_setup(self):
+        with tempfile.TemporaryDirectory() as profile:
+            ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile)))
+            ui._app.set_application_id("dev.quickmote.NetworkTest")
+            ui._refresh_all = lambda: None
+            ui._app.register()
+            ui._app.activate()
+            self.addCleanup(ui._window.destroy)
+            for status, expected in (("needs_approval", ["Check again"]),
+                                     ("needs_login", ["Sign in to Tailscale", "Check again"]),
+                                     ("not_installed", ["Install Tailscale", "Check again"])):
+                network = TailscaleSummary(False, status, 0, 0, 0, 0)
+                ui._status = StatusSnapshot(1, None, None, "standard", 0, 0, network)
+                ui._apply_language("en")
+                buttons = [w for w in ui._setup.get_last_child() if isinstance(w, self.Gtk.Button)]
+                self.assertEqual([b.get_label() for b in buttons], expected)
+            with patch("urllib.request.urlopen", side_effect=TimeoutError), patch.object(
+                self.Gtk, "show_uri"
+            ) as show:
+                buttons[0].emit("clicked")
+                for _ in range(20):
+                    self.layout()
+                    if show.called:
+                        break
+                show.assert_called_once_with(ui._window, "https://tailscale.com/download/linux", 0)
+            online = TailscaleSummary(True, "available", 0, 0, 0, 0)
+            ui._status = StatusSnapshot(1, None, None, "standard", 0, 0, online)
+            ui._apply_language("en")
+            self.assertFalse(ui._banner_box.get_visible())
+            self.assertEqual(ui._setup.get_last_child().get_first_child().get_label(),
+                             "Connect to another computer")
+
     def test_dashboard_navigation_filters_and_pairing(self):
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
         with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
-            ui = desktop._create_gtk_app(desktop.AppCliConfig(portable=True))
+            ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name)))
         ui._refresh_all = lambda: None
         ui._app.register()
         ui._app.activate()
@@ -116,6 +153,80 @@ class DesktopGtkTests(unittest.TestCase):
             finally:
                 dialog.destroy()
 
+    def test_stop_while_resolving_prevents_a_late_host_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "started"
+            cli = Path(tmp) / "host"
+            cli.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+            cli.chmod(0o700)
+            with patch.object(desktop, "resolve_quickmote_binary", return_value=cli):
+                ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(tmp)))
+            ui._app.set_application_id("dev.quickmote.HostTest")
+            ui._refresh_all = lambda: None
+            ui._app.register()
+            ui._app.activate()
+            self.addCleanup(ui._window.destroy)
+            waiting = threading.Event()
+            resume = threading.Event()
+
+            def resolve():
+                waiting.set()
+                resume.wait(2)
+                return "127.0.0.1:4433"
+
+            ui._resolve_host_bind_address = resolve
+            ui._host_switch.set_active(True)
+            self.assertTrue(waiting.wait(2))
+            ui._host_switch.set_active(False)
+            self.layout()
+            resume.set()
+            self.layout()
+            self.assertFalse(marker.exists())
+
+    def test_connection_waits_for_a_frame_before_showing_disconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "viewer"
+            # Keep the paired session alive until the user disconnects, even on a slow first GTK frame.
+            cli.write_text("""#!/bin/sh
+if [ "$1" = disconnect ]; then exit 0; fi
+if read -r code; then exit 0; fi
+echo QUICKMOTE_CLIENT_EVENT presented >&2
+exec sleep 30
+""")
+            cli.chmod(0o700)
+            with patch.object(desktop, "resolve_quickmote_binary", return_value=cli):
+                ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(tmp)))
+            ui._app.set_application_id("dev.quickmote.SessionTest")
+            ui._refresh_all = lambda: None
+            ui._app.register()
+            ui._app.activate()
+            self.addCleanup(ui._window.destroy)
+            peer = desktop.DeviceEntry("peer", "Office", "192.0.2.1:4433", True,
+                                       True, True, "direct", "view", True, False)
+            ui._devices = [peer]
+            ui._connect_device(peer)
+            def action():
+                _, _, rows = ui._sections["section_favorites"]
+                return next(widget for widget in rows.get_first_child()
+                            if widget.has_css_class("qm-disconnect"))
+            self.assertEqual(action().get_label(), ui._t("btn_cancel"))
+            for _ in range(8):
+                self.layout()
+                if action().get_label() == ui._t("btn_disconnect"):
+                    break
+            self.assertEqual(action().get_label(), ui._t("btn_disconnect"))
+            action().emit("clicked")
+            ui._active_sessions["peer"].wait(timeout=3)
+            self.layout()
+            ui._devices = []
+            ui._settings.portable = True
+            ui._connect_device(desktop.DeviceEntry("guest", "Guest", "192.0.2.1:4433", False,
+                                                  False, True, "manual", None, False, False), "ABCD-EFGH")
+            self.assertTrue(any(section.get_visible() for section, _, _ in ui._sections.values()))
+            ui._active_sessions["guest"].wait(timeout=3)
+            self.layout()
+            self.assertTrue(ui._empty.get_visible())
+
     def test_local_qr_and_optional_dependency_fallback(self):
         ui = desktop._create_gtk_app(desktop.AppCliConfig(portable=True))
         with patch.dict(sys.modules, {"qrcode": None}):
@@ -146,3 +257,58 @@ class DesktopGtkTests(unittest.TestCase):
             self.assertEqual(ui._hud_revealer.get_reveal_child(), show_hud)
             for x, y in ((1, 0), (overlay.get_width() // 2, 1), (20, 20)):
                 self.assertIs(overlay.pick(x, y, self.Gtk.PickFlags.DEFAULT), ui._picture)
+
+    def test_setup_shows_roles_then_opens_the_selected_peer_without_manual_address(self):
+        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
+            ui = desktop._create_gtk_app(desktop.AppCliConfig())
+        ui._app.set_application_id("dev.quickmote.SetupTest")
+        ui._settings.lang = "en"
+        ui._refresh_all = lambda: None
+        ui._app.register()
+        ui._app.activate()
+        self.addCleanup(ui._window.destroy)
+        self.layout()
+
+        def descendants(widget):
+            yield widget
+            child = widget.get_first_child()
+            while child is not None:
+                yield from descendants(child)
+                child = child.get_next_sibling()
+
+        labels = [v.get_label() for v in descendants(ui._window) if isinstance(v, self.Gtk.Button)]
+        self.assertIn("Share this computer", labels)
+        self.assertIn("Connect to another computer", labels)
+        ui._devices = [desktop.DeviceEntry("peer", "Office", "192.0.2.1", False,
+                                           False, True, "direct", None, False, False)]
+        ui._add_device_btn.emit("clicked")
+        dialog = next(w for w in self.Gtk.Window.list_toplevels() if w.get_transient_for() == ui._window)
+        self.addCleanup(dialog.destroy)
+        widgets = list(descendants(dialog))
+        picker = next(v for v in widgets if isinstance(v, self.Gtk.DropDown))
+        picker.set_selected(1)
+        next(v for v in widgets if isinstance(v, self.Gtk.Expander)).set_expanded(True)
+        widgets = list(descendants(dialog))
+        entries = [v for v in widgets if isinstance(v, self.Gtk.Entry)]
+        self.assertIn("192.0.2.1:4433", [v.get_text() for v in entries])
+        next(w for w in entries if w.get_placeholder_text() == ui._t("paste")).set_text("ABCD-EFGH")
+        with patch.object(ui, "_run_cli_async") as run, patch.object(ui, "_connect_device") as connect:
+            submit = dialog.get_child().get_last_child().get_last_child()
+            submit.emit("clicked")
+            submit.get_prev_sibling().emit("clicked")
+            run.call_args.args[1]('{"paired":true,"host_name":"Office","host_device_id":"peer","address":"192.0.2.1:4433",'
+                                  '"host_fingerprint":"test","permissions":"view","confirmation_code":"123456"}')
+            connect.assert_not_called()
+        share = next(v for v in descendants(ui._window) if isinstance(v, self.Gtk.Button)
+                     and v.get_label() == "Share this computer")
+        share.emit("clicked")
+        prompt = next(w for w in self.Gtk.Window.list_toplevels()
+                      if w.get_transient_for() == ui._window and w.get_visible())
+        self.addCleanup(prompt.destroy)
+        self.assertIn("Allow access and show code",
+                      [v.get_label() for v in descendants(prompt) if isinstance(v, self.Gtk.Button)])
+        self.assertFalse(ui._host_switch.get_active())
+        prompt.destroy()
+        ui._on_host_event(desktop.HostEvent(kind="paired", detail="Office"), "192.0.2.1:4433")
+        self.assertTrue(any(isinstance(w, self.Gtk.Entry) and w.get_placeholder_text() == "Type here to test remote control"
+                            for w in descendants(ui._window)))

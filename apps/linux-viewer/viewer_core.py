@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import io
 import json
 import math
+from pathlib import Path
 import struct
 import threading
 import time
@@ -812,6 +813,15 @@ def format_touchpad_gesture_status(status: Any, lang: str = "en") -> str:
             return "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
         return "Limited (grab-fallback — /dev/uinput not writable)"
     if mode == "permission-denied":
+        setup_script = Path(__file__).resolve().parents[2] / "scripts/setup-linux-touchpad-udev.sh"
+        if not setup_script.is_file():
+            return (
+                "Opcjonalne gesty trzema i czterema palcami wymagają dodatkowych uprawnień. "
+                "Nadal możesz korzystać z myszy i klawiatury."
+                if is_pl else
+                "Optional three- and four-finger gestures need extra permissions. "
+                "You can still use the mouse and keyboard."
+            )
         if getattr(status, "in_input_group_pending_relogin", False):
             if is_pl:
                 return (

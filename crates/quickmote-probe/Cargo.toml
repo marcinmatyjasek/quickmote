@@ -2,6 +2,7 @@
 name = "quickmote-probe"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Read-only host capability and session feasibility probe for Quickmote"
 

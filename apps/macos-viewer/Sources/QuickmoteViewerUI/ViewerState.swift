@@ -280,7 +280,13 @@ final class ViewerState: ObservableObject {
         }
     }
 
+    var onNextFrame: (() -> Void)?
+
     func recordRenderCommit(durationUs: UInt64) {
+        if let callback = onNextFrame {
+            onNextFrame = nil
+            callback()
+        }
         latencyTracker.record(durationUs: durationUs)
         let nowNs = DispatchTime.now().uptimeNanoseconds
         // Publish immediately on the first frame, then throttle HUD refreshes to ~10 Hz.

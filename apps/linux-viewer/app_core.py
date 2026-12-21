@@ -13,14 +13,17 @@ import argparse
 from dataclasses import dataclass
 import ipaddress
 import json
+import locale
 import os
 from pathlib import Path
+import re
 import shutil
+import urllib.request
 import socket
 import subprocess
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Union
 from urllib.parse import unquote
 
 
@@ -476,6 +479,30 @@ class HostEvent:
     detail: Optional[str] = None
 
 
+class SessionProgress(NamedTuple):
+    phase: str
+    remaining: Optional[int] = None
+
+    def label(self, loc: AppLocalization) -> str:
+        suffix = "" if self.remaining is None else f" {self.remaining} s"
+        return loc.t(self.phase) + suffix
+
+
+def session_progress(line: str) -> Optional[SessionProgress]:
+    if line == "QUICKMOTE_CLIENT_EVENT ready input=true":
+        return SessionProgress("desktopReady")
+    if line == "QUICKMOTE_CLIENT_EVENT ready input=false":
+        return SessionProgress("viewOnly")
+    if line == "QUICKMOTE_CLIENT_EVENT presented":
+        return SessionProgress("status_active")
+    prefix = "QUICKMOTE_CLIENT_EVENT retry remaining_secs="
+    if line.startswith(prefix):
+        value = line[len(prefix):]
+        if len(value) <= 20 and value.isascii() and value.isdecimal():
+            return SessionProgress("reconnecting", int(value))
+    return None
+
+
 def parse_host_event_line(line: str) -> Optional[HostEvent]:
     """Parses a single stderr line from ``quickmote-m2 host`` into a ``HostEvent``."""
     if not isinstance(line, str):
@@ -630,6 +657,34 @@ class AppSettings:
         )
 
 
+LOGIN_ENTRY = """[Desktop Entry]
+Type=Application
+Name=Quickmote
+TryExec=/usr/bin/quickmote
+Exec=/usr/bin/quickmote --share-at-login
+Terminal=false
+"""
+
+
+def login_sharing(directory: Path) -> bool:
+    try:
+        return (directory / "quickmote.desktop").read_text() == LOGIN_ENTRY
+    except (OSError, UnicodeError):
+        return False
+
+
+def set_login_sharing(directory: Path, enabled: bool) -> None:
+    """Only manage the entry created by Quickmote, never overwrite a custom launcher."""
+    path = directory / "quickmote.desktop"
+    if login_sharing(directory):
+        if not enabled:
+            path.unlink()
+    elif enabled:
+        directory.mkdir(parents=True, exist_ok=True)
+        with path.open("x") as entry:
+            entry.write(LOGIN_ENTRY)
+
+
 def default_settings_path(config_dir: Optional[Union[str, Path]] = None) -> Path:
     """Returns the settings JSON path (default ``~/.config/quickmote/gui-settings.json``)."""
     base = Path(config_dir) if config_dir is not None else (Path.home() / ".config" / "quickmote")
@@ -644,7 +699,7 @@ def load_settings(
         return AppSettings(portable=True)
     path = default_settings_path(config_dir)
     if not path.is_file():
-        return AppSettings()
+        return AppSettings(lang="pl" if (locale.getlocale()[0] or "").startswith("pl") else "en")
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw)
@@ -695,6 +750,51 @@ def save_settings(
 # ---------------------------------------------------------------------------
 
 _EN_STRINGS: dict[str, str] = {
+    "picker": "Allow system permission prompts on the first connection",
+    "share": "Share this computer",
+    "join": "Connect to another computer",
+    "welcome": "What would you like to do?",
+    "intro": "Use the same Tailscale network on both computers. Quickmote needs no account.",
+    "networkInstall": "Install Tailscale",
+    "installHelp": "Open the Tailscale download in your software installer. After installation, select Check again.",
+    "loginHelp": "Approve the system prompt and sign in to Tailscale in your browser.",
+    "connectHelp": "Approve the system prompt to connect this computer to Tailscale.",
+    "approvalHelp": "Ask your network administrator to approve this device.",
+    "networkBusy": "Waiting for Tailscale…",
+    "networkFailed": "Tailscale setup did not finish. Check your connection and try again.",
+    "networkGuide": "Open Tailscale help",
+    "renew": "This code is inactive. Generate a new code and compare it on both screens.",
+    "networkLogin": "Sign in to Tailscale",
+    "networkStart": "Connect to Tailscale",
+    "retry": "Check again",
+    "choose": "Select a computer or paste a pairing link",
+    "details": "Advanced",
+    "pairNow": "Pair and connect",
+    "invite": "Allow access and show code",
+    "consent": "Sharing enables incoming connections. Anyone with this code on your network can view and control this computer and sync text. Only share it with a device you trust.",
+    "paste": "Enter code or paste pairing link",
+    "pasteLink": "Paste pairing link",
+    "copyLink": "Copy pairing link",
+    "pairHelp": "Open Pairing code on the other computer. Select its name and enter its code, or paste its link. For a missing computer, enter its address in Advanced.",
+    "loginFailed": "Could not save startup settings. Check your autostart folder permissions and try again.",
+    "login": "Start sharing at login",
+    "background": "Keep Quickmote running in the background",
+    "endShare": "Closing this window will stop remote access.",
+    "quitShare": "Stop sharing and quit",
+    "networkOnly": "On network",
+    "connecting": "Connecting…",
+    "reconnecting": "Reconnecting…",
+    "hostHelp": "No response. Check Tailscale and incoming access on the other computer.",
+    "check": "Type here from the remote window, disconnect and reconnect from saved devices. Portable guests need a new code. Enable automatic sharing in Settings.",
+    "failed": "Check the code or ask for a new one on the other computer.",
+    "approve": "Codes match. Activate code",
+    "desktopReady": "Desktop ready",
+    "viewOnly": "View only. Check remote control permissions on the sharing computer.",
+    "testInput": "Type here to test remote control",
+    "ready": "Ready to pair",
+    "pairDone": "Paired. Manage access in the device menu.",
+    "startHelp": "After sign-in, trusted devices can connect while Quickmote runs. Turn off this option to stop automatic sharing.",
+    "confirm": "Compare the name and code on both screens. Activate the code on the sharing computer before pairing.",
     "app_title": "Quickmote",
     "header_incoming_host": "Incoming access",
     "host_status_off": "Host off",
@@ -758,7 +858,7 @@ _EN_STRINGS: dict[str, str] = {
     "status_bar_connecting": "Connecting to {name}...",
     "status_bar_connected": "Connected session active for {name}",
     "status_bar_disconnected": "Disconnected from {name}",
-    "status_bar_binary_missing": "quickmote-m2 binary not found. Build with 'cargo build --release -p quickmote-m2' or run install-linux-desktop.sh.",
+    "status_bar_binary_missing": "A required component is missing. Reinstall Quickmote from the .deb package.",
     "identity_uninitialized": "Not initialized yet",
     "diag_platform": "Platform",
     "diag_encoders": "Video Encoders",
@@ -820,7 +920,7 @@ _EN_STRINGS: dict[str, str] = {
     "dialog_pair_remote_code_label": "Pairing Code",
     "dialog_pair_remote_code_placeholder": "XXXX-XXXX",
     "dialog_pair_remote_qr_placeholder": "Paste quickmote://pair?... URI to auto-fill (optional)",
-    "dialog_pair_remote_submit": "Pair",
+    "dialog_pair_remote_submit": "Pair and connect",
     "dialog_pair_remote_success": "Paired with {name}",
     "dialog_add_title": "Add Device",
     "dialog_add_parse_qr_btn": "Auto-Fill from QR URI",
@@ -844,6 +944,51 @@ _EN_STRINGS: dict[str, str] = {
 }
 
 _PL_STRINGS: dict[str, str] = {
+    "picker": "Zezwól na pytania systemu o uprawnienia przy pierwszym połączeniu",
+    "share": "Udostępnij ten komputer",
+    "join": "Połącz z innym komputerem",
+    "welcome": "Co chcesz zrobić?",
+    "intro": "Połącz oba komputery z tą samą siecią Tailscale. Quickmote nie wymaga konta.",
+    "networkInstall": "Zainstaluj Tailscale",
+    "installHelp": "Otwórz pobrany pakiet Tailscale w instalatorze. Po instalacji wybierz Sprawdź ponownie.",
+    "loginHelp": "Zatwierdź prośbę systemu i zaloguj się do Tailscale w przeglądarce.",
+    "connectHelp": "Zatwierdź prośbę systemu, aby połączyć ten komputer z Tailscale.",
+    "approvalHelp": "Poproś administratora sieci o zatwierdzenie tego urządzenia.",
+    "networkBusy": "Oczekiwanie na Tailscale…",
+    "networkFailed": "Nie ukończono konfiguracji Tailscale. Sprawdź połączenie i spróbuj ponownie.",
+    "networkGuide": "Otwórz pomoc Tailscale",
+    "renew": "Kod jest już nieaktywny. Wygeneruj nowy kod i porównaj go na obu ekranach.",
+    "networkLogin": "Zaloguj się do Tailscale",
+    "networkStart": "Połącz z Tailscale",
+    "retry": "Sprawdź ponownie",
+    "choose": "Wybierz komputer lub wklej link parowania",
+    "details": "Zaawansowane",
+    "pairNow": "Sparuj i połącz",
+    "invite": "Zezwól na dostęp i pokaż kod",
+    "consent": "Udostępnienie włączy połączenia przychodzące. Osoba z kodem w Twojej sieci może widzieć ekran, sterować komputerem i synchronizować tekst. Udostępnij kod tylko zaufanemu urządzeniu.",
+    "paste": "Wpisz kod lub wklej link parowania",
+    "pasteLink": "Wklej link parowania",
+    "copyLink": "Kopiuj link do parowania",
+    "pairHelp": "Otwórz Kod parowania na drugim komputerze. Wybierz jego nazwę i wpisz kod lub wklej link. Jeśli brakuje komputera, wpisz jego adres w opcjach zaawansowanych.",
+    "loginFailed": "Nie udało się zapisać ustawień uruchamiania. Sprawdź uprawnienia do folderu autostartu i spróbuj ponownie.",
+    "login": "Udostępniaj po zalogowaniu",
+    "background": "Pozostaw Quickmote w tle",
+    "endShare": "Zamknięcie okna wyłączy zdalny dostęp.",
+    "quitShare": "Wyłącz dostęp i zakończ",
+    "networkOnly": "W sieci",
+    "connecting": "Łączenie…",
+    "reconnecting": "Wznawianie…",
+    "hostHelp": "Brak odpowiedzi. Sprawdź Tailscale i zdalny dostęp na drugim komputerze.",
+    "check": "Wpisz tekst ze zdalnego okna, rozłącz się i połącz z listy zapisanych urządzeń. Gość w trybie przenośnym potrzebuje nowego kodu. Autostart włączysz w ustawieniach.",
+    "failed": "Sprawdź kod lub wygeneruj nowy na drugim komputerze.",
+    "approve": "Kody są zgodne. Aktywuj kod",
+    "desktopReady": "Pulpit gotowy",
+    "viewOnly": "Tylko podgląd. Sprawdź uprawnienia sterowania na udostępnianym komputerze.",
+    "testInput": "Wpisz tekst, aby sprawdzić sterowanie",
+    "ready": "Gotowy do parowania",
+    "pairDone": "Sparowano. Zarządzaj dostępem w menu urządzenia.",
+    "startHelp": "Po zalogowaniu zaufane urządzenia mogą się łączyć, gdy działa Quickmote. Wyłącz tę opcję, aby zatrzymać automatyczne udostępnianie.",
+    "confirm": "Porównaj nazwę i kod na obu ekranach. Aktywuj kod na udostępnianym komputerze przed parowaniem.",
     "app_title": "Quickmote",
     "header_incoming_host": "Zdalny dostęp",
     "host_status_off": "Host wyłączony",
@@ -907,7 +1052,7 @@ _PL_STRINGS: dict[str, str] = {
     "status_bar_connecting": "Łączenie z {name}...",
     "status_bar_connected": "Aktywna sesja z {name}",
     "status_bar_disconnected": "Rozłączono z {name}",
-    "status_bar_binary_missing": "Nie znaleziono pliku binarnego quickmote-m2. Zbuduj przez 'cargo build --release -p quickmote-m2' lub uruchom install-linux-desktop.sh.",
+    "status_bar_binary_missing": "Brakuje wymaganego składnika. Zainstaluj Quickmote ponownie z pakietu .deb.",
     "identity_uninitialized": "Jeszcze niezainicjalizowane",
     "diag_platform": "Platforma",
     "diag_encoders": "Enkodery wideo",
@@ -969,7 +1114,7 @@ _PL_STRINGS: dict[str, str] = {
     "dialog_pair_remote_code_label": "Kod parowania",
     "dialog_pair_remote_code_placeholder": "XXXX-XXXX",
     "dialog_pair_remote_qr_placeholder": "Wklej URI quickmote://pair?..., aby wypełnić automatycznie (opcjonalnie)",
-    "dialog_pair_remote_submit": "Paruj",
+    "dialog_pair_remote_submit": "Sparuj i połącz",
     "dialog_pair_remote_success": "Sparowano z {name}",
     "dialog_add_title": "Dodaj urządzenie",
     "dialog_add_parse_qr_btn": "Wypełnij z QR URI",
@@ -995,50 +1140,9 @@ _PL_STRINGS: dict[str, str] = {
 
 def format_app_touchpad_status(lang: str, status: Any) -> str:
     """Formats Linux touchpad gesture capture status for the desktop app Diagnostics view."""
-    mode = getattr(status, "mode", "gtk-only")
-    device = getattr(status, "device_name", None)
-    is_pl = lang.strip().lower() == "pl"
+    from viewer_core import format_touchpad_gesture_status
 
-    if mode == "uinput-proxy":
-        suffix = f" ({device})" if device else ""
-        return (
-            f"Aktywne (uinput-proxy{suffix})"
-            if is_pl
-            else f"Active (uinput-proxy{suffix})"
-        )
-    if mode == "grab-fallback":
-        return (
-            "Ograniczone (grab-fallback — brak zapisu do /dev/uinput)"
-            if is_pl
-            else "Limited (grab-fallback — /dev/uinput not writable)"
-        )
-    if mode == "permission-denied":
-        if getattr(status, "in_input_group_pending_relogin", False):
-            return (
-                "Brak uprawnień w tej sesji (/dev/input — grupa input wymaga ponownego "
-                "logowania; od razu bez wylogowania: sudo ./scripts/setup-linux-touchpad-udev.sh)"
-                if is_pl
-                else "Inactive in current session (/dev/input — input group needs re-login; "
-                "apply immediately: sudo ./scripts/setup-linux-touchpad-udev.sh)"
-            )
-        return (
-            "Brak uprawnień (/dev/input — uruchom: sudo ./scripts/setup-linux-touchpad-udev.sh "
-            "lub sudo usermod -aG input $USER i zaloguj ponownie)"
-            if is_pl
-            else "Permission needed (/dev/input — run: sudo ./scripts/setup-linux-touchpad-udev.sh "
-            "or sudo usermod -aG input $USER and re-login)"
-        )
-    if mode == "no-touchpad":
-        return (
-            "Tylko GTK (nie wykryto fizycznego gładzika)"
-            if is_pl
-            else "GTK only (no physical touchpad detected)"
-        )
-    return (
-        "Tylko GTK (2-palcowy pinch/scroll)"
-        if is_pl
-        else "GTK only (2-finger pinch/scroll)"
-    )
+    return format_touchpad_gesture_status(status, lang)
 
 
 @dataclass(frozen=True)
@@ -1153,6 +1257,45 @@ def normalize_remote_address(addr: str, default_port: int = 4433) -> str:
     if ":" in trimmed:
         return trimmed
     return f"{trimmed}:{default_port}"
+
+
+def connect_tailscale(open_login: Callable[[str], None]) -> bool:
+    """Request system authorization only on a user-initiated connection."""
+    try:
+        with subprocess.Popen(
+            ["/usr/bin/pkexec", "/usr/bin/tailscale", "up", "--timeout=2m"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, errors="replace",
+        ) as process:
+            # Tailscale prints its sign-in link before waiting for browser approval.
+            # Never display raw diagnostics or send the link to the log.
+            for line in process.stderr:
+                url = line.strip()
+                if re.fullmatch(r"https://login\.tailscale\.com/a/[A-Za-z0-9_-]+", url):
+                    open_login(url)
+            return process.wait() == 0
+    except OSError:
+        return False
+
+
+def tailscale_download(distro: str, release: str, arch: str) -> str:
+    """Resolve the vendor's current package only after the user requests installation."""
+    fallback = "https://tailscale.com/download/linux"
+    if distro not in ("debian", "ubuntu") or arch not in ("amd64", "arm64") or not release.isalpha():
+        return fallback
+    root = f"https://pkgs.tailscale.com/stable/{distro}"
+    index = f"{root}/dists/{release}/main/binary-{arch}/Packages"
+    try:
+        with urllib.request.urlopen(index, timeout=8) as response:
+            packages = response.read(2_000_000).decode()
+        versions = re.findall(
+            rf"^Filename: pool/tailscale_([0-9]{{1,4}}\.[0-9]{{1,4}}\.[0-9]{{1,4}})_{arch}\.deb$",
+            packages, re.MULTILINE,
+        )
+        latest = max(versions, key=lambda version: tuple(map(int, version.split("."))))
+        return f"{root}/pool/tailscale_{latest}_{arch}.deb"
+    except (OSError, ValueError):
+        return fallback
 
 
 def detect_local_tailscale_ipv4(timeout_secs: float = 2.0) -> Optional[str]:
@@ -1290,6 +1433,7 @@ class CliCommandBuilder:
         addr: str,
         ttl_secs: int = 300,
         portable: bool = False,
+        require_approval: bool = False,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -1301,11 +1445,16 @@ class CliCommandBuilder:
             "--ttl-secs",
             str(ttl_secs),
         ]
+        if require_approval:
+            cmd.append("--require-approval")
         if portable:
             cmd.append("--portable")
         self._append_config_dir(cmd)
         cmd.append("--json")
         return cmd
+
+    def approve_invitation_cmd(self) -> list[str]:
+        return self._append_config_dir([self.binary, "pair", "--approve-stdin"])
 
     def pair_accept_cmd(
         self,
@@ -1443,6 +1592,7 @@ class CliCommandBuilder:
         remember_pairing: bool = False,
         allow_loopback: bool = False,
         fingerprint: Optional[str] = None,
+        pair_on_connect: bool = False,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -1463,6 +1613,8 @@ class CliCommandBuilder:
             cmd.extend(["--fingerprint", fingerprint])
         if portable:
             cmd.append("--portable")
+        if pair_on_connect:
+            cmd.append("--pair-code-stdin")
         if remember_pairing:
             cmd.append("--remember-pairing")
         if allow_loopback:
@@ -1492,6 +1644,7 @@ class AppCliConfig:
     self_test: bool = False
     config_dir: Optional[str] = None
     portable: bool = False
+    share_at_login: bool = False
 
 
 def parse_app_cli_args(argv: Optional[Sequence[str]] = None) -> AppCliConfig:
@@ -1521,12 +1674,14 @@ def parse_app_cli_args(argv: Optional[Sequence[str]] = None) -> AppCliConfig:
         action="store_true",
         help="Run in portable mode (write zero files to disk)",
     )
+    parser.add_argument("--share-at-login", action="store_true", help="Resume opted-in sharing after sign-in")
     parsed = parser.parse_args(argv)
     return AppCliConfig(
         lang=parsed.lang,
         self_test=bool(parsed.self_test),
         config_dir=parsed.config_dir,
         portable=bool(parsed.portable),
+        share_at_login=parsed.share_at_login,
     )
 
 

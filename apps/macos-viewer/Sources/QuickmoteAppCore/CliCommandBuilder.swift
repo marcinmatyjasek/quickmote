@@ -88,10 +88,12 @@ public enum CliCommandBuilder {
         hostName: String,
         address: String,
         ttlSecs: UInt64 = 300,
+        requireApproval: Bool = false,
         portable: Bool = false,
         configDir: String? = nil
     ) -> [String] {
         var args = ["pair"]
+        if requireApproval { args.append("--require-approval") }
         if let configDir, !configDir.isEmpty {
             args.append(contentsOf: ["--config-dir", configDir])
         }
@@ -285,7 +287,9 @@ public enum CliCommandBuilder {
         rememberPairing: Bool = false,
         allowLoopback: Bool = false,
         configDir: String? = nil,
-        useStdioPipe: Bool = false
+        useStdioPipe: Bool = false,
+        pairOnConnect: Bool = false,
+        fingerprint: String? = nil
     ) -> [String] {
         var args = [
             "connect", target,
@@ -302,6 +306,8 @@ public enum CliCommandBuilder {
         if portable {
             args.append("--portable")
         }
+        if pairOnConnect { args.append("--pair-code-stdin") }
+        if let fingerprint { args += ["--fingerprint", fingerprint] }
         if rememberPairing {
             args.append("--remember-pairing")
         }
@@ -397,6 +403,12 @@ public struct ClientNegotiatedEvent: Equatable, Sendable {
 
 /// Parser for structured `QUICKMOTE_CLIENT_EVENT` stderr lines emitted by `quickmote-m2 connect`.
 public enum ClientEventParser {
+    public static func retryRemaining(line: String) -> UInt64? {
+        let prefix = "QUICKMOTE_CLIENT_EVENT retry remaining_secs="
+        guard line.hasPrefix(prefix) else { return nil }
+        return UInt64(line.dropFirst(prefix.count))
+    }
+
     private static let prefix = "QUICKMOTE_CLIENT_EVENT "
 
     public static func parse(line: String) -> ClientNegotiatedEvent? {

@@ -5,6 +5,8 @@ import SwiftUI
 struct DeviceRowView: View {
     let device: DeviceEntry
     let isConnected: Bool
+    let waiting: String?
+    let networkOnly: String
     let s: AppStrings
     let onConnect: () -> Void
     let onDisconnect: () -> Void
@@ -41,11 +43,11 @@ struct DeviceRowView: View {
             HStack(spacing: 7) {
                 Circle().fill(isConnected ? Desktop.primary : device.online ? Desktop.dot : Desktop.muted)
                     .frame(width: 7, height: 7)
-                Text(isConnected ? s.connectedBadge : device.online ? s.onlineStatus : s.offlineStatus)
+                Text(waiting ?? (isConnected ? s.connectedBadge : device.online ? networkOnly : s.offlineStatus))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(isConnected ? Desktop.accent : device.online ? Desktop.green : Desktop.muted)
             }
-            .frame(width: 96, alignment: .leading)
+            .frame(width: 110, alignment: .leading)
 
             if device.paired {
                 Button(action: onToggleFavorite) {
@@ -63,7 +65,7 @@ struct DeviceRowView: View {
             }
 
             Button(action: isConnected ? onDisconnect : device.paired ? onConnect : onPair) {
-                Text(isConnected ? s.disconnect : device.paired ? s.connect : s.pairButton)
+                Text(isConnected ? (waiting == nil ? s.disconnect : s.cancel) : device.paired ? s.connect : s.pairButton)
                     .frame(width: 80)
             }
             .buttonStyle(DesktopButton(isConnected ? .disconnect : device.paired ? .connect : .secondary))

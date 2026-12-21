@@ -539,6 +539,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var hostPort: UInt16
     public var cursorMode: CursorMode
     public var inputMode: InputMode
+    public var captureGestures = false
+    public var shareAtLogin = false
+
+    public func shouldStartSharing(registered: Bool, networkReady: Bool) -> Bool {
+        shareAtLogin && registered && networkReady && !portableMode
+    }
+
     public var portableMode: Bool
     public var rememberPairing: Bool
     public var allowLoopback: Bool
@@ -581,6 +588,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case hostPort
         case cursorMode
         case inputMode
+        case captureGestures
+        case shareAtLogin
         case portableMode
         case rememberPairing
         case allowLoopback
@@ -597,6 +606,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hostPort = try container.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 4433
         cursorMode = try container.decodeIfPresent(CursorMode.self, forKey: .cursorMode) ?? .local
         inputMode = try container.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .autoTranslate
+        captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? false
+        shareAtLogin = try container.decodeIfPresent(Bool.self, forKey: .shareAtLogin) ?? false
         portableMode = try container.decodeIfPresent(Bool.self, forKey: .portableMode) ?? false
         rememberPairing = try container.decodeIfPresent(Bool.self, forKey: .rememberPairing) ?? false
         allowLoopback = try container.decodeIfPresent(Bool.self, forKey: .allowLoopback) ?? false
@@ -613,7 +624,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         guard let data = defaults.data(forKey: defaultsKey),
               let decoded = try? JSONDecoder().decode(AppSettings.self, from: data)
         else {
-            return AppSettings()
+            return AppSettings(language: AppLanguage.preferred(Locale.preferredLanguages.first ?? "en"))
         }
         return decoded
     }

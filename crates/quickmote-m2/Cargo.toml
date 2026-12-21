@@ -2,6 +2,7 @@
 name = "quickmote-m2"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Milestone M2 QUIC video host streamer, macOS client viewer bridge, and end-to-end loopback benchmark CLI for Quickmote"
 

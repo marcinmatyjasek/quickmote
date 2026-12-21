@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import ApplicationServices
 import Combine
 import CoreGraphics
@@ -10,15 +11,15 @@ import QuickmoteViewerUI
 
 /// Errors raised when orchestrating the `quickmote-m2` CLI engine.
 enum QuickmoteEngineError: LocalizedError {
-    case cliNotFound
+    case cliNotFound(AppLanguage)
     case commandFailed(status: Int32, message: String)
     case invalidJson(String)
     case noBindAddress
 
     var errorDescription: String? {
         switch self {
-        case .cliNotFound:
-            return "Could not locate quickmote-m2 executable. Build with scripts/build-macos-app.sh or cargo build --release."
+        case .cliNotFound(let language):
+            return AppStrings.forLanguage(language).binaryMissingWarning
         case .commandFailed(let status, let message):
             let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
             return clean.isEmpty ? "Command failed with exit code \(status)." : clean
@@ -44,6 +45,13 @@ final class QuickmoteStore: ObservableObject {
     @Published var settings: AppSettings {
         didSet {
             settings.save()
+            if settings.captureGestures != oldValue.captureGestures {
+                for viewer in activeViewers.values { viewer.captureGestures = settings.captureGestures }
+            }
+            if settings.portableMode != oldValue.portableMode || settings.rememberPairing != oldValue.rememberPairing {
+                devices = []
+                refreshAll()
+            }
         }
     }
     @Published var devices: [DeviceEntry] = []
@@ -58,6 +66,7 @@ final class QuickmoteStore: ObservableObject {
         }
     }
     @Published var hostNotice: HostNotice?
+    @Published private(set) var waiting: [String: WaitingState] = [:]
     @Published var activeSessionIds: Set<String> = []
     @Published var isRefreshing: Bool = false
     @Published var errorMessage: String?
@@ -76,6 +85,25 @@ final class QuickmoteStore: ObservableObject {
     private var activeViewers: [String: ViewerSessionWindowController] = [:]
     private var intentionallyDisconnectedIds: Set<String> = []
     private var refreshTimer: Timer?
+    private var pendingLoginStart = false
+
+    func setLoginSharing(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+                if SMAppService.mainApp.status == .requiresApproval {
+                    SMAppService.openSystemSettingsLoginItems()
+                }
+            } else if SMAppService.mainApp.status != .notRegistered {
+                try SMAppService.mainApp.unregister()
+            }
+            settings.shareAtLogin = enabled
+            pendingLoginStart = false
+            refreshAll()
+        } catch {
+            errorMessage = setup.loginFailed
+        }
+    }
 
     init(initialLanguage: AppLanguage? = nil) {
         var loaded = AppSettings.load()
@@ -137,6 +165,11 @@ final class QuickmoteStore: ObservableObject {
         refreshPermissions()
     }
 
+    var setup: SetupCopy { SetupCopy(settings.language) }
+    var needsSetup: Bool { pairedDevices.isEmpty && !hostState.isRunning }
+    var canInvite: Bool { !guest && hostState.listeningAddress != nil }
+    @Published var pairedPeer: String?
+
     var strings: AppStrings {
         AppStrings.forLanguage(settings.language)
     }
@@ -167,11 +200,16 @@ final class QuickmoteStore: ObservableObject {
         devices.filter { $0.favorite }
     }
 
+    var pairingChoices: [DeviceEntry] {
+        devices.filter { !$0.paired && $0.online && $0.address != nil }
+    }
+
     var pairedDevices: [DeviceEntry] {
         devices.filter { $0.paired }
     }
 
-    func startAutoRefresh() {
+    func startAutoRefresh(atLogin: Bool) {
+        pendingLoginStart = atLogin && settings.shareAtLogin
         refreshAll()
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
@@ -201,14 +239,15 @@ final class QuickmoteStore: ObservableObject {
 
             guard cliBinaryPath != nil else {
                 if !silent {
-                    self.errorMessage = QuickmoteEngineError.cliNotFound.localizedDescription
+                    self.errorMessage = strings.binaryMissingWarning
                 }
                 return
             }
 
             do {
+                let wasGuest = guest
                 async let devicesResult: DevicesListResponse = runCliJson(
-                    CliCommandBuilder.devicesList()
+                    CliCommandBuilder.devicesList(configDir: guest ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path : nil)
                 )
                 async let statusResult: StatusResponse = runCliJson(
                     CliCommandBuilder.status(portable: settings.portableMode)
@@ -217,8 +256,15 @@ final class QuickmoteStore: ObservableObject {
                     CliCommandBuilder.diagnostics()
                 )
                 let (d, s, diag) = try await (devicesResult, statusResult, diagResult)
+                guard wasGuest == guest else { return }
                 self.devices = d.devices
                 self.status = s
+                if pendingLoginStart && settings.shouldStartSharing(
+                    registered: SMAppService.mainApp.status == .enabled,
+                    networkReady: s.tailscale.available && detectedIp != nil
+                ) {
+                    setHostEnabled(true)
+                }
                 self.diagnostics = diag
                 if !silent {
                     self.errorMessage = nil
@@ -234,6 +280,7 @@ final class QuickmoteStore: ObservableObject {
     // MARK: - Host (`host --serve`) lifecycle
 
     func setHostEnabled(_ enabled: Bool) {
+        pendingLoginStart = false
         if enabled {
             startHost()
         } else {
@@ -246,9 +293,9 @@ final class QuickmoteStore: ObservableObject {
     }
 
     private func startHost() {
-        guard !hostState.isRunning else { return }
+        guard !guest, !hostState.isRunning else { return }
         guard let cliPath = resolver.resolveQuickmoteCli() else {
-            hostState = .error(QuickmoteEngineError.cliNotFound.localizedDescription)
+            hostState = .error(strings.binaryMissingWarning)
             return
         }
         guard let bindIp = effectiveBindIp else {
@@ -376,6 +423,7 @@ final class QuickmoteStore: ObservableObject {
             case .rejected(let reason):
                 hostNotice = HostNotice(rejectionReason: reason)
             case .paired(let peer):
+                pairedPeer = peer
                 hostNotice = .message("\(strings.hostPairedNotice): \(peer)")
                 refreshAll()
             }
@@ -393,10 +441,13 @@ final class QuickmoteStore: ObservableObject {
         activeSessionIds.contains(deviceId)
     }
 
-    func connect(to device: DeviceEntry) {
+    var guest: Bool { settings.portableMode && !settings.rememberPairing }
+
+    func connect(to device: DeviceEntry, invitation: String? = nil, pin: String? = nil) {
+        guard !guest || invitation != nil else { return }
         guard !activeSessionIds.contains(device.deviceId) else { return }
         guard let cliPath = resolver.resolveQuickmoteCli() else {
-            errorMessage = QuickmoteEngineError.cliNotFound.localizedDescription
+            errorMessage = strings.binaryMissingWarning
             return
         }
 
@@ -407,7 +458,7 @@ final class QuickmoteStore: ObservableObject {
         // so CGEventTap executes inside the main LaunchServices `io.quickmote.app` process (which
         // holds Accessibility & Input Monitoring TCC permissions) without spawning a second Dock icon.
         let args = CliCommandBuilder.connect(
-            target: device.deviceId,
+            target: invitation == nil ? device.deviceId : (device.address ?? ""),
             viewerBin: nil,
             language: settings.language,
             inputMode: settings.inputMode,
@@ -415,7 +466,7 @@ final class QuickmoteStore: ObservableObject {
             portable: settings.portableMode,
             rememberPairing: settings.rememberPairing,
             allowLoopback: settings.allowLoopback || deviceIsLoopback,
-            useStdioPipe: true
+            useStdioPipe: true, pairOnConnect: invitation != nil, fingerprint: pin
         )
 
         let process = Process()
@@ -445,6 +496,7 @@ final class QuickmoteStore: ObservableObject {
             videoReadHandle: videoPipe.fileHandleForReading,
             inputWriteHandle: inputPipe.fileHandleForWriting
         )
+        viewerController.captureGestures = settings.captureGestures
         viewerController.onGesturePermissionChanged = { [weak self] in
             self?.updateGesturePermission()
         }
@@ -462,9 +514,21 @@ final class QuickmoteStore: ObservableObject {
             }
             let lines = lineAccumulator.append(data)
             for line in lines {
-                if let negotiated = ClientEventParser.parse(line: line) {
+                if let seconds = ClientEventParser.retryRemaining(line: line) {
                     Task { @MainActor [weak self] in
-                        self?.activeViewers[deviceId]?.applyNegotiatedFeatures(
+                        guard let self, self.activeConnections[deviceId] === process else { return }
+                        self.waitForFrame(deviceId, state: .retry(seconds))
+                    }
+                } else if let negotiated = ClientEventParser.parse(line: line) {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeConnections[deviceId] === process else { return }
+                        if self.waiting[deviceId] != nil {
+                            self.waiting[deviceId] = .ready
+                        }
+                        if !negotiated.inputEnabled {
+                            self.hostNotice = .message(self.setup.negotiated(input: false))
+                        }
+                        self.activeViewers[deviceId]?.applyNegotiatedFeatures(
                             inputEnabled: negotiated.inputEnabled,
                             touchpadPassthrough: negotiated.touchpadPassthrough,
                             showLocalCursor: negotiated.clientCursorEnabled
@@ -487,6 +551,8 @@ final class QuickmoteStore: ObservableObject {
             let errText = stderrCollector.snapshot()
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard self.activeConnections[deviceId] === proc else { return }
+                self.waiting[deviceId] = nil
                 let wasIntentional = self.intentionallyDisconnectedIds.remove(deviceId) != nil
                 self.activeConnections.removeValue(forKey: deviceId)
                 self.activeSessionIds.remove(deviceId)
@@ -496,9 +562,8 @@ final class QuickmoteStore: ObservableObject {
                 }
                 if !wasIntentional && reason == .exit && exitCode != 0 && exitCode != 130 {
                     let trimmed = errText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        self.errorMessage = trimmed
-                    }
+                    self.errorMessage = invitation != nil && trimmed.contains("pair") ? self.setup.failed :
+                        self.setup.hostHelp
                 }
                 self.refreshAll(silent: true)
             }
@@ -506,6 +571,9 @@ final class QuickmoteStore: ObservableObject {
 
         do {
             intentionallyDisconnectedIds.remove(deviceId)
+            if let invitation {
+                try inputPipe.fileHandleForWriting.write(contentsOf: Data((invitation + "\n").utf8))
+            }
             try process.run()
             // Close the child-owned pipe ends in the parent so EOF propagates cleanly on exit.
             try? videoPipe.fileHandleForWriting.close()
@@ -513,6 +581,7 @@ final class QuickmoteStore: ObservableObject {
             activeConnections[deviceId] = process
             activeViewers[deviceId] = viewerController
             activeSessionIds.insert(deviceId)
+            waitForFrame(deviceId, state: .connecting)
             errorMessage = nil
             viewerController.show()
         } catch {
@@ -521,7 +590,14 @@ final class QuickmoteStore: ObservableObject {
         }
     }
 
+    private func waitForFrame(_ deviceId: String, state: WaitingState) {
+        guard let viewer = activeViewers[deviceId] else { return }
+        waiting[deviceId] = state
+        viewer.onNextFrame { [weak self] in self?.waiting[deviceId] = nil }
+    }
+
     func disconnect(deviceId: String) {
+        waiting[deviceId] = nil
         intentionallyDisconnectedIds.insert(deviceId)
         if let viewer = activeViewers.removeValue(forKey: deviceId) {
             viewer.onWindowClosed = nil
@@ -601,17 +677,22 @@ final class QuickmoteStore: ObservableObject {
     }
 
     func generatePairingCode() async throws -> PairGenerateResponse {
-        let addr = hostState.listeningAddress ?? advertisedHostAddress
+        guard canInvite, let addr = hostState.listeningAddress else { throw QuickmoteEngineError.noBindAddress }
         let response: PairGenerateResponse = try await runCliJson(
             CliCommandBuilder.pairGenerate(
                 hostName: hostDisplayName,
                 address: addr,
                 ttlSecs: 300,
-                portable: settings.portableMode
+                requireApproval: true
             )
         )
         refreshAll(silent: true)
         return response
+    }
+
+    func approveInvitation(_ code: String) async throws {
+        guard canInvite else { throw QuickmoteEngineError.noBindAddress }
+        _ = try await runCliRaw(["pair", "--approve-stdin"], input: code)
     }
 
     func acceptPairing(
@@ -640,7 +721,15 @@ final class QuickmoteStore: ObservableObject {
         favorite: Bool = false
     ) async -> Bool {
         do {
-            let _: PairRemoteResponse = try await runCliJson(
+            if guest {
+                let address = CliCommandBuilder.normalizeRemoteAddress(remoteAddress)
+                let device = DeviceEntry(deviceId: address, name: peerName ?? address, address: address,
+                                         paired: false, favorite: false, online: true, connectionType: "manual",
+                                         permissions: nil, canConnect: false, canWake: false)
+                connect(to: device, invitation: code, pin: expectedFingerprint)
+                return activeSessionIds.contains(address)
+            }
+            let paired: PairRemoteResponse = try await runCliJson(
                 CliCommandBuilder.pairRemote(
                     remoteAddress: remoteAddress,
                     code: code,
@@ -651,11 +740,16 @@ final class QuickmoteStore: ObservableObject {
                     allowLoopback: settings.allowLoopback
                 )
             )
-            errorMessage = nil
-            refreshAll()
+            guard !Task.isCancelled, !guest else { return false }
+            let device = DeviceEntry(deviceId: paired.hostDeviceId, name: paired.hostName,
+                                     address: paired.address, paired: true, favorite: favorite, online: true,
+                                     connectionType: "manual", permissions: paired.permissions,
+                                     canConnect: true, canWake: false)
+            connect(to: device)
+            refreshAll(silent: true)
             return true
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = setup.failed
             return false
         }
     }
@@ -704,11 +798,11 @@ final class QuickmoteStore: ObservableObject {
         }
     }
 
-    private func runCliRaw(_ arguments: [String]) async throws -> ProcessOutput {
+    private func runCliRaw(_ arguments: [String], input: String? = nil) async throws -> ProcessOutput {
         guard let cliPath = resolver.resolveQuickmoteCli() else {
-            throw QuickmoteEngineError.cliNotFound
+            throw QuickmoteEngineError.cliNotFound(settings.language)
         }
-        let output = try await Self.executeProcess(executable: cliPath, arguments: arguments)
+        let output = try await Self.executeProcess(executable: cliPath, arguments: arguments, input: input)
         if output.exitCode != 0 {
             let errText = output.stderr.isEmpty ? output.stdout : output.stderr
             throw QuickmoteEngineError.commandFailed(status: output.exitCode, message: errText)
@@ -741,12 +835,12 @@ final class QuickmoteStore: ObservableObject {
 
     private nonisolated static func executeProcess(
         executable: String,
-        arguments: [String]
+        arguments: [String], input: String? = nil
     ) async throws -> ProcessOutput {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try runProcessSynchronously(executable: executable, arguments: arguments)
+                    let result = try runProcessSynchronously(executable: executable, arguments: arguments, input: input)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -757,7 +851,7 @@ final class QuickmoteStore: ObservableObject {
 
     private nonisolated static func runProcessSynchronously(
         executable: String,
-        arguments: [String]
+        arguments: [String], input: String? = nil
     ) throws -> ProcessOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
@@ -768,6 +862,12 @@ final class QuickmoteStore: ObservableObject {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        if let input {
+            let pipe = Pipe()
+            process.standardInput = pipe
+            try pipe.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
+            try pipe.fileHandleForWriting.close()
+        }
         try process.run()
 
         // Read stdout and stderr concurrently to avoid pipe deadlocks on large outputs.

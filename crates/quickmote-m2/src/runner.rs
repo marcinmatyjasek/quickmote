@@ -2198,6 +2198,7 @@ fn spawn_linux_window_with_input(
     session: &mut ClientVideoSession,
     input_active: bool,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
+    eprintln!("QUICKMOTE_CLIENT_EVENT ready input={input_active}");
     let hide_local_cursor = !session.client_cursor_enabled();
     let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
         config.lang.as_str(),
