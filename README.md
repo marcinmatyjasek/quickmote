@@ -1,107 +1,77 @@
 # Quickmote
 
-Quickmote is a lightweight remote desktop application for accessing your own devices over [Tailscale](https://tailscale.com/). It is designed to operate without a Quickmote account, central relay/control server, or telemetry.
+Quickmote is a low-latency, peer-to-peer remote desktop app for macOS and Linux built with Rust, Swift, and Python. It streams hardware-accelerated H.264 and HEVC over QUIC on [Tailscale](https://tailscale.com/docs/how-to/quickstart), syncs clipboard text, and reconnects in one click. It needs no separate account and collects no telemetry.
 
-## Overview
+[Install](#install-quickmote) · [Pair](#pair-your-computers) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Troubleshoot](#troubleshooting)
 
-Use the macOS or Ubuntu app to pair computers, manage permissions and control a remote desktop. Sessions support keyboard and pointer input, trackpad gestures, text clipboard sync and automatic reconnect. Both apps support English and Polish.
+![Quickmote desktop app on macOS showing sample devices and host status](docs/media/macos.png)
 
-See the [benchmark results](docs/benchmarks.md) for measured performance and test limits.
+## Install Quickmote
 
-## Prerequisites
+Install the app on **both computers**. The **host** shares its desktop and the **viewer** controls it. Both installers bundle the compiled Quickmote engine. You don't need Rust, Cargo, or a terminal.
 
-- **Rust toolchain (edition 2021):** `rustc`, `cargo`, `rustfmt`, and `clippy`.
-- **FFmpeg (`ffmpeg`):** Required for live H.264 encode/decode benchmarks in `quickmote-m1-bench` and `quickmote-m2`.
-- **Swift toolchain (macOS 13+):** `swift` for building and testing `apps/macos-viewer`.
-- **Python 3 (`python3`):** Required for the Linux GTK4 viewer (`apps/linux-viewer`, with `python3-gi`, `gir1.2-gtk-4.0` and `librsvg2-common` on Ubuntu) and optional latency helper scripts (`scripts/click-latency-target.py`).
-- **Tailscale:** Installed and logged into your tailnet for live peer path detection and Tailscale QUIC sessions.
-- **Proofly CLI (optional):** `proofly` for running the local verification Gate configured in `proofly.config.json`.
-- **Linux/Ubuntu host utilities:** `vainfo`, `lspci`, `nvidia-smi` (NVIDIA hosts), PipeWire, and `gstreamer1.0-tools` / `gstreamer1.0-pipewire`.
+| System                            | Installation                                                                                                                            | When sharing this computer                                              |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| macOS 13 or later (Apple silicon) | Open `Quickmote.dmg` and drag Quickmote to **Applications**.                                                                            | Allow **Screen Recording** for video and **Accessibility** for control. |
+| Linux (64-bit Intel or AMD)       | Open `quickmote-amd64.deb` in your software installer and select **Install**. Keep the computer online while it downloads dependencies. | Use GNOME on Wayland and select the screen when prompted.               |
 
-## Commands
+**macOS development builds:** local Mac packages use an Apple Development signature and aren't notarized by Apple, so Gatekeeper may block the first launch. To open a trusted test build without using the terminal, open **System Settings → Privacy & Security** and select **Open Anyway** (see [Apple's Gatekeeper guide](https://support.apple.com/en-us/102445)). The Linux package is tested on Ubuntu 24.04.
 
-### Linux and macOS desktop apps
+## Pair your computers
 
-On Linux, run `python3 apps/linux-viewer/quickmote_linux_app.py` or install the launcher with `scripts/install-linux-desktop.sh`. Install `python3-qrcode` for local QR display on Ubuntu. The code and copyable pairing link work without it. To isolate 3/4-finger trackpad gestures from GNOME Wayland without logging out or joining the `input` group, run `sudo ./scripts/setup-linux-touchpad-udev.sh` once (grants `uaccess` only to `/dev/uinput` and physical touchpads, never keyboards).
+Connect both computers to the same [Tailscale network](https://tailscale.com/docs/how-to/quickstart). If Tailscale isn't ready, Quickmote guides you through **Install Tailscale**, **Sign in to Tailscale**, and **Check again**.
 
-On the host, open **Pairing code** under **This computer**. This turns on incoming access. On the other computer, choose **Add Device → Pair with Code**. Use **Manual** for an existing trusted device. The device menu (**…**) contains permissions and revocation. Session controls live in the title bar. In Linux full screen, use Ctrl+Alt+Shift+F to return to the window and Ctrl+Alt+Shift+S to toggle diagnostics.
+1. **Host** · Choose **Share this computer** or **Pairing code**, review permissions, and select **Allow access and show code**.
+2. **Viewer** · Choose **Connect to another computer** and select the host, or click **Pair** beside its name. Enter the code, or paste the host's **Copy pairing link** value into the same field.
+3. **Host** · Compare the name and code on both screens. If they match, select **Codes match. Activate code**.
+4. **Viewer** · Select **Pair and connect**. Once the remote desktop appears, type in the test field to verify control.
 
-```sh
-scripts/build-macos-app.sh
-open dist/Quickmote.app
-```
+> Keep the code and link private. Anyone on your network with an active code can pair. Each code works once, expires in five minutes, and is invalidated when you generate another.
 
-The build signs the app and its helpers locally with the only valid Apple Development identity when exactly one is available. To choose a certificate explicitly, set `QUICKMOTE_CODESIGN_IDENTITY` to its signing identity. Reuse the same identity for subsequent builds. Without a unique identity, a fresh build uses ad-hoc signing and warns that macOS may forget privacy grants after updates. Set the value to `-` for an explicit ad-hoc build. Use `QUICKMOTE_DIST_DIR` to stage a separate build while the current app is running.
+## Overview of access and permissions
 
-After changing signing identity, open **System Settings → Privacy & Security → Accessibility**. If an old Quickmote entry is already enabled and the running app still lacks access, remove that entry and add the running copy using **Show app in Finder**. Only enable Input Monitoring if the viewer reports it is missing. Return to Quickmote to retry. Diagnostics (Control+Option+D) distinguish native multitouch from translated shortcuts and show the Mac filter status. On hosts without native touchpad support, a three- or four-finger horizontal swipe switches GNOME workspaces and a vertical swipe toggles the overview.
+Switch between English and Polish in **Settings**.
 
-### Check host capabilities and capture
+- **Verify reconnect early.** Before leaving the host, click **Disconnect** on the viewer, then **Connect** beside the saved computer.
+- **Keep the host available.** Leave it awake, signed in, and running Quickmote. Closing the window keeps macOS in the menu bar; on Linux, enable **Keep Quickmote running in the background**.
+- **Start automatically.** Turn on **Settings → Start sharing at login** on the host (click **Save Settings** on Linux) to start sharing after you sign in.
+- **Stop or limit sharing.** Turn off **Incoming access** on the host, or open a device's **…** menu for **Permissions** or **Revoke Access**.
+- **Connect as a guest.** Enable portable mode on the viewer before pairing (leave **Remember Pairing in Portable Mode** off on Mac; click **Save Settings** on Linux) so no client credentials are written to disk.
 
-```sh
-cargo run -p quickmote-probe -- --text
-cargo run -p quickmote-probe -- --json
-cargo run -p quickmote-m1-bench -- run --source synthetic --encoder auto --width 1280 --height 720 --fps 60 --frames 30 --pace-realtime --json
-cargo run -p quickmote-m1-bench -- verify-ubuntu --json
-```
+## Architecture
 
-### Test streaming and latency
+![Inside a Quickmote session](docs/media/session.svg)
 
-```sh
-# Local QUIC loopback, click latency and network impairment benchmarks
-cargo run -p quickmote-m2 -- loopback-bench --width 1280 --height 720 --fps 60 --frames 30 --pace-realtime --json
-cargo run --release -p quickmote-m2 -- click-latency-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
-cargo run --release -p quickmote-m2 -- m4-matrix-bench --encoder videotoolbox --decoder videotoolbox --width 1280 --height 720 --fps 60 --clicks 10 --pace-realtime --json
+- **Rust core (`crates/`)** handles QUIC datagrams and reliable streams, selective retransmission (NACK), adaptive burst pacing, hardware codecs, mutual-TLS pairing, and trust management.
+- **macOS app (`apps/macos-viewer/`)** uses SwiftUI, ScreenCaptureKit, in-process VideoToolbox, and an in-process viewer window so macOS TCC permissions apply cleanly to `CGEventTap`.
+- **Linux app (`apps/linux-viewer/`)** uses Python with GTK 4, PipeWire/XDG Portal capture, in-process GStreamer NV12 decoding, and `evdev` multi-touch gestures.
 
-# Replay 360 synthetic motion frames over local QUIC with 25 ms RTT, 40 Mbps and a 16-packet queue
-cargo run --release -p quickmote-transport --example motion_link -- 40 16 360
+Read [Architecture and engineering notes](docs/architecture.md) for the crate map and the five hardest transport, codec, permission, and gesture problems solved in the codebase.
 
-# Simulate 8 ms RTT and drop two fragments every tenth frame to time selective recovery
-cargo run --release -p quickmote-transport --example motion_link -- 80 128 360 8 1
+## Benchmarks
 
-# RustDesk comparison template, Python helper self-test & head-to-head evaluator
-cargo run -p quickmote-m2 -- compare-rustdesk --template
-python3 scripts/rustdesk-latency-bench.py --self-test
-cargo run -p quickmote-m2 -- compare-rustdesk --quickmote qm.json --rustdesk rd.json --json
+| Scenario | Measured result |
+| --- | --- |
+| Ubuntu → Mac over direct Tailscale (1920 × 1200, 60 Hz, NVENC HEVC → VideoToolbox) | **34.1 ms** click-to-decoded-frame P50 (150/150 clicks; initial path RTT 20 to 23 ms) |
+| macOS ScreenCaptureKit host capture (2560 × 1440) | **1.48 ms** capture P50 |
+| Apple Silicon loopback (2560 × 1440, 60 Hz, H.264) | **60.6 FPS**, 0 dropped frames, **16.6 ms** click P50, **73 MB** RSS |
+| Apple Silicon ultrawide loopback (5120 × 1440, hardware HEVC) | **88.8 FPS** unpaced, **16.5 ms** click P50, **17.0 ms** click P95 at 60 Hz |
 
-# Build, test, and self-test the native macOS SwiftUI viewer & ScreenCaptureKit helper + Linux GTK4 viewer
-(cd apps/macos-viewer && swift test && swift build && .build/debug/QuickmoteViewer --self-test && .build/debug/QuickmoteMacCapture --self-test)
-python3 apps/linux-viewer/quickmote_linux_viewer.py --self-test
-```
+Loopback results exclude the physical display, input devices, and network path. See [Benchmark results](docs/benchmarks.md) for test hardware and methodology.
 
-### Manage devices and connect
+## Troubleshooting
 
-Replace placeholders with your own Tailscale addresses and the fingerprint printed by the host. Use the paired device name for subsequent connections.
+| What you see                          | What to try                                                                                                                                      |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The host is missing                   | Check Tailscale on both computers and click **Check again**. Use a pairing link or enter the host address under **Advanced**.                    |
+| **On network** but no desktop         | Tailscale sees the host. Confirm Quickmote is running there with **Incoming access** turned on.                                                  |
+| The code fails                        | Confirm the host activated the latest code. If it expired, generate a new one and compare both screens again.                                    |
+| You can see the screen but can't type | Check the device's **Permissions** on the host. On macOS, check **System Settings → Privacy & Security → Accessibility**.                        |
 
-```sh
-# Verify the host and session lifecycle
-cargo run --release -p quickmote-m2 -- verify-macos --text
-cargo run --release -p quickmote-m2 -- verify-mvp --width 2560 --height 1440 --fps 60 --clicks 8 --pace-realtime --json
-cargo run --release -p quickmote-m2 -- pair --name ubuntu-desktop --addr <ip>:4433 --text
-cargo run --release -p quickmote-m2 -- devices --json
-cargo run --release -p quickmote-m2 -- connect ubuntu-desktop --reconnect-window-secs 120 --json
-cargo run --release -p quickmote-m2 -- status --json && cargo run --release -p quickmote-m2 -- diagnostics --json
+Shortcuts: **Control+Option+F** (Mac) or **Ctrl+Alt+Shift+F** (Linux) toggles full screen; **Control+Option+D** (Mac) or **Ctrl+Alt+Shift+S** (Linux) opens diagnostics.
 
-# Stream & control Mac host from Ubuntu over Tailscale
-cargo run --release -p quickmote-m2 -- host --bind <mac-tailscale-ip>:4433 --source macos --input macos --encoder videotoolbox --width 2560 --height 1440 --fps 60
-cargo run --release -p quickmote-m2 -- client --connect <mac-tailscale-ip>:4433 --fingerprint <sha256-hex> --render linux-window --input-mode auto-translate --lang pl
+## License
 
-# Stream & control Ubuntu host from Mac over Tailscale
-cargo run -p quickmote-m2 -- host --bind <ubuntu-tailscale-ip>:4433 --source wayland --unattended --input auto --encoder auto
-cargo run -p quickmote-m2 -- client --connect <ubuntu-tailscale-ip>:4433 --fingerprint <sha256-hex> --render macos-window --input-mode auto-translate --lang pl
+Quickmote is released under the [MIT License](LICENSE).
 
-# Live click-to-display benchmark (run click-latency-target.py on Ubuntu, then benchmark from Mac)
-python3 scripts/click-latency-target.py
-cargo run -p quickmote-m2 -- click-latency-bench --connect <ubuntu-tailscale-ip>:4433 --fingerprint <sha256-hex> --clicks 20 --json
-```
-
-### Local Verification
-
-Run the primary local Gate with Proofly (or the underlying Cargo commands directly):
-
-```sh
-proofly run
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-```
+[Architecture & engineering notes](docs/architecture.md) · [Benchmark results](docs/benchmarks.md) · [Developer guide](docs/development.md)

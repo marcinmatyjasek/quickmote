@@ -3,9 +3,6 @@
 **/target/
 /dist/
 
-# Proofly local run store and evidence
-.proofly/.data/
-
 # OS and editor noise
 .DS_Store
 *.swp

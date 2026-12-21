@@ -212,6 +212,7 @@ fn m6_cli_parses_pair_subcommand_generate_and_accept() {
     assert_eq!(
         cfg.action,
         PairAction::Generate {
+            require_approval: false,
             name: "workstation".to_string(),
             addr: "127.0.0.1:5433".to_string(),
             ttl_secs: 120,
@@ -590,6 +591,7 @@ fn pair_cli_persists_challenges_across_invocations_and_portable_writes_zero_file
         config_dir: Some(dir.clone()),
         portable: false,
         action: PairAction::Generate {
+            require_approval: false,
             name: "ubuntu-host".to_string(),
             addr: "127.0.0.1:4433".to_string(),
             ttl_secs: 300,
@@ -669,6 +671,7 @@ fn pair_cli_persists_challenges_across_invocations_and_portable_writes_zero_file
         config_dir: Some(portable_dir.clone()),
         portable: true,
         action: PairAction::Generate {
+            require_approval: false,
             name: "ephemeral-host".to_string(),
             addr: "127.0.0.1:4433".to_string(),
             ttl_secs: 300,
@@ -967,6 +970,7 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             config_dir: Some(client_dir.clone()),
             portable: false,
             remember_pairing: false,
+            pair_code_stdin: false,
             reconnect_window_secs: 5,
             allow_loopback: true,
             fingerprint: None,
@@ -1002,6 +1006,7 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             config_dir: Some(client_dir.clone()),
             portable: true,
             remember_pairing: false,
+            pair_code_stdin: false,
             reconnect_window_secs: 120,
             allow_loopback: true,
             fingerprint: Some(dummy_fp),
@@ -1125,6 +1130,7 @@ fn resolve_connect_target_rejects_revoked_and_unknown_devices() {
                 config_dir: Some(dir.clone()),
                 portable: false,
                 remember_pairing: false,
+                pair_code_stdin: false,
                 reconnect_window_secs: 120,
                 allow_loopback: true,
                 fingerprint,
@@ -1177,6 +1183,7 @@ fn pair_qr_uri_preserves_tailscale_address_without_redaction() {
         config_dir: Some(dir.clone()),
         portable: false,
         action: PairAction::Generate {
+            require_approval: false,
             name: "ubuntu-host".to_string(),
             addr: ts_addr.clone(),
             ttl_secs: 300,
@@ -1273,6 +1280,7 @@ async fn one_step_quic_pairing_mutually_trusts_host_and_client_and_allows_immedi
         config_dir: Some(host_dir.clone()),
         portable: false,
         action: PairAction::Generate {
+            require_approval: false,
             name: "ubuntu-host".to_string(),
             addr: "127.0.0.1:4433".to_string(),
             ttl_secs: 300,

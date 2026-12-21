@@ -630,7 +630,15 @@ pub fn run_devices_cli_with_peers(
 pub fn run_pair_cli(config: &PairCliConfig) -> Result<String, M2Error> {
     let now_secs = unix_now_secs();
     match &config.action {
+        PairAction::Approve => {
+            let code = read_pairing_code()?;
+            let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
+            let mut store = PendingPairingStore::open(dir.join(PENDING_PAIRINGS_FILE))?;
+            store.approve(code)?;
+            Ok(r#"{"approved":true}"#.to_string())
+        }
         PairAction::Generate {
+            require_approval,
             name,
             addr,
             ttl_secs,
@@ -643,7 +651,7 @@ pub fn run_pair_cli(config: &PairCliConfig) -> Result<String, M2Error> {
             };
             let identity = load_or_create_identity(&storage_mode, name)?;
             let mut manager = PairingManager::new();
-            let challenge = manager.issue_code(
+            let mut challenge = manager.issue_code(
                 identity.device_id.clone(),
                 name.clone(),
                 identity.fingerprint,
@@ -656,7 +664,9 @@ pub fn run_pair_cli(config: &PairCliConfig) -> Result<String, M2Error> {
             if !config.portable {
                 let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
                 let mut store = PendingPairingStore::open(dir.join(PENDING_PAIRINGS_FILE))?;
-                store.prune_expired(now_secs);
+                // Older hosts only understand consumed. Keep drafts closed on downgrade.
+                challenge.approval_required = *require_approval;
+                challenge.consumed = *require_approval;
                 store.insert(challenge.clone())?;
             }
 
@@ -1160,7 +1170,19 @@ pub async fn run_connect_cli(
     config: &ConnectCliConfig,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
-    let resolved = resolve_connect_target(config)?;
+    let mut resolved = if config.pair_code_stdin {
+        ResolvedConnectTarget {
+            socket_addr: config
+                .target
+                .parse()
+                .map_err(|_| M2Error::Cli("expected ip:port".into()))?,
+            pinned_fingerprint: config.fingerprint,
+            display_name: config.target.clone(),
+            device_id: None,
+        }
+    } else {
+        resolve_connect_target(config)?
+    };
     let persist_files = !config.portable || config.remember_pairing;
     let storage_mode = if !persist_files {
         StorageMode::PortableEphemeral
@@ -1182,11 +1204,27 @@ pub async fn run_connect_cli(
     } else {
         NetworkPolicy::TailscaleOnly
     };
-    let trust_policy = match resolved.pinned_fingerprint {
+    let mut trust_policy = match resolved.pinned_fingerprint {
         Some(fp) => TrustPolicy::PinnedFingerprint(fp),
         None => TrustPolicy::PrototypeTrustOnFirstUse,
     };
     let timeouts = TransportTimeouts::with_idle_timeout_secs(config.idle_timeout_secs);
+    if config.pair_code_stdin {
+        let code = read_pairing_code()?;
+        let approval = pair_over_quic(
+            resolved.socket_addr,
+            network_policy,
+            trust_policy,
+            timeouts,
+            &client_tls,
+            code.as_str(),
+            "Quickmote guest",
+        )
+        .await?;
+        resolved.pinned_fingerprint = Some(approval.host_fingerprint);
+        resolved.display_name = approval.host_name;
+        trust_policy = TrustPolicy::PinnedFingerprint(approval.host_fingerprint);
+    }
     let mut offer = negotiation_offer(config.enable_input);
     offer.features = offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
 
@@ -1238,8 +1276,7 @@ pub async fn run_connect_cli(
                 if !is_retryable_connect_error(&err) {
                     break Err(M2Error::Transport(err));
                 }
-                let anchor = *disconnect_started.get_or_insert_with(Instant::now);
-                let now_ms = u64::try_from(anchor.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now_ms = report_retry(&mut disconnect_started, config.reconnect_window_secs);
                 if matches!(reconnect.state(), quickmote_mvp::ReconnectState::Connected) {
                     reconnect.on_disconnect(now_ms);
                 }
@@ -1331,8 +1368,7 @@ pub async fn run_connect_cli(
                 if is_retryable_connect_error(err)
                     && !shutdown.as_ref().is_some_and(|rx| *rx.borrow()) =>
             {
-                let anchor = *disconnect_started.get_or_insert_with(Instant::now);
-                let now_ms = u64::try_from(anchor.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now_ms = report_retry(&mut disconnect_started, config.reconnect_window_secs);
                 reconnect.on_disconnect(now_ms);
                 match reconnect.poll(now_ms) {
                     ReconnectDecision::Wait { delay_ms, .. } => {
@@ -1369,6 +1405,16 @@ pub async fn run_connect_cli(
     }
 
     final_result
+}
+
+fn report_retry(start: &mut Option<Instant>, window_secs: u64) -> u64 {
+    let anchor = *start.get_or_insert_with(Instant::now);
+    let now_ms = u64::try_from(anchor.elapsed().as_millis()).unwrap_or(u64::MAX);
+    eprintln!(
+        "QUICKMOTE_CLIENT_EVENT retry remaining_secs={}",
+        window_secs.saturating_sub(now_ms / 1000)
+    );
+    now_ms
 }
 
 async fn wait_reconnect_delay_or_cancel(
@@ -1874,6 +1920,7 @@ async fn verify_trust_and_pairing_live() -> Result<M6TrustAndPairingChecks, M2Er
             config_dir: Some(portable_dir.clone()),
             portable: true,
             action: PairAction::Generate {
+                require_approval: false,
                 name: "portable-test".to_string(),
                 addr: "127.0.0.1:4433".to_string(),
                 ttl_secs: DEFAULT_PAIRING_TTL_SECS,
@@ -3227,32 +3274,40 @@ fn render_device_mutation(action: &str, device: &PairedDevice, format: OutputFor
     }
 }
 
-fn probe_tailscale_peers() -> Option<Vec<TailscalePeer>> {
+fn probe_tailscale_peers() -> Result<Vec<TailscalePeer>, &'static str> {
     let candidates: &[&str] = if cfg!(target_os = "macos") {
         &["tailscale", MACOS_TAILSCALE_APP_CLI]
     } else {
         &["tailscale"]
     };
+    let mut failure = "not_installed";
     for bin in candidates {
         let Ok(output) = Command::new(bin).args(["status", "--json"]).output() else {
             continue;
         };
-        if !output.status.success() {
-            continue;
-        }
+        failure = "unavailable";
         let Ok(stdout) = String::from_utf8(output.stdout) else {
             continue;
         };
-        if let Ok(peers) = parse_tailscale_status_json(&stdout) {
-            return Some(peers);
+        let Ok(root) = parse_json(&stdout) else {
+            continue;
+        };
+        match root.get("BackendState").and_then(|state| state.as_str()) {
+            Some("NeedsMachineAuth") => return Err("needs_approval"),
+            Some("NeedsLogin") => return Err("needs_login"),
+            Some("Stopped") => return Err("stopped"),
+            Some("Running") if output.status.success() => {
+                return parse_tailscale_status_json(&stdout).map_err(|_| "unavailable");
+            }
+            _ => continue,
         }
     }
-    None
+    Err(failure)
 }
 
 fn probe_tailscale_reachability() -> TailscaleReachability {
     match probe_tailscale_peers() {
-        Some(peers) => {
+        Ok(peers) => {
             let peer_count = peers.len();
             let online_peers = peers.iter().filter(|p| p.online).count();
             let direct_peers = peers.iter().filter(|p| p.direct_path == Some(true)).count();
@@ -3269,9 +3324,9 @@ fn probe_tailscale_reachability() -> TailscaleReachability {
                 relayed_peers,
             }
         }
-        None => TailscaleReachability {
+        Err(reason) => TailscaleReachability {
             available: false,
-            status: "unavailable".to_string(),
+            status: reason.to_string(),
             peer_count: 0,
             online_peers: 0,
             direct_peers: 0,
@@ -3364,8 +3419,17 @@ fn fmt_f64(value: f64) -> String {
     }
 }
 
+fn read_pairing_code() -> Result<PairingCode, M2Error> {
+    use std::io::{BufRead, Read};
+    let mut line = String::new();
+    std::io::stdin().lock().take(32).read_line(&mut line)?;
+    Ok(PairingCode::parse(line.trim())?)
+}
+
 /// File-backed store for pending host pairing challenges (`0600` permissions on Unix).
 struct PendingPairingStore {
+    // The data file is atomically replaced, so lock a stable sibling for the whole transaction.
+    _lock: fs::File,
     path: PathBuf,
     challenges: Vec<PairingChallenge>,
 }
@@ -3373,21 +3437,42 @@ struct PendingPairingStore {
 impl PendingPairingStore {
     fn open(path: impl Into<PathBuf>) -> Result<Self, M2Error> {
         let path = path.into();
+        let mut options = fs::OpenOptions::new();
+        options.create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(path.with_extension("lock"))?;
+        lock.lock()?;
         let mut challenges = Vec::new();
         if path.exists() {
             let raw = fs::read_to_string(&path)?;
             challenges = parse_pending_pairings_json(&raw)?;
         }
-        Ok(Self { path, challenges })
-    }
-
-    fn prune_expired(&mut self, now_secs: u64) {
-        self.challenges.retain(|c| !c.is_expired(now_secs));
+        Ok(Self {
+            path,
+            challenges,
+            _lock: lock,
+        })
     }
 
     fn insert(&mut self, challenge: PairingChallenge) -> Result<(), M2Error> {
-        self.challenges.retain(|c| c.code != challenge.code);
+        // Redemption is scoped to the host profile, independent of address or port.
+        self.challenges.clear();
         self.challenges.push(challenge);
+        self.persist()
+    }
+
+    fn approve(&mut self, code: PairingCode) -> Result<(), M2Error> {
+        let entry = self
+            .challenges
+            .iter_mut()
+            .find(|c| c.code == code && c.approval_required && !c.is_expired(unix_now_secs()))
+            .ok_or_else(|| M2Error::Cli("no matching unexpired draft invitation".into()))?;
+        entry.approval_required = false;
+        entry.consumed = false;
         self.persist()
     }
 
@@ -3398,7 +3483,7 @@ impl PendingPairingStore {
                 "unknown pairing code".to_string(),
             )));
         };
-        if challenge.consumed {
+        if challenge.consumed || challenge.approval_required {
             return Err(M2Error::Mvp(quickmote_mvp::MvpError::Pairing(
                 "pairing code has already been used".to_string(),
             )));
@@ -3452,6 +3537,7 @@ fn serialize_pending_pairings_json(challenges: &[PairingChallenge]) -> String {
             );
             let _ = writeln!(out, "      \"created_at_secs\": {},", c.created_at_secs);
             let _ = writeln!(out, "      \"expires_at_secs\": {},", c.expires_at_secs);
+            let _ = writeln!(out, "      \"approval_required\": {},", c.approval_required);
             let _ = writeln!(out, "      \"consumed\": {}", c.consumed);
             out.push_str("    }");
             if idx + 1 < challenges.len() {
@@ -3490,6 +3576,10 @@ fn parse_pending_pairings_json(raw: &str) -> Result<Vec<PairingChallenge>, M2Err
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
         out.push(PairingChallenge {
+            approval_required: item
+                .get("approval_required")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             code,
             host_device_id,
             host_name,

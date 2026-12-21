@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 from pathlib import Path
+import platform
 import signal
 import subprocess
 import sys
 import threading
+import uuid
+import tempfile
 from typing import Any, Callable, Optional, Sequence, TextIO
 
 # Ensure sibling app_core.py is importable regardless of working directory.
@@ -39,14 +43,20 @@ from app_core import (  # noqa: E402
     VALID_QUALITY_PROFILES,
     VALID_RESOLUTION_SCALES,
     default_host_name,
+    connect_tailscale,
+    tailscale_download,
     detect_local_tailscale_ipv4,
     format_app_touchpad_status,
     load_settings,
+    login_sharing,
+    set_login_sharing,
     normalize_remote_address,
     parse_app_cli_args,
     parse_devices_json,
     parse_diagnostics_json,
     parse_host_event_line,
+    SessionProgress,
+    session_progress,
     parse_pair_accept_json,
     parse_pair_challenge_json,
     parse_pair_remote_json,
@@ -125,6 +135,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
     binary_path = resolve_quickmote_binary()
     viewer_script = resolve_viewer_script()
+    autostart = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "autostart"
+    installed = Path("/usr/bin/quickmote").is_file() and not cli_cfg.config_dir
 
     class QuickmoteDesktopApp:
         """Native GTK4 main window and background subprocess orchestrator."""
@@ -132,7 +144,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         def __init__(self) -> None:
             self._app = Gtk.Application(
                 application_id="dev.quickmote.DesktopApp",
-                flags=Gio.ApplicationFlags.NON_UNIQUE,
+                flags=(Gio.ApplicationFlags.NON_UNIQUE if cli_cfg.config_dir or cli_cfg.portable
+                       else Gio.ApplicationFlags(0)),
             )
             self._app.connect("activate", self._on_activate)
             self._app.connect("shutdown", self._on_shutdown)
@@ -156,6 +169,12 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._search_query: str = ""
 
             # Active subprocess state
+            self._network_busy = False
+            self._network_failure = None
+            self._resume_sharing = False
+            self._invite_pending = False
+            self._invite_window = None
+            self._host_launch = None
             self._host_lock = threading.Lock()
             self._host_proc: Optional[subprocess.Popen[str]] = None
             self._host_state_key: str = "host_status_off"
@@ -163,6 +182,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._host_badge_css: str = "badge-muted"
             self._updating_host_switch: bool = False
 
+            self._waiting: dict[str, SessionProgress] = {}
+            self._session_devices: dict[str, DeviceEntry] = {}
             self._sessions_lock = threading.Lock()
             self._active_sessions: dict[str, subprocess.Popen[str]] = {}
 
@@ -257,6 +278,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._render_identity_bar()
 
         def _on_activate(self, _app: Any) -> None:
+            if self._app.get_windows():
+                self._window.present()
+                return
             window = Gtk.ApplicationWindow(application=self._app)
             window.set_title(self._t("app_title"))
             window.set_default_size(980, 680)
@@ -315,7 +339,14 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
             detail.append(self._status_bar_label)
             self._apply_language(self._loc.lang)
-            window.present()
+            window.connect("notify::is-active", lambda win, _:
+                           self._refresh_all() if win.is_active() else None)
+            if cli_cfg.share_at_login and installed and login_sharing(autostart) and not settings.portable:
+                self._resume_sharing = True
+                self._set_host_switch_programmatic(True)
+                self._start_host_process()
+            else:
+                window.present()
             self._refresh_all()
 
         def _update_header(self, *_args: Any) -> None:
@@ -465,6 +496,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 margin_start=28,
                 margin_end=28,
             )
+            self._setup = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                                  css_classes=["qm-card"])
+            content.append(self._setup)
+            self._test_input = Gtk.Entry(placeholder_text=self._t("testInput"), visible=False)
+            content.append(self._test_input)
             self._sections = {}
             for key in ("section_favorites", "section_other_devices"):
                 section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -517,6 +553,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 title.set_label(self._t("tab_" + name))
             self._update_header()
             self._local_title.set_label(self._t("this_computer"))
+            self._host_switch.set_sensitive(self._builder is not None and not self._settings.portable)
             self._host_switch_label.set_label(self._t("header_incoming_host"))
             self._host_switch.set_tooltip_text(self._t("header_incoming_host"))
             self._set_host_badge(
@@ -524,7 +561,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
             self._pair_label.set_label(self._t("btn_pair"))
             self._refresh_btn.set_tooltip_text(self._t("btn_refresh"))
-            self._search_entry.set_placeholder_text(self._t("search_placeholder"))
+            self._search_entry.set_property("placeholder-text", self._t("search_placeholder"))
             self._add_label.set_label(self._t("btn_add_pair_device"))
             self._filters.set_size_request(172 if lang == "pl" else 144, 38)
             self._all.set_label(self._t("filter_all"))
@@ -544,6 +581,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             on_success: Callable[[str], None],
             on_error: Optional[Callable[[str], None]] = None,
             timeout: float = 15.0,
+            input_text: Optional[str] = None,
         ) -> None:
             def worker() -> None:
                 try:
@@ -551,11 +589,12 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                         cmd,
                         capture_output=True,
                         text=True,
+                        input=input_text,
                         timeout=timeout,
                         check=False,
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
-                    err_text = str(exc)
+                    err_text = self._t("hostHelp") if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
                     GLib.idle_add(self._handle_async_error, err_text, on_error)
                     return
 
@@ -609,13 +648,22 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 daemon=True,
             ).start()
 
+            portable = self._settings.portable
+
             def on_devices(out: str) -> None:
+                if portable != self._settings.portable:
+                    return
                 self._devices = parse_devices_json(out)
                 self._render_device_lists()
                 self._set_status_bar(self._t("status_bar_ready"))
 
             def on_status(out: str) -> None:
+                if portable != self._settings.portable:
+                    return
                 self._status = parse_status_json(out)
+                if self._status.tailscale.status != self._network_failure:
+                    self._network_failure = None
+                self._render_setup()
                 self._render_identity_bar()
                 self._render_diagnostics_view()
 
@@ -623,7 +671,10 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._diagnostics = parse_diagnostics_json(out)
                 self._render_diagnostics_view()
 
-            self._run_cli_async(self._builder.devices_list_cmd(), on_devices)
+            catalog = self._builder
+            if self._settings.portable:
+                catalog = CliCommandBuilder(catalog.binary, Path(tempfile.gettempdir()) / uuid.uuid4().hex)
+            self._run_cli_async(catalog.devices_list_cmd(), on_devices)
             self._run_cli_async(
                 self._builder.status_cmd(portable=self._settings.portable), on_status
             )
@@ -669,21 +720,104 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         def _is_device_session_active(self, device_id: str) -> bool:
             with self._sessions_lock:
                 proc = self._active_sessions.get(device_id)
-                if proc is None:
-                    return False
-                if proc.poll() is not None:
-                    del self._active_sessions[device_id]
-                    return False
-                return True
+                return proc is not None
+
+        def _render_setup(self) -> None:
+            _clear_box(self._setup)
+            network = self._status.tailscale if self._status else None
+            offline = network and not network.available and not self._settings.allow_loopback
+            first = not any(d.paired for d in self._devices) and not self._listening_address
+            self._setup.set_visible(bool(offline or first))
+            if not self._setup.get_visible():
+                return
+            self._setup.append(Gtk.Label(label=self._t("welcome" if first else "networkStart"),
+                                         xalign=0, css_classes=["qm-title"]))
+            self._setup.append(Gtk.Label(label=self._t("intro"), xalign=0, wrap=True))
+            actions = Gtk.Box(spacing=8)
+            self._setup.append(actions)
+
+            def action(key: str, callback: Callable[[], None]) -> None:
+                button = Gtk.Button(label=self._t(key), css_classes=["qm-action", "qm-secondary"])
+                button.connect("clicked", lambda _: callback())
+                actions.append(button)
+
+            if offline:
+                status = network.status
+                steps = {
+                    "not_installed": ("networkInstall", "installHelp"),
+                    "needs_login": ("networkLogin", "loginHelp"),
+                    "stopped": ("networkStart", "connectHelp"),
+                }
+                if status == "needs_approval":
+                    actions.append(Gtk.Label(label=self._t("approvalHelp"), wrap=True, xalign=0))
+                elif status in steps:
+                    key, hint = steps[status]
+                    if status == self._network_failure:
+                        hint = "networkFailed"
+                    self._setup.insert_child_after(
+                        Gtk.Label(label=self._t(hint), wrap=True, xalign=0), actions.get_prev_sibling()
+                    )
+                    if self._network_busy:
+                        actions.append(Gtk.Label(label=self._t("networkBusy")))
+                    else:
+                        action(key, lambda: self._start_network_setup(status))
+                else:
+                    action("networkGuide", lambda: Gtk.show_uri(
+                        self._window, "https://tailscale.com/docs/install/linux", 0))
+                action("retry", self._refresh_all)
+            else:
+                action("join", self._open_add_device_dialog)
+                if not self._settings.portable:
+                    action("share", self._open_pairing_dialog)
+
+        def _start_network_setup(self, status: str) -> None:
+            if self._network_busy:
+                return
+            self._network_busy = True
+            self._network_failure = None
+            self._render_setup()
+
+            def open_browser(url: str) -> None:
+                Gtk.show_uri(self._window, url, 0)
+
+            def done(success: bool) -> None:
+                self._network_busy = False
+                self._network_failure = None if success else status
+                self._render_setup()
+                self._refresh_all()
+
+            def worker() -> None:
+                success = False
+                try:
+                    if status == "not_installed":
+                        os_info = platform.freedesktop_os_release()
+                        arch = subprocess.check_output(
+                            ["/usr/bin/dpkg", "--print-architecture"], text=True, timeout=5
+                        ).strip()
+                        url = tailscale_download(os_info.get("ID", ""), os_info.get("VERSION_CODENAME", ""), arch)
+                        GLib.idle_add(open_browser, url)
+                        success = True
+                    else:
+                        success = connect_tailscale(lambda url: GLib.idle_add(open_browser, url))
+                except (OSError, subprocess.SubprocessError):
+                    if status == "not_installed":
+                        GLib.idle_add(open_browser, "https://tailscale.com/download/linux")
+                        success = True
+                finally:
+                    GLib.idle_add(done, success)
+
+            threading.Thread(target=worker, daemon=True).start()
 
         def _render_device_lists(self) -> None:
-            self._count.set_label(str(len(self._devices)))
+            self._render_setup()
+            catalog = {d.device_id: d for d in self._devices}
+            for key, device in self._session_devices.items():
+                catalog.setdefault(key, device)
+            self._count.set_label(str(len(catalog)))
             online = self._online.get_active()
-            active = {
-                d.device_id for d in self._devices if self._is_device_session_active(d.device_id)
-            }
+            active = set(self._session_devices)
             groups = split_and_filter_devices(
-                self._devices,
+                list(catalog.values()),
                 self._search_query,
                 online_only=online,
                 active_ids=active,
@@ -821,12 +955,15 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             row.append(info)
 
             status = Gtk.Box(spacing=7, width_request=96)
+            progress = self._waiting.get(device.device_id)
+            waiting = progress.label(self._loc) if progress else None
             state = "connected" if active else "online" if device.online else "offline"
             dot = "badge-info" if active else "badge-ok" if device.online else "badge-muted"
             status.append(Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["qm-dot", dot]))
             status.append(
                 Gtk.Label(
-                    label=self._t("status_active" if active else "status_" + state),
+                    label=waiting or self._t("status_active" if active else "networkOnly" if device.online else "status_offline"),
+                    wrap=True, max_width_chars=16,
                     css_classes=["qm-" + state],
                 )
             )
@@ -851,7 +988,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 row.append(Gtk.Box(width_request=30))
 
             if active:
-                title, style, action = "btn_disconnect", "qm-disconnect", self._disconnect_device
+                title, style, action = "btn_cancel" if waiting else "btn_disconnect", "qm-disconnect", self._disconnect_device
             elif device.paired:
                 title, style, action = "btn_connect", "qm-connect", self._connect_device
             else:
@@ -884,8 +1021,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             cmd = self._builder.devices_set_favorite_cmd(device.device_id, not device.favorite)
             self._run_cli_async(cmd, lambda _out: self._refresh_all())
 
-        def _connect_device(self, device: DeviceEntry) -> None:
+        def _connect_device(self, device: DeviceEntry, invitation: Optional[str] = None,
+                            pin: Optional[str] = None) -> None:
             if self._builder is None:
+                return
+            if self._settings.portable and not invitation:
                 return
             target = device.device_id if device.paired else (device.address or device.name)
             cmd = self._builder.connect_cmd(
@@ -893,56 +1033,81 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 lang=self._settings.lang,
                 input_mode=self._settings.input_mode,
                 reconnect_window_secs=self._settings.reconnect_window_secs,
+                pair_on_connect=invitation is not None, fingerprint=pin,
                 portable=self._settings.portable,
                 allow_loopback=self._settings.allow_loopback,
             )
             self._set_status_bar(self._t("status_bar_connecting", name=device.name))
 
-            def worker() -> None:
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                except OSError as exc:
-                    GLib.idle_add(self._set_status_bar, str(exc))
-                    return
-
-                with self._sessions_lock:
-                    self._active_sessions[device.device_id] = proc
-                GLib.idle_add(self._on_session_started, device.name)
-
-                _out, err = proc.communicate()
-                with self._sessions_lock:
-                    if self._active_sessions.get(device.device_id) is proc:
-                        del self._active_sessions[device.device_id]
-
-                err_line = (err or "").strip().splitlines()[-1] if (err or "").strip() else ""
-                GLib.idle_add(
-                    self._on_session_ended,
-                    device.name,
-                    proc.returncode,
-                    err_line,
+            key = device.device_id
+            if self._is_device_session_active(key):
+                return
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE if invitation else subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                 )
+            except OSError as exc:
+                self._set_status_bar(str(exc))
+                return
 
-            threading.Thread(target=worker, name=f"qm-connect-{device.device_id}", daemon=True).start()
-
-        def _on_session_started(self, name: str) -> bool:
-            self._set_status_bar(self._t("status_bar_connected", name=name))
+            with self._sessions_lock:
+                self._active_sessions[key] = proc
+            self._session_devices[key] = device
+            self._waiting[key] = SessionProgress("connecting")
             self._render_device_lists()
-            self._render_diagnostics_view()
-            return False
 
-        def _on_session_ended(self, name: str, returncode: int, err_line: str) -> bool:
-            if returncode != 0 and err_line:
-                self._set_status_bar(f"{name}: {err_line}")
-            else:
-                self._set_status_bar(self._t("status_bar_disconnected", name=name))
-            self._render_device_lists()
-            self._render_diagnostics_view()
-            return False
+            def update(progress: SessionProgress) -> bool:
+                if self._active_sessions.get(key) is not proc:
+                    return False
+                phase = progress.phase
+                if phase in ("desktopReady", "viewOnly"):
+                    self._waiting[key] = SessionProgress("desktopReady")
+                    if phase == "viewOnly":
+                        self._show_banner(self._t(phase), is_error=False)
+                elif phase == "status_active":
+                    self._waiting.pop(key, None)
+                    self._set_status_bar(self._t("status_bar_connected", name=device.name))
+                else:
+                    self._waiting[key] = progress
+                    self._set_status_bar(progress.label(self._loc))
+                self._render_device_lists()
+                return False
+
+            def finished() -> bool:
+                with self._sessions_lock:
+                    if self._active_sessions.get(key) is not proc:
+                        return False
+                    del self._active_sessions[key]
+                self._session_devices.pop(key, None)
+                self._waiting.pop(key, None)
+                if proc.returncode not in (0, 130, -signal.SIGINT):
+                    message = self._t("failed") if invitation else self._t("hostHelp")
+                    self._show_banner(message, is_error=True)
+                    self._set_status_bar(message)
+                else:
+                    self._set_status_bar(self._t("status_bar_disconnected", name=device.name))
+                self._render_device_lists()
+                self._render_diagnostics_view()
+                return False
+
+            def worker() -> None:
+                if invitation and proc.stdin:
+                    try:
+                        with proc.stdin:
+                            proc.stdin.write(invitation + "\n")
+                    except BrokenPipeError:
+                        pass
+                assert proc.stderr is not None
+                with proc.stderr:
+                    for line in proc.stderr:
+                        progress = session_progress(line.strip())
+                        if progress:
+                            GLib.idle_add(update, progress)
+                proc.wait()
+                GLib.idle_add(finished)
+
+            threading.Thread(target=worker, name="quickmote-connect", daemon=True).start()
 
         def _disconnect_device(self, device: DeviceEntry) -> None:
             with self._sessions_lock:
@@ -952,7 +1117,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     proc.send_signal(signal.SIGINT)
                 except OSError:
                     pass
-            if self._builder is not None:
+            if self._builder is not None and not self._settings.portable:
                 target = device.device_id if device.paired else device.name
                 self._run_cli_async(
                     self._builder.disconnect_cmd(target),
@@ -970,6 +1135,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             if state:
                 self._start_host_process()
             else:
+                self._resume_sharing = False
                 self._stop_host_process_async()
             return False
 
@@ -991,7 +1157,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 return f"127.0.0.1:{self._settings.host_port}"
             return None
 
-        def _start_host_process(self) -> None:
+        def _start_host_process(self, interactive: bool = False) -> None:
+            if self._settings.portable or self._host_state_key == "host_status_starting":
+                return
             if self._builder is None:
                 self._set_host_switch_programmatic(False)
                 self._show_banner(self._t("status_bar_binary_missing"), is_error=True)
@@ -999,36 +1167,44 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             self._clear_banner()
             self._set_host_badge("host_status_starting", "badge-warn")
+            launch = self._host_launch = object()
+
+            def dispatch(callback: Callable, *args: Any) -> None:
+                def run_if_current() -> bool:
+                    if self._host_launch is launch:
+                        callback(*args)
+                    return False
+
+                GLib.idle_add(run_if_current)
 
             def worker() -> None:
                 bind_addr = self._resolve_host_bind_address()
                 if bind_addr is None:
-                    GLib.idle_add(self._on_host_start_failed, self._t("err_no_tailscale_ip"))
+                    dispatch(self._on_host_start_failed, self._t("err_no_tailscale_ip"))
                     return
 
                 assert self._builder is not None
                 cmd = self._builder.host_cmd(
                     bind_addr=bind_addr,
                     cursor_mode=self._settings.cursor_mode,
+                    unattended=not interactive,
                     fps=self._settings.host_fps,
                     allow_loopback=self._settings.allow_loopback,
                     bitrate_kbps=self._settings.max_bitrate_kbps,
                     quality_profile=self._settings.quality_profile,
                     resolution_scale=self._settings.resolution_scale,
                 )
-                try:
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        bufsize=1,
-                    )
-                except OSError as exc:
-                    GLib.idle_add(self._on_host_start_failed, str(exc))
-                    return
-
                 with self._host_lock:
+                    if self._host_launch is not launch:
+                        return
+                    try:
+                        proc = subprocess.Popen(
+                            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            text=True, bufsize=1,
+                        )
+                    except OSError as exc:
+                        dispatch(self._on_host_start_failed, str(exc))
+                        return
                     self._host_proc = proc
 
                 err_lines: list[str] = []
@@ -1036,7 +1212,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 for raw_line in proc.stderr:
                     event = parse_host_event_line(raw_line)
                     if event is not None:
-                        GLib.idle_add(self._on_host_event, event, bind_addr)
+                        dispatch(self._on_host_event, event, bind_addr)
                     else:
                         cleaned = raw_line.strip()
                         if cleaned:
@@ -1051,23 +1227,36 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                         self._host_proc = None
                 if was_current:
                     full_err = "\n".join(err_lines)
-                    GLib.idle_add(self._on_host_exited, rc, full_err)
+                    dispatch(self._on_host_exited, rc, full_err)
 
             threading.Thread(target=worker, name="quickmote-host-serve", daemon=True).start()
 
         def _on_host_start_failed(self, reason: str) -> bool:
+            self._invite_pending = False
             self._set_host_switch_programmatic(False)
             self._set_host_badge("host_status_error", "badge-err")
             self._show_banner(reason, is_error=True)
+            if self._resume_sharing:
+                def retry() -> bool:
+                    if self._resume_sharing and login_sharing(autostart) and not self._host_switch.get_active():
+                        self._set_host_switch_programmatic(True)
+                        self._start_host_process()
+                    return False
+                GLib.timeout_add_seconds(15, retry)
             return False
 
         def _on_host_event(self, event: HostEvent, bind_addr: str) -> bool:
             if event.kind == "ready":
+                self._resume_sharing = False
                 port = event.port if event.port is not None else self._settings.host_port
                 self._listening_address = f"{bind_addr.rsplit(':', 1)[0]}:{port}"
                 self._host_fp = event.fingerprint
                 self._render_identity_bar()
                 self._set_host_badge("host_status_ready", "badge-ok", port=port)
+                self._render_setup()
+                if self._invite_pending:
+                    self._invite_pending = False
+                    self._show_invitation()
             elif event.kind == "connected":
                 self._set_host_badge("host_status_connected", "badge-info")
             elif event.kind == "disconnected":
@@ -1081,16 +1270,25 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     reason=event.reason or "unauthorized",
                 )
             elif event.kind == "paired":
+                if self._invite_window:
+                    self._invite_window.close()
+                self._test_input.set_text("")
+                self._test_input.set_placeholder_text(self._t("testInput"))
+                self._test_input.set_visible(True)
+                self._set_status_bar(self._t("check"))
                 msg = (
                     self._t("host_event_paired", peer=event.detail)
                     if event.detail
                     else self._t("host_event_paired_generic")
                 )
-                self._show_banner(msg, is_error=False)
+                self._show_banner(msg + " " + self._t("check"), is_error=False)
                 self._refresh_all()
             return False
 
         def _on_host_exited(self, returncode: int, err_message: str) -> bool:
+            self._invite_pending = False
+            if self._invite_window:
+                self._invite_window.close()
             self._set_host_switch_programmatic(False)
             if returncode not in (0, -signal.SIGINT, 130):
                 self._set_host_badge("host_status_error", "badge-err")
@@ -1101,16 +1299,27 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             return False
 
         def _stop_host_process_async(self) -> None:
-            def worker() -> None:
-                self._stop_host_process()
-                GLib.idle_add(self._set_host_badge, "host_status_off", "badge-muted")
+            self._invite_pending = False
+            if self._invite_window:
+                self._invite_window.close()
+            self._test_input.set_visible(False)
+            self._test_input.set_text("")
+            self._set_host_badge("host_status_off", "badge-muted")
+            self._render_setup()
+            self._stop_host_process(background=True)
 
-            threading.Thread(target=worker, daemon=True).start()
-
-        def _stop_host_process(self) -> None:
+        def _stop_host_process(self, background: bool = False) -> None:
             with self._host_lock:
+                self._host_launch = None
                 proc = self._host_proc
                 self._host_proc = None
+            if background:
+                threading.Thread(target=self._terminate_host, args=(proc,), daemon=True).start()
+            else:
+                self._terminate_host(proc)
+
+        @staticmethod
+        def _terminate_host(proc: Optional[subprocess.Popen[str]]) -> None:
             if proc is None or proc.poll() is not None:
                 return
             try:
@@ -1266,6 +1475,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             host = group("settings_host")
             client = group("settings_client")
+            login = Gtk.Switch(active=login_sharing(autostart), sensitive=installed and not self._settings.portable)
+            field(host, "login", login)
+            host.append(Gtk.Label(label=self._t("startHelp"), xalign=0, wrap=True, css_classes=["qm-dim"]))
             # Language
             lang_dd = Gtk.DropDown.new_from_strings(["English (en)", "Polski (pl)"])
             lang_dd.set_selected(1 if self._settings.lang == "pl" else 0)
@@ -1370,6 +1582,15 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             save_btn.set_css_classes(["qm-action", "qm-primary"])
 
             def on_save(_btn: Any) -> None:
+                if portable_sw.get_active() != self._settings.portable and (self._host_switch.get_active() or self._active_sessions):
+                    self._show_banner(self._t("endShare"))
+                    return
+                if installed and not self._settings.portable:
+                    try:
+                        set_login_sharing(autostart, login.get_active() and not portable_sw.get_active())
+                    except OSError:
+                        self._show_banner(self._t("loginFailed"), is_error=True)
+                        return
                 chosen_lang = "pl" if lang_dd.get_selected() == 1 else "en"
                 self._settings.host_fps = fps_options[fps.get_selected()]
                 self._settings.host_port = int(port_spin.get_value_as_int())
@@ -1393,6 +1614,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 )
                 bitrate_val = int(bitrate_spin.get_value_as_int())
                 self._settings.max_bitrate_kbps = bitrate_val if bitrate_val > 0 else None
+                if self._settings.portable != portable_sw.get_active():
+                    self._devices = []
+                    self._status = None
                 self._settings.portable = bool(portable_sw.get_active())
                 self._settings.allow_loopback = bool(loop_sw.get_active())
                 self._apply_language(chosen_lang, persist=False)
@@ -1444,10 +1668,41 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
 
         def _open_pairing_dialog(self) -> None:
+            if self._settings.portable:
+                self._show_banner(self._t("settings_portable_notice"))
+                return
             if self._builder is None:
                 self._set_status_bar(self._t("status_bar_binary_missing"))
                 return
 
+            prompt = Gtk.MessageDialog(
+                transient_for=self._window, modal=True, text=self._t("share"),
+                secondary_text=self._t("consent"),
+            )
+            prompt.add_button(self._t("btn_cancel"), Gtk.ResponseType.CANCEL)
+            prompt.add_button(self._t("invite"), Gtk.ResponseType.OK)
+            picker = Gtk.CheckButton(label=self._t("picker"), active=True)
+            picker.set_visible(not self._host_switch.get_active())
+            prompt.get_message_area().append(picker)
+
+            def confirm(_prompt: Any, response: int) -> None:
+                interactive = picker.get_active()
+                prompt.destroy()
+                if response != Gtk.ResponseType.OK:
+                    return
+                if self._listening_address:
+                    self._show_invitation()
+                else:
+                    self._invite_pending = True
+                    self._set_host_switch_programmatic(True)
+                    self._start_host_process(interactive=interactive)
+
+            prompt.connect("response", confirm)
+            prompt.present()
+
+        def _show_invitation(self) -> None:
+            if not self._listening_address:
+                return
             dialog = Gtk.Window(
                 transient_for=self._window,
                 modal=True,
@@ -1475,15 +1730,13 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     GLib.source_remove(tid)
                     state["timer_id"] = None
 
-            dialog.connect("close-request", lambda _w: (stop_timer(), False)[1])
+            def closed(_window: Any) -> bool:
+                self._invite_window = None
+                stop_timer()
+                return False
 
-            # Ensure the QUIC host listener is active so remote 1-step pairing succeeds immediately.
-            if (
-                self._host_proc is None
-                and self._host_switch is not None
-                and not self._host_switch.get_active()
-            ):
-                self._host_switch.set_active(True)
+            self._invite_window = dialog
+            dialog.connect("close-request", closed)
 
             identity = Gtk.Box(spacing=16, css_classes=["qm-card"])
             content.append(identity)
@@ -1504,15 +1757,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             host_name_entry.set_hexpand(True)
             host_name_entry.set_text(default_host_name())
 
-            default_addr = (
-                self._listening_address
-                or self._local_address
-                or self._resolve_host_bind_address()
-                or ""
-            )
-            host_addr_entry = Gtk.Entry()
-            host_addr_entry.set_hexpand(True)
-            host_addr_entry.set_text(default_addr)
+            default_addr = self._listening_address
+            host_addr_entry = Gtk.Entry(text=default_addr, hexpand=True, editable=False)
 
             gen_grid.attach(
                 Gtk.Label(label=self._t("dialog_pair_host_name"), xalign=0.0), 0, 0, 1, 1
@@ -1541,11 +1787,14 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             copy_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             copy_code_btn = Gtk.Button(label=self._t("dialog_pair_copy_code"))
             copy_code_btn.set_sensitive(False)
-            copy_qr_btn = Gtk.Button(label=self._t("dialog_pair_copy_qr"))
+            copy_qr_btn = Gtk.Button(label=self._t("copyLink"))
             copy_qr_btn.set_sensitive(False)
             copy_row.append(copy_code_btn)
             copy_row.append(copy_qr_btn)
             gen_box.append(copy_row)
+            gen_box.append(Gtk.Label(label=self._t("confirm"), xalign=0, wrap=True))
+            approve = Gtk.Button(label=self._t("approve"), sensitive=False, css_classes=["qm-primary"])
+            gen_box.append(approve)
             gen_btn = Gtk.Button(
                 label=self._t("dialog_pair_generate_btn"), css_classes=["qm-action", "qm-secondary"]
             )
@@ -1567,7 +1816,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     label=self._t("dialog_pair_tab_accept"), xalign=0, css_classes=["qm-title"]
                 )
             )
-            content.append(acc_box)
+            manual = Gtk.Expander(label=self._t("details"))
+            manual.set_child(acc_box)
+            content.append(manual)
             acc_grid = Gtk.Grid()
             acc_grid.set_column_spacing(12)
             acc_grid.set_row_spacing(8)
@@ -1604,12 +1855,22 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             acc_btn = Gtk.Button(label=self._t("dialog_pair_accept_btn"))
             acc_btn.set_css_classes(["qm-action", "qm-primary"])
+            acc_btn.set_sensitive(False)
             acc_box.append(acc_btn)
 
             acc_result_lbl = Gtk.Label(label="")
             acc_result_lbl.set_wrap(True)
             acc_result_lbl.set_selectable(True)
             acc_box.append(acc_result_lbl)
+
+            def clear_invitation() -> None:
+                approve.set_sensitive(False)
+                acc_btn.set_sensitive(False)
+                copy_code_btn.set_sensitive(False)
+                copy_qr_btn.set_sensitive(False)
+                qr.set_visible(False)
+                code_lbl.set_label("")
+                acc_code_entry.set_text("")
 
             def on_tick() -> bool:
                 ch: Optional[PairChallengeView] = state.get("challenge")
@@ -1618,8 +1879,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     return False
                 rem = ch.remaining_secs()
                 if rem <= 0:
-                    copy_code_btn.set_sensitive(False)
-                    copy_qr_btn.set_sensitive(False)
+                    clear_invitation()
                     expiry_lbl.set_label(self._t("dialog_pair_expired"))
                     state["timer_id"] = None
                     return False
@@ -1631,7 +1891,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             def do_generate(_btn: Any) -> None:
                 hname = (host_name_entry.get_text() or "").strip()
                 haddr = (host_addr_entry.get_text() or "").strip()
-                if not hname or not haddr:
+                if not hname or haddr != self._listening_address:
                     gen_err_lbl.set_label(self._t("err_missing_fields"))
                     gen_err_lbl.set_visible(True)
                     return
@@ -1641,12 +1901,14 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     host_name=hname,
                     addr=haddr,
                     ttl_secs=300,
-                    portable=self._settings.portable,
+                    require_approval=True,
                 )
 
                 def on_ok(out: str) -> None:
                     ch = parse_pair_challenge_json(out)
                     state["challenge"] = ch
+                    approve.set_label(self._t("approve"))
+                    approve.set_sensitive(True)
                     code_lbl.set_label(ch.code)
                     texture = self._qr_texture(ch.qr_uri)
                     qr.set_paintable(texture)
@@ -1665,7 +1927,27 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     gen_err_lbl.set_visible(True)
 
                 gen_btn.set_sensitive(False)
+                clear_invitation()
                 self._run_cli_async(cmd, on_ok, on_error=on_err)
+
+            def activate(_button: Any) -> None:
+                approve.set_sensitive(False)
+                gen_btn.set_sensitive(False)
+
+                def approved(_out: str) -> None:
+                    approve.set_label(self._t("ready"))
+                    gen_btn.set_sensitive(True)
+                    acc_btn.set_sensitive(on_tick())
+
+                def failed(_msg: str) -> None:
+                    gen_err_lbl.set_label(self._t("renew"))
+                    gen_err_lbl.set_visible(True)
+                    gen_btn.set_sensitive(True)
+
+                self._run_cli_async(self._builder.approve_invitation_cmd(), approved,
+                                    on_error=failed, input_text=state["challenge"].code + "\n")
+
+            approve.connect("clicked", activate)
 
             gen_btn.connect("clicked", do_generate)
             copy_code_btn.connect(
@@ -1703,6 +1985,15 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
                 def on_ok(out: str) -> None:
                     res: PairAcceptResult = parse_pair_accept_json(out)
+                    stop_timer()
+                    state["challenge"] = None
+                    qr.set_visible(False)
+                    code_lbl.set_label("")
+                    expiry_lbl.set_label("")
+                    copy_code_btn.set_sensitive(False)
+                    copy_qr_btn.set_sensitive(False)
+                    acc_code_entry.set_text("")
+                    acc_btn.set_sensitive(False)
                     acc_result_lbl.set_label(
                         self._t(
                             "dialog_pair_accepted_msg",
@@ -1748,13 +2039,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
             dialog.set_child(outer)
             tabs, _, manual = self._choice((self._t("pair_tab"), self._t("manual_tab")), 0, 34)
-            tabs.set_visible(device is None)
+            tabs.set_visible(device is None and not self._settings.portable)
             outer.append(tabs)
-            instructions = (
-                self._t("dialog_pair_remote_instructions", name=device.name)
-                if device
-                else self._t("pair_instructions")
-            )
+            instructions = self._t("pairHelp")
             intro = Gtk.Label(
                 label=instructions, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR
             )
@@ -1768,6 +2055,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             qr_row.append(qr_entry)
             qr_row.append(parse)
             outer.append(qr_row)
+            qr_entry.set_placeholder_text(self._t("pasteLink"))
 
             fields = Gtk.Box(
                 orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["qm-card"]
@@ -1784,8 +2072,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 fields.append(row)
                 return entry
 
+            choices = [d for d in self._devices if not d.paired and d.online and d.address]
+            picker = Gtk.DropDown.new_from_strings([self._t("choose")] + [d.name for d in choices])
+            fields.append(picker)
             code = field("dialog_pair_remote_code_label")
-            code.set_placeholder_text(self._t("dialog_pair_remote_code_placeholder"))
+            code.set_placeholder_text(self._t("paste"))
             code.add_css_class("qm-mono")
             address = field(
                 "dialog_add_addr", normalize_remote_address(device.address or "") if device else ""
@@ -1793,6 +2084,26 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             name = field("dialog_add_name", device.name if device else "")
             fp = field("dialog_add_fp")
             fp.add_css_class("qm-mono")
+            def selected_peer(*_args: Any) -> None:
+                index = picker.get_selected()
+                peer = choices[index - 1] if 0 < index <= len(choices) else None
+                address.set_text(normalize_remote_address(peer.address) if peer else "")
+                name.set_text(peer.name if peer else "")
+                fp.set_text("")
+                code.set_text("")
+
+            picker.connect("notify::selected", selected_peer)
+            if device and device in choices:
+                picker.set_selected(choices.index(device) + 1)
+            fields.append(Gtk.Label(label=self._t("confirm"), xalign=0, wrap=True))
+            advanced = Gtk.Expander(label=self._t("details"))
+            extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            for entry in (address, name, fp):
+                row = entry.get_parent()
+                fields.remove(row)
+                extra.append(row)
+            advanced.set_child(extra)
+            fields.append(advanced)
             permissions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             grants = {}
             for key in ("view", "control", "clipboard"):
@@ -1803,6 +2114,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             favorite = Gtk.CheckButton(
                 label=self._t("dialog_add_favorite"), active=bool(device and device.favorite)
             )
+            favorite.set_visible(not self._settings.portable)
             fields.append(favorite)
 
             error = Gtk.Label(
@@ -1829,6 +2141,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             def update_mode(*_args: Any) -> None:
                 adding = manual.get_active()
                 intro.set_visible(not adding)
+                picker.set_visible(not adding)
+                qr_row.set_visible(adding)
+                advanced.set_expanded(adding)
                 code.get_parent().set_visible(not adding)
                 for entry, key in ((name, "dialog_add_name"), (fp, "dialog_add_fp")):
                     label = self._t(key) if adding else f"{self._t(key)} ({self._t('optional')})"
@@ -1854,6 +2169,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     on_error(str(exc))
                     return False
                 error.set_visible(False)
+                picker.set_selected(0)
                 name.set_text(info.host_name or info.host_device_id)
                 address.set_text(normalize_remote_address(info.host_addr))
                 code.set_text(info.code)
@@ -1871,6 +2187,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 peer = name.get_text().strip()
                 fingerprint = fp.get_text().strip()
                 token = code.get_text().strip()
+                if not adding and (len(token.encode()) > 16 or len(token.splitlines()) > 1):
+                    on_error(self._t("failed"))
+                    return
+                if not addr:
+                    advanced.set_expanded(True)
                 if (
                     not addr
                     or (adding and not (peer and fingerprint))
@@ -1880,6 +2201,13 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     return
 
                 assert self._builder is not None
+                if self._settings.portable:
+                    target = normalize_remote_address(addr)
+                    guest = DeviceEntry(device.device_id if device else target, peer or target, target,
+                                        False, False, True, "manual", None, False, False)
+                    dialog.close()
+                    self._connect_device(guest, token, fingerprint or None)
+                    return
                 if adding:
                     cmd = self._builder.devices_add_cmd(
                         name=peer,
@@ -1901,10 +2229,18 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     )
 
                 def on_success(out: str) -> None:
+                    if not dialog.get_visible():
+                        self._refresh_all()
+                        return
                     dialog.close()
                     if not adding:
                         try:
-                            paired_name = parse_pair_remote_json(out).host_name
+                            paired = parse_pair_remote_json(out)
+                            paired_name = paired.host_name
+                            self._connect_device(DeviceEntry(
+                                paired.host_device_id, paired_name, paired.address, True,
+                                favorite.get_active(), True, "manual", paired.permissions, True, False,
+                            ))
                         except AppCoreError:
                             paired_name = peer or addr
                         self._show_banner(self._t("dialog_pair_remote_success", name=paired_name))
@@ -1913,7 +2249,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 error.set_visible(False)
                 tabs.set_sensitive(False)
                 submit.set_sensitive(False)
-                self._run_cli_async(cmd, on_success, on_error=on_error, timeout=20.0)
+                self._run_cli_async(cmd, on_success, timeout=20.0,
+                                    on_error=lambda msg: on_error(msg if adding else self._t("failed")))
 
             manual.connect("toggled", update_mode)
 
@@ -1925,6 +2262,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             qr_entry.connect("changed", link_changed)
             parse.connect("clicked", lambda _: apply_qr(qr_entry.get_text()))
             qr_entry.connect("activate", lambda _: apply_qr(qr_entry.get_text()))
+            code.connect("changed", link_changed)
             code.connect("activate", on_submit)
             submit.connect("clicked", on_submit)
             update_mode()
@@ -2042,11 +2380,32 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         # ------------------------------------------------------------------
 
         def _on_close_request(self, _window: Any) -> bool:
-            self._stop_host_process()
-            return False
+            if not self._host_switch.get_active():
+                self._stop_host_process()
+                return False
+            prompt = Gtk.MessageDialog(transient_for=self._window, modal=True,
+                                       text=self._t("endShare"))
+            prompt.add_button(self._t("btn_cancel"), Gtk.ResponseType.CANCEL)
+            if not (cli_cfg.config_dir or cli_cfg.portable):
+                prompt.add_button(self._t("background"), Gtk.ResponseType.APPLY)
+            prompt.add_button(self._t("quitShare"), Gtk.ResponseType.ACCEPT)
+
+            def respond(_dialog: Any, response: int) -> None:
+                prompt.destroy()
+                if response == Gtk.ResponseType.APPLY:
+                    self._window.hide()
+                elif response == Gtk.ResponseType.ACCEPT:
+                    self._app.quit()
+
+            prompt.connect("response", respond)
+            prompt.present()
+            return True
 
         def _on_shutdown(self, _app: Any) -> None:
             self._stop_host_process()
+            for proc in list(self._active_sessions.values()):
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGINT)
 
     return QuickmoteDesktopApp()
 

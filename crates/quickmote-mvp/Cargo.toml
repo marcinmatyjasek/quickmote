@@ -2,6 +2,7 @@
 name = "quickmote-mvp"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Milestone M6 MVP core: persistent device identity, pairing, trust and permissions, Tailscale discovery, auto-reconnection, host state restoration, bidirectional clipboard sync, and resource evaluation"
 

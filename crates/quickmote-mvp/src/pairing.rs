@@ -124,6 +124,8 @@ pub struct PairingChallenge {
     pub created_at_secs: u64,
     /// Expiration timestamp in seconds (`now_secs >= expires_at_secs` is expired).
     pub expires_at_secs: u64,
+    /// A desktop invitation must be released by the host before redemption.
+    pub approval_required: bool,
     /// Whether this challenge has already been redeemed.
     pub consumed: bool,
 }
@@ -182,6 +184,7 @@ impl PairingManager {
             host_addr: host_addr.into(),
             created_at_secs: now_secs,
             expires_at_secs: now_secs.saturating_add(ttl_secs),
+            approval_required: false,
             consumed: false,
         };
         self.challenges.insert(code, challenge.clone());

@@ -666,6 +666,8 @@ pub struct DevicesCliConfig {
 pub enum PairAction {
     /// Generate a single-use pairing code and `quickmote://pair?...` QR payload URI on the host.
     Generate {
+        /// Keep this invitation inactive until explicitly approved by the host.
+        require_approval: bool,
         /// Human-readable host name advertised in the pairing challenge.
         name: String,
         /// Reachable host socket address (`ip:port`) advertised in the pairing challenge.
@@ -673,6 +675,8 @@ pub enum PairAction {
         /// Challenge lifetime in seconds (default: `300`).
         ttl_secs: u64,
     },
+    /// Enable a desktop invitation after comparing the code on both screens.
+    Approve,
     /// Redeem an active pairing code on the host and register the peer in the trust store.
     Accept {
         /// Single-use pairing code to redeem.
@@ -728,6 +732,8 @@ pub struct ConnectCliConfig {
     pub portable: bool,
     /// Persist portable pairing credentials into `config_dir` when `--portable` is set.
     pub remember_pairing: bool,
+    /// Read a one-time code from stdin and pair with this session identity.
+    pub pair_code_stdin: bool,
     /// Maximum automatic reconnection window in seconds (default: `120`).
     pub reconnect_window_secs: u64,
     /// Permit explicit loopback target addresses (`127.0.0.1` / `::1`) in addition to Tailscale IPs.
@@ -993,6 +999,9 @@ VERIFY-MACOS OPTIONS:\n\
 MVP CLI OPTIONS (`devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, `verify-mvp`):\n\
     --config-dir <dir>                               Override Quickmote configuration directory\n\
     --portable                                       Ephemeral portable mode (zero files persisted)\n\
+    --require-approval                              Generate a locked host invitation (pair)\n\
+    --approve-stdin                                 Activate the matching locked invitation (pair)\n\
+    --pair-code-stdin                                Pair a portable client and stream using one identity\n\
     --remember-pairing                               Persist credentials when using --portable connect\n\
     --reconnect-window-secs <u64>                    Auto-reconnection window in seconds (default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
@@ -1898,6 +1907,8 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut peer_fp: Option<DeviceFingerprint> = None;
     let mut permissions: Option<DevicePermissions> = None;
     let mut remote_addr: Option<SocketAddr> = None;
+    let mut require_approval = false;
+    let mut approve = false;
     let mut remote_code: Option<String> = None;
     let mut expected_fp: Option<CertificateFingerprint> = None;
     let mut favorite = false;
@@ -1932,6 +1943,8 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
                 ttl_secs = Some(parse_positive_u64(val, "--ttl-secs")?);
             }
             "--portable" => portable = true,
+            "--require-approval" => require_approval = true,
+            "--approve-stdin" => approve = true,
             "--accept-code" => {
                 let val = next_value(args, &mut idx, "--accept-code")?;
                 if val.trim().is_empty() {
@@ -1992,7 +2005,31 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
         idx += 1;
     }
 
-    let action = if let Some(remote_addr) = remote_addr {
+    if (require_approval || approve) && (remote_addr.is_some() || accept_code.is_some() || portable)
+    {
+        return Err(M2Error::Cli(
+            "approval requires a persistent host invitation".into(),
+        ));
+    }
+    let action = if approve {
+        if require_approval
+            || name.is_some()
+            || addr.is_some()
+            || ttl_secs.is_some()
+            || remote_code.is_some()
+            || peer_name.is_some()
+            || peer_fp.is_some()
+            || permissions.is_some()
+            || expected_fp.is_some()
+            || favorite
+            || allow_loopback
+        {
+            return Err(M2Error::Cli(
+                "unexpected arguments for --approve-stdin".into(),
+            ));
+        }
+        PairAction::Approve
+    } else if let Some(remote_addr) = remote_addr {
         if accept_code.is_some() || addr.is_some() || ttl_secs.is_some() || peer_fp.is_some() {
             return Err(M2Error::Cli(
                 "`--remote` cannot be combined with `--accept-code`, `--addr`, `--ttl-secs`, or `--peer-fingerprint`"
@@ -2052,6 +2089,7 @@ fn parse_pair_args(args: &[String]) -> Result<CliAction, M2Error> {
             ));
         }
         PairAction::Generate {
+            require_approval,
             name: name.unwrap_or_else(default_local_device_name),
             addr: addr.unwrap_or_else(|| "127.0.0.1:4433".to_string()),
             ttl_secs: ttl_secs.unwrap_or(DEFAULT_PAIRING_TTL_SECS),
@@ -2071,6 +2109,7 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut config_dir: Option<PathBuf> = None;
     let mut portable = false;
     let mut remember_pairing = false;
+    let mut pair_code_stdin = false;
     let mut reconnect_window_secs = DEFAULT_RECONNECT_WINDOW.as_secs();
     let mut allow_loopback = false;
     let mut fingerprint: Option<CertificateFingerprint> = None;
@@ -2095,6 +2134,7 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
             }
             "--portable" => portable = true,
             "--remember-pairing" => remember_pairing = true,
+            "--pair-code-stdin" => pair_code_stdin = true,
             "--reconnect-window-secs" => {
                 let val = next_value(args, &mut idx, "--reconnect-window-secs")?;
                 reconnect_window_secs = parse_u64(val, "--reconnect-window-secs")?;
@@ -2194,7 +2234,14 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
         )
     })?;
 
+    if pair_code_stdin && (!portable || remember_pairing || target.parse::<SocketAddr>().is_err()) {
+        return Err(M2Error::Cli(
+            "--pair-code-stdin requires a portable ip:port session without --remember-pairing"
+                .into(),
+        ));
+    }
     Ok(CliAction::Connect(ConnectCliConfig {
+        pair_code_stdin,
         target,
         config_dir,
         portable,

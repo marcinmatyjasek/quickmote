@@ -18,6 +18,12 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         super.init()
     }
 
+    static func isLoginLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+            == OSType(keyAELaunchedAsLogInItem)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         setupApplicationMenu()
@@ -25,12 +31,13 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         setupMainWindow()
         observeStoreForMenuUpdates()
 
-        store.startAutoRefresh()
-        showMainWindow()
+        let login = Self.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent)
+        store.startAutoRefresh(atLogin: login)
+        if !login { showMainWindow() }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        store.refreshPermissions()
+        store.refreshAll(silent: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -110,7 +117,7 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             .store(in: &cancellables)
 
-        store.$activeSessionIds
+        store.$activeSessionIds.combineLatest(store.$waiting)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.rebuildStatusBarMenu()
@@ -180,7 +187,7 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         )
         toggleHostItem.target = self
         toggleHostItem.state = store.hostState.isRunning ? .on : .off
-        menu.addItem(toggleHostItem)
+        if !store.guest { menu.addItem(toggleHostItem) }
 
         menu.addItem(.separator())
 
@@ -266,7 +273,7 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
     private func makeDeviceMenuItem(device: DeviceEntry, strings s: AppStrings) -> NSMenuItem {
         let active = store.isConnected(deviceId: device.deviceId)
-        let actionWord = active ? s.disconnect : s.connect
+        let actionWord = active ? (store.waiting[device.deviceId] == nil ? s.disconnect : s.cancel) : s.connect
         let indicator = active ? "●" : (device.online ? "●" : "○")
         let title = "\(indicator) \(device.name) — \(actionWord)"
         let item = NSMenuItem(

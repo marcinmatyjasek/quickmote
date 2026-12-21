@@ -14,9 +14,12 @@ fn s(items: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn readme_session_and_benchmark_examples_parse_without_running_them() {
+fn developer_guide_session_and_benchmark_examples_parse_without_running_them() {
     let mut commands = std::collections::BTreeSet::new();
-    for line in include_str!("../../../README.md").lines() {
+    let readme = include_str!("../../../README.md");
+    assert!(readme.contains("(docs/development.md)"));
+    assert!(!readme.contains("cargo run"));
+    for line in include_str!("../../../docs/development.md").lines() {
         for command in line.split(" && ") {
             let Some((_, args)) = command.split_once("-p quickmote-m2 -- ") else {
                 continue;
@@ -45,7 +48,7 @@ fn readme_session_and_benchmark_examples_parse_without_running_them() {
     ] {
         assert!(
             commands.contains(required),
-            "missing README example for {required}"
+            "missing developer guide example for {required}"
         );
     }
 }

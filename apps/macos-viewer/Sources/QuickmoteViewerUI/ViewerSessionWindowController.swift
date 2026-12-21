@@ -27,6 +27,10 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
 
     private static let touchpadScrollSuppressionTailNs: UInt64 = 220_000_000
 
+    public func onNextFrame(_ callback: @escaping () -> Void) {
+        state.onNextFrame = callback
+    }
+
     let state: ViewerState
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -48,6 +52,10 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     /// Invoked once when the viewer window closes.
     public var onWindowClosed: (() -> Void)?
     public var onGesturePermissionChanged: (() -> Void)?
+
+    public var captureGestures = true {
+        didSet { refreshGestureCapture() }
+    }
 
     public var missingGesturePermission: GesturePermission? {
         state.gestureInterception.missingPermission
@@ -273,7 +281,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     }
 
     func handleTrackpadTouches(_ touches: [RawTrackpadTouch]) {
-        guard state.inputEnabled, state.inputCaptureActive else { return }
+        guard captureGestures, state.inputEnabled, state.inputCaptureActive else { return }
         guard state.touchpadPassthroughEnabled else {
             if let swipe = swipeRecognizer.update(touches) {
                 lastRawSwipeNs = DispatchTime.now().uptimeNanoseconds
@@ -298,7 +306,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     public func refreshGestureCapture() {
         let previous = state.gestureInterception
         let next: GestureInterceptionState
-        let wantsCapture = !didCleanup && window != nil && state.inputEnabled && state.inputCaptureActive
+        let wantsCapture = captureGestures && !didCleanup && window != nil && state.inputEnabled && state.inputCaptureActive
         if wantsCapture {
             next = .probe(
                 accessibilityGranted: AXIsProcessTrusted(),
@@ -489,7 +497,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     }
 
     private func handleTrackpadGestureEvent(_ event: NSEvent) -> NSEvent? {
-        guard state.inputEnabled, state.inputCaptureActive else {
+        guard captureGestures, state.inputEnabled, state.inputCaptureActive else {
             return event
         }
         guard isEventTargetedAtThisViewerWindow(event) else {
@@ -577,7 +585,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         guard isEventTargetedAtThisViewerWindow(event) else {
             return event
         }
-        if state.touchpadPassthroughEnabled && event.hasPreciseScrollingDeltas {
+        if captureGestures && state.touchpadPassthroughEnabled && event.hasPreciseScrollingDeltas {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let withinTail = lastMultitouchActiveNs != 0
                 && (nowNs &- lastMultitouchActiveNs) <= Self.touchpadScrollSuppressionTailNs

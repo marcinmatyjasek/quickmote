@@ -20,6 +20,7 @@ struct MainWindowView: View {
     @State private var onlineOnly = false
     @FocusState private var searching: Bool
     @State private var showPairingSheet: Bool = false
+    @State private var confirmSharing = false
     @State private var showAddDeviceSheet: Bool = false
     @State private var pairingTargetDevice: DeviceEntry?
     @State private var editingPermissionsDevice: DeviceEntry?
@@ -47,6 +48,14 @@ struct MainWindowView: View {
         .foregroundStyle(Desktop.ink)
         .tint(Desktop.primary)
         .frame(minWidth: 860, minHeight: 600)
+        .alert(store.setup.share, isPresented: $confirmSharing) {
+            Button(s.cancel, role: .cancel) {}
+            Button(store.setup.invite) {
+                store.pairedPeer = nil
+                store.setHostEnabled(true)
+                showPairingSheet = true
+            }
+        } message: { Text(store.setup.consent) }
         .sheet(isPresented: $showPairingSheet) {
             PairingSheetView(store: store)
         }
@@ -302,12 +311,13 @@ struct MainWindowView: View {
             if let fp = store.hostState.fingerprint ?? store.status?.fingerprint, !fp.isEmpty {
                 copyRow(s.fingerprintLabel, s.fingerprintLabel, fp)
             }
-            Button { showPairingSheet = true } label: {
+            Button { confirmSharing = true } label: {
                 Label(s.pairingCode, systemImage: "qrcode")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DesktopButton(.secondary))
         }
+        .disabled(store.guest)
         .padding(14)
         .desktopPanel()
     }
@@ -367,10 +377,45 @@ struct MainWindowView: View {
         .padding(.bottom, 20)
     }
 
+    @ViewBuilder private var setupActions: some View {
+        let copy = store.setup
+        let network = store.status?.tailscale
+        if store.needsSetup || (network?.available == false && !store.settings.allowLoopback) {
+            VStack(alignment: .leading, spacing: 9) {
+                Text(store.needsSetup ? copy.welcome : copy.networkStart).font(.headline)
+                Text(copy.intro).font(.callout).foregroundStyle(Desktop.muted)
+                HStack {
+                    if let network, !network.available && !store.settings.allowLoopback {
+                        if network.status == "needs_approval" {
+                            Text(copy.networkHelp(network.status))
+                        } else {
+                            Button(copy.networkHelp(network.status)) {
+                                let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "io.tailscale.ipn.macos")
+                                    ?? URL(fileURLWithPath: "/Applications/Tailscale.app")
+                                if !NSWorkspace.shared.open(url) {
+                                    NSWorkspace.shared.open(URL(string: "https://tailscale.com/download")!)
+                                }
+                            }.buttonStyle(DesktopButton(.primary))
+                        }
+                        Button(copy.retry) { store.refreshAll() }.buttonStyle(DesktopButton(.secondary))
+                    } else {
+                        Button(copy.join) { showAddDeviceSheet = true }.buttonStyle(DesktopButton(.primary))
+                        if !store.guest {
+                            Button(copy.share) { confirmSharing = true }.buttonStyle(DesktopButton(.secondary))
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14).desktopPanel()
+            .padding(.horizontal, 28).padding(.bottom, 14)
+        }
+    }
+
     private var devicesPane: some View {
         let groups = DeviceGroups(devices: store.devices, query: searchQuery,
                                   onlineOnly: onlineOnly, sessions: store.activeSessionIds)
         return VStack(spacing: 0) {
+            setupActions
             HStack(spacing: 12) {
                 HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass").foregroundStyle(Desktop.muted)
@@ -421,7 +466,8 @@ struct MainWindowView: View {
                     ForEach(items) { device in
                         if device.id != first.id { Desktop.line.frame(height: 1) }
                         DeviceRowView(
-                            device: device, isConnected: store.isConnected(deviceId: device.id), s: s,
+                            device: device, isConnected: store.isConnected(deviceId: device.id),
+                            waiting: store.waiting[device.id]?.label(store.setup), networkOnly: store.setup.networkOnly, s: s,
                             onConnect: { store.connect(to: device) },
                             onDisconnect: { store.disconnect(deviceId: device.id) },
                             onPair: { pairingTargetDevice = device },

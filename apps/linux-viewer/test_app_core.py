@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+from unittest.mock import patch
 import os
 from pathlib import Path
 import stat
@@ -12,6 +14,8 @@ import tempfile
 import unittest
 
 import app_core
+
+
 from app_core import (
     AppCliConfig,
     AppCoreError,
@@ -544,6 +548,16 @@ class TestAppSettingsPersistence(unittest.TestCase):
 
 class TestAppLocalization(unittest.TestCase):
     """Tests for complete English and Polish UI string dictionaries."""
+
+    def test_login_settings_failure_explains_retry(self):
+        for lang, action in (("en", "try again"), ("pl", "spróbuj ponownie")):
+            self.assertIn(action, AppLocalization.for_language(lang).t("loginFailed"))
+
+    def test_missing_engine_offers_package_repair(self):
+        for lang, action in (("en", "Reinstall Quickmote"), ("pl", "Zainstaluj Quickmote ponownie")):
+            message = AppLocalization.for_language(lang).t("status_bar_binary_missing")
+            self.assertIn(action, message)
+            self.assertNotIn("cargo", message)
 
     def test_en_and_pl_have_identical_non_empty_keys(self) -> None:
         en = AppLocalization.for_language("en")
@@ -1086,6 +1100,90 @@ class TestAppCliAndSelfTest(unittest.TestCase):
         proxy = ev.TouchpadCaptureStatus(mode="uinput-proxy", device_name="ELAN Touchpad")
         self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("en", proxy))
         self.assertIn("uinput-proxy", app_core.format_app_touchpad_status("pl", proxy))
+
+
+class SessionProgressTests(unittest.TestCase):
+    def test_setup_actions_for_login_and_stopped_are_distinct(self):
+        loc = AppLocalization.for_language("en")
+        self.assertIn("sign in", loc.t("loginHelp").lower())
+        self.assertIn("connect", loc.t("connectHelp").lower())
+
+    def test_invitation_starts_locked(self):
+        args = CliCommandBuilder("quickmote-m2").pair_generate_cmd("Office", "192.0.2.1:4433", require_approval=True)
+        self.assertIn("--require-approval", args)
+
+    def test_wait_for_presentation_and_show_retry_window(self):
+        parse = app_core.session_progress
+        self.assertIsNone(parse("QUICKMOTE_CLIENT_EVENT negotiated input=true"))
+        self.assertEqual(parse("QUICKMOTE_CLIENT_EVENT ready input=false"), ("viewOnly", None))
+        self.assertEqual(parse("QUICKMOTE_CLIENT_EVENT ready input=true"), ("desktopReady", None))
+        self.assertEqual(parse("QUICKMOTE_CLIENT_EVENT presented"), ("status_active", None))
+        self.assertEqual(parse("QUICKMOTE_CLIENT_EVENT retry remaining_secs=17"), ("reconnecting", 17))
+        self.assertIsNone(parse("QUICKMOTE_CLIENT_EVENT retry remaining_secs=-1"))
+
+
+class NetworkSetupTests(unittest.TestCase):
+    def test_connect_opens_only_the_official_login_and_handles_cancellation(self):
+        login = "https://login.tailscale.com/a/example"
+        opened = []
+        with patch("subprocess.Popen") as start:
+            process = start.return_value.__enter__.return_value
+            process.stderr = io.StringIO(
+                "https://login.tailscale.com.invalid/a/test\nhttps://example.org\n"
+                f"\t{login}\n"
+            )
+            process.wait.return_value = 0
+            self.assertTrue(app_core.connect_tailscale(opened.append))
+            self.assertEqual(opened, [login])
+            self.assertEqual(start.call_args.args[0],
+                             ["/usr/bin/pkexec", "/usr/bin/tailscale", "up", "--timeout=2m"])
+            process.stderr = io.StringIO("")
+            process.wait.return_value = 126
+            self.assertFalse(app_core.connect_tailscale(opened.append))
+            self.assertEqual(opened, [login])
+
+    def test_download_latest_stable_package_for_the_local_desktop(self):
+        for distro, release, arch in (("ubuntu", "noble", "amd64"), ("debian", "bookworm", "arm64")):
+            index = (
+                f"Filename: pool/tailscale_1.100.2_{arch}.deb\n"
+                f"Filename: pool/tailscale_1.99.1_{arch}.deb\n"
+                "Filename: pool/tailscale_2.0.0_386.deb\n"
+                "Filename: https://example.invalid/another.deb\n"
+            )
+            with patch("urllib.request.urlopen", return_value=io.BytesIO(index.encode())) as request:
+                url = app_core.tailscale_download(distro, release, arch)
+            root = f"https://pkgs.tailscale.com/stable/{distro}"
+            self.assertEqual(request.call_args.args[0], f"{root}/dists/{release}/main/binary-{arch}/Packages")
+            self.assertEqual(url, f"{root}/pool/tailscale_1.100.2_{arch}.deb")
+        with patch("urllib.request.urlopen", side_effect=TimeoutError):
+            self.assertEqual(app_core.tailscale_download("ubuntu", "noble", "amd64"),
+                             "https://tailscale.com/download/linux")
+
+
+class LoginSetupTests(unittest.TestCase):
+    def test_explicit_login_sharing_can_be_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            self.assertFalse(app_core.login_sharing(directory))
+            app_core.set_login_sharing(directory, True)
+            self.assertTrue(app_core.login_sharing(directory))
+            entry = (directory / "quickmote.desktop").read_text()
+            self.assertIn("Exec=/usr/bin/quickmote --share-at-login", entry)
+            app_core.set_login_sharing(directory, False)
+            self.assertFalse(app_core.login_sharing(directory))
+            self.assertEqual(list(directory.iterdir()), [])
+
+
+class PortableSessionTests(unittest.TestCase):
+    def test_guest_pairing_keeps_the_pin_for_one_in_memory_session(self):
+        from app_core import CliCommandBuilder
+        cmd = CliCommandBuilder("quickmote-m2").connect_cmd(
+            "192.0.2.1:4433", portable=True, pair_on_connect=True, fingerprint="expected"
+        )
+        self.assertIn("--portable", cmd)
+        self.assertIn("--pair-code-stdin", cmd)
+        self.assertNotIn("--remember-pairing", cmd)
+        self.assertEqual(cmd[cmd.index("--fingerprint") + 1], "expected")
 
 
 if __name__ == "__main__":

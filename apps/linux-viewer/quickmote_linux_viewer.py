@@ -1200,6 +1200,14 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 if gst_decoder is not None:
                     gst_decoder.close()
 
+        _presented = False
+
+        def _present(self, texture: Any) -> None:
+            self._picture.set_paintable(texture)
+            if not self._presented:
+                self._presented = True
+                print("QUICKMOTE_CLIENT_EVENT presented", file=sys.stderr, flush=True)
+
         def _render_current_frame(self) -> None:
             if (
                 self._picture is None
@@ -1230,7 +1238,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     uv_off,
                     color_state_cache=self._nv12_color_states,
                 )
-                self._picture.set_paintable(texture)
+                self._present(texture)
                 return
 
             if (
@@ -1258,7 +1266,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     sub,
                     stride,
                 )
-            self._picture.set_paintable(texture)
+            self._present(texture)
 
         def _sync_view_mode_toolbar(self) -> None:
             is_fit_height = self._viewport.mode == VIEW_MODE_FIT_HEIGHT

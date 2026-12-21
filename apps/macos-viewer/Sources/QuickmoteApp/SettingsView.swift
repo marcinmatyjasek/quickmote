@@ -4,6 +4,10 @@ import SwiftUI
 /// Native macOS preferences pane for language, host streaming, viewer client, and binary paths.
 struct SettingsView: View {
     @ObservedObject var store: QuickmoteStore
+    private var storageLocked: Bool {
+        store.settings.shareAtLogin || store.hostState.isRunning || !store.activeSessionIds.isEmpty
+    }
+
     private var s: AppStrings { store.strings }
 
     private var maxBitrateBinding: Binding<String> {
@@ -41,6 +45,10 @@ struct SettingsView: View {
                 }
 
                 settingsGroup(s.hostSectionTitle) {
+                    Toggle(store.setup.login, isOn: Binding(
+                        get: { store.settings.shareAtLogin }, set: store.setLoginSharing
+                    )).disabled(store.settings.portableMode)
+                    Text(store.setup.startHelp).font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Text(s.hostPortLabel)
                         Spacer()
@@ -138,6 +146,7 @@ struct SettingsView: View {
                         .fixedSize()
                     }
 
+                    Toggle(store.setup.gestures, isOn: $store.settings.captureGestures)
                     Toggle(isOn: $store.settings.portableMode) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(s.portableModeLabel)
@@ -148,10 +157,12 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
+                    .disabled(storageLocked)
                     if store.settings.portableMode {
                         Toggle(isOn: $store.settings.rememberPairing) {
                             Text(s.rememberPairingLabel).frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .disabled(storageLocked)
                     }
 
                     Toggle(isOn: $store.settings.allowLoopback) {
