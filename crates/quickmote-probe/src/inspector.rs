@@ -124,7 +124,15 @@ impl SystemInspector for LiveSystemInspector {
     }
 
     fn run_command(&self, program: &str, args: &[&str]) -> CommandResult {
-        match Command::new(program).args(args).output() {
+        let mut command = Command::new(program);
+        command.args(args);
+        if program == "tailscale"
+            || program.ends_with("/tailscale")
+            || program.ends_with("/Tailscale")
+        {
+            command.env("TAILSCALE_BE_CLI", "1");
+        }
+        match command.output() {
             Ok(output) => CommandResult::Ok(CommandOutput {
                 status_code: output.status.code(),
                 success: output.status.success(),

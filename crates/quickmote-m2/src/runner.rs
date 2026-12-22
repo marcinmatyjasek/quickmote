@@ -1881,6 +1881,7 @@ pub fn resolve_network_path_label(remote: SocketAddr, tailscale_direct: Option<b
 fn run_tailscale_status_json() -> Option<String> {
     let run_cmd = |program: &str| {
         Command::new(program)
+            .env("TAILSCALE_BE_CLI", "1")
             .args(["status", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

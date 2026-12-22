@@ -799,6 +799,33 @@ public enum AppLaunchMode {
     }
 }
 
+/// Parses output from `tailscale ip -4`, rejecting non-IP messages such as macOS GUI-mode errors.
+public enum TailscaleOutputParser {
+    /// Returns the first valid dotted-quad IPv4 address found in `stdout`, if any.
+    public static func firstIPv4(in stdout: String) -> String? {
+        for rawLine in stdout.split(whereSeparator: \.isNewline) {
+            let candidate = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIPv4Address(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` when `value` is a canonical dotted-quad IPv4 address (`0.0.0.0`–`255.255.255.255`).
+    public static func isIPv4Address(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return false }
+            guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+            if part.count > 1 && part.first == "0" { return false }
+            guard UInt8(part) != nil else { return false }
+        }
+        return true
+    }
+}
+
 /// Shared rules with the GTK device browser. A live session stays reachable
 /// even if a subsequent discovery snapshot lists the peer as offline.
 public struct DeviceGroups {

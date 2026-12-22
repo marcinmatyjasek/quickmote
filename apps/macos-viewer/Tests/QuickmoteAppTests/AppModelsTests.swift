@@ -423,4 +423,21 @@ final class AppModelsTests: XCTestCase {
             ["--lang", "pl", "--title", "Linux"]
         )
     }
+
+    func testTailscaleOutputParserExtractsValidIPv4AndRejectsGuiErrorText() {
+        XCTAssertEqual(TailscaleOutputParser.firstIPv4(in: "100.64.0.1\n"), "100.64.0.1")
+        XCTAssertEqual(
+            TailscaleOutputParser.firstIPv4(in: "Warning: client version mismatch\n  100.127.255.254  \n"),
+            "100.127.255.254"
+        )
+        XCTAssertNil(
+            TailscaleOutputParser.firstIPv4(
+                in: "The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running.\n"
+            )
+        )
+        XCTAssertNil(TailscaleOutputParser.firstIPv4(in: "fd7a:115c:a1e0::1\n"))
+        XCTAssertNil(TailscaleOutputParser.firstIPv4(in: "100.64.0.999\n"))
+        XCTAssertNil(TailscaleOutputParser.firstIPv4(in: "100.064.0.1\n"))
+        XCTAssertNil(TailscaleOutputParser.firstIPv4(in: ""))
+    }
 }
