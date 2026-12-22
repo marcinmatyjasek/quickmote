@@ -88,3 +88,53 @@ struct DesktopChoice: View {
         .background(Desktop.hover, in: RoundedRectangle(cornerRadius: 9))
     }
 }
+
+/// A neutral pop-up selector styled to match the desktop palette instead of inheriting accent tint.
+struct DesktopDropdown<SelectionValue: Hashable>: View {
+    let title: String
+    @Binding var selection: SelectionValue
+    let options: [(value: SelectionValue, label: String)]
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    private var selectedLabel: String {
+        options.first(where: { $0.value == selection })?.label ?? ""
+    }
+
+    var body: some View {
+        Menu {
+            Picker(title, selection: $selection) {
+                ForEach(options.indices, id: \.self) { index in
+                    Text(options[index].label).tag(options[index].value)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            HStack(spacing: 8) {
+                Text(selectedLabel)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(enabled ? Desktop.ink : Desktop.muted)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Desktop.muted)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(enabled ? Desktop.hover : Desktop.sidebar)
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Desktop.line))
+            .overlay(Desktop.ink.opacity(hovered && enabled ? 0.06 : 0))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .tint(Desktop.ink)
+        .fixedSize()
+        .onHover { hovered = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(selectedLabel)
+    }
+}

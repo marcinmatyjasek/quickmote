@@ -85,6 +85,63 @@ final class DesktopTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSettingsDropdownsStayNeutralUnderPrimaryTint() async throws {
+        _ = NSApplication.shared
+        for appearanceName in [NSAppearance.Name.darkAqua, .aqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: appearanceName))
+            var selected = CursorMode.embedded
+            let view = ZStack {
+                Desktop.surface
+                DesktopDropdown(
+                    title: "Cursor",
+                    selection: Binding(get: { selected }, set: { selected = $0 }),
+                    options: [
+                        (.local, "Local"),
+                        (.embedded, "Embedded in video stream"),
+                    ]
+                )
+            }
+            .foregroundStyle(Desktop.ink)
+            .tint(Desktop.primary)
+            .frame(width: 280, height: 60)
+
+            let root = NSHostingView(rootView: view)
+            let size = NSSize(width: 280, height: 60)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = appearance
+            root.appearance = appearance
+            window.contentView = root
+            window.setContentSize(size)
+            root.layoutSubtreeIfNeeded()
+
+            let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+            root.cacheDisplay(in: root.bounds, to: bitmap)
+
+            let scale = bitmap.pixelsWide / Int(size.width)
+            func luminance(_ color: NSColor) -> CGFloat {
+                0.2126 * color.redComponent + 0.7152 * color.greenComponent + 0.0722 * color.blueComponent
+            }
+
+            // Sample across the dropdown pill and verify neutral styling with strong text contrast.
+            var maxBlueDelta: CGFloat = 0
+            var minLuminance: CGFloat = 1
+            var maxLuminance: CGFloat = 0
+            for y in stride(from: 18, to: 42, by: 2) {
+                for x in stride(from: 40, to: 240, by: 2) {
+                    let color = try XCTUnwrap(bitmap.colorAt(x: x * scale, y: y * scale)?.usingColorSpace(.sRGB))
+                    maxBlueDelta = max(maxBlueDelta, color.blueComponent - color.redComponent)
+                    let lum = luminance(color)
+                    minLuminance = min(minLuminance, lum)
+                    maxLuminance = max(maxLuminance, lum)
+                }
+            }
+            XCTAssertLessThan(maxBlueDelta, 0.15, "Dropdown should not inherit blue primary tint in \(appearanceName.rawValue)")
+            XCTAssertGreaterThan(maxLuminance - minLuminance, 0.45, "Dropdown text should keep strong contrast in \(appearanceName.rawValue)")
+        }
+    }
+
     func testDeviceFiltersPreserveLiveSessionsAndSearchFields() {
         let live = DeviceEntry(deviceId: "test", name: "Łódź", address: "192.0.2.1:4433",
                                paired: true, favorite: true, online: false, connectionType: "relayed",

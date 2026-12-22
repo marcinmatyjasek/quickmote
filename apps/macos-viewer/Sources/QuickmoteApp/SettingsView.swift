@@ -79,39 +79,45 @@ struct SettingsView: View {
                     HStack {
                         Text(s.cursorModeLabel)
                         Spacer()
-                        Picker(s.cursorModeLabel, selection: $store.settings.cursorMode) {
-                            Text(s.cursorLocal).tag(CursorMode.local)
-                            Text(s.cursorEmbedded).tag(CursorMode.embedded)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        DesktopDropdown(
+                            title: s.cursorModeLabel,
+                            selection: $store.settings.cursorMode,
+                            options: [
+                                (.local, s.cursorLocal),
+                                (.embedded, s.cursorEmbedded),
+                            ]
+                        )
                     }
 
                     HStack {
                         Text(s.qualityProfileLabel)
                         Spacer()
-                        Picker(s.qualityProfileLabel, selection: $store.settings.qualityProfile) {
-                            Text(s.qualityProfileAuto).tag(QualityProfileChoice.auto)
-                            Text(s.qualityProfileCoding).tag(QualityProfileChoice.coding)
-                            Text(s.qualityProfileBalanced).tag(QualityProfileChoice.balanced)
-                            Text(s.qualityProfileUltraLowLatency).tag(QualityProfileChoice.ultraLowLatency)
-                            Text(s.qualityProfileMaxQuality).tag(QualityProfileChoice.maxQuality)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        DesktopDropdown(
+                            title: s.qualityProfileLabel,
+                            selection: $store.settings.qualityProfile,
+                            options: [
+                                (.auto, s.qualityProfileAuto),
+                                (.coding, s.qualityProfileCoding),
+                                (.balanced, s.qualityProfileBalanced),
+                                (.ultraLowLatency, s.qualityProfileUltraLowLatency),
+                                (.maxQuality, s.qualityProfileMaxQuality),
+                            ]
+                        )
                     }
 
                     HStack {
                         Text(s.resolutionScaleLabel)
                         Spacer()
-                        Picker(s.resolutionScaleLabel, selection: $store.settings.resolutionScale) {
-                            Text(s.resolutionScaleAuto).tag(ResolutionScaleChoice.auto)
-                            Text(s.resolutionScaleNative).tag(ResolutionScaleChoice.native)
-                            Text(s.resolutionScale75).tag(ResolutionScaleChoice.scale75)
-                            Text(s.resolutionScale50).tag(ResolutionScaleChoice.scale50)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        DesktopDropdown(
+                            title: s.resolutionScaleLabel,
+                            selection: $store.settings.resolutionScale,
+                            options: [
+                                (.auto, s.resolutionScaleAuto),
+                                (.native, s.resolutionScaleNative),
+                                (.scale75, s.resolutionScale75),
+                                (.scale50, s.resolutionScale50),
+                            ]
+                        )
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -138,12 +144,14 @@ struct SettingsView: View {
                     HStack {
                         Text(s.inputModeLabel)
                         Spacer()
-                        Picker(s.inputModeLabel, selection: $store.settings.inputMode) {
-                            Text(s.inputAutoTranslate).tag(InputMode.autoTranslate)
-                            Text(s.inputPhysical).tag(InputMode.physical)
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        DesktopDropdown(
+                            title: s.inputModeLabel,
+                            selection: $store.settings.inputMode,
+                            options: [
+                                (.autoTranslate, s.inputAutoTranslate),
+                                (.physical, s.inputPhysical),
+                            ]
+                        )
                     }
 
                     Toggle(store.setup.gestures, isOn: $store.settings.captureGestures)
