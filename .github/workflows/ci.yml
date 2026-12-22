@@ -114,21 +114,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test Rust and pairing on Apple silicon
+      - name: Test Swift, viewer and capture
+        working-directory: apps/macos-viewer
         run: |
           test "$(uname -m)" = arm64
+          swift test
+          swift build
+          .build/debug/QuickmoteViewer --self-test
+          .build/debug/QuickmoteMacCapture --self-test
+      - name: Test Rust and pairing on Apple silicon
+        run: |
           command -v ffmpeg || brew install ffmpeg
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --release --workspace --locked -- --test-threads=1
           cargo build --locked -p quickmote-m2
           python3 -m unittest scripts.test_setup
-      - name: Test Swift, viewer and capture
-        working-directory: apps/macos-viewer
-        run: |
-          swift test
-          swift build
-          .build/debug/QuickmoteViewer --self-test
-          .build/debug/QuickmoteMacCapture --self-test
       - name: Build and verify an ad hoc test image
         env:
           QUICKMOTE_CODESIGN_IDENTITY: '-'
