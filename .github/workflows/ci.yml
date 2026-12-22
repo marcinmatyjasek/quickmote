@@ -105,55 +105,14 @@ jobs:
           overwrite: true
           retention-days: 7
 
-  mac:
-    name: macOS
-    needs: version
-    runs-on: macos-15
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test Swift, viewer and capture
-        working-directory: apps/macos-viewer
-        run: |
-          test "$(uname -m)" = arm64
-          swift test
-          swift build
-          .build/debug/QuickmoteViewer --self-test
-          .build/debug/QuickmoteMacCapture --self-test
-      - name: Test Rust and pairing on Apple silicon
-        run: |
-          command -v ffmpeg || brew install ffmpeg
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --release --workspace --locked -- --test-threads=1
-          cargo build --locked -p quickmote-m2
-          python3 -m unittest scripts.test_setup
-      - name: Build and verify an ad hoc test image
-        env:
-          QUICKMOTE_CODESIGN_IDENTITY: '-'
-          QUICKMOTE_EXPECTED_VERSION: ${{ needs.version.outputs.version }}
-          QUICKMOTE_BUILD_NUMBER: ${{ github.run_number }}
-        run: |
-          scripts/build-dmg.sh
-          scripts/test-package.sh dist/Quickmote.dmg
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
-        with:
-          name: macos-arm64
-          path: dist/Quickmote.dmg
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
   required:
     name: ci-check
     if: always()
-    needs: [version, linux, mac]
+    needs: [version, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require every test job to succeed
         env:
           RESULTS: ${{ toJSON(needs.*.result) }}
-        run: jq -e 'length == 3 and all(. == "success")' <<< "$RESULTS"
+        run: jq -e 'length == 2 and all(. == "success")' <<< "$RESULTS"

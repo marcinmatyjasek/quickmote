@@ -9,6 +9,7 @@
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --release --workspace --locked -- --test-threads=1`
+- [ ] `./scripts/verify-macos.sh` (on Apple silicon when changing macOS, Swift, or shared Rust code; add `--dmg` to also verify the disk image)
 
 ## Checklist
 

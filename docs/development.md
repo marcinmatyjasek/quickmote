@@ -50,7 +50,7 @@ cargo run --release -p quickmote-m2 -- status --json && cargo run --release -p q
 
 ### Run tests, capture checks, and benchmarks
 
-Install FFmpeg for live codec benchmarks. For pairing tests, run `cargo build -p quickmote-m2` and `python3 -m unittest scripts.test_setup`. Set `QUICKMOTE_PREVIOUS_BIN` to an older binary to test both upgrade directions.
+Install FFmpeg for live codec benchmarks. On Apple silicon, run `./scripts/verify-macos.sh` before pushing (or `./scripts/verify-macos.sh --dmg` to also build and test an isolated DMG). For pairing tests, run `cargo build -p quickmote-m2` and `python3 -m unittest scripts.test_setup`. Set `QUICKMOTE_PREVIOUS_BIN` to an older binary to test both upgrade directions.
 
 ```sh
 cargo fmt --all -- --check

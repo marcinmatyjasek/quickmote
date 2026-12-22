@@ -6,7 +6,7 @@ set -euo pipefail
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 1
 tag="v$VERSION"
 cd packages
-assets=(Quickmote.dmg quickmote-amd64.deb)
+assets=(quickmote-amd64.deb)
 for asset in "${assets[@]}"; do
     [[ -s "$asset" && -f "$asset" && ! -L "$asset" ]] || exit 1
 done
@@ -28,11 +28,11 @@ if [[ "$match" != "[]" ]]; then
         length == 1 and (.[0] |
         (if .draft then .target_commitish == $sha else $existing == $sha end) and
         ([.assets[] | select(.state == "uploaded") | .name] |
-          contains(["Quickmote.dmg", "quickmote-amd64.deb", "SHA256SUMS"])))' <<< "$match"
+          contains(["quickmote-amd64.deb", "SHA256SUMS"])))' <<< "$match"
     exit 0
 fi
 
 gh release create "$tag" --draft --generate-notes --target "$GITHUB_SHA" \
     --title "Quickmote $VERSION" \
-    --notes "Test builds for $GITHUB_SHA. The macOS image is ad hoc signed and has not been notarized. The Debian package is unsigned. Review signing and regenerate checksums before public distribution." \
+    --notes "Test Linux build for $GITHUB_SHA. The Debian package is unsigned. Build, sign, and notarize Quickmote.dmg locally on macOS, review Linux signing, attach the signed installers, and regenerate SHA256SUMS before public distribution." \
     "${assets[@]}" SHA256SUMS
