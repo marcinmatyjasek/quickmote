@@ -68,11 +68,11 @@ fn sample_messages() -> Vec<ControlMessage> {
             last_good_sequence: Some(0),
         },
         ControlMessage::Ping {
-            nonce: 0x0123_4567_89AB_CDEF,
+            probe_id: 0x0123_4567_89AB_CDEF,
             sent_at_us: 1_234_567_890,
         },
         ControlMessage::Pong {
-            nonce: 0x0123_4567_89AB_CDEF,
+            probe_id: 0x0123_4567_89AB_CDEF,
             echoed_sent_at_us: 1_234_567_890,
         },
         ControlMessage::SessionEnd {

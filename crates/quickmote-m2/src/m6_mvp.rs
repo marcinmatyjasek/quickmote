@@ -75,8 +75,8 @@ const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacO
 /// Active local session entry recorded in `sessions.json` for `status` and `disconnect`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSessionRecord {
-    /// Unique local session identifier.
-    pub session_id: String,
+    /// Unique local registry record identifier (serialized as JSON `session_id`).
+    pub record_id: String,
     /// User-supplied target name, device ID, or address.
     pub target: String,
     /// Paired device identifier when connected to a known paired device.
@@ -124,7 +124,7 @@ impl ActiveSessionRegistry {
     ///
     /// Returns [`M2Error`] if atomic file persistence fails.
     pub fn register(&mut self, record: ActiveSessionRecord) -> Result<(), M2Error> {
-        self.sessions.retain(|s| s.session_id != record.session_id);
+        self.sessions.retain(|s| s.record_id != record.record_id);
         self.sessions.push(record);
         self.persist()
     }
@@ -147,14 +147,14 @@ impl ActiveSessionRegistry {
         Ok(pruned)
     }
 
-    /// Removes a specific active session by `session_id` if present.
+    /// Removes a specific active session by its local registry `record_id` if present.
     ///
     /// # Errors
     ///
     /// Returns [`M2Error`] if persisting the updated registry fails.
-    pub fn remove_by_id(&mut self, session_id: &str) -> Result<bool, M2Error> {
+    pub fn remove_by_id(&mut self, record_id: &str) -> Result<bool, M2Error> {
         let before = self.sessions.len();
-        self.sessions.retain(|s| s.session_id != session_id);
+        self.sessions.retain(|s| s.record_id != record_id);
         let removed = self.sessions.len() != before;
         if removed {
             self.persist()?;
@@ -195,7 +195,7 @@ impl ActiveSessionRegistry {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| {
-                        s.session_id.eq_ignore_ascii_case(&needle_lower)
+                        s.record_id.eq_ignore_ascii_case(&needle_lower)
                             || s.target.eq_ignore_ascii_case(&needle_lower)
                             || s.address.eq_ignore_ascii_case(&needle_lower)
                             || s.device_id
@@ -1232,7 +1232,7 @@ pub async fn run_connect_cli(
         max_window: Duration::from_secs(config.reconnect_window_secs),
         ..ReconnectPolicy::default()
     });
-    let session_id = next_session_id();
+    let record_id = next_record_id();
     let sessions_path = if persist_files {
         let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
         Some(dir.join(SESSIONS_FILE))
@@ -1309,7 +1309,7 @@ pub async fn run_connect_cli(
                 let mut reg = ActiveSessionRegistry::open(path)?;
                 let _ = reg.prune_stale_with(is_process_alive);
                 reg.register(ActiveSessionRecord {
-                    session_id: session_id.clone(),
+                    record_id: record_id.clone(),
                     target: resolved.display_name.clone(),
                     device_id: resolved.device_id.clone(),
                     address: resolved.socket_addr.to_string(),
@@ -1401,7 +1401,7 @@ pub async fn run_connect_cli(
     if registered_session {
         if let Some(path) = sessions_path {
             if let Ok(mut reg) = ActiveSessionRegistry::open(path) {
-                let _ = reg.remove_by_id(&session_id);
+                let _ = reg.remove_by_id(&record_id);
             }
         }
     }
@@ -1594,7 +1594,7 @@ where
             let _ = writeln!(
                 out,
                 "    \"session_id\": {},",
-                json_quote_raw(&removed.session_id)
+                json_quote_raw(&removed.record_id)
             );
             let _ = writeln!(out, "    \"target\": {},", json_quote_raw(&removed.target));
             match removed.device_id.as_deref() {
@@ -1619,7 +1619,7 @@ where
             let _ = writeln!(
                 out,
                 "Disconnected session {} (target={}, signaled={signaled}); remaining active sessions: {remaining}",
-                removed.session_id, removed.target
+                removed.record_id, removed.target
             );
             Ok(out)
         }
@@ -3223,9 +3223,9 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn next_session_id() -> String {
-    static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
-    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+fn next_record_id() -> String {
+    static RECORD_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = RECORD_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("sess-{}-{}-{seq}", std::process::id(), unix_now_secs())
 }
 
@@ -3611,7 +3611,7 @@ fn serialize_sessions_json(sessions: &[ActiveSessionRecord]) -> String {
             let _ = writeln!(
                 out,
                 "      \"session_id\": {},",
-                json_quote_raw(&s.session_id)
+                json_quote_raw(&s.record_id)
             );
             let _ = writeln!(out, "      \"target\": {},", json_quote_raw(&s.target));
             match s.device_id.as_deref() {
@@ -3646,7 +3646,7 @@ fn parse_sessions_json(raw: &str) -> Result<Vec<ActiveSessionRecord>, M2Error> {
         .ok_or_else(|| M2Error::Cli("sessions JSON missing `sessions`".to_string()))?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let session_id = req_str(item, "session_id")?;
+        let record_id = req_str(item, "session_id")?;
         let target = req_str(item, "target")?;
         let device_id = match item.get("device_id") {
             None | Some(JsonValue::Null) => None,
@@ -3661,7 +3661,7 @@ fn parse_sessions_json(raw: &str) -> Result<Vec<ActiveSessionRecord>, M2Error> {
         let started_at_secs = req_u64(item, "started_at_secs")?;
         let pid = u32::try_from(req_u64(item, "pid")?).unwrap_or(0);
         out.push(ActiveSessionRecord {
-            session_id,
+            record_id,
             target,
             device_id,
             address,
