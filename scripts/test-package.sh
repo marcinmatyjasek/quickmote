@@ -14,7 +14,10 @@ case "$artifact" in
     grep -q '^Exec=/usr/bin/quickmote$' usr/share/applications/quickmote.desktop
     test -e usr/share/quickmote/desktop/Artwork/Quickmote.svg
     test -x usr/bin/quickmote-m2
-    usr/bin/quickmote-m2 --version
+    cli_version="$(usr/bin/quickmote-m2 --version | awk '{print $2}')"
+    deb_version="$(dpkg-deb -f "$artifact" Version)"
+    test -n "$cli_version" && test "$deb_version" = "$cli_version"
+    dpkg-deb -f "$artifact" Maintainer | grep -vq '\.invalid'
     usr/bin/quickmote --self-test
     PYTHONPATH=usr/share/quickmote/linux-viewer /usr/bin/python3 -B - <<'PYTHON'
 from types import SimpleNamespace
@@ -33,7 +36,9 @@ PYTHON
     test -L image/Applications
     codesign --verify --deep --strict image/Quickmote.app
     image/Quickmote.app/Contents/MacOS/Quickmote --self-test
-    image/Quickmote.app/Contents/MacOS/quickmote-m2 --version
+    cli_version="$(image/Quickmote.app/Contents/MacOS/quickmote-m2 --version | awk '{print $2}')"
+    plist_version="$(plutil -extract CFBundleShortVersionString raw image/Quickmote.app/Contents/Info.plist)"
+    test -n "$cli_version" && test "$plist_version" = "$cli_version"
     ;;
   *) exit 2 ;;
 esac
