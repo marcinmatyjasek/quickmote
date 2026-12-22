@@ -91,14 +91,14 @@ pub enum ControlMessage {
     /// Control-stream RTT probe sent by either peer.
     Ping {
         /// Unique probe identifier echoed back in [`ControlMessage::Pong`].
-        nonce: u64,
+        probe_id: u64,
         /// Sender monotonic timestamp in microseconds when the probe was emitted.
         sent_at_us: u64,
     },
-    /// Reply to [`ControlMessage::Ping`] echoing its nonce and sender timestamp.
+    /// Reply to [`ControlMessage::Ping`] echoing its probe identifier and sender timestamp.
     Pong {
-        /// Nonce copied from the originating [`ControlMessage::Ping`].
-        nonce: u64,
+        /// Probe identifier copied from the originating [`ControlMessage::Ping`].
+        probe_id: u64,
         /// Original `sent_at_us` copied from the originating [`ControlMessage::Ping`].
         echoed_sent_at_us: u64,
     },
@@ -229,17 +229,20 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
                 }
             }
         }
-        ControlMessage::Ping { nonce, sent_at_us } => {
+        ControlMessage::Ping {
+            probe_id,
+            sent_at_us,
+        } => {
             payload.push(TAG_PING);
-            payload.extend_from_slice(&nonce.to_be_bytes());
+            payload.extend_from_slice(&probe_id.to_be_bytes());
             payload.extend_from_slice(&sent_at_us.to_be_bytes());
         }
         ControlMessage::Pong {
-            nonce,
+            probe_id,
             echoed_sent_at_us,
         } => {
             payload.push(TAG_PONG);
-            payload.extend_from_slice(&nonce.to_be_bytes());
+            payload.extend_from_slice(&probe_id.to_be_bytes());
             payload.extend_from_slice(&echoed_sent_at_us.to_be_bytes());
         }
         ControlMessage::SessionEnd { reason } => {
@@ -467,15 +470,18 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
             }
         }
         TAG_PING => {
-            let nonce = reader.read_u64()?;
+            let probe_id = reader.read_u64()?;
             let sent_at_us = reader.read_u64()?;
-            ControlMessage::Ping { nonce, sent_at_us }
+            ControlMessage::Ping {
+                probe_id,
+                sent_at_us,
+            }
         }
         TAG_PONG => {
-            let nonce = reader.read_u64()?;
+            let probe_id = reader.read_u64()?;
             let echoed_sent_at_us = reader.read_u64()?;
             ControlMessage::Pong {
-                nonce,
+                probe_id,
                 echoed_sent_at_us,
             }
         }

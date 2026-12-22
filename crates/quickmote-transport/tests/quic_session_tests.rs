@@ -188,7 +188,7 @@ async fn loopback_session_handshake_ping_and_multi_fragment_video_streaming() {
             .handle_control_once()
             .await
             .expect("handle ping");
-        assert_eq!(evt, HostControlEvent::PingReplied { nonce: 42 });
+        assert_eq!(evt, HostControlEvent::PingReplied { probe_id: 42 });
 
         // Stream 3 packets (first and third are multi-fragment)
         let f1 = host_session
@@ -569,14 +569,14 @@ async fn control_stream_helpers_roundtrip_and_reject_invalid_length_prefixes() {
         assert_eq!(
             ping,
             ControlMessage::Ping {
-                nonce: 9,
+                probe_id: 9,
                 sent_at_us: 1234,
             }
         );
         write_control_message(
             &mut send,
             &ControlMessage::Pong {
-                nonce: 9,
+                probe_id: 9,
                 echoed_sent_at_us: 1234,
             },
         )
@@ -623,7 +623,7 @@ async fn control_stream_helpers_roundtrip_and_reject_invalid_length_prefixes() {
     write_control_message(
         &mut send,
         &ControlMessage::Ping {
-            nonce: 9,
+            probe_id: 9,
             sent_at_us: 1234,
         },
     )
@@ -633,7 +633,7 @@ async fn control_stream_helpers_roundtrip_and_reject_invalid_length_prefixes() {
     assert_eq!(
         pong,
         ControlMessage::Pong {
-            nonce: 9,
+            probe_id: 9,
             echoed_sent_at_us: 1234,
         }
     );

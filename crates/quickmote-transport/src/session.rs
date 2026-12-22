@@ -258,8 +258,8 @@ pub struct QuicPairResult {
 pub enum HostControlEvent {
     /// Client sent a `Ping` and the host automatically replied with a matching `Pong`.
     PingReplied {
-        /// Nonce echoed back to the client.
-        nonce: u64,
+        /// Probe identifier echoed back to the client.
+        probe_id: u64,
     },
     /// Client requested an immediate IDR keyframe from the host encoder.
     KeyframeRequested {
@@ -905,13 +905,16 @@ impl HostControlSession {
     /// Returns [`TransportError`] if reading from or replying on the control stream fails.
     pub async fn handle_control_once(&mut self) -> Result<HostControlEvent, TransportError> {
         match self.recv_control_message().await? {
-            ControlMessage::Ping { nonce, sent_at_us } => {
+            ControlMessage::Ping {
+                probe_id,
+                sent_at_us,
+            } => {
                 self.send_control_message(&ControlMessage::Pong {
-                    nonce,
+                    probe_id,
                     echoed_sent_at_us: sent_at_us,
                 })
                 .await?;
-                Ok(HostControlEvent::PingReplied { nonce })
+                Ok(HostControlEvent::PingReplied { probe_id })
             }
             ControlMessage::KeyframeRequest {
                 reason,
@@ -1883,35 +1886,39 @@ impl ClientVideoSession {
         Ok(())
     }
 
-    /// Sends a [`ControlMessage::Ping`] with `nonce` and waits for the matching
+    /// Sends a [`ControlMessage::Ping`] with `probe_id` and waits for the matching
     /// [`ControlMessage::Pong`], returning the measured control-stream round-trip duration.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::SessionEnded`] if the host terminates the session before replying,
     /// or [`TransportError::ControlStream`] / [`TransportError::Protocol`] on stream errors.
-    pub async fn ping_rtt(&mut self, nonce: u64) -> Result<Duration, TransportError> {
+    pub async fn ping_rtt(&mut self, probe_id: u64) -> Result<Duration, TransportError> {
         let start = Instant::now();
         let sent_at_us = self.elapsed_us();
         write_control_message(
             &mut self.control_send,
-            &ControlMessage::Ping { nonce, sent_at_us },
+            &ControlMessage::Ping {
+                probe_id,
+                sent_at_us,
+            },
         )
         .await?;
 
         loop {
             match self.control_reader.read_message().await? {
                 ControlMessage::Pong {
-                    nonce: reply_nonce, ..
-                } if reply_nonce == nonce => return Ok(start.elapsed()),
+                    probe_id: reply_probe_id,
+                    ..
+                } if reply_probe_id == probe_id => return Ok(start.elapsed()),
                 ControlMessage::Ping {
-                    nonce: peer_nonce,
+                    probe_id: peer_probe_id,
                     sent_at_us: peer_ts,
                 } => {
                     write_control_message(
                         &mut self.control_send,
                         &ControlMessage::Pong {
-                            nonce: peer_nonce,
+                            probe_id: peer_probe_id,
                             echoed_sent_at_us: peer_ts,
                         },
                     )
@@ -2134,11 +2141,14 @@ impl ClientVideoSession {
                         Ok(ControlMessage::PermissionUpdate { permissions_bits }) => {
                             self.latest_permissions_bits = Some(permissions_bits);
                         }
-                        Ok(ControlMessage::Ping { nonce, sent_at_us }) => {
+                        Ok(ControlMessage::Ping {
+                            probe_id,
+                            sent_at_us,
+                        }) => {
                             write_control_message(
                                 &mut self.control_send,
                                 &ControlMessage::Pong {
-                                    nonce,
+                                    probe_id,
                                     echoed_sent_at_us: sent_at_us,
                                 },
                             )

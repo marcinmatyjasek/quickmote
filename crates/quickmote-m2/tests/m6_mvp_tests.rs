@@ -756,7 +756,7 @@ fn status_disconnect_diagnostics_and_wake_cli_behave_honestly() {
     // Session registry & disconnect rules (target required when >1 active)
     let mut reg = ActiveSessionRegistry::open(dir.join("sessions.json")).expect("open registry");
     reg.register(ActiveSessionRecord {
-        session_id: "sess-1".to_string(),
+        record_id: "sess-1".to_string(),
         target: "ubuntu-desktop".to_string(),
         device_id: Some("qm-ubuntu".to_string()),
         address: "127.0.0.1:4433".to_string(),
@@ -765,7 +765,7 @@ fn status_disconnect_diagnostics_and_wake_cli_behave_honestly() {
     })
     .expect("register 1");
     reg.register(ActiveSessionRecord {
-        session_id: "sess-2".to_string(),
+        record_id: "sess-2".to_string(),
         target: "mac-studio".to_string(),
         device_id: Some("qm-mac".to_string()),
         address: "127.0.0.1:4434".to_string(),
@@ -1218,7 +1218,7 @@ fn disconnect_prunes_dead_pids_and_signals_live_client_process() {
     let dir = temp_test_dir("disconnect-hooks");
     let mut reg = ActiveSessionRegistry::open(dir.join("sessions.json")).unwrap();
     reg.register(ActiveSessionRecord {
-        session_id: "sess-dead".to_string(),
+        record_id: "sess-dead".to_string(),
         target: "dead-host".to_string(),
         device_id: None,
         address: "127.0.0.1:4431".to_string(),
@@ -1227,7 +1227,7 @@ fn disconnect_prunes_dead_pids_and_signals_live_client_process() {
     })
     .unwrap();
     reg.register(ActiveSessionRecord {
-        session_id: "sess-live".to_string(),
+        record_id: "sess-live".to_string(),
         target: "live-host".to_string(),
         device_id: None,
         address: "127.0.0.1:4432".to_string(),
