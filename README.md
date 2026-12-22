@@ -76,3 +76,28 @@ Shortcuts: **Control+Option+F** (Mac) or **Ctrl+Alt+Shift+F** (Linux) toggles fu
 Quickmote is released under the [MIT License](LICENSE).
 
 [Architecture & engineering notes](docs/architecture.md) · [Benchmark results](docs/benchmarks.md) · [Developer guide](docs/development.md)
+
+## Versioning and releases
+
+Quickmote uses a single numeric version in [Cargo.toml](Cargo.toml) for Rust, macOS and Linux. Each pull request to `main` increments the patch version by default, including documentation changes. Apply one label, `minor` or `major`, to start a new series. The protocol version is independent.
+
+For branches in this repository the version bot updates the manifest and lockfile together. For forks, Dependabot, or a manual update, run the following from the repository root with Python 3.11+ and include both files in the PR. Replace `patch` with the selected label. Update your branch from `main` first if another PR landed.
+
+```sh
+git fetch origin main
+python3 scripts/version.py bump patch --base origin/main
+python3 scripts/version.py check patch --base origin/main
+cargo metadata --locked --format-version 1 > /dev/null
+```
+
+If `origin` is a fork, use the upstream remote for both the fetch and the base. Running the command twice against the same base gives the same version. Resolve any version conflicts before rerunning it. A PR must pass `version-check` and `ci-check` against current `main`.
+
+The bot runs trusted base code, reads only the two version files from the PR, and commits only if the head SHA still matches. GitHub may require approval to run checks after a built-in token updates a PR. For unattended runs, install a GitHub App on this repository with Contents read/write, set the Actions variable `VERSION_APP_CLIENT_ID` and store its key in the Actions secret `VERSION_APP_PRIVATE_KEY`. See [GitHub's trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow).
+
+### Review each release
+
+CI runs on Ubuntu to keep pull requests fast and reliable (`version-check`, `Linux`, and `ci-check`). On Apple silicon, run `scripts/verify-macos.sh` locally before pushing (pass `--dmg` to also build and verify an isolated test disk image).
+
+After a merge, CI retests that commit on Ubuntu, tests the Debian package, and prepares an unpublished release draft for `vX.Y.Z` with generated notes, `quickmote-amd64.deb`, and `SHA256SUMS`. Failed checks prevent release creation. Reruns preserve existing tags and drafts. Inspect partial uploads manually.
+
+The draft contains an unsigned Linux package only. Before publishing, [prepare the signed Mac release](docs/development.md#prepare-a-mac-release) locally, review Linux signing, attach the signed installers, regenerate `SHA256SUMS`, and review the notes. Verify installation, pairing, revocation and reconnect in both directions on real desktops. An administrator publishes the draft manually. The protected tag is created at publication from the tested commit.

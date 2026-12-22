@@ -1,0 +1,118 @@
+name: CI
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+  workflow_call:
+    outputs:
+      version:
+        value: ${{ jobs.version.outputs.version }}
+
+permissions:
+  contents: read
+
+# Supersede stale PR runs, but verify every distinct merge on main.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    name: version-check
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if git cat-file -e "$BASE:scripts/version.py"; then
+              git show "$BASE:scripts/version.py" > "$RUNNER_TEMP/version.py"
+            else
+              # First activation PR, before the checker has landed on main.
+              cp scripts/version.py "$RUNNER_TEMP/version.py"
+            fi
+            version=$(python3 -I "$RUNNER_TEMP/version.py" check --base "$BASE")
+          else
+            version=$(python3 -I scripts/version.py release --base HEAD^1)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cargo metadata --format-version 1 --no-deps --locked |
+            jq -e --arg v "$version" 'all(.packages[]; .version == $v)'
+
+  linux:
+    name: Linux
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      GTK_A11Y: none
+      QUICKMOTE_EXPECTED_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check workflow syntax and shell commands
+        run: |
+          url=https://github.com/rhysd/actionlint/releases/download/v1.7.12
+          curl --fail --silent --show-error --location "$url/actionlint_1.7.12_linux_amd64.tar.gz" -o "$RUNNER_TEMP/lint.tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/lint.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/lint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          for script in scripts/*.sh scripts/ci/*.sh; do bash -n "$script"; done
+          shellcheck scripts/ci/*.sh
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-gi gir1.2-gtk-4.0 \
+            librsvg2-common python3-qrcode dbus-daemon xvfb xauth fonts-dejavu-core
+      - name: Check Rust and documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo doc --locked --workspace --no-deps
+      - name: Test Rust, versioning and pairing
+        run: |
+          cargo test --release --workspace --locked -- --test-threads=1
+          cargo build --locked -p quickmote-m2
+          /usr/bin/python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Test the GTK desktop with a display and session bus
+        run: |
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -m unittest discover -s apps/linux-viewer -p 'test_*.py' -v
+          /usr/bin/python3 apps/linux-viewer/quickmote_linux_viewer.py --self-test
+      - name: Build on Debian 12 and test the extracted installer on Ubuntu
+        run: |
+          docker run --rm -v "$PWD:/src" --mount type=volume,dst=/src/target,volume-nocopy -w /src \
+            rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d \
+            scripts/build-deb.sh
+          dbus-run-session -- xvfb-run -a scripts/test-package.sh dist/quickmote-amd64.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: linux-amd64
+          path: dist/quickmote-amd64.deb
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  required:
+    name: ci-check
+    if: always()
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every test job to succeed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length == 2 and all(. == "success")' <<< "$RESULTS"

@@ -607,24 +607,31 @@ fn ffmpeg_h264_encoder_request_keyframe_restarts_and_emits_immediate_idr() {
     let mut encoder =
         FfmpegH264Encoder::new(EncoderBackendKind::SoftwareX264, cfg).expect("ffmpeg x264 init");
 
-    let f0 = synthetic_frame(0, dims, PixelFormat::Bgra8, 0, 1_000);
-    let p0 = encoder.encode(&f0).expect("encode f0");
-    assert!(p0.iter().any(|p| p.is_keyframe));
-
-    let f1 = synthetic_frame(1, dims, PixelFormat::Bgra8, 33_333, 34_333);
-    let p1 = encoder.encode(&f1).expect("encode f1");
-    assert!(p1.iter().all(|p| !p.is_keyframe));
+    // FFmpeg can take longer than one encode call's 16 ms polling window
+    // to start. Check the original frame sequences even when output is delayed.
+    let frame = |seq| {
+        let start = seq * 33_333;
+        synthetic_frame(seq, dims, PixelFormat::Bgra8, start, start + 1_000)
+    };
+    let mut before = Vec::new();
+    let mut next = 0;
+    while before.len() < 2 && next < 30 {
+        before.extend(encoder.encode(&frame(next)).expect("encode before request"));
+        next += 1;
+    }
+    assert!(before.iter().any(|p| p.sequence == 0 && p.is_keyframe));
+    assert!(before.iter().any(|p| p.sequence == 1 && !p.is_keyframe));
 
     encoder
         .request_keyframe()
         .expect("ffmpeg request_keyframe succeeds");
 
-    let f2 = synthetic_frame(2, dims, PixelFormat::Bgra8, 66_666, 67_666);
-    let mut p2 = encoder.encode(&f2).expect("encode f2");
-    p2.extend(encoder.finish().expect("finish after forced keyframe"));
+    let mut after = encoder.encode(&frame(next)).expect("encode after request");
+    after.extend(encoder.finish().expect("finish after forced keyframe"));
     assert!(
-        p2.iter()
-            .any(|p| p.is_keyframe && contains_parameter_sets(&p.payload)),
+        after
+            .iter()
+            .any(|p| p.sequence == next && p.is_keyframe && contains_parameter_sets(&p.payload)),
         "restarted ffmpeg encoder must emit immediate SPS+PPS+IDR on next frame"
     );
 

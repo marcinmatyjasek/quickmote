@@ -293,11 +293,21 @@ exec sleep 30
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
             if ui._app.get_dbus_connection() is None:
                 self.skipTest("Live preference updates require a session bus")
+            # D-Bus delivery can take more than one layout cycle on a busy runner.
+            def wait_for_capture(enabled):
+                for _ in range(20):
+                    if session._capture_gestures == enabled:
+                        return
+                    self.layout()
+                self.assertEqual(session._capture_gestures, enabled)
+
             save_capture(True)
+            wait_for_capture(True)
             reader.return_value.start.assert_called_once()
             self.assertEqual(len(session._gesture_controllers), 2)
             self.assertTrue(session._emit_touchpad_contacts([(0, 100, 100)]))
             save_capture(False)
+            wait_for_capture(False)
             reader.return_value.stop.assert_called_once()
             self.assertEqual(session._gesture_controllers, [])
             release = writer.return_value.write_packet.call_args.args[0]
