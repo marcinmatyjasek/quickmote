@@ -32,11 +32,18 @@ Terminal=false
 Categories=Network;RemoteAccess;
 StartupWMClass=dev.quickmote.DesktopApp
 DESKTOP
+version="$(awk -F '"' '/^version =/ {print $2; exit}' Cargo.toml)"
+if [[ -z "$version" ]]; then
+    echo "Error: could not read workspace version from Cargo.toml" >&2
+    exit 1
+fi
+maintainer="${QUICKMOTE_DEB_MAINTAINER:-Marcin Matyjasek <33665352+marcinmatyjasek@users.noreply.github.com>}"
 cat > "$stage/DEBIAN/control" <<EOF
 Package: quickmote
-Version: $(awk -F '"' '/^version =/ {print $2; exit}' Cargo.toml)
+Version: $version
 Architecture: $arch
-Maintainer: Quickmote Developers <dev@quickmote.invalid>
+Maintainer: $maintainer
+Homepage: https://github.com/marcinmatyjasek/quickmote
 Description: Remote desktop for your computers over Tailscale
 Depends: ca-certificates, pkexec, libc6 (>= 2.36), libgcc-s1, python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, librsvg2-common, python3-qrcode, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, ffmpeg, wl-clipboard, xdg-desktop-portal
 Suggests: tailscale

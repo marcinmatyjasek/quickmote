@@ -1,0 +1,71 @@
+name: Bug report
+description: Report a crash, connection issue, input/video problem, or packaging bug
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in Quickmote.
+
+        **Privacy reminder:** Before submitting, redact Tailscale IPs (`100.x.y.z`), `*.ts.net` hostnames, device IDs, pairing codes/links, local home paths, and raw unredacted diagnostics.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected side / component
+      options:
+        - Host (macOS)
+        - Host (Linux / GNOME Wayland)
+        - Viewer (macOS)
+        - Viewer (Linux / GTK 4)
+        - Pairing / Connection (both sides)
+        - Installer / Packaging (.dmg or .deb)
+        - CLI / Rust core
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Quickmote version
+      placeholder: e.g. v0.1.0 (DMG / DEB) or commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS versions (host and viewer), Tailscale version, and display/GPU details if relevant.
+      placeholder: |
+        - Host: Ubuntu 24.04 (GNOME Wayland), Tailscale x.y.z
+        - Viewer: macOS 15.x (Apple Silicon), Tailscale x.y.z
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or diagnostics
+      description: Optional. Paste relevant error output after removing Tailscale addresses, hostnames, device IDs, and local paths.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed any Tailscale IPs/hostnames, device IDs, pairing codes/links, and private paths from this report.
+          required: true

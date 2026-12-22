@@ -20,7 +20,7 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 echo "==> Building release Rust CLI (quickmote-m2)..."
-(cd "${REPO_ROOT}" && cargo build --release -p quickmote-m2)
+(cd "${REPO_ROOT}" && cargo build --locked --release -p quickmote-m2)
 
 echo "==> Building release Swift macOS targets (Quickmote, QuickmoteViewer, QuickmoteMacCapture)..."
 (
@@ -128,6 +128,13 @@ else
     echo "==> Skipping optional .icns generation (continuing without custom icon)"
 fi
 
+APP_VERSION="$(awk -F '"' '/^version =/ {print $2; exit}' "${REPO_ROOT}/Cargo.toml")"
+if [[ -z "${APP_VERSION}" ]]; then
+    echo "Error: could not read workspace version from Cargo.toml" >&2
+    exit 1
+fi
+APP_BUILD_NUMBER="${QUICKMOTE_BUILD_NUMBER:-1}"
+
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -148,9 +155,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST_EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_BUILD_NUMBER}</string>
 ${ICON_PLIST_ENTRY}
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
