@@ -263,6 +263,8 @@ final class TouchpadEventTapPolicyTests: XCTestCase {
     }
 
     func testGestureInterceptionStateBlockingSemantics() {
+        XCTAssertFalse(GestureInterceptionState.disabled.isBlockingMacOsGestures)
+        XCTAssertNil(GestureInterceptionState.disabled.missingPermission)
         XCTAssertFalse(GestureInterceptionState.unavailable.isBlockingMacOsGestures)
         XCTAssertTrue(GestureInterceptionState.sessionTap.isBlockingMacOsGestures)
         XCTAssertTrue(GestureInterceptionState.hidTap.isBlockingMacOsGestures)

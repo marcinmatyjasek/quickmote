@@ -8,6 +8,8 @@ public enum GesturePermission: Equatable, Sendable {
 /// Active macOS `CGEventTap` state used to block local macOS system gestures (Mission Control,
 /// Spaces, App Exposé, Show Desktop, Launchpad, Quick Look) while controlling a remote desktop.
 public enum GestureInterceptionState: Equatable, Sendable {
+    /// The user turned off gesture capture in preferences.
+    case disabled
     /// Capture is inactive or the tap failed even though access was granted.
     case unavailable
     case needsPermission(GesturePermission)
@@ -19,7 +21,7 @@ public enum GestureInterceptionState: Equatable, Sendable {
     /// Returns `true` when macOS system gestures are actively blocked while the viewer is focused.
     public var isBlockingMacOsGestures: Bool {
         switch self {
-        case .unavailable, .needsPermission:
+        case .disabled, .unavailable, .needsPermission:
             return false
         case .sessionTap, .hidTap:
             return true

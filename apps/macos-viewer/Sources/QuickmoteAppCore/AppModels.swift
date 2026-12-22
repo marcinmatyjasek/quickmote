@@ -539,7 +539,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var hostPort: UInt16
     public var cursorMode: CursorMode
     public var inputMode: InputMode
-    public var captureGestures = false
+    public var captureGestures = true
     public var shareAtLogin = false
 
     public func shouldStartSharing(registered: Bool, networkReady: Bool) -> Bool {
@@ -606,7 +606,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hostPort = try container.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 4433
         cursorMode = try container.decodeIfPresent(CursorMode.self, forKey: .cursorMode) ?? .local
         inputMode = try container.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .autoTranslate
-        captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? false
+        captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? true
         shareAtLogin = try container.decodeIfPresent(Bool.self, forKey: .shareAtLogin) ?? false
         portableMode = try container.decodeIfPresent(Bool.self, forKey: .portableMode) ?? false
         rememberPairing = try container.decodeIfPresent(Bool.self, forKey: .rememberPairing) ?? false

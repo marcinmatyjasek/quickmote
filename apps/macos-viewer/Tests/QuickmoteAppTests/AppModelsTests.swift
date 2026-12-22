@@ -294,6 +294,7 @@ final class AppModelsTests: XCTestCase {
         XCTAssertEqual(defaults.hostPort, 4433)
         XCTAssertEqual(defaults.cursorMode, .local)
         XCTAssertEqual(defaults.inputMode, .autoTranslate)
+        XCTAssertTrue(defaults.captureGestures)
         XCTAssertFalse(defaults.portableMode)
         XCTAssertFalse(defaults.rememberPairing)
         XCTAssertFalse(defaults.allowLoopback)
@@ -337,6 +338,7 @@ final class AppModelsTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.hostPort, 5443)
         XCTAssertEqual(decodedLegacy.cursorMode, .embedded)
         XCTAssertEqual(decodedLegacy.inputMode, .physical)
+        XCTAssertTrue(decodedLegacy.captureGestures)
         XCTAssertTrue(decodedLegacy.portableMode)
         XCTAssertTrue(decodedLegacy.rememberPairing)
         XCTAssertTrue(decodedLegacy.allowLoopback)
@@ -351,7 +353,7 @@ final class AppModelsTests: XCTestCase {
         let userDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { userDefaults.removePersistentDomain(forName: suiteName) }
 
-        let custom = AppSettings(
+        var custom = AppSettings(
             language: .pl,
             hostPort: 4555,
             cursorMode: .local,
@@ -365,6 +367,7 @@ final class AppModelsTests: XCTestCase {
             resolutionScale: .scale75,
             maxBitrateKbps: 28_000
         )
+        custom.captureGestures = false
         custom.save(to: userDefaults)
         let loaded = AppSettings.load(from: userDefaults)
         XCTAssertEqual(loaded, custom)

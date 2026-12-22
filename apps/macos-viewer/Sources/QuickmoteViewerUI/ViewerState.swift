@@ -94,6 +94,7 @@ final class ViewerState: ObservableObject {
         guard inputCaptureActive else { return strings.inputReleased }
         let filter: String
         switch gestureInterception {
+        case .disabled: return strings.gesturesDisabled
         case .hidTap: filter = strings.gesturesExclusiveHid
         case .sessionTap: filter = strings.gesturesExclusiveSession
         case .needsPermission(.accessibility): filter = strings.gesturesSharedNeedsAccessibility

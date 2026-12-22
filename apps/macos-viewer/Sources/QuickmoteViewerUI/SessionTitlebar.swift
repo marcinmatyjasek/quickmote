@@ -52,7 +52,8 @@ struct SessionTitlebar: View {
                 Button(action: state.requestToggleFullscreen) {
                     Label(strings.toggleFullscreen, systemImage: "arrow.up.left.and.arrow.down.right")
                 }
-                if state.inputEnabled && state.inputCaptureActive && !state.gestureInterception.isBlockingMacOsGestures {
+                if state.inputEnabled && state.inputCaptureActive && state.gestureInterception != .disabled
+                    && !state.gestureInterception.isBlockingMacOsGestures {
                     Section(strings.trackpadGesturesLabel) {
                         if let permission = state.gestureInterception.missingPermission {
                             let accessibility = permission == .accessibility

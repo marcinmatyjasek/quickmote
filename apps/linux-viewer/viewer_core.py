@@ -802,6 +802,8 @@ def format_touchpad_gesture_status(status: Any, lang: str = "en") -> str:
     device = getattr(status, "device_name", None)
     is_pl = lang.strip().lower() == "pl"
 
+    if mode == "disabled":
+        return "Wyłączone w preferencjach" if is_pl else "Off in preferences"
     if mode == "uinput-proxy":
         if is_pl:
             suffix = f" ({device})" if device else ""

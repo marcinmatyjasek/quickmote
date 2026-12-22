@@ -16,6 +16,7 @@ import ctypes
 import ctypes.util
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -861,8 +862,11 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
             self._evdev_touchpad: Optional[EvdevTouchpadReader] = None
+            self._gesture_group: Any = None
+            self._gesture_controllers: list[Any] = []
+            self._capture_gestures = False
             self._touchpad_status: Optional[TouchpadCaptureStatus] = (
-                TouchpadCaptureStatus(mode="gtk-only") if config.enable_input else None
+                TouchpadCaptureStatus(mode="disabled") if config.enable_input else None
             )
             self._legacy_pinch_active = False
             self._last_multi_gesture_ts = 0.0
@@ -996,39 +1000,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._attach_controllers(picture, window)
 
             window.present()
-            if config.enable_input and self._evdev_touchpad is None:
-                evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
-                started = evdev_reader.start()
-                self._touchpad_status = evdev_reader.status
-                if started:
-                    self._evdev_touchpad = evdev_reader
-                    self._sync_evdev_touchpad()
-                elif (
-                    self._touchpad_status is not None
-                    and self._touchpad_status.mode == "permission-denied"
-                ):
-                    notice = Gtk.Box(spacing=8)
-                    notice.set_halign(Gtk.Align.CENTER)
-                    notice.set_valign(Gtk.Align.END)
-                    notice.add_css_class("quickmote-touchpad-notice")
-                    notice_label = Gtk.Label(
-                        label=f"{loc.trackpad_gestures}: "
-                        f"{format_touchpad_gesture_status(self._touchpad_status, loc.language)}"
-                    )
-                    notice_label.set_wrap(True)
-                    notice_label.set_max_width_chars(80)
-                    notice.append(notice_label)
-                    dismiss_btn = Gtk.Button(
-                        icon_name="window-close-symbolic",
-                        focusable=False,
-                        css_classes=["flat"],
-                    )
-                    dismiss_btn.connect("clicked", lambda _: notice.set_visible(False))
-                    notice.append(dismiss_btn)
-                    overlay.add_overlay(notice)
-                    self._touchpad_notice_box = notice
-                if self._hud_visible:
-                    self._refresh_hud()
+            if config.enable_input:
+                self._watch_gesture_preference()
             if not self._reader_started:
                 self._reader_started = True
                 reader = threading.Thread(
@@ -1140,6 +1113,47 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 scroll.connect("scroll", self._on_scroll)
                 picture.add_controller(scroll)
 
+        def _watch_gesture_preference(self) -> None:
+            # A reconnect can inherit an outdated launch value. When the desktop
+            # publishes its setting, wait for that value before opening the device.
+            name, _, path = os.environ.get("QUICKMOTE_DESKTOP_BUS", "").partition("/")
+            bus = self._app.get_dbus_connection()
+            if bus is None or not name or not path:
+                self._set_gesture_capture(os.environ.get("QUICKMOTE_CAPTURE_GESTURES") != "0")
+                return
+            group = Gio.DBusActionGroup.get(bus, name, "/" + path)
+            self._gesture_group = group
+            group.connect("action-added::capture-gestures", self._gesture_preference_changed)
+            group.connect("action-state-changed::capture-gestures", self._gesture_preference_changed)
+            self._gesture_preference_changed(group, "capture-gestures")
+
+        def _gesture_preference_changed(self, group: Any, action: str, *_args: Any) -> None:
+            value = group.get_action_state(action)
+            if group is self._gesture_group and value is not None and not self._shutdown_requested:
+                self._set_gesture_capture(value.get_boolean())
+
+        def _set_gesture_capture(self, enabled: bool) -> None:
+            if not config.enable_input or enabled == self._capture_gestures:
+                return
+            self._capture_gestures = enabled
+            overlay = self._picture.get_parent()
+            if not enabled:
+                if self._evdev_touchpad is not None:
+                    self._evdev_touchpad.stop()
+                    self._evdev_touchpad = None
+                for controller in self._gesture_controllers:
+                    self._picture.remove_controller(controller)
+                self._gesture_controllers.clear()
+                if self._touchpad_notice_box is not None:
+                    overlay.remove_overlay(self._touchpad_notice_box)
+                    self._touchpad_notice_box = None
+                self._legacy_pinch_active = False
+                self._last_multi_gesture_ts = 0.0
+                touchpad_synth.reset()
+                if input_writer is not None:
+                    input_writer.write_packet(InputPipeEncoder.encode_touchpad_frame([], monotonic_us()))
+                self._touchpad_status = TouchpadCaptureStatus(mode="disabled")
+            else:
                 # Native GTK4 2-finger pinch-to-zoom -> QM3T (CAPTURE phase prevents scroll controller from stealing pinch)
                 zoom = Gtk.GestureZoom()
                 zoom.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
@@ -1147,7 +1161,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 zoom.connect("scale-changed", self._on_zoom_scale_changed)
                 zoom.connect("end", self._on_zoom_end)
                 zoom.connect("cancel", self._on_zoom_end)
-                picture.add_controller(zoom)
+                self._picture.add_controller(zoom)
 
                 # Native Wayland/X11 3/4-finger swipe & 2-finger pinch -> QM3T in CAPTURE phase
                 # Note: PyGObject marshals Gtk.EventControllerLegacy::event's GdkEvent arg as
@@ -1155,7 +1169,40 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 legacy = Gtk.EventControllerLegacy()
                 legacy.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
                 legacy.connect("event", self._on_legacy_event)
-                picture.add_controller(legacy)
+                self._picture.add_controller(legacy)
+                self._gesture_controllers = [zoom, legacy]
+
+                evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
+                started = evdev_reader.start()
+                self._touchpad_status = evdev_reader.status
+                if started:
+                    self._evdev_touchpad = evdev_reader
+                    self._sync_evdev_touchpad()
+                elif (
+                    self._touchpad_status is not None
+                    and self._touchpad_status.mode == "permission-denied"
+                ):
+                    notice = Gtk.Box(spacing=8)
+                    notice.set_halign(Gtk.Align.CENTER)
+                    notice.set_valign(Gtk.Align.END)
+                    notice.add_css_class("quickmote-touchpad-notice")
+                    notice_label = Gtk.Label(
+                        label=f"{loc.trackpad_gestures}: "
+                        f"{format_touchpad_gesture_status(self._touchpad_status, loc.language)}"
+                    )
+                    notice_label.set_wrap(True)
+                    notice_label.set_max_width_chars(80)
+                    notice.append(notice_label)
+                    dismiss_btn = Gtk.Button(
+                        icon_name="window-close-symbolic",
+                        focusable=False,
+                        css_classes=["flat"],
+                    )
+                    dismiss_btn.connect("clicked", lambda _: notice.set_visible(False))
+                    notice.append(dismiss_btn)
+                    overlay.add_overlay(notice)
+                    self._touchpad_notice_box = notice
+            self._refresh_hud()
 
         def _schedule_drain(self) -> None:
             with self._drain_lock:
@@ -1617,7 +1664,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         def _emit_touchpad_contacts(
             self, contacts: Optional[list[tuple[int, int, int]]]
         ) -> bool:
-            if input_writer is None or contacts is None:
+            if not self._capture_gestures or input_writer is None or contacts is None:
                 return False
             if len(contacts) >= 3:
                 self._last_multi_gesture_ts = time.monotonic()
@@ -1797,9 +1844,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._pressed_evdev_keys.clear()
             if input_writer is not None:
                 now_us = monotonic_us()
-                input_writer.write_packet(
-                    InputPipeEncoder.encode_touchpad_frame([], now_us)
-                )
+                if self._capture_gestures:
+                    input_writer.write_packet(InputPipeEncoder.encode_touchpad_frame([], now_us))
                 input_writer.write_packet(
                     InputPipeEncoder.encode_release_all(now_us)
                 )
@@ -1823,6 +1869,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._sync_evdev_touchpad()
 
         def _on_close_request(self, _window: Any) -> bool:
+            self._gesture_group = None
             if self._evdev_touchpad is not None:
                 self._evdev_touchpad.stop()
                 self._evdev_touchpad = None

@@ -575,6 +575,7 @@ class AppSettings:
     quality_profile: str = "auto"
     resolution_scale: str = "auto"
     max_bitrate_kbps: Optional[int] = None
+    capture_gestures: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -582,6 +583,7 @@ class AppSettings:
             "host_port": self.host_port,
             "cursor_mode": self.cursor_mode,
             "input_mode": self.input_mode,
+            "capture_gestures": self.capture_gestures,
             "portable": self.portable,
             "allow_loopback": self.allow_loopback,
             "host_fps": self.host_fps,
@@ -608,6 +610,10 @@ class AppSettings:
         input_mode = data.get("input_mode", "auto-translate")
         if input_mode not in VALID_INPUT_MODES:
             input_mode = "auto-translate"
+
+        capture_gestures = data.get("capture_gestures", True)
+        if not isinstance(capture_gestures, bool):
+            capture_gestures = True
 
         portable = bool(data.get("portable", False))
         allow_loopback = bool(data.get("allow_loopback", False))
@@ -647,6 +653,7 @@ class AppSettings:
             host_port=host_port,
             cursor_mode=cursor_mode,
             input_mode=input_mode,
+            capture_gestures=capture_gestures,
             portable=portable,
             allow_loopback=allow_loopback,
             host_fps=host_fps,
@@ -879,6 +886,7 @@ _EN_STRINGS: dict[str, str] = {
     "settings_cursor_local": "Local (0 ms client cursor)",
     "settings_cursor_embedded": "Embedded (host video cursor)",
     "settings_input_mode": "Keyboard Input Mode",
+    "settings_capture_gestures": "Capture trackpad gestures in sessions",
     "settings_input_auto": "Auto-Translate (Ctrl/Cmd & Polish)",
     "settings_input_physical": "Physical (1:1 keycodes)",
     "settings_quality_profile": "Quality Profile",
@@ -1073,6 +1081,7 @@ _PL_STRINGS: dict[str, str] = {
     "settings_cursor_local": "Lokalny (kursor klienta 0 ms)",
     "settings_cursor_embedded": "Osadzony (kursor w obrazie hosta)",
     "settings_input_mode": "Tryb klawiatury",
+    "settings_capture_gestures": "Przechwytuj gesty gładzika w sesjach",
     "settings_input_auto": "Auto-tłumaczenie (Ctrl/Cmd i polskie znaki)",
     "settings_input_physical": "Fizyczny (klawisze 1:1)",
     "settings_quality_profile": "Profil jakości",

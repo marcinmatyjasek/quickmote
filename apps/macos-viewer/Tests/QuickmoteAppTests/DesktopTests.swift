@@ -38,9 +38,7 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(QuickmoteAppDelegate.isLoginLaunch(event))
     }
 
-    func testGestureCaptureRequiresOptInAndWaitingStatusUsesCurrentLanguage() throws {
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        XCTAssertFalse(settings.captureGestures)
+    func testWaitingStatusUsesCurrentLanguage() {
         let progress = WaitingState.retry(14)
         XCTAssertEqual(progress.label(SetupCopy(.pl)), "Wznawianie… 14 s")
         XCTAssertEqual(progress.label(SetupCopy(.en)), "Reconnecting… 14 s")
