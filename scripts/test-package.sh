@@ -42,3 +42,7 @@ PYTHON
     ;;
   *) exit 2 ;;
 esac
+if [[ -n "${QUICKMOTE_EXPECTED_VERSION:-}" && "$cli_version" != "$QUICKMOTE_EXPECTED_VERSION" ]]; then
+    echo "Expected Quickmote $QUICKMOTE_EXPECTED_VERSION, found $cli_version" >&2
+    exit 1
+fi
