@@ -40,7 +40,7 @@ Quickmote separates latency-sensitive traffic from state-sensitive traffic on a 
 
 **Problem.** Sending all fragments of a large keyframe or high-motion frame back-to-back can overflow downstream router or Wi-Fi queues even when the local socket buffer looks healthy, causing repeating frame loss.
 
-**Solution.** `crates/quickmote-transport/src/pacing.rs` monitors downstream loss signals and temporarily spreads datagrams across a bounded share of the frame interval only after repeated loss occurs, then relaxes back to native pacing once the link recovers.
+**Solution.** `crates/quickmote-transport/src/pacing.rs` monitors downstream QUIC loss and client NACK feedback, spreads large keyframes across extra bursts so shallow queues aren't overwhelmed, and bounds NACK retransmissions when the QUIC send buffer is tight. Once the link recovers, it relaxes back to native pacing.
 
 ### 3. Eliminating raw-pixel pipe bottlenecks
 
@@ -48,8 +48,8 @@ Quickmote separates latency-sensitive traffic from state-sensitive traffic on a 
 
 **Solution.** Quickmote moved VideoToolbox encoding and decoding in-process and added compressed passthrough streams:
 
-- On macOS, ScreenCaptureKit feeds VideoToolbox directly (`QMEH` compressed output, HEVC-first with H.264 fallback), dropping 720p loopback click P50 to **15.0 ms** and pushing 5120 × 1440 ultrawide loopback from **33.8 FPS** (software H.264) to **88.8 FPS** (hardware HEVC).
-- On Linux, the GTK 4 viewer receives compressed `QM2H` Annex-B access units and decodes them in-process via GStreamer (`NVDEC`, `VA-API`, `Vulkan`, or `avdec`) straight into `Gdk.MemoryTextureBuilder` NV12 textures with matching CICP color state.
+- On macOS, ScreenCaptureKit feeds VideoToolbox directly (`QMEH` compressed output, HEVC-first with H.264 fallback) using `AverageBitRate` with `DataRateLimits`, monotonic frame-index PTS, and filler NAL stripping (`HEVC` type 38 / `H.264` type 12) so idle screens don't inflate frames. In `Auto` resolution mode, the host caps capture bounds to the viewer's advertised display size. This drops 720p loopback click P50 to **15.0 ms** and pushes 5120 × 1440 ultrawide loopback from **33.8 FPS** (software H.264) to **88.8 FPS** (hardware HEVC).
+- On Linux, the GTK 4 viewer receives compressed `QM2H` Annex-B access units and decodes them in-process via GStreamer (`NVDEC`, `VA-API`, `Vulkan`, or `avdec`). After first-frame warmup, `appsink` delivers decoded NV12 frames asynchronously via `new-sample` into single-copy `GLib.Bytes` buffers for `Gdk.MemoryTextureBuilder` with matching CICP color state.
 - On live Ubuntu → Mac sessions (1920 × 1200 at 60 Hz over direct Tailscale), shortening idle probes cut median input-to-decoded-color-change P50 from **76.14 ms** to **34.08 ms** across 150 confirmed clicks.
 
 ### 4. Inheriting macOS TCC Accessibility grants for `CGEventTap`
