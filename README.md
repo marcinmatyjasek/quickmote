@@ -96,8 +96,8 @@ The bot runs trusted base code, reads only the two version files from the PR, an
 
 ### Review each release
 
-CI runs on Ubuntu to keep pull requests fast and reliable (`version-check`, `Linux`, and `ci-check`). On Apple silicon, run `scripts/verify-macos.sh` locally before pushing (pass `--dmg` to also build and verify an isolated test disk image).
+Pull request CI runs on Ubuntu (`version-check`, `Linux`, and `ci-check`) so pull requests stay fast and do not block on macOS runner queues. On Apple silicon, run `scripts/verify-macos.sh` locally before pushing (pass `--dmg` to also build and verify an isolated test disk image).
 
-After a merge, CI retests that commit on Ubuntu, tests the Debian package, and prepares an unpublished release draft for `vX.Y.Z` with generated notes, `quickmote-amd64.deb`, and `SHA256SUMS`. Failed checks prevent release creation. Reruns preserve existing tags and drafts. Inspect partial uploads manually.
+After a merge, `release.yml` retests that commit on Ubuntu and Apple silicon, tests the Debian and macOS packages, and prepares an unpublished release draft for `vX.Y.Z` with generated notes, both installers, and `SHA256SUMS`. Failed checks prevent release creation. Reruns preserve existing tags and drafts. Inspect partial uploads manually.
 
-The draft contains an unsigned Linux package only. Before publishing, [prepare the signed Mac release](docs/development.md#prepare-a-mac-release) locally, review Linux signing, attach the signed installers, regenerate `SHA256SUMS`, and review the notes. Verify installation, pairing, revocation and reconnect in both directions on real desktops. An administrator publishes the draft manually. The protected tag is created at publication from the tested commit.
+The draft contains an ad hoc signed, unnotarized DMG and an unsigned DEB. Before publishing, [prepare the signed Mac release](docs/development.md#prepare-a-mac-release), sign the Linux distribution, replace the test artifacts, regenerate the checksums, and review the notes. Verify installation, pairing, revocation and reconnect in both directions on real desktops. An administrator publishes the draft manually. The protected tag is created at publication from the tested commit.

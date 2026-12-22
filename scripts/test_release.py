@@ -59,10 +59,11 @@ esac
         self.assertEqual(result.returncode == 0, success, result.stderr)
         return self.calls.read_text()
 
-    def test_draft_requires_linux_package_and_preserves_existing_tags(self):
+    def test_draft_requires_both_packages_and_preserves_existing_tags(self):
         script = ROOT / "scripts/ci/draft.sh"
         packages = self.root / "packages"
         packages.mkdir()
+        (packages / "Quickmote.dmg").write_text("mac")
         self.assertEqual(self.invoke(script, success=False), "")
         (packages / "quickmote-amd64.deb").write_text("linux")
         calls = self.invoke(script)
@@ -72,8 +73,8 @@ esac
             + self.env["GITHUB_SHA"],
             calls,
         )
-        self.assertIn("quickmote-amd64.deb SHA256SUMS", calls)
-        self.assertEqual(len((packages / "SHA256SUMS").read_text().splitlines()), 1)
+        self.assertIn("Quickmote.dmg quickmote-amd64.deb SHA256SUMS", calls)
+        self.assertEqual(len((packages / "SHA256SUMS").read_text().splitlines()), 2)
         ref = {"ref": "refs/tags/v0.1.1", "object": {"sha": "b" * 40}}
         self.env["REFS"] = json.dumps([ref])
         self.assertNotIn("release create", self.invoke(script, success=False))
