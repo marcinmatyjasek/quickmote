@@ -3282,7 +3282,11 @@ fn probe_tailscale_peers() -> Result<Vec<TailscalePeer>, &'static str> {
     };
     let mut failure = "not_installed";
     for bin in candidates {
-        let Ok(output) = Command::new(bin).args(["status", "--json"]).output() else {
+        let Ok(output) = Command::new(bin)
+            .env("TAILSCALE_BE_CLI", "1")
+            .args(["status", "--json"])
+            .output()
+        else {
             continue;
         };
         failure = "unavailable";

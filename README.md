@@ -36,6 +36,7 @@ Switch between English and Polish in **Settings**.
 - **Keep the host available.** Leave it awake, signed in, and running Quickmote. Closing the window keeps macOS in the menu bar; on Linux, enable **Keep Quickmote running in the background**.
 - **Start automatically.** Turn on **Settings → Start sharing at login** on the host (click **Save Settings** on Linux) to start sharing after you sign in.
 - **Stop or limit sharing.** Turn off **Incoming access** on the host, or open a device's **…** menu for **Permissions** or **Revoke Access**.
+- **Trackpad gestures.** On Mac and Linux, **Settings → Remote desktop → Capture trackpad gestures in sessions** is on by default. Change it on the computer with the trackpad and click **Save Settings** on Linux. Turning it off keeps two-finger scrolling available. Quickmote respects your saved choice and still needs the required system permissions.
 - **Connect as a guest.** Enable portable mode on the viewer before pairing (leave **Remember Pairing in Portable Mode** off on Mac; click **Save Settings** on Linux) so no client credentials are written to disk.
 
 ## Architecture

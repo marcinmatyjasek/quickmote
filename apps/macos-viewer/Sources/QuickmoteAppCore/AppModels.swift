@@ -539,7 +539,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var hostPort: UInt16
     public var cursorMode: CursorMode
     public var inputMode: InputMode
-    public var captureGestures = false
+    public var captureGestures = true
     public var shareAtLogin = false
 
     public func shouldStartSharing(registered: Bool, networkReady: Bool) -> Bool {
@@ -606,7 +606,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         hostPort = try container.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 4433
         cursorMode = try container.decodeIfPresent(CursorMode.self, forKey: .cursorMode) ?? .local
         inputMode = try container.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .autoTranslate
-        captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? false
+        captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? true
         shareAtLogin = try container.decodeIfPresent(Bool.self, forKey: .shareAtLogin) ?? false
         portableMode = try container.decodeIfPresent(Bool.self, forKey: .portableMode) ?? false
         rememberPairing = try container.decodeIfPresent(Bool.self, forKey: .rememberPairing) ?? false
@@ -796,6 +796,33 @@ public enum AppLaunchMode {
     /// Strips the optional `--viewer` selector so the remaining arguments parse directly with `ViewerCliOptions`.
     public static func viewerArguments(from arguments: [String]) -> [String] {
         arguments.filter { $0 != "--viewer" }
+    }
+}
+
+/// Parses output from `tailscale ip -4`, rejecting non-IP messages such as macOS GUI-mode errors.
+public enum TailscaleOutputParser {
+    /// Returns the first valid dotted-quad IPv4 address found in `stdout`, if any.
+    public static func firstIPv4(in stdout: String) -> String? {
+        for rawLine in stdout.split(whereSeparator: \.isNewline) {
+            let candidate = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isIPv4Address(candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    /// Returns `true` when `value` is a canonical dotted-quad IPv4 address (`0.0.0.0`–`255.255.255.255`).
+    public static func isIPv4Address(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return false }
+            guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+            if part.count > 1 && part.first == "0" { return false }
+            guard UInt8(part) != nil else { return false }
+        }
+        return true
     }
 }
 

@@ -437,6 +437,15 @@ class TestHostEventParser(unittest.TestCase):
 class TestAppSettingsPersistence(unittest.TestCase):
     """Tests for AppSettings serialization, 0600 file permissions, and portable mode."""
 
+    def test_gesture_capture_defaults_on_and_respects_saved_choice(self) -> None:
+        self.assertTrue(AppSettings().capture_gestures)
+        self.assertTrue(AppSettings.from_dict({}).capture_gestures)
+        self.assertTrue(AppSettings.from_dict({"capture_gestures": "invalid"}).capture_gestures)
+        with tempfile.TemporaryDirectory() as tmp:
+            for enabled in (False, True):
+                save_settings(AppSettings(capture_gestures=enabled), config_dir=Path(tmp))
+                self.assertIs(load_settings(config_dir=Path(tmp)).capture_gestures, enabled)
+
     def test_save_and_load_settings_with_0600_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp) / "quickmote-cfg"
@@ -1067,6 +1076,9 @@ class TestAppCliAndSelfTest(unittest.TestCase):
     def test_touchpad_diagnostics_strings_and_formatter_en_pl(self) -> None:
         import evdev_touchpad as ev
 
+        disabled = ev.TouchpadCaptureStatus(mode="disabled")
+        self.assertEqual(app_core.format_app_touchpad_status("en", disabled), "Off in preferences")
+        self.assertEqual(app_core.format_app_touchpad_status("pl", disabled), "Wyłączone w preferencjach")
         self.assertEqual(
             app_core.AppLocalization.for_language("en").t("diag_touchpad_gestures"),
             "Trackpad Gestures",

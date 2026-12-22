@@ -56,6 +56,7 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let gesturesExclusiveSession: String
     public let gesturesSharedNeedsAccessibility: String
     public let gesturesSharedNeedsMonitoring: String
+    public let gesturesDisabled: String
     public let gesturesUnavailable: String
     public let gesturesShortcuts: String
     public let retryGestureCapture: String
@@ -129,6 +130,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesExclusiveSession: String,
         gesturesSharedNeedsAccessibility: String,
         gesturesSharedNeedsMonitoring: String,
+        gesturesDisabled: String,
         gesturesUnavailable: String,
         gesturesShortcuts: String,
         retryGestureCapture: String,
@@ -201,6 +203,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.gesturesExclusiveSession = gesturesExclusiveSession
         self.gesturesSharedNeedsAccessibility = gesturesSharedNeedsAccessibility
         self.gesturesSharedNeedsMonitoring = gesturesSharedNeedsMonitoring
+        self.gesturesDisabled = gesturesDisabled
         self.gesturesUnavailable = gesturesUnavailable
         self.gesturesShortcuts = gesturesShortcuts
         self.retryGestureCapture = retryGestureCapture
@@ -288,6 +291,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesExclusiveSession: "Session filter",
         gesturesSharedNeedsAccessibility: "Shared (grant Accessibility)",
         gesturesSharedNeedsMonitoring: "Shared (Input Monitoring)",
+        gesturesDisabled: "Off in preferences",
         gesturesUnavailable: "Filter unavailable",
         gesturesShortcuts: "Shortcuts",
         retryGestureCapture: "Retry gesture capture",
@@ -362,6 +366,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         gesturesExclusiveSession: "Filtr sesji",
         gesturesSharedNeedsAccessibility: "Współdzielone (nadaj Dostępność)",
         gesturesSharedNeedsMonitoring: "Współdzielone (monitorowanie)",
+        gesturesDisabled: "Wyłączone w preferencjach",
         gesturesUnavailable: "Filtr niedostępny",
         gesturesShortcuts: "Skróty",
         retryGestureCapture: "Ponów przechwytywanie gestów",

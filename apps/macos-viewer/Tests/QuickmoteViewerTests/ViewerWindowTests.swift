@@ -37,9 +37,12 @@ final class ViewerWindowTests: XCTestCase {
         }
 
         controller.captureGestures = false
+        XCTAssertEqual(controller.state.gestureStatus, controller.state.strings.gesturesDisabled)
+        XCTAssertNil(controller.missingGesturePermission)
         move(3, 0.2)
         move(0, 0)
         controller.captureGestures = true
+        XCTAssertNotEqual(controller.state.gestureInterception, .disabled)
         move(3, 0.4)
         move(4, 0.6)
         controller.applyNegotiatedFeatures(inputEnabled: true, touchpadPassthrough: false, showLocalCursor: false)
@@ -84,6 +87,8 @@ final class ViewerWindowTests: XCTestCase {
         for language in ViewerLanguage.allCases {
             let state = ViewerState(options: ViewerCliOptions(language: language, enableInput: true))
             state.touchpadPassthroughEnabled = false
+            state.gestureInterception = .disabled
+            XCTAssertEqual(state.gestureStatus, state.strings.gesturesDisabled)
             state.gestureInterception = .unavailable
             XCTAssertTrue(state.gestureStatus.contains(state.strings.gesturesShortcuts))
             XCTAssertTrue(state.gestureStatus.contains(state.strings.gesturesUnavailable))

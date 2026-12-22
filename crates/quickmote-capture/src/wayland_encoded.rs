@@ -331,18 +331,42 @@ def choose_codec_and_candidates(encoder_pref, width, height):
     return "h264", candidate_encoders(encoder_pref, codec="h264")
 
 
-def nvenc_vbv_kbits(bitrate_kbps):
-    # Bound VBV to ~2 frames at 60 FPS (200..=1200 kbits, ~25..=150 KB) to prevent 135-300 KB
-    # frame bursts on complex high-detail scenes from overflowing Wi-Fi/QUIC buffers.
-    return max(200, min(1200, (bitrate_kbps * 2) // 60))
+def pace_raw_frames(queue, fps):
+    # Run on the leaky queue's output thread. PipeWire can keep replacing
+    # unencoded frames during the wait. Always send the last desktop change,
+    # even if no more buffers arrive, and pass the first change after idle immediately.
+    interval_ns = 1_000_000_000 // fps
+    next_ns = 0
+
+    def on_buffer(pad, _info):
+        nonlocal next_ns
+        now = time.monotonic_ns()
+        if now < next_ns:
+            time.sleep((next_ns - now) / 1_000_000_000)
+            if pad.get_parent_element().get_property("current-level-buffers") > 0:
+                return Gst.PadProbeReturn.DROP
+            now = time.monotonic_ns()
+        # Keep a steady cadence across small timer overshoots, but never
+        # catch up with a burst after a stall or an idle desktop.
+        if now - next_ns > min(1_000_000, interval_ns // 8):
+            next_ns = now
+        next_ns += interval_ns
+        return Gst.PadProbeReturn.OK
+
+    queue.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, on_buffer)
+
+
+def nvenc_vbv_kbits(bitrate_kbps, fps):
+    # Bound bursts to roughly two frames at the configured rate (25..150 KB).
+    return max(200, min(1200, (bitrate_kbps * 2) // fps))
 
 
 def nvenc_max_bitrate_kbps(bitrate_kbps):
     return max(bitrate_kbps, (bitrate_kbps * 5) // 4)
 
 
-def configure_nvh264enc(enc, bitrate_kbps, gop_size):
-    vbv_kbits = nvenc_vbv_kbits(bitrate_kbps)
+def configure_nvenc(enc, bitrate_kbps, gop_size, fps):
+    vbv_kbits = nvenc_vbv_kbits(bitrate_kbps, fps)
     max_bitrate_kbps = nvenc_max_bitrate_kbps(bitrate_kbps)
     set_enum_candidates(
         enc,
@@ -354,8 +378,8 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
     set_prop_if_supported(enc, "bitrate", bitrate_kbps)
     set_prop_if_supported(enc, "max-bitrate", max_bitrate_kbps)
     set_prop_if_supported(enc, "vbv-buffer-size", vbv_kbits)
-    set_prop_if_supported(enc, "qp-min", 10)
-    set_prop_if_supported(enc, "qp-max", 44)
+    # Leave QP selection to rate control. Setting both legacy qp-min and
+    # qp-max can make NVENC emit the same large frames at every bitrate.
     set_prop_if_supported(enc, "gop-size", gop_size)
     set_prop_if_supported(enc, "bframes", 0)
     set_prop_if_supported(enc, "rc-lookahead", 0)
@@ -369,17 +393,13 @@ def configure_nvh264enc(enc, bitrate_kbps, gop_size):
         set_prop_if_supported(enc, "intra-refresh-period", gop_size)
 
 
-def configure_nvh265enc(enc, bitrate_kbps, gop_size):
-    configure_nvh264enc(enc, bitrate_kbps, gop_size)
-
-
-def apply_live_bitrate(enc, kind, new_bitrate_kbps):
+def apply_live_bitrate(enc, kind, new_bitrate_kbps, fps):
     if enc is None or new_bitrate_kbps <= 0:
         return False
     changed = set_prop_if_supported(enc, "bitrate", int(new_bitrate_kbps))
     if kind in ("nvenc", "nvenc-cuda"):
         set_prop_if_supported(enc, "max-bitrate", nvenc_max_bitrate_kbps(int(new_bitrate_kbps)))
-        set_prop_if_supported(enc, "vbv-buffer-size", nvenc_vbv_kbits(int(new_bitrate_kbps)))
+        set_prop_if_supported(enc, "vbv-buffer-size", nvenc_vbv_kbits(new_bitrate_kbps, fps))
     return changed
 
 
@@ -391,6 +411,7 @@ def build_pipeline_for_encoder(
     height,
     bitrate_kbps,
     gop_size,
+    fps,
     prefer_src_size=False,
     codec="h264",
     same_dimensions=False,
@@ -415,6 +436,7 @@ def build_pipeline_for_encoder(
     set_prop_if_supported(pre_enc_q, "max-size-bytes", 0)
     set_prop_if_supported(pre_enc_q, "max-size-time", 0)
     set_enum_candidates(pre_enc_q, "leaky", [2, "downstream"])
+    pace_raw_frames(pre_enc_q, fps)
 
     elements = [src, pre_enc_q]
     src_caps_str = (
@@ -456,11 +478,7 @@ def build_pipeline_for_encoder(
         enc = Gst.ElementFactory.make(nvenc_elem, "enc")
         if enc is None:
             raise RuntimeError(f"failed to create {nvenc_elem} element")
-        if is_hevc:
-            configure_nvh265enc(enc, bitrate_kbps, gop_size)
-        else:
-            configure_nvh264enc(enc, bitrate_kbps, gop_size)
-        elements.extend([src_caps, upload, *cuda_ops, raw_caps, enc])
+        elements.extend([src_caps, upload, *cuda_ops, raw_caps])
     else:
         if prefer_src_size:
             src_caps = Gst.ElementFactory.make("capsfilter", "src_caps")
@@ -506,10 +524,6 @@ def build_pipeline_for_encoder(
             enc = Gst.ElementFactory.make(nvenc_elem, "enc")
             if enc is None:
                 raise RuntimeError(f"failed to create {nvenc_elem} element")
-            if is_hevc:
-                configure_nvh265enc(enc, bitrate_kbps, gop_size)
-            else:
-                configure_nvh264enc(enc, bitrate_kbps, gop_size)
         elif kind == "vaapi":
             va_new = "vah265enc" if is_hevc else "vah264enc"
             va_old = "vaapih265enc" if is_hevc else "vaapih264enc"
@@ -551,7 +565,19 @@ def build_pipeline_for_encoder(
         else:
             raise RuntimeError(f"unsupported encoder kind: {kind}")
 
-        elements.extend([*cpu_ops, raw_caps, enc])
+        elements.extend([*cpu_ops, raw_caps])
+
+    # PipeWire advertises variable rate (0/1). Supply NVENC with the
+    # nominal rate for its per-frame budget without duplicating idle frames
+    # or changing the compositor's timestamps.
+    if kind in ("nvenc", "nvenc-cuda"):
+        configure_nvenc(enc, bitrate_kbps, gop_size, fps)
+        rate = Gst.ElementFactory.make("capssetter", "encoder_rate")
+        if rate is not None:
+            rate.set_property("caps", Gst.Caps.from_string(f"video/x-raw,framerate={fps}/1"))
+            elements.append(rate)
+
+    elements.append(enc)
 
     parser_name = "h265parse" if is_hevc else "h264parse"
     parser_caps_str = (
@@ -597,6 +623,7 @@ def start_best_pipeline(
     height,
     bitrate_kbps,
     gop_size,
+    fps,
     prefer_src_size=False,
     codec="h264",
     same_dimensions=False,
@@ -614,6 +641,7 @@ def start_best_pipeline(
                 height,
                 bitrate_kbps,
                 gop_size,
+                fps,
                 prefer_src_size=prefer_src_size,
                 codec=codec,
                 same_dimensions=same_dimensions,
@@ -710,7 +738,7 @@ def main():
     persist_mode = int(sys.argv[6])
     width = int(sys.argv[7])
     height = int(sys.argv[8])
-    _fps = int(sys.argv[9])
+    fps = int(sys.argv[9])
     bitrate_kbps = int(sys.argv[10])
     gop_size = int(sys.argv[11])
 
@@ -835,7 +863,7 @@ def main():
                                     active_pipeline_refs["bitrate"] = new_kbps
                                     cur_enc = active_pipeline_refs["enc"]
                                     cur_kind = active_pipeline_refs["kind"]
-                                apply_live_bitrate(cur_enc, cur_kind, new_kbps)
+                                apply_live_bitrate(cur_enc, cur_kind, new_kbps, fps)
                         except Exception as exc:
                             sys.stderr.write(f"WARN bitrate_update_failed: {exc}\n")
                             sys.stderr.flush()
@@ -882,6 +910,7 @@ def main():
                         target_h,
                         cur_bitrate_kbps,
                         gop_size,
+                        fps,
                         prefer_src_size=(types_mask == 4),
                         codec=stream_codec,
                         same_dimensions=same_dimensions,
@@ -2109,7 +2138,7 @@ pub struct WaylandEncodedConfig {
     pub height: u32,
     /// Native display scale percentage when `width == 0 || height == 0` (`0` defaults to `100`, valid `50..=100`).
     pub scale_percent: u32,
-    /// Target capture/encoding frame rate hint in frames per second.
+    /// Maximum rate at which raw frames are submitted to the encoder.
     pub fps: u32,
     /// Target H.264 bitrate in kilobits per second.
     pub bitrate_kbps: u32,
@@ -2241,10 +2270,10 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
 
     let middle = match encoder {
         DirectEncoderKind::NvencCuda => format!(
-            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
+            "video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width={width},height={height},colorimetry=bt709 ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::Nvenc => format!(
-            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true"
+            "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width={width},height={height} ! {nvenc_elem} preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate={bitrate_kbps} gop-size={gop_size} bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 temporal-aq=false aud=false repeat-sequence-header=true"
         ),
         DirectEncoderKind::VaApi => format!(
             "videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format=NV12,width={width},height={height} ! {va_elem} rate-control=cbr bitrate={bitrate_kbps} key-int-max={gop_size} b-frames=0"

@@ -229,7 +229,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc_cuda,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! video/x-raw ! cudaupload ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,colorimetry=bt709 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc_cuda.contains("videorate"));
@@ -245,7 +245,7 @@ fn build_direct_gst_pipeline_desc_builds_all_four_encoders_without_videorate() {
     assert_eq!(
         nvenc,
         format!(
-            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 qp-min=10 qp-max=44 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
+            "pipewiresrc path=81 do-timestamp=true ! {pre_q} ! videoconvert n-threads=4 ! videoscale n-threads=4 method=lanczos ! video/x-raw,format={{BGRx,BGRA,NV12}},width=1920,height=1080 ! nvh264enc preset=low-latency-hq zerolatency=true rc-mode=cbr-ld-hq bitrate=8000 gop-size=120 bframes=0 rc-lookahead=0 spatial-aq=true aq-strength=8 temporal-aq=false aud=false repeat-sequence-header=true ! {suffix}"
         )
     );
     assert!(!nvenc.contains("videorate"));
@@ -518,8 +518,7 @@ fn encoded_frame_source_trait_supports_pull_keyframe_and_send() {
 fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("GstForceKeyUnit"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("video_event_new_upstream_force_key_unit"));
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvh264enc"));
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvh265enc"));
+    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("configure_nvenc"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("nvh265enc"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("h265parse"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("choose_codec_and_candidates"));
@@ -554,10 +553,6 @@ fn embedded_python_bridge_script_is_valid_python_and_has_required_elements() {
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains(
         "set_enum_candidates(enc, \"rc-mode\", [\"cbr-ld-hq\", \"cbr-hq\", \"cbr\", \"vbr\"])"
     ));
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"qp-min\", 10)"));
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("set_prop_if_supported(enc, \"qp-max\", 44)"));
-    assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
-        .contains("return max(200, min(1200, (bitrate_kbps * 2) // 60))"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT.contains("QUICKMOTE_INTRA_REFRESH"));
     assert!(WAYLAND_ENCODED_BRIDGE_SCRIPT
         .contains("set_prop_if_supported(enc, \"intra-refresh\", True)"));
@@ -705,9 +700,7 @@ fn wayland_encoded_bridge_script_passes_python_syntax_and_scaling_invariants() {
 }
 
 #[test]
-fn embedded_bridge_nvenc_rate_control_vbv_and_hevc_defaults_behavior() {
-    use std::io::Write;
-
+fn embedded_bridge_paces_raw_frames_and_configures_nvenc_rate_control() {
     let harness = r#"
 import ast
 import os
@@ -726,7 +719,9 @@ needed = {
     'choose_codec_and_candidates',
     'nvenc_vbv_kbits',
     'nvenc_max_bitrate_kbps',
-    'configure_nvh264enc',
+    'configure_nvenc',
+    'apply_live_bitrate',
+    'pace_raw_frames',
 }
 selected = []
 for node in tree.body:
@@ -742,18 +737,57 @@ mod = ast.Module(body=selected, type_ignores=[])
 ns = {'os': os, 'has_element': lambda _name: False}
 exec(compile(mod, '<bridge-helpers>', 'exec'), ns)
 
-# 1. Verify tighter 2-frame VBV bounds (200..=1200 kbits).
-nvenc_vbv_kbits = ns['nvenc_vbv_kbits']
-assert nvenc_vbv_kbits(1_000) == 200
-assert nvenc_vbv_kbits(12_000) == 400
-assert nvenc_vbv_kbits(24_000) == 800
-assert nvenc_vbv_kbits(36_000) == 1200
-assert nvenc_vbv_kbits(100_000) == 1200
-for kbps in (500, 4_000, 8_000, 15_000, 25_000, 50_000, 80_000):
-    vbv = nvenc_vbv_kbits(kbps)
-    assert 200 <= vbv <= 1200, f"unexpected vbv {vbv} for {kbps} kbps"
+# Pace the raw queue, including the last change when scrolling stops.
+from types import SimpleNamespace
+class Clock:
+    now = 0
+    def monotonic_ns(self):
+        return self.now
+    def sleep(self, seconds):
+        self.now += round(seconds * 1_000_000_000)
 
-# 2. Verify configure_nvh264enc prefers cbr-ld-hq, qp-max=44, and optional intra-refresh.
+class RawQueue:
+    pending = 0
+    def get_static_pad(self, name):
+        assert name == "src"
+        return self
+    def add_probe(self, kind, callback):
+        assert kind == "buffer"
+        self.probe = callback
+    def get_parent_element(self):
+        return self
+    def get_property(self, name):
+        assert name == "current-level-buffers"
+        return self.pending
+
+ns['Gst'] = SimpleNamespace(PadProbeType=SimpleNamespace(BUFFER="buffer"),
+                            PadProbeReturn=SimpleNamespace(OK="ok", DROP="drop"))
+for fps in (30, 60, 120):
+    clock = ns['time'] = Clock()
+    queue = RawQueue()
+    ns['pace_raw_frames'](queue, fps)
+    interval = 1_000_000_000 // fps
+    assert queue.probe(queue, None) == "ok" and clock.now == 0
+    clock.now += interval // 3
+    queue.pending = 1
+    assert queue.probe(queue, None) == "drop" and clock.now == interval
+    queue.pending = 0
+    assert queue.probe(queue, None) == "ok" and clock.now == interval
+    clock.now += interval // 2
+    assert queue.probe(queue, None) == "ok" and clock.now == 2 * interval
+    clock.now = 2_000_000_000
+    assert queue.probe(queue, None) == "ok" and clock.now == 2_000_000_000
+    assert queue.probe(queue, None) == "ok" and clock.now == 2_000_000_000 + interval
+
+# Bound the VBV to two frames within the existing size limits.
+vbv = ns['nvenc_vbv_kbits']
+assert vbv(1_000, 60) == 200
+assert vbv(12_000, 30) == 800
+assert vbv(12_000, 60) == 400
+assert vbv(12_000, 120) == 200
+assert vbv(100_000, 60) == 1200
+
+# Leave quantization to NVENC when setting the initial and live CBR budgets.
 class FakeEnc:
     def __init__(self, supported):
         self.supported = set(supported)
@@ -772,21 +806,25 @@ all_props = {
 
 os.environ.pop('QUICKMOTE_INTRA_REFRESH', None)
 enc_default = FakeEnc(all_props)
-ns['configure_nvh264enc'](enc_default, 18_000, 120)
+ns['configure_nvenc'](enc_default, 18_000, 120, 60)
 assert enc_default.props['rc-mode'] == 'cbr-ld-hq'
-assert enc_default.props['qp-min'] == 10
-assert enc_default.props['qp-max'] == 44
+assert 'qp-min' not in enc_default.props and 'qp-max' not in enc_default.props
 assert enc_default.props['vbv-buffer-size'] == 600
 assert 'intra-refresh' not in enc_default.props
 
 os.environ['QUICKMOTE_INTRA_REFRESH'] = '1'
 enc_ir = FakeEnc(all_props)
-ns['configure_nvh264enc'](enc_ir, 18_000, 120)
+ns['configure_nvenc'](enc_ir, 12_000, 120, 30)
+assert enc_ir.props['vbv-buffer-size'] == 800
+for kind in ('nvenc', 'nvenc-cuda'):
+    assert ns['apply_live_bitrate'](enc_ir, kind, 6_000, 30)
+    assert enc_ir.props['bitrate'] == 6_000
+    assert enc_ir.props['vbv-buffer-size'] == 400
 assert enc_ir.props['intra-refresh'] is True
 assert enc_ir.props['intra-refresh-period'] == 120
 os.environ.pop('QUICKMOTE_INTRA_REFRESH', None)
 
-# 3. Verify hardware HEVC is preferred by default, with clean fallback to H.264.
+# Verify hardware HEVC is preferred by default, with clean fallback to H.264.
 hw_elems = {
     'h265parse', 'h264parse', 'cudaupload', 'cudaconvertscale',
     'nvh265enc', 'nvh264enc', 'videoconvert', 'videoscale', 'x264enc', 'x265enc',
@@ -815,6 +853,59 @@ ns['has_element'] = lambda name: name in {'h265parse', 'h264parse', 'videoconver
 codec, cands = ns['choose_codec_and_candidates']('auto', 1920, 1080)
 assert codec == 'h264' and cands == ['x264']
 "#;
+
+    run_bridge_harness(harness);
+}
+
+#[test]
+#[ignore = "requires Linux GStreamer with PipeWire, capssetter and NVIDIA HEVC encoding"]
+fn nvenc_hevc_adapts_to_bitrate_changes_while_scrolling() {
+    run_bridge_harness(
+        r#"
+import random
+import sys
+ns = {'__name__': 'bridge'}
+exec(sys.stdin.read(), ns)
+Gst = ns['Gst']
+Gst.init(None)
+
+# Feed deterministic scrolling texture through the live encoder without capturing a desktop.
+pipeline, src, enc, sink = ns['build_pipeline_for_encoder'](
+    'nvenc', 1, None, 1280, 720, 12_000, 120, 60, codec='hevc', same_dimensions=True)
+queue = pipeline.get_by_name('pre_enc_q')
+src.unlink(queue)
+pipeline.remove(src)
+src = Gst.ElementFactory.make('appsrc')
+src.set_property('format', Gst.Format.TIME)
+src.set_property('caps', Gst.Caps.from_string(
+    'video/x-raw,format=BGRx,width=1280,height=720,framerate=0/1,max-framerate=165/1'))
+assert pipeline.add(src) and src.link(queue)
+stride = 1280 * 4
+texture = Gst.Buffer.new_wrapped(random.Random(1).randbytes(stride * 1440))
+try:
+    pipeline.set_state(Gst.State.PLAYING)
+    sizes = []
+    for i in range(90):
+        if i == 45:
+            assert ns['apply_live_bitrate'](enc, 'nvenc', 4_000, 60)
+        frame = texture.copy_region(Gst.BufferCopyFlags.MEMORY, (i * 48 % 720) * stride, 720 * stride)
+        frame.pts = i * Gst.SECOND // 60
+        assert src.emit('push-buffer', frame) == Gst.FlowReturn.OK
+        sample = sink.emit('try-pull-sample', 2 * Gst.SECOND)
+        assert sample is not None, f'missing encoded frame {i}'
+        sizes.append(sample.get_buffer().get_size())
+    caps = enc.get_static_pad('sink').get_current_caps().get_structure(0)
+    assert caps.get_fraction('framerate') == (True, 60, 1)
+    # Compare identical motion after allowing ten frames for each bitrate to settle.
+    assert sum(sizes[55:]) < sum(sizes[10:45]) * 0.6, 'NVENC ignored bitrate reduction'
+finally:
+    pipeline.set_state(Gst.State.NULL)
+"#,
+    );
+}
+
+fn run_bridge_harness(harness: &str) {
+    use std::io::Write;
 
     let mut child = Command::new("python3")
         .args(["-c", harness])

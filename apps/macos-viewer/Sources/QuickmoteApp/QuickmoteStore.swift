@@ -817,17 +817,20 @@ final class QuickmoteStore: ObservableObject {
             "/usr/local/bin/tailscale",
             "/usr/bin/tailscale",
         ]
+        // Tailscale.app's binary is dual-mode (GUI + CLI). When launched from a GUI app
+        // without a terminal environment, it attempts to launch the Tailscale GUI and exits 0
+        // with an error message on stdout unless TAILSCALE_BE_CLI=1 is set.
+        let cliEnv = ["TAILSCALE_BE_CLI": "1"]
         for binary in candidates where FileManager.default.isExecutableFile(atPath: binary) {
-            if let result = try? await executeProcess(executable: binary, arguments: ["ip", "-4"]),
-               result.exitCode == 0
+            if let result = try? await executeProcess(
+                executable: binary,
+                arguments: ["ip", "-4"],
+                extraEnvironment: cliEnv
+            ),
+               result.exitCode == 0,
+               let ip = TailscaleOutputParser.firstIPv4(in: result.stdout)
             {
-                let firstLine = result.stdout
-                    .split(whereSeparator: \.isNewline)
-                    .first
-                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                if let ip = firstLine, !ip.isEmpty {
-                    return ip
-                }
+                return ip
             }
         }
         return nil
@@ -835,12 +838,19 @@ final class QuickmoteStore: ObservableObject {
 
     private nonisolated static func executeProcess(
         executable: String,
-        arguments: [String], input: String? = nil
+        arguments: [String],
+        input: String? = nil,
+        extraEnvironment: [String: String]? = nil
     ) async throws -> ProcessOutput {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try runProcessSynchronously(executable: executable, arguments: arguments, input: input)
+                    let result = try runProcessSynchronously(
+                        executable: executable,
+                        arguments: arguments,
+                        input: input,
+                        extraEnvironment: extraEnvironment
+                    )
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -851,11 +861,20 @@ final class QuickmoteStore: ObservableObject {
 
     private nonisolated static func runProcessSynchronously(
         executable: String,
-        arguments: [String], input: String? = nil
+        arguments: [String],
+        input: String? = nil,
+        extraEnvironment: [String: String]? = nil
     ) throws -> ProcessOutput {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let extraEnvironment, !extraEnvironment.isEmpty {
+            var merged = ProcessInfo.processInfo.environment
+            for (key, value) in extraEnvironment {
+                merged[key] = value
+            }
+            process.environment = merged
+        }
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

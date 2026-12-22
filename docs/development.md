@@ -14,7 +14,7 @@ Install Rust 1.89 or later with Cargo. Run the build script from the repository 
 - **Mac.** Run `scripts/build-macos-app.sh`, then `open dist/Quickmote.app`. Set `QUICKMOTE_DIST_DIR` to build separately while the app is running.
 - **Signing.** The build uses a unique Apple Development identity when available. Set `QUICKMOTE_CODESIGN_IDENTITY` to reuse a specific identity. Ad hoc builds (`-`) may lose privacy grants. If access breaks after a signing change, use **Show app in Finder** to add the current app under **Accessibility**.
 - **Linux.** Install `python3-gi`, `gir1.2-gtk-4.0`, `librsvg2-common`, and optionally `python3-qrcode`. Run `cargo build -p quickmote-m2`, then `python3 apps/linux-viewer/quickmote_linux_app.py`. The [desktop launcher](../scripts/install-linux-desktop.sh) depends on this checkout. See the [package dependencies](../scripts/build-deb.sh) for media and screen capture tools.
-- **Trackpad gestures.** On Mac, enable **Capture trackpad gestures in sessions** and grant Input Monitoring only if requested. On GNOME Wayland, review the [optional udev rules](../scripts/setup-linux-touchpad-udev.sh) before running `sudo ./scripts/setup-linux-touchpad-udev.sh`. They grant the active user access to physical touchpads and `/dev/uinput`.
+- **Trackpad gestures.** See the [viewer settings](../README.md#overview-of-access-and-permissions). On Mac, grant Input Monitoring only if requested. On GNOME Wayland, review the [optional udev rules](../scripts/setup-linux-touchpad-udev.sh) before running `sudo ./scripts/setup-linux-touchpad-udev.sh`. They grant the active user access to physical touchpads and `/dev/uinput`.
 
 ## Verify the installers
 

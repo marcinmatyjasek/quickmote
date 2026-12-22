@@ -70,7 +70,7 @@ from app_core import (  # noqa: E402
 )
 
 
-from evdev_touchpad import probe_linux_touchpad_status  # noqa: E402
+from evdev_touchpad import TouchpadCaptureStatus, probe_linux_touchpad_status  # noqa: E402
 
 
 ARTWORK = Path(_SCRIPT_DIR).parent / "desktop" / "Artwork"
@@ -151,6 +151,13 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._app.connect("shutdown", self._on_shutdown)
 
             self._settings: AppSettings = settings
+            # Publish the preference read-only to this app's viewer processes, including
+            # portable sessions where settings are never written to disk.
+            self._gesture_action = Gio.SimpleAction.new_stateful(
+                "capture-gestures", None, GLib.Variant("b", settings.capture_gestures)
+            )
+            self._gesture_action.set_enabled(False)
+            self._app.add_action(self._gesture_action)
             self._loc: AppLocalization = AppLocalization.for_language(settings.lang)
             self._binary: Optional[Path] = binary_path
             self._builder: Optional[CliCommandBuilder] = (
@@ -1021,6 +1028,15 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             cmd = self._builder.devices_set_favorite_cmd(device.device_id, not device.favorite)
             self._run_cli_async(cmd, lambda _out: self._refresh_all())
 
+        def _viewer_environment(self) -> dict[str, str]:
+            env = os.environ.copy()
+            env["QUICKMOTE_CAPTURE_GESTURES"] = "1" if self._settings.capture_gestures else "0"
+            env.pop("QUICKMOTE_DESKTOP_BUS", None)
+            bus = self._app.get_dbus_connection()
+            if bus is not None:
+                env["QUICKMOTE_DESKTOP_BUS"] = bus.get_unique_name() + self._app.get_dbus_object_path()
+            return env
+
         def _connect_device(self, device: DeviceEntry, invitation: Optional[str] = None,
                             pin: Optional[str] = None) -> None:
             if self._builder is None:
@@ -1045,6 +1061,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             try:
                 proc = subprocess.Popen(
                     cmd, stdin=subprocess.PIPE if invitation else subprocess.DEVNULL,
+                    env=self._viewer_environment(),
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
                 )
             except OSError as exc:
@@ -1397,7 +1414,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._diag_box.append(upper)
             self._diag_box.append(lower)
             touchpad_text = format_app_touchpad_status(
-                self._settings.lang, probe_linux_touchpad_status()
+                self._settings.lang,
+                probe_linux_touchpad_status() if self._settings.capture_gestures
+                else TouchpadCaptureStatus(mode="disabled"),
             )
             card(
                 upper,
@@ -1515,6 +1534,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
             input_dd.set_selected(1 if self._settings.input_mode == "physical" else 0)
             field(client, "settings_input_mode", input_dd)
+            gestures = Gtk.Switch(active=self._settings.capture_gestures, valign=Gtk.Align.CENTER)
+            field(client, "settings_capture_gestures", gestures)
 
             # Quality profile
             quality_keys = (
@@ -1600,6 +1621,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._settings.input_mode = (
                     "physical" if input_dd.get_selected() == 1 else "auto-translate"
                 )
+                self._settings.capture_gestures = gestures.get_active()
+                self._gesture_action.set_state(GLib.Variant("b", self._settings.capture_gestures))
                 q_sel = int(quality_dd.get_selected())
                 self._settings.quality_profile = (
                     VALID_QUALITY_PROFILES[q_sel]

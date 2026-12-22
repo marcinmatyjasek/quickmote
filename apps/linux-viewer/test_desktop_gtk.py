@@ -1,5 +1,6 @@
 """Native desktop checks. Run under xvfb-run on Ubuntu with the GTK4 bindings installed."""
 
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -69,7 +70,8 @@ class DesktopGtkTests(unittest.TestCase):
     def test_dashboard_navigation_filters_and_pairing(self):
         profile = tempfile.TemporaryDirectory()
         self.addCleanup(profile.cleanup)
-        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
+        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")), \
+                patch("app_core.locale.getlocale", return_value=("en_US", "UTF-8")):
             ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name)))
         ui._refresh_all = lambda: None
         ui._app.register()
@@ -239,6 +241,71 @@ exec sleep 30
         self.assertEqual(texture.get_width(), texture.get_height())
         self.assertGreater(texture.get_width(), 100)
 
+    def test_gesture_preference_applies_to_new_and_active_sessions(self):
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name)))
+        ui._app.set_application_id("dev.quickmote.GestureTest")
+        ui._refresh_all = lambda: None
+        ui._app.register()
+        ui._app.activate()
+        self.addCleanup(ui._window.destroy)
+        ui._nav["settings"][0].emit("clicked")
+
+        def capture_switch():
+            return next(
+                row.get_first_child().get_mnemonic_widget()
+                for panel in ui._settings_container for row in panel
+                if isinstance(row, self.Gtk.Box) and isinstance(row.get_first_child(), self.Gtk.Label)
+                and row.get_first_child().get_label() == ui._t("settings_capture_gestures")
+            )
+
+        def save_capture(enabled):
+            capture_switch().set_active(enabled)
+            ui._settings_container.get_last_child().get_last_child().emit("clicked")
+            self.layout()
+
+        self.assertTrue(capture_switch().get_active())
+        launch_env = ui._viewer_environment()
+        self.assertEqual(launch_env["QUICKMOTE_CAPTURE_GESTURES"], "1")
+        save_capture(False)
+        self.assertFalse(capture_switch().get_active())
+        env = ui._viewer_environment()
+        self.assertEqual(env["QUICKMOTE_CAPTURE_GESTURES"], "0")
+        if ui._app.get_dbus_connection() is not None:
+            # A reconnect inherits the original environment even after a settings change.
+            env = launch_env
+        with patch.dict(os.environ, env), patch.object(viewer, "EvdevTouchpadReader") as reader, \
+                patch.object(viewer, "InputPipeWriter") as writer:
+            reader.return_value.status = viewer.TouchpadCaptureStatus(mode="uinput-proxy")
+            writer.return_value.events_sent = 0
+            session = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl", enable_input=True))
+            session._app.set_application_id("dev.quickmote.GestureViewerTest")
+            session._reader_started = True
+            session._app.register()
+            session._app.activate()
+            self.addCleanup(session._window.destroy)
+            session._hud_btn.emit("clicked")
+            self.layout()
+            reader.assert_not_called()
+            self.assertIn("Wyłączone w preferencjach", session._hud_label.get_label())
+            self.assertTrue(session._on_scroll(None, 0, 1))
+            self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
+            if ui._app.get_dbus_connection() is None:
+                self.skipTest("Live preference updates require a session bus")
+            save_capture(True)
+            reader.return_value.start.assert_called_once()
+            self.assertEqual(len(session._gesture_controllers), 2)
+            self.assertTrue(session._emit_touchpad_contacts([(0, 100, 100)]))
+            save_capture(False)
+            reader.return_value.stop.assert_called_once()
+            self.assertEqual(session._gesture_controllers, [])
+            release = writer.return_value.write_packet.call_args.args[0]
+            self.assertEqual(release[:4], b"QM3T")
+            self.assertEqual(release[-1], 0)
+            self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
+            self.assertTrue(session._on_scroll(None, 0, 1))
+
     def test_session_titlebar_leaves_picture_clickable(self):
         ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl"))
         ui._reader_started = True  # Never read from the test process's stdin.
@@ -259,10 +326,12 @@ exec sleep 30
                 self.assertIs(overlay.pick(x, y, self.Gtk.PickFlags.DEFAULT), ui._picture)
 
     def test_setup_shows_roles_then_opens_the_selected_peer_without_manual_address(self):
-        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
-            ui = desktop._create_gtk_app(desktop.AppCliConfig())
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")), \
+                patch("app_core.locale.getlocale", return_value=("en_US", "UTF-8")):
+            ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name)))
         ui._app.set_application_id("dev.quickmote.SetupTest")
-        ui._settings.lang = "en"
         ui._refresh_all = lambda: None
         ui._app.register()
         ui._app.activate()

@@ -319,7 +319,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
                 return installTouchpadEventTap()
             }
         } else {
-            next = .unavailable
+            next = captureGestures ? .unavailable : .disabled
         }
         if !wantsCapture || (previous.isBlockingMacOsGestures && !next.isBlockingMacOsGestures) {
             cancelActiveTouchpad()
