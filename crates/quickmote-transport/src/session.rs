@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,9 @@ const WAN_PACING_RTT_THRESHOLD: Duration = Duration::from_millis(40);
 const WAN_PACING_BURST_FRAGMENTS: usize = 64;
 const WAN_PACING_INTERVAL: Duration = Duration::from_millis(1);
 const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
+const NACK_RETRANSMIT_BURST_FRAGMENTS: usize = 6;
+const NACK_RETRANSMIT_CONGESTED_CAP: usize = 4;
+const NACK_RETRANSMIT_BURST_INTERVAL: Duration = Duration::from_millis(1);
 const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
@@ -133,6 +136,17 @@ pub fn effective_reassembly_age_us(base_age_us: u64, rtt: Duration) -> u64 {
         .saturating_add(RTT_REASSEMBLY_JITTER_MARGIN_US)
         .min(RTT_REASSEMBLY_AGE_CAP_US);
     base_age_us.max(rtt_budget)
+}
+
+/// Client display and frame-rate preferences advertised in [`ControlMessage::Hello`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientStreamPreferences {
+    /// Preferred video stream width in pixels (`0` if unspecified).
+    pub preferred_width: u32,
+    /// Preferred video stream height in pixels (`0` if unspecified).
+    pub preferred_height: u32,
+    /// Preferred video frame rate in frames per second (`0` if unspecified).
+    pub preferred_fps: u32,
 }
 
 /// Active host video stream parameters advertised in `ControlMessage::Welcome`.
@@ -501,7 +515,7 @@ impl QuicVideoServer {
             .accept_session_or_pair_with_stream_resolver(
                 authorizer,
                 pair_handler,
-                |_peer_fp, _client_offer| async move { Ok((offer, video, ())) },
+                |_peer_fp, _client_offer, _client_prefs| async move { Ok((offer, video, ())) },
             )
             .await?
         {
@@ -550,7 +564,11 @@ impl QuicVideoServer {
             &str,
             &str,
         ) -> Result<QuicPairApproval, String>,
-        FResolve: FnOnce(Option<CertificateFingerprint>, &NegotiationOffer) -> Fut,
+        FResolve: FnOnce(
+            Option<CertificateFingerprint>,
+            &NegotiationOffer,
+            ClientStreamPreferences,
+        ) -> Fut,
         Fut: std::future::Future<Output = Result<(NegotiationOffer, VideoStreamParams, T), String>>,
     {
         let incoming =
@@ -572,8 +590,20 @@ impl QuicVideoServer {
         let peer_fp = extract_peer_fingerprint(&connection);
         let peer_remote_addr = connection.remote_address();
         let first_msg = read_control_message(&mut control_recv).await?;
-        let client_offer = match first_msg {
-            ControlMessage::Hello { offer, .. } => offer,
+        let (client_offer, client_prefs) = match first_msg {
+            ControlMessage::Hello {
+                offer,
+                preferred_width,
+                preferred_height,
+                preferred_fps,
+            } => (
+                offer,
+                ClientStreamPreferences {
+                    preferred_width,
+                    preferred_height,
+                    preferred_fps,
+                },
+            ),
             ControlMessage::PairRequest { code, client_name } => {
                 match pair_handler(peer_fp, peer_remote_addr, &code, &client_name) {
                     Ok(approval) => {
@@ -669,7 +699,7 @@ impl QuicVideoServer {
         };
 
         let (resolved_host_offer, resolved_video, resolved_state) =
-            match stream_resolver(peer_fp, &client_offer).await {
+            match stream_resolver(peer_fp, &client_offer, client_prefs).await {
                 Ok(resolved) => resolved,
                 Err(reason) => {
                     let _ = write_control_message(
@@ -735,14 +765,12 @@ impl QuicVideoServer {
         };
         write_control_message(&mut control_send, &welcome).await?;
 
-        let retransmit_cache = Arc::new(Mutex::new(RetransmitCache::default()));
-        let nack_retransmit_enabled = Arc::new(AtomicBool::new(true));
+        let shared = Arc::new(HostControlShared::new());
         let control = HostControlSession {
             connection: connection.clone(),
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
-            retransmit_cache: Arc::clone(&retransmit_cache),
-            nack_retransmit_enabled: Arc::clone(&nack_retransmit_enabled),
+            shared: Arc::clone(&shared),
         };
 
         Ok(IncomingPeerConnectionWithState::Session {
@@ -753,8 +781,7 @@ impl QuicVideoServer {
                 started_at: Instant::now(),
                 input_receiver_taken: false,
                 video_pacer: Mutex::new(VideoPacer::new(resolved_video.fps)),
-                retransmit_cache,
-                nack_retransmit_enabled,
+                shared,
             },
             state: resolved_state,
         })
@@ -807,6 +834,22 @@ impl RetransmitCache {
     }
 }
 
+struct HostControlShared {
+    retransmit_cache: Mutex<RetransmitCache>,
+    nack_retransmit_enabled: AtomicBool,
+    nack_events: AtomicU64,
+}
+
+impl HostControlShared {
+    fn new() -> Self {
+        Self {
+            retransmit_cache: Mutex::new(RetransmitCache::default()),
+            nack_retransmit_enabled: AtomicBool::new(true),
+            nack_events: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Dedicated host-side `SessionControl` handler split out of [`HostVideoSession`].
 ///
 /// Running [`HostControlSession::handle_control_once`] on an independent Tokio task allows
@@ -816,8 +859,7 @@ pub struct HostControlSession {
     connection: quinn::Connection,
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
-    retransmit_cache: Arc<Mutex<RetransmitCache>>,
-    nack_retransmit_enabled: Arc<AtomicBool>,
+    shared: Arc<HostControlShared>,
 }
 
 impl fmt::Debug for HostControlSession {
@@ -882,8 +924,10 @@ impl HostControlSession {
                 frame_seq,
                 missing_fragments,
             } => {
-                let to_resend = if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
-                    self.retransmit_cache
+                self.shared.nack_events.fetch_add(1, Ordering::Relaxed);
+                let to_resend = if self.shared.nack_retransmit_enabled.load(Ordering::Relaxed) {
+                    self.shared
+                        .retransmit_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get_fragments(frame_seq, &missing_fragments)
@@ -891,9 +935,28 @@ impl HostControlSession {
                     Vec::new()
                 };
                 let mut retransmitted = 0usize;
-                for bytes in to_resend {
-                    if self.connection.send_datagram(bytes.into()).is_ok() {
-                        retransmitted += 1;
+                let total_to_resend = to_resend.len();
+                for (idx, bytes) in to_resend.into_iter().enumerate() {
+                    let free_space = self.connection.datagram_send_buffer_space();
+                    if free_space < bytes.len() {
+                        break;
+                    }
+                    let buffer_tight = free_space < SEND_BUFFER_LOW_WATER_BYTES;
+                    if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
+                        break;
+                    }
+                    if self.connection.send_datagram(bytes.into()).is_err() {
+                        break;
+                    }
+                    retransmitted += 1;
+                    if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
+                        break;
+                    }
+                    let sent = idx + 1;
+                    if sent < total_to_resend
+                        && (buffer_tight || sent.is_multiple_of(NACK_RETRANSMIT_BURST_FRAGMENTS))
+                    {
+                        tokio::time::sleep(NACK_RETRANSMIT_BURST_INTERVAL).await;
                     }
                 }
                 Ok(HostControlEvent::NackRequested {
@@ -967,8 +1030,7 @@ pub struct HostVideoSession {
     started_at: Instant,
     input_receiver_taken: bool,
     video_pacer: Mutex<VideoPacer>,
-    retransmit_cache: Arc<Mutex<RetransmitCache>>,
-    nack_retransmit_enabled: Arc<AtomicBool>,
+    shared: Arc<HostControlShared>,
 }
 
 impl fmt::Debug for HostVideoSession {
@@ -986,7 +1048,8 @@ impl HostVideoSession {
     /// Enabled by default (`true`) for all live sessions; impaired-loss benchmarks can disable it
     /// to measure unrecovered packet-loss keyframe fallback behavior in isolation.
     pub fn set_nack_retransmit_enabled(&mut self, enabled: bool) {
-        self.nack_retransmit_enabled
+        self.shared
+            .nack_retransmit_enabled
             .store(enabled, Ordering::Relaxed);
     }
 
@@ -1208,11 +1271,18 @@ impl HostVideoSession {
         };
         let total_count = fragments.len() + parity_reinforcements.len();
         let rtt = stats.rtt;
+        let nack_count = self.shared.nack_events.load(Ordering::Relaxed);
         let schedule = self
             .video_pacer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_frame(Instant::now(), stats.lost_packets, total_count, rtt);
+            .begin_frame(
+                Instant::now(),
+                stats.lost_packets,
+                nack_count,
+                total_count,
+                rtt,
+            );
         for (idx, fragment) in fragments
             .into_iter()
             .chain(parity_reinforcements)
@@ -1261,7 +1331,7 @@ impl HostVideoSession {
         shaper: &mut ImpairedDatagramShaper,
     ) -> Result<usize, TransportError> {
         let fragments = self.fragment_video_packet(packet)?;
-        if self.nack_retransmit_enabled.load(Ordering::Relaxed) {
+        if self.shared.nack_retransmit_enabled.load(Ordering::Relaxed) {
             self.cache_retransmit_fragments(packet.sequence, &fragments);
         }
         let mut sent_count = 0usize;
@@ -1302,7 +1372,8 @@ impl HostVideoSession {
     }
 
     fn cache_retransmit_fragments(&self, frame_seq: u64, fragments: &[Vec<u8>]) {
-        self.retransmit_cache
+        self.shared
+            .retransmit_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert_frame(frame_seq, fragments);

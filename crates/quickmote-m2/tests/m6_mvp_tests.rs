@@ -979,6 +979,8 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             viewer_bin: None,
             lang: ViewerLang::En,
             max_frames: 3,
+            preferred_width: 0,
+            preferred_height: 0,
             enable_input: true,
             input_mode: InputModeChoice::AutoTranslate,
             idle_timeout_secs: 30,
@@ -1015,6 +1017,8 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             viewer_bin: None,
             lang: ViewerLang::En,
             max_frames: 1,
+            preferred_width: 0,
+            preferred_height: 0,
             enable_input: false,
             input_mode: InputModeChoice::AutoTranslate,
             idle_timeout_secs: 5,
@@ -1139,6 +1143,8 @@ fn resolve_connect_target_rejects_revoked_and_unknown_devices() {
                 viewer_bin: None,
                 lang: ViewerLang::En,
                 max_frames: 0,
+                preferred_width: 0,
+                preferred_height: 0,
                 enable_input: true,
                 input_mode: InputModeChoice::AutoTranslate,
                 idle_timeout_secs: 120,
@@ -1451,12 +1457,12 @@ fn collect_decoder_capabilities_from_probes_includes_hw_ffmpeg_and_gst_alongside
     };
     use quickmote_media::DecoderBackendKind;
 
-    // Linux host with VA-API, NVENC/CUDA, and GStreamer hardware decoders; Fake must be filtered out
+    // Linux host with VA-API, NVDEC/CUDA, and GStreamer hardware decoders; Fake must be filtered out
     let linux_caps = collect_decoder_capabilities_from_probes(
         false,
         &[
             DecoderBackendKind::VaApi,
-            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::Nvdec,
             DecoderBackendKind::Fake,
             DecoderBackendKind::VaApi,
         ],
@@ -1471,7 +1477,7 @@ fn collect_decoder_capabilities_from_probes_includes_hw_ffmpeg_and_gst_alongside
         linux_caps,
         vec![
             "vaapi".to_string(),
-            "nvenc".to_string(),
+            "nvdec".to_string(),
             "gst-nvdec".to_string(),
             "gst-vaapi".to_string(),
             "gst-vulkan".to_string(),

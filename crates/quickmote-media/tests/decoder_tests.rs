@@ -23,13 +23,13 @@ fn base_decoder_config(policy: DecoderSelectionPolicy) -> DecoderConfig {
 fn decoder_backend_kind_metadata_and_display() {
     assert_eq!(DecoderBackendKind::VideoToolbox.as_str(), "videotoolbox");
     assert_eq!(DecoderBackendKind::VaApi.as_str(), "vaapi");
-    assert_eq!(DecoderBackendKind::Nvenc.as_str(), "nvenc");
+    assert_eq!(DecoderBackendKind::Nvdec.as_str(), "nvdec");
     assert_eq!(DecoderBackendKind::SoftwareH264.as_str(), "software-h264");
     assert_eq!(DecoderBackendKind::Fake.as_str(), "fake");
 
     assert!(DecoderBackendKind::VideoToolbox.is_hardware());
     assert!(DecoderBackendKind::VaApi.is_hardware());
-    assert!(DecoderBackendKind::Nvenc.is_hardware());
+    assert!(DecoderBackendKind::Nvdec.is_hardware());
     assert!(!DecoderBackendKind::SoftwareH264.is_hardware());
     assert!(!DecoderBackendKind::Fake.is_hardware());
 
@@ -144,7 +144,7 @@ videotoolbox
         vec![
             DecoderBackendKind::VideoToolbox,
             DecoderBackendKind::VaApi,
-            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::Nvdec,
         ]
     );
 
@@ -155,7 +155,7 @@ videotoolbox
 #[test]
 fn select_decoder_backend_respects_policy_and_platform_preference() {
     let all_hw = [
-        DecoderBackendKind::Nvenc,
+        DecoderBackendKind::Nvdec,
         DecoderBackendKind::VaApi,
         DecoderBackendKind::VideoToolbox,
     ];
@@ -168,11 +168,11 @@ fn select_decoder_backend_respects_policy_and_platform_preference() {
         assert_eq!(auto, DecoderBackendKind::VaApi);
     }
 
-    // VaApi preferred over Nvenc when VideoToolbox absent
-    let linux_hw = [DecoderBackendKind::Nvenc, DecoderBackendKind::VaApi];
+    // VaApi preferred over Nvdec when VideoToolbox absent
+    let linux_hw = [DecoderBackendKind::Nvdec, DecoderBackendKind::VaApi];
     assert_eq!(
         select_decoder_backend(DecoderSelectionPolicy::AutoHardwareFirst, &linux_hw)
-            .expect("vaapi preferred over nvenc"),
+            .expect("vaapi preferred over nvdec"),
         DecoderBackendKind::VaApi
     );
 
@@ -193,11 +193,11 @@ fn select_decoder_backend_respects_policy_and_platform_preference() {
     // Manual succeeds when backend is available or software/fake
     assert_eq!(
         select_decoder_backend(
-            DecoderSelectionPolicy::Manual(DecoderBackendKind::Nvenc),
+            DecoderSelectionPolicy::Manual(DecoderBackendKind::Nvdec),
             &all_hw
         )
-        .expect("manual nvenc"),
-        DecoderBackendKind::Nvenc
+        .expect("manual nvdec"),
+        DecoderBackendKind::Nvdec
     );
     assert_eq!(
         select_decoder_backend(
@@ -238,8 +238,8 @@ fn build_ffmpeg_decoder_args_generates_expected_flags_for_each_backend() {
     let vaapi = build_ffmpeg_decoder_args(DecoderBackendKind::VaApi, &cfg).expect("vaapi args");
     assert!(vaapi.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
 
-    let nvenc = build_ffmpeg_decoder_args(DecoderBackendKind::Nvenc, &cfg).expect("nvenc args");
-    assert!(nvenc.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
+    let nvdec = build_ffmpeg_decoder_args(DecoderBackendKind::Nvdec, &cfg).expect("nvdec args");
+    assert!(nvdec.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
 
     let fake_err = build_ffmpeg_decoder_args(DecoderBackendKind::Fake, &cfg)
         .expect_err("fake backend has no ffmpeg args");

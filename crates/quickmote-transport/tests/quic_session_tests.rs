@@ -2506,3 +2506,82 @@ async fn idle_nack_timer_recovers_a_completely_lost_delta_from_the_host_cache() 
     assert_eq!(client.nack_requests_sent(), 1);
     assert_eq!(client.nack_recovered_frames(), 1);
 }
+
+#[tokio::test]
+async fn stream_resolver_receives_client_hello_stream_preferences() {
+    use quickmote_transport::{ClientStreamPreferences, IncomingPeerConnectionWithState};
+
+    let features = FeatureFlags::VIDEO_HEVC.union(FeatureFlags::KEYFRAME_REQUEST);
+    let mut offer = default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features);
+    offer.codecs = vec![Codec::Hevc];
+
+    let server = QuicVideoServer::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server");
+    let server_addr = server.local_addr().expect("server addr");
+    let server_fp = server.fingerprint();
+
+    let expected_prefs = ClientStreamPreferences {
+        preferred_width: 2560,
+        preferred_height: 1440,
+        preferred_fps: 120,
+    };
+
+    let host_offer = offer.clone();
+    let accept_fut = server.accept_session_or_pair_with_stream_resolver(
+        |_peer_fp, _client_offer| Ok(FeatureFlags::from_bits(u32::MAX)),
+        |_peer_fp, _remote, _code, _name| Err("pairing disabled".to_string()),
+        move |_peer_fp, _client_offer, client_prefs| async move {
+            let resolved_video = VideoStreamParams {
+                width: client_prefs.preferred_width,
+                height: client_prefs.preferred_height,
+                fps: client_prefs.preferred_fps,
+                encoder_backend: EncoderBackendKind::Fake,
+                hardware_accelerated: false,
+            };
+            Ok((host_offer, resolved_video, client_prefs))
+        },
+    );
+
+    let connect_fut = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer,
+            preferred_width: expected_prefs.preferred_width,
+            preferred_height: expected_prefs.preferred_height,
+            preferred_fps: expected_prefs.preferred_fps,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+    );
+
+    let (accepted, client) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(accept_fut, connect_fut)
+    })
+    .await
+    .expect("handshake should not time out")
+    .expect("handshake should succeed");
+
+    let IncomingPeerConnectionWithState::Session { session, state } = accepted else {
+        panic!("expected streaming session outcome");
+    };
+
+    assert_eq!(state, expected_prefs);
+    assert_eq!(client.video_params().width, expected_prefs.preferred_width);
+    assert_eq!(
+        client.video_params().height,
+        expected_prefs.preferred_height
+    );
+    assert_eq!(client.video_params().fps, expected_prefs.preferred_fps);
+
+    client.close();
+    session.close();
+    server.close();
+}

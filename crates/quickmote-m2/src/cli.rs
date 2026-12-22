@@ -395,6 +395,10 @@ pub struct ClientCliConfig {
     pub lang: ViewerLang,
     /// Maximum frames to render (`0` = continue until the host ends the stream or Ctrl+C).
     pub max_frames: u64,
+    /// Preferred stream width in pixels advertised to the host (`0` = unspecified/unknown).
+    pub preferred_width: u32,
+    /// Preferred stream height in pixels advertised to the host (`0` = unspecified/unknown).
+    pub preferred_height: u32,
     /// Whether M3 remote mouse and keyboard input forwarding is enabled (default: `true`).
     pub enable_input: bool,
     /// Keyboard translation strategy used when forwarding macOS key events (default: [`InputModeChoice::AutoTranslate`]).
@@ -750,6 +754,10 @@ pub struct ConnectCliConfig {
     pub lang: ViewerLang,
     /// Maximum frames to render (`0` = continue until the host ends the stream or Ctrl+C).
     pub max_frames: u64,
+    /// Preferred stream width in pixels advertised to the host (`0` = unspecified/unknown).
+    pub preferred_width: u32,
+    /// Preferred stream height in pixels advertised to the host (`0` = unspecified/unknown).
+    pub preferred_height: u32,
     /// Whether remote input forwarding is enabled (default: `true`).
     pub enable_input: bool,
     /// Keyboard mapping mode (default: [`InputModeChoice::AutoTranslate`]).
@@ -934,6 +942,8 @@ CLIENT OPTIONS:\n\
     --viewer-bin <path>                              Explicit path to QuickmoteViewer binary or Linux GTK4 script\n\
     --lang <en|pl>                                   Viewer UI language (default: en)\n\
     --max-frames <u64>                               Stop after N rendered frames (default: 0 = until stream ends)\n\
+    --preferred-width <u32>                          Preferred stream width in pixels (default: 0 = unspecified)\n\
+    --preferred-height <u32>                         Preferred stream height in pixels (default: 0 = unspecified)\n\
     --input | --no-input                             Enable or disable M3 remote input forwarding (default: --input)\n\
     --input-mode <auto-translate|physical>           Keyboard mapping mode (default: auto-translate)\n\
     --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
@@ -1004,6 +1014,8 @@ MVP CLI OPTIONS (`devices`, `pair`, `connect`, `status`, `disconnect`, `diagnost
     --pair-code-stdin                                Pair a portable client and stream using one identity\n\
     --remember-pairing                               Persist credentials when using --portable connect\n\
     --reconnect-window-secs <u64>                    Auto-reconnection window in seconds (default: 120)\n\
+    --preferred-width <u32>                          Preferred stream width in pixels for connect (default: 0 = unspecified)\n\
+    --preferred-height <u32>                         Preferred stream height in pixels for connect (default: 0 = unspecified)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
 GLOBAL OPTIONS:\n\
@@ -1301,6 +1313,8 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut viewer_bin: Option<PathBuf> = None;
     let mut lang = ViewerLang::En;
     let mut max_frames = 0u64;
+    let mut preferred_width = 0u32;
+    let mut preferred_height = 0u32;
     let mut selected_input: Option<bool> = None;
     let mut input_mode = InputModeChoice::AutoTranslate;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
@@ -1365,6 +1379,14 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
                 let val = next_value(args, &mut idx, "--max-frames")?;
                 max_frames = parse_u64(val, "--max-frames")?;
             }
+            "--preferred-width" => {
+                let val = next_value(args, &mut idx, "--preferred-width")?;
+                preferred_width = parse_u32(val, "--preferred-width")?;
+            }
+            "--preferred-height" => {
+                let val = next_value(args, &mut idx, "--preferred-height")?;
+                preferred_height = parse_u32(val, "--preferred-height")?;
+            }
             "--input" => select_bool_flag(&mut selected_input, true, "--input", "--no-input")?,
             "--no-input" => select_bool_flag(&mut selected_input, false, "--input", "--no-input")?,
             "--input-mode" => {
@@ -1397,6 +1419,12 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
     let connect = connect.ok_or_else(|| {
         M2Error::Cli("`client` requires `--connect <ip:port>` (run with `--help`)".to_string())
     })?;
+    if (preferred_width == 0) != (preferred_height == 0) {
+        return Err(M2Error::Cli(
+            "`--preferred-width` and `--preferred-height` must both be positive or both be 0"
+                .to_string(),
+        ));
+    }
 
     Ok(CliAction::Client(ClientCliConfig {
         connect,
@@ -1407,6 +1435,8 @@ fn parse_client_args(args: &[String]) -> Result<CliAction, M2Error> {
         viewer_bin,
         lang,
         max_frames,
+        preferred_width,
+        preferred_height,
         enable_input: selected_input.unwrap_or(true),
         input_mode,
         idle_timeout_secs,
@@ -2118,6 +2148,8 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut viewer_bin: Option<PathBuf> = None;
     let mut lang = ViewerLang::En;
     let mut max_frames = 0u64;
+    let mut preferred_width = 0u32;
+    let mut preferred_height = 0u32;
     let mut selected_input: Option<bool> = None;
     let mut input_mode = InputModeChoice::AutoTranslate;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
@@ -2185,6 +2217,14 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
                 let val = next_value(args, &mut idx, "--max-frames")?;
                 max_frames = parse_u64(val, "--max-frames")?;
             }
+            "--preferred-width" => {
+                let val = next_value(args, &mut idx, "--preferred-width")?;
+                preferred_width = parse_u32(val, "--preferred-width")?;
+            }
+            "--preferred-height" => {
+                let val = next_value(args, &mut idx, "--preferred-height")?;
+                preferred_height = parse_u32(val, "--preferred-height")?;
+            }
             "--input" => select_bool_flag(&mut selected_input, true, "--input", "--no-input")?,
             "--no-input" => select_bool_flag(&mut selected_input, false, "--input", "--no-input")?,
             "--input-mode" => {
@@ -2233,6 +2273,12 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
                 .to_string(),
         )
     })?;
+    if (preferred_width == 0) != (preferred_height == 0) {
+        return Err(M2Error::Cli(
+            "`--preferred-width` and `--preferred-height` must both be positive or both be 0"
+                .to_string(),
+        ));
+    }
 
     if pair_code_stdin && (!portable || remember_pairing || target.parse::<SocketAddr>().is_err()) {
         return Err(M2Error::Cli(
@@ -2254,6 +2300,8 @@ fn parse_connect_args(args: &[String]) -> Result<CliAction, M2Error> {
         viewer_bin,
         lang,
         max_frames,
+        preferred_width,
+        preferred_height,
         enable_input: selected_input.unwrap_or(true),
         input_mode,
         idle_timeout_secs,
@@ -2520,10 +2568,13 @@ fn parse_decoder_choice(val: &str) -> Result<DecoderChoice, M2Error> {
     }
 }
 
+fn parse_u32(val: &str, flag: &str) -> Result<u32, M2Error> {
+    val.parse::<u32>()
+        .map_err(|_| M2Error::Cli(format!("invalid integer `{val}` for `{flag}`")))
+}
+
 fn parse_positive_u32(val: &str, flag: &str) -> Result<u32, M2Error> {
-    let parsed = val
-        .parse::<u32>()
-        .map_err(|_| M2Error::Cli(format!("invalid integer `{val}` for `{flag}`")))?;
+    let parsed = parse_u32(val, flag)?;
     if parsed == 0 {
         return Err(M2Error::Cli(format!("`{flag}` must be greater than zero")));
     }

@@ -160,7 +160,7 @@ fn push_avcc_nal(dest: &mut Vec<u8>, payload: &[u8]) -> Result<(), MediaError> {
 }
 
 /// Converts a 4-byte big-endian length-prefixed AVCC H.264 sample buffer into an Annex-B byte
-/// stream (`00 00 00 01` start codes).
+/// stream (`00 00 00 01` start codes), stripping H.264 filler data NAL units (type 12).
 ///
 /// When `include_param_sets` is `true`, any non-empty `sps` and `pps` slices are prepended with
 /// 4-byte Annex-B start codes ahead of the converted sample NAL units.
@@ -232,6 +232,11 @@ pub fn avcc_to_annexb(
                 ),
             })?;
 
+        if avcc[offset] & 0x1F == NAL_TYPE_FILLER_DATA {
+            offset = end;
+            continue;
+        }
+
         out.extend_from_slice(&ANNEX_B_START_CODE);
         out.extend_from_slice(&avcc[offset..end]);
         offset = end;
@@ -296,7 +301,7 @@ pub fn hevc_annexb_to_hvcc(annex_b: &[u8]) -> Result<HvccAccessUnit, MediaError>
 }
 
 /// Converts a 4-byte big-endian length-prefixed HVCC HEVC sample buffer into an Annex-B byte
-/// stream (`00 00 00 01` start codes).
+/// stream (`00 00 00 01` start codes), stripping HEVC filler data NAL units (type 38).
 ///
 /// When `include_param_sets` is `true`, any non-empty `vps`, `sps`, and `pps` slices are
 /// prepended with 4-byte Annex-B start codes ahead of the converted sample NAL units.
@@ -363,6 +368,11 @@ pub fn hvcc_to_annexb(
                     hvcc.len() - offset
                 ),
             })?;
+
+        if (hvcc[offset] >> 1) & 0x3F == HEVC_NAL_TYPE_FILLER_DATA {
+            offset = end;
+            continue;
+        }
 
         out.extend_from_slice(&ANNEX_B_START_CODE);
         out.extend_from_slice(&hvcc[offset..end]);
@@ -765,8 +775,6 @@ mod macos {
         static VT_COMPRESSION_PROPERTY_KEY_PROFILE_LEVEL: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_AverageBitRate"]
         static VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE: CfStringRef;
-        #[link_name = "kVTCompressionPropertyKey_ConstantBitRate"]
-        static VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_DataRateLimits"]
         static VT_COMPRESSION_PROPERTY_KEY_DATA_RATE_LIMITS: CfStringRef;
         #[link_name = "kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality"]
@@ -1513,10 +1521,12 @@ mod macos {
 
             match converted {
                 Ok((payload, is_keyframe)) => {
-                    guard.samples.push(EncodedSample {
-                        payload,
-                        is_keyframe,
-                    });
+                    if !payload.is_empty() {
+                        guard.samples.push(EncodedSample {
+                            payload,
+                            is_keyframe,
+                        });
+                    }
                 }
                 Err(err) => {
                     guard.error = Some(format!("failed converting VideoToolbox sample: {err}"));
@@ -1569,7 +1579,6 @@ mod macos {
         config: EncoderConfig,
         codec: Codec,
         hardware_accelerated: bool,
-        use_constant_bitrate: bool,
         // `session` must be invalidated and released before `callback_state` is dropped.
         session: Option<CompressionSessionGuard>,
         callback_state: RawBoxState<EncoderCallbackState>,
@@ -1729,8 +1738,7 @@ mod macos {
                 })?,
             };
 
-            let use_constant_bitrate =
-                configure_compression_session(session.as_ptr(), &config, codec)?;
+            configure_compression_session(session.as_ptr(), &config, codec)?;
 
             // SAFETY: `session` is valid and configured.
             let prep_status =
@@ -1752,7 +1760,6 @@ mod macos {
                 config,
                 codec,
                 hardware_accelerated,
-                use_constant_bitrate,
                 session: Some(session),
                 callback_state,
                 frames_encoded: 0,
@@ -1788,37 +1795,13 @@ mod macos {
                 .as_ptr();
             let bitrate_bps = i64::from(bitrate_kbps) * 1_000;
             let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
-            let status = if self.use_constant_bitrate {
-                // SAFETY: `session_ptr` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
-                let cbr_status = unsafe {
-                    vt_session_set_property(
-                        session_ptr,
-                        VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE,
-                        cf_bitrate.as_const_ptr(),
-                    )
-                };
-                if cbr_status == NO_ERR {
-                    cbr_status
-                } else {
-                    self.use_constant_bitrate = false;
-                    // SAFETY: `session_ptr` and `cf_bitrate` are valid references.
-                    unsafe {
-                        vt_session_set_property(
-                            session_ptr,
-                            VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
-                            cf_bitrate.as_const_ptr(),
-                        )
-                    }
-                }
-            } else {
-                // SAFETY: `session_ptr` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
-                unsafe {
-                    vt_session_set_property(
-                        session_ptr,
-                        VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
-                        cf_bitrate.as_const_ptr(),
-                    )
-                }
+            // SAFETY: `session_ptr` and `cf_bitrate` are valid CoreFoundation/VideoToolbox objects.
+            let status = unsafe {
+                vt_session_set_property(
+                    session_ptr,
+                    VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
+                    cf_bitrate.as_const_ptr(),
+                )
             };
             if status != NO_ERR {
                 return Err(MediaError::EncoderProcess {
@@ -1827,9 +1810,7 @@ mod macos {
                     ),
                 });
             }
-            if !self.use_constant_bitrate {
-                apply_vt_data_rate_limits(session_ptr, bitrate_kbps)?;
-            }
+            apply_vt_data_rate_limits(session_ptr, bitrate_kbps)?;
             self.config.bitrate_kbps = bitrate_kbps;
             Ok(())
         }
@@ -1855,7 +1836,7 @@ mod macos {
         session: VtCompressionSessionRef,
         config: &EncoderConfig,
         codec: Codec,
-    ) -> Result<bool, MediaError> {
+    ) -> Result<(), MediaError> {
         // SAFETY: Static CoreFoundation/VideoToolbox keys and booleans are valid process-lifetime
         // constants.
         let (
@@ -1864,7 +1845,6 @@ mod macos {
             key_max_delay,
             key_profile,
             key_bitrate,
-            key_cbr,
             key_prioritize_speed,
             key_keyframe_interval,
             key_expected_fps,
@@ -1881,7 +1861,6 @@ mod macos {
                 VT_COMPRESSION_PROPERTY_KEY_MAX_FRAME_DELAY_COUNT,
                 VT_COMPRESSION_PROPERTY_KEY_PROFILE_LEVEL,
                 VT_COMPRESSION_PROPERTY_KEY_AVERAGE_BIT_RATE,
-                VT_COMPRESSION_PROPERTY_KEY_CONSTANT_BIT_RATE,
                 VT_COMPRESSION_PROPERTY_KEY_PRIORITIZE_SPEED,
                 VT_COMPRESSION_PROPERTY_KEY_MAX_KEY_FRAME_INTERVAL,
                 VT_COMPRESSION_PROPERTY_KEY_EXPECTED_FRAME_RATE,
@@ -1954,27 +1933,15 @@ mod macos {
 
         let bitrate_bps = i64::from(config.bitrate_kbps) * 1_000;
         let cf_bitrate = make_cf_number_i64(bitrate_bps)?;
-        // Try hardware CBR for both H.264 and HEVC so neither codec emits uncapped IDR bursts;
-        // fall back to AverageBitRate + DataRateLimits if CBR is unsupported on older macOS
-        // hardware (ConstantBitRate and DataRateLimits are mutually exclusive in VideoToolbox).
-        // SAFETY: `session`, `key_cbr`, and `cf_bitrate` are valid references.
-        let cbr_status =
-            unsafe { vt_session_set_property(session, key_cbr, cf_bitrate.as_const_ptr()) };
-        let use_constant_bitrate = if cbr_status == NO_ERR {
-            true
-        } else {
-            set_vt_property_required(
-                session,
-                key_bitrate,
-                cf_bitrate.as_const_ptr(),
-                "AverageBitRate",
-            )?;
-            false
-        };
-
-        if !use_constant_bitrate {
-            apply_vt_data_rate_limits(session, config.bitrate_kbps)?;
-        }
+        // Always use AverageBitRate + DataRateLimits instead of ConstantBitRate because
+        // VideoToolbox CBR pads static-screen frames with large 0xFF filler NAL units.
+        set_vt_property_required(
+            session,
+            key_bitrate,
+            cf_bitrate.as_const_ptr(),
+            "AverageBitRate",
+        )?;
+        apply_vt_data_rate_limits(session, config.bitrate_kbps)?;
 
         let gop = i32::try_from(config.keyframe_interval).unwrap_or(i32::MAX);
         let cf_gop = make_cf_number_i32(gop)?;
@@ -1994,7 +1961,7 @@ mod macos {
             "ExpectedFrameRate",
         )?;
 
-        Ok(use_constant_bitrate)
+        Ok(())
     }
 
     impl VideoEncoder for NativeVideoToolboxEncoder {

@@ -443,6 +443,19 @@ final class QuickmoteStore: ObservableObject {
 
     var guest: Bool { settings.portableMode && !settings.rememberPairing }
 
+    private func detectPreferredDisplaySize() -> (width: Int, height: Int)? {
+        guard let screen = NSApp?.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return nil
+        }
+        let scale = screen.backingScaleFactor > 0 ? screen.backingScaleFactor : 1.0
+        let width = Int((screen.frame.size.width * scale).rounded())
+        let height = Int((screen.frame.size.height * scale).rounded())
+        guard width > 0, height > 0 else {
+            return nil
+        }
+        return (width, height)
+    }
+
     func connect(to device: DeviceEntry, invitation: String? = nil, pin: String? = nil) {
         guard !guest || invitation != nil else { return }
         guard !activeSessionIds.contains(device.deviceId) else { return }
@@ -453,6 +466,8 @@ final class QuickmoteStore: ObservableObject {
 
         let deviceIsLoopback = device.address?.hasPrefix("127.0.0.1:") == true
             || device.address?.hasPrefix("[::1]:") == true
+
+        let preferredDisplaySize = detectPreferredDisplaySize()
 
         // Run the viewer window directly IN-PROCESS inside Quickmote.app via `--render stdio-pipe`
         // so CGEventTap executes inside the main LaunchServices `io.quickmote.app` process (which
@@ -466,7 +481,11 @@ final class QuickmoteStore: ObservableObject {
             portable: settings.portableMode,
             rememberPairing: settings.rememberPairing,
             allowLoopback: settings.allowLoopback || deviceIsLoopback,
-            useStdioPipe: true, pairOnConnect: invitation != nil, fingerprint: pin
+            useStdioPipe: true,
+            pairOnConnect: invitation != nil,
+            fingerprint: pin,
+            preferredWidth: preferredDisplaySize?.width,
+            preferredHeight: preferredDisplaySize?.height
         )
 
         let process = Process()

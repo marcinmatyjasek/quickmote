@@ -301,6 +301,60 @@ final class CliCommandBuilderTests: XCTestCase {
         )
     }
 
+    func testConnectPreferredDisplaySizeFlags() {
+        let withSize = CliCommandBuilder.connect(
+            target: "qm-dev-001",
+            viewerBin: nil,
+            language: .en,
+            inputMode: .autoTranslate,
+            useStdioPipe: true,
+            preferredWidth: 2560,
+            preferredHeight: 1600
+        )
+        XCTAssertEqual(
+            withSize,
+            [
+                "connect", "qm-dev-001",
+                "--render", "stdio-pipe",
+                "--lang", "en",
+                "--input-mode", "auto-translate",
+                "--reconnect-window-secs", "120",
+                "--preferred-width", "2560",
+                "--preferred-height", "1600",
+            ]
+        )
+
+        let invalidPairs: [(Int?, Int?)] = [
+            (nil, nil),
+            (0, 0),
+            (0, 1080),
+            (1920, 0),
+            (-1920, 1080),
+            (1920, -1080),
+            (1920, nil),
+            (nil, 1080),
+        ]
+        for (width, height) in invalidPairs {
+            let omitted = CliCommandBuilder.connect(
+                target: "qm-dev-001",
+                viewerBin: nil,
+                language: .en,
+                inputMode: .autoTranslate,
+                useStdioPipe: true,
+                preferredWidth: width,
+                preferredHeight: height
+            )
+            XCTAssertFalse(
+                omitted.contains("--preferred-width"),
+                "Expected --preferred-width to be omitted for (\(String(describing: width)), \(String(describing: height)))"
+            )
+            XCTAssertFalse(
+                omitted.contains("--preferred-height"),
+                "Expected --preferred-height to be omitted for (\(String(describing: width)), \(String(describing: height)))"
+            )
+        }
+    }
+
     func testHostScreenRecordingDenialOffersRecoveryOnlyForLocalCapture() throws {
         let reason = "session ended: capture error: capture permission denied: Screen Recording permission is not granted"
         let event = try XCTUnwrap(HostEventParser.parse(line: "QUICKMOTE_HOST_EVENT rejected reason=\(reason)"))

@@ -1602,6 +1602,8 @@ class CliCommandBuilder:
         allow_loopback: bool = False,
         fingerprint: Optional[str] = None,
         pair_on_connect: bool = False,
+        preferred_width: Optional[int] = None,
+        preferred_height: Optional[int] = None,
     ) -> list[str]:
         cmd = [
             self.binary,
@@ -1628,6 +1630,22 @@ class CliCommandBuilder:
             cmd.append("--remember-pairing")
         if allow_loopback:
             cmd.append("--allow-loopback")
+        if (
+            preferred_width is not None
+            and preferred_height is not None
+            and not isinstance(preferred_width, bool)
+            and not isinstance(preferred_height, bool)
+            and preferred_width > 0
+            and preferred_height > 0
+        ):
+            cmd.extend(
+                [
+                    "--preferred-width",
+                    str(int(preferred_width)),
+                    "--preferred-height",
+                    str(int(preferred_height)),
+                ]
+            )
         self._append_config_dir(cmd)
         return cmd
 

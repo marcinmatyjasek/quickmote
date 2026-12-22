@@ -58,6 +58,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 (cd apps/macos-viewer && swift test && swift build && .build/debug/QuickmoteViewer --self-test && .build/debug/QuickmoteMacCapture --self-test)
+python3 -m unittest discover -s apps/linux-viewer -p 'test_*.py'
 python3 apps/linux-viewer/quickmote_linux_viewer.py --self-test
 cargo run -p quickmote-probe -- --text
 cargo run -p quickmote-probe -- --json

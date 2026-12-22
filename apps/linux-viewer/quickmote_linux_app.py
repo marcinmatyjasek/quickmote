@@ -1037,6 +1037,49 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 env["QUICKMOTE_DESKTOP_BUS"] = bus.get_unique_name() + self._app.get_dbus_object_path()
             return env
 
+        def _detect_preferred_display_size(self) -> tuple[Optional[int], Optional[int]]:
+            """Returns the active monitor's physical pixel dimensions, or ``(None, None)``."""
+            try:
+                window = getattr(self, "_window", None)
+                display = window.get_display() if window is not None else None
+                if display is None:
+                    display = Gdk.Display.get_default()
+                if display is None:
+                    return (None, None)
+
+                monitor = None
+                if window is not None and hasattr(window, "get_surface"):
+                    surface = window.get_surface()
+                    if surface is not None and hasattr(display, "get_monitor_at_surface"):
+                        monitor = display.get_monitor_at_surface(surface)
+
+                if monitor is None and hasattr(display, "get_monitors"):
+                    monitors = display.get_monitors()
+                    if monitors is not None and monitors.get_n_items() > 0:
+                        monitor = monitors.get_item(0)
+
+                if monitor is None:
+                    return (None, None)
+
+                geometry = monitor.get_geometry()
+                scale = 1.0
+                if hasattr(monitor, "get_scale"):
+                    raw_scale = monitor.get_scale()
+                    if raw_scale and raw_scale > 0:
+                        scale = float(raw_scale)
+                elif hasattr(monitor, "get_scale_factor"):
+                    raw_scale = monitor.get_scale_factor()
+                    if raw_scale and raw_scale > 0:
+                        scale = float(raw_scale)
+
+                width = int(round(geometry.width * scale))
+                height = int(round(geometry.height * scale))
+                if width > 0 and height > 0:
+                    return (width, height)
+            except Exception:
+                return (None, None)
+            return (None, None)
+
         def _connect_device(self, device: DeviceEntry, invitation: Optional[str] = None,
                             pin: Optional[str] = None) -> None:
             if self._builder is None:
@@ -1044,6 +1087,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             if self._settings.portable and not invitation:
                 return
             target = device.device_id if device.paired else (device.address or device.name)
+            preferred_width, preferred_height = self._detect_preferred_display_size()
             cmd = self._builder.connect_cmd(
                 target=target,
                 lang=self._settings.lang,
@@ -1052,6 +1096,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 pair_on_connect=invitation is not None, fingerprint=pin,
                 portable=self._settings.portable,
                 allow_loopback=self._settings.allow_loopback,
+                preferred_width=preferred_width,
+                preferred_height=preferred_height,
             )
             self._set_status_bar(self._t("status_bar_connecting", name=device.name))
 

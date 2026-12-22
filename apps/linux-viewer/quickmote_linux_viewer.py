@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+from dataclasses import dataclass
 import importlib
 import json
 import os
@@ -370,24 +371,82 @@ def build_nv12_texture(
     return builder.build()
 
 
+_WARMUP_PULL_TIMEOUT_NS = 500_000_000
+_POST_WARMUP_KEYFRAME_PULL_TIMEOUT_NS = 50_000_000
+_POST_WARMUP_DELTA_PULL_TIMEOUT_NS = 12_000_000
+
+
+@dataclass(frozen=True)
+class _GBytesDecodedNv12Frame(DecodedNv12Frame):
+    """``DecodedNv12Frame`` carrying pre-built ``GLib.Bytes`` from the decoder thread."""
+
+    glib_bytes: Any = None
+
+
+@dataclass(frozen=True)
+class _GBytesVideoFrame(VideoFrame):
+    """``VideoFrame`` carrying pre-built ``GLib.Bytes`` from the decoder thread."""
+
+    glib_bytes: Any = None
+
+
+def _buffer_to_glib_bytes(glib_module: Any, data: Any) -> Any:
+    """Constructs ``GLib.Bytes`` directly from a mapped buffer, falling back to ``bytes`` if needed."""
+    try:
+        return glib_module.Bytes.new(data)
+    except TypeError:
+        return glib_module.Bytes.new(bytes(data))
+
+
+def resolve_frame_glib_bytes(frame: RenderableFrame, glib_module: Any) -> Any:
+    """Returns pre-built ``GLib.Bytes`` from *frame* or wraps raw frame bytes when absent."""
+    prebaked = getattr(frame, "glib_bytes", None)
+    if prebaked is not None:
+        return prebaked
+    if isinstance(frame, DecodedNv12Frame):
+        return glib_module.Bytes.new(frame.data)
+    return glib_module.Bytes.new(frame.bgra)
+
+
+class _AsyncCallbackState:
+    """Mutable cancellation token shared between ``GstHardwareDecoder`` and its appsink callback."""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
 class GstHardwareDecoder:
     """In-process GStreamer hardware/software decoder for ``QM2H`` Annex-B Access Units.
 
     Decodes H.264 and HEVC Access Units into ``DecodedNv12Frame`` (or ``VideoFrame`` BGRA8
     when ``output_format="BGRA"``). Cleanly resets and waits for the next keyframe on
     codec changes or decode errors without crashing the viewer.
+
+    When *on_frame* is supplied, the first frame on each pipeline warms up synchronously
+    so hardware-to-software decoder fallback works reliably; subsequent frames switch
+    ``appsink`` to callback-driven ``new-sample`` delivery so dropped/buffered frames
+    never stall the pipe-reading thread. The *on_frame* callback must be lightweight and
+    must not call back into ``GstHardwareDecoder`` methods.
     """
 
     def __init__(
         self,
         output_format: str = "NV12",
         gst_module: Any = None,
+        glib_module: Any = None,
+        on_frame: Optional[Callable[[RenderableFrame], None]] = None,
     ) -> None:
         self._lock = threading.Lock()
         self._closed = False
         self._output_format = output_format.upper()
         self._gst = gst_module
+        self._gst_injected = gst_module is not None
         self._gst_initialized = False
+        self._glib = glib_module
+        self._glib_checked = glib_module is not None
+        self._on_frame = on_frame
         self._pipeline: Any = None
         self._appsrc: Any = None
         self._appsink: Any = None
@@ -397,6 +456,11 @@ class GstHardwareDecoder:
         self._awaiting_keyframe: bool = True
         self._frames_decoded_on_pipeline: int = 0
         self._failed_decoders: dict[str, set[str]] = {"h264": set(), "hevc": set()}
+        self._async_sink_enabled: bool = False
+        self._async_callback_state: Optional[_AsyncCallbackState] = None
+        self._async_signal_handler_id: Any = None
+        self._async_decode_failed: bool = False
+        self._latest_encoded: Optional[EncodedVideoFrame] = None
 
     @property
     def active_spec(self) -> Optional[GstDecoderSpec]:
@@ -426,6 +490,22 @@ class GstHardwareDecoder:
             self._gst_initialized = True
         return self._gst
 
+    def _ensure_glib(self) -> Any:
+        if self._glib is not None:
+            return self._glib
+        if self._glib_checked:
+            return None
+        self._glib_checked = True
+        if self._gst_injected:
+            return None
+        try:
+            from gi.repository import GLib  # type: ignore[import-not-found]
+
+            self._glib = GLib
+        except Exception:
+            self._glib = None
+        return self._glib
+
     def _discover_available_elements(self, gst: Any) -> set[str]:
         available: set[str] = set()
         for name in _GST_CANDIDATE_ELEMENTS:
@@ -434,6 +514,16 @@ class GstHardwareDecoder:
         return available
 
     def _reset_locked(self) -> None:
+        cb_state = self._async_callback_state
+        if cb_state is not None:
+            cb_state.active = False
+        self._async_callback_state = None
+        appsink = self._appsink
+        handler_id = self._async_signal_handler_id
+        self._async_signal_handler_id = None
+        self._async_sink_enabled = False
+        self._async_decode_failed = False
+        self._latest_encoded = None
         pipeline = self._pipeline
         self._pipeline = None
         self._appsrc = None
@@ -443,6 +533,18 @@ class GstHardwareDecoder:
         self._active_spec = None
         self._awaiting_keyframe = True
         self._frames_decoded_on_pipeline = 0
+        if appsink is not None:
+            try:
+                appsink.set_property("emit-signals", False)
+            except Exception:
+                pass
+            if handler_id is not None:
+                disconnect = getattr(appsink, "disconnect", None)
+                if callable(disconnect):
+                    try:
+                        disconnect(handler_id)
+                    except Exception:
+                        pass
         if pipeline is not None and self._gst is not None:
             try:
                 pipeline.set_state(self._gst.State.NULL)
@@ -467,6 +569,7 @@ class GstHardwareDecoder:
             gst = self._ensure_gst()
         except Exception:
             return False
+        self._ensure_glib()
 
         available = self._discover_available_elements(gst)
         if "appsink" not in available or "capsfilter" not in available:
@@ -526,6 +629,7 @@ class GstHardwareDecoder:
             appsink.set_property("sync", False)
             appsink.set_property("drop", True)
             appsink.set_property("max-buffers", 2)
+            appsink.set_property("emit-signals", False)
 
             chain: list[Any] = [appsrc, parser, decoder]
             if spec.needs_cuda_download:
@@ -606,41 +710,79 @@ class GstHardwareDecoder:
             if isinstance(raw_colorimetry, str) and raw_colorimetry:
                 colorimetry = raw_colorimetry
 
+        glib = self._glib
         mapped, map_info = gst_buffer.map(self._gst.MapFlags.READ)
         if not mapped:
             return None
         try:
-            raw = bytes(map_info.data)
+            mapped_data = map_info.data
+            total_bytes = len(mapped_data)
+
+            if self._output_format == "BGRA":
+                expected = width * height * 4
+                if total_bytes == expected:
+                    if glib is not None:
+                        gbytes = _buffer_to_glib_bytes(glib, mapped_data)
+                        return _GBytesVideoFrame(
+                            sequence=encoded.sequence,
+                            width=width,
+                            height=height,
+                            capture_to_decode_us=encoded.capture_us + encoded.encode_us,
+                            bgra=b"",
+                            glib_bytes=gbytes,
+                        )
+                    bgra = bytes(mapped_data)
+                elif total_bytes > expected:
+                    row_bytes = width * 4
+                    stride = total_bytes // height
+                    if stride < row_bytes:
+                        return None
+                    with memoryview(mapped_data) as mv:
+                        bgra = b"".join(
+                            mv[row * stride : row * stride + row_bytes]
+                            for row in range(height)
+                        )
+                    if glib is not None:
+                        gbytes = glib.Bytes.new(bgra)
+                        return _GBytesVideoFrame(
+                            sequence=encoded.sequence,
+                            width=width,
+                            height=height,
+                            capture_to_decode_us=encoded.capture_us + encoded.encode_us,
+                            bgra=b"",
+                            glib_bytes=gbytes,
+                        )
+                else:
+                    return None
+                return VideoFrame(
+                    sequence=encoded.sequence,
+                    width=width,
+                    height=height,
+                    capture_to_decode_us=encoded.capture_us + encoded.encode_us,
+                    bgra=bgra,
+                )
+
+            y_offset, y_stride, uv_stride, uv_offset = _extract_nv12_layout(
+                gst_buffer, width, height, total_bytes
+            )
+            if glib is not None:
+                gbytes = _buffer_to_glib_bytes(glib, mapped_data)
+                return _GBytesDecodedNv12Frame(
+                    sequence=encoded.sequence,
+                    width=width,
+                    height=height,
+                    y_stride=y_stride,
+                    uv_stride=uv_stride,
+                    uv_offset=uv_offset,
+                    data=b"",
+                    y_offset=y_offset,
+                    colorimetry=colorimetry,
+                    glib_bytes=gbytes,
+                )
+            raw = bytes(mapped_data)
         finally:
             gst_buffer.unmap(map_info)
 
-        if self._output_format == "BGRA":
-            expected = width * height * 4
-            if len(raw) == expected:
-                bgra = raw
-            elif len(raw) > expected:
-                row_bytes = width * 4
-                stride = len(raw) // height
-                if stride >= row_bytes:
-                    bgra = b"".join(
-                        raw[row * stride : row * stride + row_bytes]
-                        for row in range(height)
-                    )
-                else:
-                    return None
-            else:
-                return None
-            return VideoFrame(
-                sequence=encoded.sequence,
-                width=width,
-                height=height,
-                capture_to_decode_us=encoded.capture_us + encoded.encode_us,
-                bgra=bgra,
-            )
-
-        y_offset, y_stride, uv_stride, uv_offset = _extract_nv12_layout(
-            gst_buffer, width, height, len(raw)
-        )
         return DecodedNv12Frame(
             sequence=encoded.sequence,
             width=width,
@@ -653,11 +795,95 @@ class GstHardwareDecoder:
             colorimetry=colorimetry,
         )
 
+    def _enable_async_sink_locked(self) -> bool:
+        """Switches ``appsink`` to callback-driven ``new-sample`` delivery after warmup."""
+        if (
+            self._async_sink_enabled
+            or self._on_frame is None
+            or self._appsink is None
+            or self._gst is None
+        ):
+            return self._async_sink_enabled
+
+        connect = getattr(self._appsink, "connect", None)
+        if not callable(connect):
+            return False
+
+        gst = self._gst
+        on_frame = self._on_frame
+        cb_state = _AsyncCallbackState()
+
+        def _on_new_sample(sink: Any) -> Any:
+            if not cb_state.active:
+                return gst.FlowReturn.OK
+            try:
+                sample = sink.emit("try-pull-sample", 0)
+                if sample is None:
+                    return gst.FlowReturn.OK
+                while True:
+                    newer = sink.emit("try-pull-sample", 0)
+                    if newer is None:
+                        break
+                    sample = newer
+                if not cb_state.active:
+                    return gst.FlowReturn.OK
+                encoded = self._latest_encoded
+                if encoded is None:
+                    return gst.FlowReturn.OK
+                decoded = self._sample_to_frame(sample, encoded)
+                if decoded is None:
+                    if cb_state.active:
+                        self._async_decode_failed = True
+                    return gst.FlowReturn.OK
+                if cb_state.active:
+                    on_frame(decoded)
+            except Exception:
+                if cb_state.active:
+                    self._async_decode_failed = True
+            return gst.FlowReturn.OK
+
+        # Drain any sample queued between warmup completion and enabling signals before
+        # turning on async emission, avoiding a concurrent pull race with the streaming thread.
+        queued_sample = self._appsink.emit("try-pull-sample", 0)
+        if queued_sample is not None:
+            while True:
+                newer = self._appsink.emit("try-pull-sample", 0)
+                if newer is None:
+                    break
+                queued_sample = newer
+            encoded = self._latest_encoded
+            if encoded is not None:
+                decoded = self._sample_to_frame(queued_sample, encoded)
+                if decoded is not None:
+                    on_frame(decoded)
+
+        handler_id: Optional[int] = None
+        try:
+            handler_id = connect("new-sample", _on_new_sample)
+            self._appsink.set_property("emit-signals", True)
+        except Exception:
+            cb_state.active = False
+            if handler_id is not None:
+                disconnect = getattr(self._appsink, "disconnect", None)
+                if callable(disconnect):
+                    try:
+                        disconnect(handler_id)
+                    except Exception:
+                        pass
+            return False
+
+        self._async_callback_state = cb_state
+        self._async_signal_handler_id = handler_id
+        self._async_sink_enabled = True
+        return True
+
     def decode(self, frame: EncodedVideoFrame) -> Optional[RenderableFrame]:
         """Pushes one ``EncodedVideoFrame`` and returns the latest decoded frame if ready."""
         with self._lock:
             if self._closed:
                 return None
+            if self._async_decode_failed:
+                self._reset_locked()
             codec = frame.codec
             if self._active_codec is not None and self._active_codec != codec:
                 self._reset_locked()
@@ -690,6 +916,14 @@ class GstHardwareDecoder:
         if tried_decoders is None:
             tried_decoders = set()
 
+        if (
+            self._frames_decoded_on_pipeline > 0
+            and self._on_frame is not None
+            and not self._async_sink_enabled
+        ):
+            self._enable_async_sink_locked()
+
+        self._latest_encoded = frame
         buf = gst.Buffer.new_wrapped(frame.payload)
         flow = self._appsrc.emit("push-buffer", buf)
         bus_fatal, is_bus_error = self._poll_bus_status()
@@ -701,11 +935,15 @@ class GstHardwareDecoder:
                 tried_decoders=tried_decoders,
             )
 
-        timeout_ns = (
-            500_000_000
-            if (self._frames_decoded_on_pipeline == 0 or frame.is_keyframe)
-            else 50_000_000
-        )
+        if self._async_sink_enabled:
+            return None
+
+        if self._frames_decoded_on_pipeline == 0:
+            timeout_ns = _WARMUP_PULL_TIMEOUT_NS
+        elif frame.is_keyframe:
+            timeout_ns = _POST_WARMUP_KEYFRAME_PULL_TIMEOUT_NS
+        else:
+            timeout_ns = _POST_WARMUP_DELTA_PULL_TIMEOUT_NS
         sample = self._appsink.emit("try-pull-sample", timeout_ns)
         bus_fatal, is_bus_error = self._poll_bus_status()
         if bus_fatal:
@@ -1211,6 +1449,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._drain_scheduled = True
             GLib.idle_add(self._drain_mailbox)
 
+        def _enqueue_decoded_frame(self, frame: RenderableFrame) -> None:
+            mailbox.put_frame(frame)
+            self._schedule_drain()
+
         def _stdin_reader_loop(self) -> None:
             stream = sys.stdin.buffer
             gst_decoder: Optional[GstHardwareDecoder] = None
@@ -1222,21 +1464,21 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                         self._schedule_drain()
                         return
                     if isinstance(packet, VideoFrame):
-                        mailbox.put_frame(packet)
-                        self._schedule_drain()
+                        self._enqueue_decoded_frame(packet)
                     elif isinstance(packet, EncodedVideoFrame):
                         if gst_decoder is None:
                             with self._gst_decoder_lock:
                                 if self._shutdown_requested:
                                     return
                                 gst_decoder = GstHardwareDecoder(
-                                    output_format="NV12" if nv12_supported else "BGRA"
+                                    output_format="NV12" if nv12_supported else "BGRA",
+                                    glib_module=GLib,
+                                    on_frame=self._enqueue_decoded_frame,
                                 )
                                 self._gst_decoder = gst_decoder
                         decoded = gst_decoder.decode(packet)
                         if decoded is not None:
-                            mailbox.put_frame(decoded)
-                            self._schedule_drain()
+                            self._enqueue_decoded_frame(decoded)
                     elif isinstance(packet, TelemetrySnapshot):
                         mailbox.put_telemetry(packet)
                         self._schedule_drain()
@@ -1334,10 +1576,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._video_width = frame.width
                 self._video_height = frame.height
                 self._last_frame = frame
-                if isinstance(frame, DecodedNv12Frame):
-                    self._last_frame_gbytes = GLib.Bytes.new(frame.data)
-                else:
-                    self._last_frame_gbytes = GLib.Bytes.new(frame.bgra)
+                self._last_frame_gbytes = resolve_frame_glib_bytes(frame, GLib)
                 self._rendered_frames += 1
 
                 if not self._auto_view_mode_evaluated and not self._user_chose_view_mode:
