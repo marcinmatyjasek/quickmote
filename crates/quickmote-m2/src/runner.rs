@@ -49,10 +49,11 @@ use quickmote_protocol::{
 };
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
-    ClientInputSender, ClientRecvEvent, ClientVideoSession, ClipboardChannel, EphemeralIdentity,
-    HostControlEvent, HostInputEvent, HostInputReceiver, HostStreamConfig, HostTransportStats,
-    HostVideoSession, IncomingPeerConnectionWithState, NetworkPathKind, NetworkPolicy,
-    QuicVideoServer, TransportError, TransportTimeouts, TrustPolicy, VideoStreamParams,
+    ClientInputSender, ClientRecvEvent, ClientStreamPreferences, ClientVideoSession,
+    ClipboardChannel, EphemeralIdentity, HostControlEvent, HostInputEvent, HostInputReceiver,
+    HostStreamConfig, HostTransportStats, HostVideoSession, IncomingPeerConnectionWithState,
+    NetworkPathKind, NetworkPolicy, QuicVideoServer, TransportError, TransportTimeouts,
+    TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -60,7 +61,7 @@ use crate::cli::{
     recommended_bitrate_kbps, ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice,
     DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
     InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, PortalSourceChoice,
-    RenderSinkChoice, WaylandBackendChoice,
+    RenderSinkChoice, ResolutionScaleChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
 use crate::input_pipe::{
@@ -571,6 +572,51 @@ pub fn build_decoder_with_format_and_codec(
 
 const DEFAULT_MACOS_MAX_CAPTURE_WIDTH: u32 = 3840;
 const DEFAULT_MACOS_MAX_CAPTURE_HEIGHT: u32 = 2160;
+const MIN_CLIENT_PREFERRED_WIDTH: u32 = 320;
+const MIN_CLIENT_PREFERRED_HEIGHT: u32 = 240;
+
+/// Resolves macOS ScreenCaptureKit capture bounding-box dimensions and scale percentage
+/// `(width, height, scale_percent)` from `config` and negotiated `client_prefs`.
+///
+/// - When `--width`/`--height` are explicitly set on the host, returns `(config.width, config.height, 100)`.
+/// - When `--resolution-scale auto` is active and the client advertises valid preferred viewport
+///   dimensions (`>= 320x240`), caps the bounding box to the client's viewport (clamped to
+///   `3840x2160`) with `scale_percent = 100` so ScreenCaptureKit scales the Retina display once to
+///   fit inside the client bounding box rather than shrinking twice.
+/// - Otherwise (`native`, explicit `75`/`50`, or unspecified/tiny client preferences), falls back
+///   to `(3840, 2160, config.resolution_scale.scale_percent())`.
+#[must_use]
+pub fn resolve_macos_capture_bounds(
+    config: &HostCliConfig,
+    client_prefs: ClientStreamPreferences,
+) -> (u32, u32, u32) {
+    if config.explicit_dimensions {
+        (config.width, config.height, 100)
+    } else if config.resolution_scale == ResolutionScaleChoice::Auto
+        && client_prefs.preferred_width >= MIN_CLIENT_PREFERRED_WIDTH
+        && client_prefs.preferred_height >= MIN_CLIENT_PREFERRED_HEIGHT
+    {
+        // Round down to even dimensions so macOS NV12 capture validation never rejects odd
+        // client viewport sizes (e.g., from fractional display scaling on Linux).
+        (
+            client_prefs
+                .preferred_width
+                .min(DEFAULT_MACOS_MAX_CAPTURE_WIDTH)
+                & !1,
+            client_prefs
+                .preferred_height
+                .min(DEFAULT_MACOS_MAX_CAPTURE_HEIGHT)
+                & !1,
+            100,
+        )
+    } else {
+        (
+            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
+            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
+            config.resolution_scale.scale_percent(),
+        )
+    }
+}
 
 fn effective_host_dimensions(config: &HostCliConfig) -> (u32, u32) {
     if config.explicit_dimensions {
@@ -602,19 +648,9 @@ fn effective_host_bitrate_kbps(
 fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
 ) -> MacOsCaptureConfig {
-    let (width, height, scale_percent) = if config.explicit_dimensions {
-        (config.width, config.height, 100)
-    } else {
-        // Use a 3840x2160 aspect-preserving bounding box (never upscaling) and let
-        // QuickmoteMacCapture apply `--scale-percent` against the display's actual native
-        // resolution so 75%/50% scales the display itself instead of the bounding box.
-        (
-            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
-            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
-            config.resolution_scale.scale_percent(),
-        )
-    };
+    let (width, height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
     MacOsCaptureConfig {
         width,
         height,
@@ -643,6 +679,7 @@ pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
 
 fn build_host_source(
     config: &HostCliConfig,
+    client_prefs: ClientStreamPreferences,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
     let platform = Platform::current();
     let max_frames = (config.frames > 0).then_some(config.frames);
@@ -679,13 +716,13 @@ fn build_host_source(
                         .to_string(),
                 ));
             }
-            let capture_cfg = build_macos_capture_config(config, max_frames);
+            let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
             let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
             Ok((Box::new(live), warnings))
         }
         HostSourceChoice::Auto => {
             if platform == Platform::MacOs {
-                let capture_cfg = build_macos_capture_config(config, max_frames);
+                let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
                 match MacOsScreenCaptureSource::connect(capture_cfg) {
                     Ok(live) => Ok((Box::new(live), warnings)),
                     Err(err) => {
@@ -1796,7 +1833,7 @@ pub const fn should_use_encoded_passthrough(
 #[must_use]
 pub fn select_linux_passthrough_decoder_backend(gst_hw_decoders: &[String]) -> DecoderBackendKind {
     if gst_hw_decoders.iter().any(|cap| cap == "gst-nvdec") {
-        DecoderBackendKind::Nvenc
+        DecoderBackendKind::Nvdec
     } else if gst_hw_decoders
         .iter()
         .any(|cap| cap == "gst-vaapi" || cap == "gst-vulkan")
@@ -3615,6 +3652,7 @@ fn try_connect_direct_wayland_encoded(
 fn try_connect_direct_macos_encoded(
     config: &HostCliConfig,
     max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
 ) -> Option<Result<MacOsEncodedCaptureSource, CaptureError>> {
     if Platform::current() != Platform::MacOs {
         return None;
@@ -3633,21 +3671,17 @@ fn try_connect_direct_macos_encoded(
     }
 
     let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
-    let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
-        (config.width, config.height, 100)
-    } else {
-        (
-            DEFAULT_MACOS_MAX_CAPTURE_WIDTH,
-            DEFAULT_MACOS_MAX_CAPTURE_HEIGHT,
-            config.resolution_scale.scale_percent(),
-        )
-    };
+    let (req_width, req_height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
     let prefer_hevc = std::env::var("QUICKMOTE_PREFER_HEVC").map_or(true, |v| v.trim() != "0");
     let (requested_codec, initial_codec) =
         select_macos_encoded_codec_request(prefer_hevc, req_width, req_height);
+    let narrowed_by_client = !config.explicit_dimensions
+        && (req_width < DEFAULT_MACOS_MAX_CAPTURE_WIDTH
+            || req_height < DEFAULT_MACOS_MAX_CAPTURE_HEIGHT);
     let initial_bitrate_kbps = if config.explicit_bitrate {
         config.bitrate_kbps
-    } else if config.explicit_dimensions && req_width > 0 && req_height > 0 {
+    } else if (config.explicit_dimensions || narrowed_by_client) && req_width > 0 && req_height > 0
+    {
         effective_host_bitrate_kbps(config, req_width, req_height, config.fps, initial_codec)
     } else {
         effective_host_bitrate_kbps(config, 2560, 1440, config.fps, initial_codec)
@@ -3773,8 +3807,7 @@ impl LiveHostAbrState {
     #[must_use]
     pub fn new(initial_bitrate_kbps: u32, initial_stats: HostTransportStats) -> Self {
         let max_bitrate_kbps = initial_bitrate_kbps.max(500);
-        let proportional_floor = (max_bitrate_kbps / 6).max(HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
-        let min_bitrate_kbps = max_bitrate_kbps.min(proportional_floor);
+        let min_bitrate_kbps = HOST_ABR_MIN_BITRATE_FLOOR_KBPS.min(max_bitrate_kbps);
         Self {
             min_bitrate_kbps,
             max_bitrate_kbps,
@@ -3794,7 +3827,7 @@ impl LiveHostAbrState {
         self.current_bitrate_kbps
     }
 
-    /// Returns the proportional minimum bitrate floor in kilobits per second.
+    /// Returns the minimum bitrate floor in kilobits per second.
     #[must_use]
     pub const fn min_bitrate_kbps(&self) -> u32 {
         self.min_bitrate_kbps
@@ -4355,6 +4388,7 @@ enum DirectEncodedAttempt {
 fn build_host_pipeline_for_session(
     config: &HostCliConfig,
     max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
 ) -> Result<PreparedHostPipeline, M2Error> {
     let mut warnings = Vec::new();
     let direct_attempt = if let Some(res) = try_connect_direct_wayland_encoded(config, max_frames) {
@@ -4383,7 +4417,7 @@ fn build_host_pipeline_for_session(
                 wayland_fallback: true,
             },
         }
-    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames) {
+    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames, client_prefs) {
         match res {
             Ok(direct_source) => {
                 let actual_info = direct_source.info();
@@ -4436,7 +4470,7 @@ fn build_host_pipeline_for_session(
                 warnings.push(sanitize_text(&warning));
                 wayland_fallback = is_wayland;
             }
-            let (source, src_warnings) = build_host_source(config)?;
+            let (source, src_warnings) = build_host_source(config, client_prefs)?;
             warnings.extend(src_warnings);
             let actual_info = source.source_info().clone();
             let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
@@ -4586,7 +4620,8 @@ pub async fn run_host_cli(
                 Vec::new(),
             )
         } else {
-            let prepared = build_host_pipeline_for_session(config, max_frames)?;
+            let prepared =
+                build_host_pipeline_for_session(config, max_frames, ClientStreamPreferences::default())?;
             let vp = prepared.video_params.clone();
             let offer = prepared.host_offer.clone();
             let label = prepared.pipeline_label.clone();
@@ -4692,23 +4727,24 @@ pub async fn run_host_cli(
 
         let prebuilt_for_accept = pending_pipeline.take();
         let cfg_for_accept = config.clone();
-        let resolve_stream = move |_peer_fp, _client_offer: &NegotiationOffer| async move {
-            let prepared = if let Some(prebuilt) = prebuilt_for_accept {
-                prebuilt
-            } else {
-                tokio::task::spawn_blocking(move || {
-                    build_host_pipeline_for_session(&cfg_for_accept, max_frames)
-                })
-                .await
-                .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
-                .map_err(|err| sanitize_text(&err.to_string()))?
+        let resolve_stream =
+            move |_peer_fp, _client_offer: &NegotiationOffer, client_prefs: ClientStreamPreferences| async move {
+                let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                    prebuilt
+                } else {
+                    tokio::task::spawn_blocking(move || {
+                        build_host_pipeline_for_session(&cfg_for_accept, max_frames, client_prefs)
+                    })
+                    .await
+                    .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                    .map_err(|err| sanitize_text(&err.to_string()))?
+                };
+                Ok((
+                    prepared.host_offer.clone(),
+                    prepared.video_params.clone(),
+                    prepared,
+                ))
             };
-            Ok((
-                prepared.host_offer.clone(),
-                prepared.video_params.clone(),
-                prepared,
-            ))
-        };
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
             let trust_path = cfg_dir.join("trust-store.json");
@@ -5027,8 +5063,8 @@ pub async fn run_client_cli(
         config.connect,
         ClientConnectConfig {
             offer: negotiation_offer(config.enable_input),
-            preferred_width: 1280,
-            preferred_height: 720,
+            preferred_width: config.preferred_width,
+            preferred_height: config.preferred_height,
             preferred_fps: 60,
             network_policy,
             trust_policy,
@@ -6675,7 +6711,7 @@ mod tests {
     }
 
     #[test]
-    fn live_host_abr_preserves_proportional_floor_and_ignores_clean_non_network_state() {
+    fn live_host_abr_uses_fixed_floor_and_ignores_clean_non_network_state() {
         let base_stats = HostTransportStats {
             rtt: Duration::from_millis(8),
             cwnd_bytes: 512_000,
@@ -6685,7 +6721,11 @@ mod tests {
             datagram_send_buffer_space: 2 * 1024 * 1024,
         };
         let mut abr = LiveHostAbrState::new(48_000, base_stats);
-        assert_eq!(abr.min_bitrate_kbps, 8_000);
+        assert_eq!(abr.min_bitrate_kbps(), HOST_ABR_MIN_BITRATE_FLOOR_KBPS);
+
+        // Low-bitrate configs below the 2_000 kbps floor clamp min_bitrate_kbps cleanly to max.
+        let low_abr = LiveHostAbrState::new(1_200, base_stats);
+        assert_eq!(low_abr.min_bitrate_kbps(), 1_200);
 
         // Clean network link with 0 network keyframe requests (e.g. client backpressure filtered out)
         // must keep full 48 Mbps bitrate untouched.
@@ -6695,6 +6735,45 @@ mod tests {
         };
         assert!(abr.update(clean, 0).is_none());
         assert_eq!(abr.current_bitrate_kbps, 48_000);
+    }
+
+    #[test]
+    fn live_host_abr_backs_off_45mbps_stream_below_7500kbps_down_to_2000kbps_under_sustained_loss() {
+        let base_stats = HostTransportStats {
+            rtt: Duration::from_millis(12),
+            cwnd_bytes: 1_000_000,
+            sent_packets: 0,
+            lost_packets: 0,
+            congestion_events: 0,
+            datagram_send_buffer_space: 2 * 1024 * 1024,
+        };
+        let mut abr = LiveHostAbrState::new(45_000, base_stats);
+        assert_eq!(abr.min_bitrate_kbps(), 2_000);
+
+        let mut sent = 0u64;
+        let mut lost = 0u64;
+        let mut cong = 0u64;
+        let mut kf = 0u64;
+        for _ in 0..40 {
+            sent += 200;
+            lost += 20;
+            cong += 2;
+            kf += 2;
+            let congested = HostTransportStats {
+                sent_packets: sent,
+                lost_packets: lost,
+                congestion_events: cong,
+                ..base_stats
+            };
+            let _ = abr.update(congested, kf);
+        }
+
+        assert!(
+            abr.current_bitrate_kbps() < 7_500,
+            "45 Mbps stream must back off below 7,500 kbps under sustained loss, got {}",
+            abr.current_bitrate_kbps()
+        );
+        assert_eq!(abr.current_bitrate_kbps(), 2_000);
     }
 
     #[test]

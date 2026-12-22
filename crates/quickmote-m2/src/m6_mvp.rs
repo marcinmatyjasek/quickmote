@@ -1251,8 +1251,8 @@ pub async fn run_connect_cli(
 
         let connect_cfg = ClientConnectConfig {
             offer: offer.clone(),
-            preferred_width: 1280,
-            preferred_height: 720,
+            preferred_width: config.preferred_width,
+            preferred_height: config.preferred_height,
             preferred_fps: 60,
             network_policy,
             trust_policy,
@@ -1344,6 +1344,8 @@ pub async fn run_connect_cli(
             viewer_bin: config.viewer_bin.clone(),
             lang: config.lang,
             max_frames: config.max_frames,
+            preferred_width: config.preferred_width,
+            preferred_height: config.preferred_height,
             enable_input: config.enable_input,
             input_mode: config.input_mode,
             idle_timeout_secs: config.idle_timeout_secs,

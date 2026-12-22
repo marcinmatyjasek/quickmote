@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 use quickmote_capture::{CapturePixelFormat, SyntheticFrameSource, SyntheticSourceConfig};
 use quickmote_input::NoopInputInjector;
 use quickmote_m2::runner::{
-    resolve_host_abr_initial_bitrate_kbps, run_client_stream, run_host_stream_with_input,
-    select_linux_passthrough_decoder_backend, should_use_encoded_passthrough, FramePacingTracker,
-    HostStreamRunParams, LiveHostAbrState, FRAME_STUTTER_THRESHOLD_US,
+    resolve_host_abr_initial_bitrate_kbps, resolve_macos_capture_bounds, run_client_stream,
+    run_host_stream_with_input, select_linux_passthrough_decoder_backend,
+    should_use_encoded_passthrough, FramePacingTracker, HostStreamRunParams, LiveHostAbrState,
+    FRAME_STUTTER_THRESHOLD_US,
 };
 use quickmote_m2::{
     help_text, negotiation_offer_for_codec, parse_args, recommended_bitrate_kbps, CliAction,
-    DecoderChoice, FrameSink, M2Error, RenderSinkChoice, ResolutionScaleChoice, ViewerTelemetry,
+    DecoderChoice, FrameSink, HostCliConfig, M2Error, RenderSinkChoice, ResolutionScaleChoice,
+    ViewerTelemetry,
 };
 use quickmote_media::{
     build_ffmpeg_decoder_args_for_codec, Codec, DecodedFrame, DecoderBackendKind, DecoderConfig,
@@ -36,9 +38,9 @@ use quickmote_protocol::{
     FrameReassemblerConfig, KeyframeRequestReason,
 };
 use quickmote_transport::{
-    ClientConnectConfig, ClientRecvEvent, ClientVideoSession, HostControlEvent, HostStreamConfig,
-    HostTransportStats, IncomingPeerConnectionWithState, NetworkPolicy, QuicVideoServer,
-    TransportError, TrustPolicy, VideoStreamParams,
+    ClientConnectConfig, ClientRecvEvent, ClientStreamPreferences, ClientVideoSession,
+    HostControlEvent, HostStreamConfig, HostTransportStats, IncomingPeerConnectionWithState,
+    NetworkPolicy, QuicVideoServer, TransportError, TrustPolicy, VideoStreamParams,
 };
 use tokio::sync::{oneshot, watch, Notify};
 
@@ -109,7 +111,7 @@ fn ffmpeg_decoder_args_support_both_h264_and_hevc() {
     assert!(h264_args.windows(2).any(|w| w == ["-hwaccel", "vaapi"]));
 
     let hevc_args =
-        build_ffmpeg_decoder_args_for_codec(DecoderBackendKind::Nvenc, &cfg, Codec::Hevc)
+        build_ffmpeg_decoder_args_for_codec(DecoderBackendKind::Nvdec, &cfg, Codec::Hevc)
             .expect("hevc args");
     assert!(hevc_args.windows(2).any(|w| w == ["-f", "hevc"]));
     assert!(hevc_args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
@@ -163,7 +165,15 @@ async fn lazy_serve_negotiates_actual_post_capture_params_in_welcome() {
             .accept_session_or_pair_with_stream_resolver(
                 |_peer_fp, _offer| Ok(FeatureFlags::from_bits(u32::MAX)),
                 |_fp, _addr, _code, _name| Err("pairing disabled".to_string()),
-                |_peer_fp, _client_offer| async move {
+                |_peer_fp, _client_offer, client_prefs| async move {
+                    assert_eq!(
+                        client_prefs,
+                        ClientStreamPreferences {
+                            preferred_width: 5120,
+                            preferred_height: 1440,
+                            preferred_fps: 60,
+                        }
+                    );
                     // Simulate lazy capture starting on a 5120x1440 monitor with NVENC HEVC.
                     let actual_offer = negotiation_offer_for_codec(true, true, Codec::Hevc);
                     let actual_video = VideoStreamParams {
@@ -267,7 +277,7 @@ async fn lazy_serve_untrusted_peer_rejected_before_capture_starts() {
             .accept_session_or_pair_with_stream_resolver(
                 |_peer_fp, _offer| Err("untrusted device".to_string()),
                 |_fp, _addr, _code, _name| Err("pairing disabled".to_string()),
-                move |_peer_fp, _client_offer| {
+                move |_peer_fp, _client_offer, _client_prefs| {
                     capture_started_clone.store(true, Ordering::SeqCst);
                     async move { Err("should never be called".to_string()) }
                 },
@@ -823,14 +833,15 @@ fn encoded_passthrough_policy_supports_macos_and_linux_gst_viewers() {
 #[test]
 fn linux_passthrough_decoder_backend_maps_gst_hw_caps_truthfully() {
     let nvdec = select_linux_passthrough_decoder_backend(&["gst-nvdec".to_string()]);
-    assert_eq!(nvdec, DecoderBackendKind::Nvenc);
+    assert_eq!(nvdec, DecoderBackendKind::Nvdec);
+    assert_eq!(nvdec.as_str(), "nvdec");
     assert!(nvdec.is_hardware());
 
     let nvdec_over_vaapi = select_linux_passthrough_decoder_backend(&[
         "gst-vaapi".to_string(),
         "gst-nvdec".to_string(),
     ]);
-    assert_eq!(nvdec_over_vaapi, DecoderBackendKind::Nvenc);
+    assert_eq!(nvdec_over_vaapi, DecoderBackendKind::Nvdec);
 
     let vaapi = select_linux_passthrough_decoder_backend(&["gst-vaapi".to_string()]);
     assert_eq!(vaapi, DecoderBackendKind::VaApi);
@@ -843,6 +854,132 @@ fn linux_passthrough_decoder_backend_maps_gst_hw_caps_truthfully() {
     let sw = select_linux_passthrough_decoder_backend(&[]);
     assert_eq!(sw, DecoderBackendKind::SoftwareH264);
     assert!(!sw.is_hardware());
+}
+
+fn default_host_cli_config() -> HostCliConfig {
+    let action = parse_args(&[
+        "host".to_string(),
+        "--bind".to_string(),
+        "127.0.0.1:4433".to_string(),
+        "--allow-loopback".to_string(),
+    ])
+    .expect("default host args parse");
+    match action {
+        CliAction::Host(cfg) => cfg,
+        other => panic!("expected Host action, got {other:?}"),
+    }
+}
+
+#[test]
+fn resolve_macos_capture_bounds_respects_resolution_scale_and_client_preferences() {
+    let base = default_host_cli_config();
+
+    // Auto + 1920x1200 client viewport -> caps to 1920x1200 at scale 100% (no double shrinking)
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &base,
+            ClientStreamPreferences {
+                preferred_width: 1920,
+                preferred_height: 1200,
+                preferred_fps: 60,
+            }
+        ),
+        (1920, 1200, 100)
+    );
+
+    // Auto + odd client viewport (e.g., Linux fractional scaling 1.75x) -> rounded down to even
+    // so macOS NV12 capture validation never rejects odd dimensions
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &base,
+            ClientStreamPreferences {
+                preferred_width: 2559,
+                preferred_height: 1801,
+                preferred_fps: 60,
+            }
+        ),
+        (2558, 1800, 100)
+    );
+
+    // Auto + 0x0 (unspecified) -> falls back to full 3840x2160 at 100%
+    assert_eq!(
+        resolve_macos_capture_bounds(&base, ClientStreamPreferences::default()),
+        (3840, 2160, 100)
+    );
+
+    // Auto + 5120x2880 -> clamped to 3840x2160 ceiling at 100%
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &base,
+            ClientStreamPreferences {
+                preferred_width: 5120,
+                preferred_height: 2880,
+                preferred_fps: 60,
+            }
+        ),
+        (3840, 2160, 100)
+    );
+
+    // Auto + invalid tiny 100x100 -> ignored, falls back to 3840x2160 at 100%
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &base,
+            ClientStreamPreferences {
+                preferred_width: 100,
+                preferred_height: 100,
+                preferred_fps: 60,
+            }
+        ),
+        (3840, 2160, 100)
+    );
+
+    // Native + 1920x1200 -> ignores client viewport and preserves full Retina bounding box
+    let mut native_cfg = base.clone();
+    native_cfg.resolution_scale = ResolutionScaleChoice::Native;
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &native_cfg,
+            ClientStreamPreferences {
+                preferred_width: 1920,
+                preferred_height: 1200,
+                preferred_fps: 60,
+            }
+        ),
+        (3840, 2160, 100)
+    );
+
+    // Scale75 + 1920x1200 -> preserves explicit 75% host scaling policy
+    let mut scale75_cfg = base.clone();
+    scale75_cfg.resolution_scale = ResolutionScaleChoice::Scale75;
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &scale75_cfg,
+            ClientStreamPreferences {
+                preferred_width: 1920,
+                preferred_height: 1200,
+                preferred_fps: 60,
+            }
+        ),
+        (3840, 2160, 75)
+    );
+
+    // explicit_dimensions always overrides both resolution_scale and client_prefs
+    let mut explicit_cfg = base;
+    explicit_cfg.explicit_dimensions = true;
+    explicit_cfg.width = 2560;
+    explicit_cfg.height = 1440;
+    explicit_cfg.resolution_scale = ResolutionScaleChoice::Scale50;
+    assert_eq!(
+        resolve_macos_capture_bounds(
+            &explicit_cfg,
+            ClientStreamPreferences {
+                preferred_width: 1920,
+                preferred_height: 1200,
+                preferred_fps: 60,
+            }
+        ),
+        (2560, 1440, 100)
+    );
 }
 
 struct CountingVideoEncoder {

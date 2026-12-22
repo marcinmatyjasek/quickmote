@@ -170,27 +170,120 @@ final class QmmcFrameCodecTests: XCTestCase {
         )
     }
 
+    private func makeLengthPrefixed(_ nals: [Data]) -> Data {
+        var result = Data()
+        for nal in nals {
+            var beLen = UInt32(nal.count).bigEndian
+            withUnsafeBytes(of: &beLen) { result.append(contentsOf: $0) }
+            result.append(nal)
+        }
+        return result
+    }
+
+    private func makeAnnexB(_ nals: [Data]) -> Data {
+        var result = Data()
+        for nal in nals {
+            result.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
+            result.append(nal)
+        }
+        return result
+    }
+
     func testConvertsLengthPrefixedAvccHvccToAnnexBWithParameterSets() throws {
         let vps = Data([0x40, 0x01, 0x0C])
         let sps = Data([0x42, 0x01, 0x01])
         let pps = Data([0x44, 0x01, 0xC1])
         let slice = Data([0x26, 0x01, 0xAF, 0x00])
 
-        var hvcc = Data()
-        var beLen = UInt32(slice.count).bigEndian
-        withUnsafeBytes(of: &beLen) { hvcc.append(contentsOf: $0) }
-        hvcc.append(slice)
+        let hvcc = makeLengthPrefixed([slice])
 
         let annexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
             hvcc,
-            parameterSets: [vps, sps, pps]
+            parameterSets: [vps, sps, pps],
+            isHevc: true
         )
 
-        var expected = Data()
-        for nal in [vps, sps, pps, slice] {
-            expected.append(contentsOf: [0x00, 0x00, 0x00, 0x01])
-            expected.append(nal)
-        }
-        XCTAssertEqual(annexB, expected)
+        XCTAssertEqual(annexB, makeAnnexB([vps, sps, pps, slice]))
+    }
+
+    func testStripsHevcFillerNalUnitsWhilePreservingSlicesAndParameterSets() throws {
+        let vps = Data([0x40, 0x01, 0x0C]) // HEVC type 32
+        let sps = Data([0x42, 0x01, 0x01]) // HEVC type 33
+        let pps = Data([0x44, 0x01, 0xC1]) // HEVC type 34
+        let idr = Data([0x26, 0x01, 0xAF, 0x00]) // HEVC type 19 (IDR_W_RADL)
+        let nonIdr = Data([0x02, 0x01, 0xD0, 0x11]) // HEVC type 1 (TRAIL_R)
+        let fillerA = Data([0x4C, 0x01, 0xFF, 0xFF, 0x80]) // (0x4C >> 1) & 0x3F == 38 (FD_NUT)
+        let fillerB = Data([0x4D, 0x01, 0xFF, 0x80]) // (0x4D >> 1) & 0x3F == 38 (FD_NUT)
+
+        let hvcc = makeLengthPrefixed([fillerA, idr, fillerB, nonIdr])
+        let annexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            hvcc,
+            parameterSets: [vps, sps, pps],
+            isHevc: true
+        )
+
+        XCTAssertEqual(annexB, makeAnnexB([vps, sps, pps, idr, nonIdr]))
+    }
+
+    func testStripsH264FillerNalUnitsWhilePreservingSlicesAndParameterSets() throws {
+        let sps = Data([0x67, 0x64, 0x00, 0x1F]) // H.264 type 7
+        let pps = Data([0x68, 0xEB, 0xE3, 0xCB]) // H.264 type 8
+        let idr = Data([0x65, 0x88, 0x84, 0x21]) // H.264 type 5
+        let nonIdr = Data([0x41, 0x9A, 0x24, 0x00]) // H.264 type 1
+        let filler = Data([0x0C, 0xFF, 0xFF, 0xFF, 0x80]) // 0x0C & 0x1F == 12 (filler data)
+
+        let avcc = makeLengthPrefixed([filler, idr, filler, nonIdr])
+        let annexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            avcc,
+            parameterSets: [sps, pps],
+            isHevc: false
+        )
+
+        XCTAssertEqual(annexB, makeAnnexB([sps, pps, idr, nonIdr]))
+    }
+
+    func testFillerStrippingRespectsCodecNalHeaderLayout() throws {
+        // 0x4D has HEVC nal_unit_type == 38 ((0x4D >> 1) & 0x3F == 38),
+        // but H.264 nal_unit_type == 13 (0x4D & 0x1F == 13, SPS extension, not filler).
+        let h264Type13 = Data([0x4D, 0x01, 0xAA, 0xBB])
+        let h264Slice = Data([0x41, 0x9A, 0x01])
+        let avcc = makeLengthPrefixed([h264Type13, h264Slice])
+        let h264AnnexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            avcc,
+            isHevc: false
+        )
+        XCTAssertEqual(h264AnnexB, makeAnnexB([h264Type13, h264Slice]))
+
+        // 0x0C has H.264 lower 5 bits == 12 (filler),
+        // but HEVC nal_unit_type == 6 ((0x0C >> 1) & 0x3F == 6, RADL_N slice, not filler).
+        let hevcType6 = Data([0x0C, 0x01, 0xCC, 0xDD])
+        let hevcSlice = Data([0x02, 0x01, 0xEE])
+        let hvcc = makeLengthPrefixed([hevcType6, hevcSlice])
+        let hevcAnnexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            hvcc,
+            isHevc: true
+        )
+        XCTAssertEqual(hevcAnnexB, makeAnnexB([hevcType6, hevcSlice]))
+    }
+
+    func testFillerOnlySampleReturnsEmptyAnnexBPayload() throws {
+        let hevcFillerOnly = makeLengthPrefixed([
+            Data([0x4C, 0x01, 0xFF, 0xFF, 0x80]),
+            Data([0x4D, 0x01, 0xFF, 0x80]),
+        ])
+        let hevcResult = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            hevcFillerOnly,
+            isHevc: true
+        )
+        XCTAssertTrue(hevcResult.isEmpty)
+
+        let h264FillerOnly = makeLengthPrefixed([
+            Data([0x0C, 0xFF, 0xFF, 0x80]),
+        ])
+        let h264Result = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
+            h264FillerOnly,
+            isHevc: false
+        )
+        XCTAssertTrue(h264Result.isEmpty)
     }
 }

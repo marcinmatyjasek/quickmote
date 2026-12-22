@@ -1018,6 +1018,45 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
             ],
         )
 
+    def test_connect_cmd_preferred_display_size(self) -> None:
+        builder = CliCommandBuilder(
+            binary="/opt/quickmote-m2",
+            config_dir="/tmp/qm-cfg",
+            viewer_bin="/opt/quickmote_linux_viewer.py",
+        )
+
+        # Both positive dimensions are forwarded as --preferred-width and --preferred-height
+        with_size = builder.connect_cmd(
+            target="Mac Studio",
+            preferred_width=1920,
+            preferred_height=1200,
+        )
+        self.assertIn("--preferred-width", with_size)
+        self.assertEqual(with_size[with_size.index("--preferred-width") + 1], "1920")
+        self.assertIn("--preferred-height", with_size)
+        self.assertEqual(with_size[with_size.index("--preferred-height") + 1], "1200")
+
+        # Omitted when None, zero, negative, or only one dimension is provided
+        for width, height in (
+            (None, None),
+            (0, 0),
+            (0, 1080),
+            (1920, 0),
+            (-1920, 1080),
+            (1920, -1080),
+            (1920, None),
+            (None, 1080),
+            (True, 1080),
+        ):
+            with self.subTest(width=width, height=height):
+                cmd = builder.connect_cmd(
+                    target="Mac Studio",
+                    preferred_width=width,
+                    preferred_height=height,
+                )
+                self.assertNotIn("--preferred-width", cmd)
+                self.assertNotIn("--preferred-height", cmd)
+
 
 class TestAppCliAndSelfTest(unittest.TestCase):
     """Tests for CLI option parsing, core self-test, and zero-GTK app --self-test."""

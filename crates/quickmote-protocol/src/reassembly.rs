@@ -36,6 +36,7 @@ const DEFAULT_NACK_RTT_US: u64 = 25_000;
 const MIN_NACK_RETRY_INTERVAL_US: u64 = 15_000;
 const MAX_NACK_RETRY_INTERVAL_US: u64 = 120_000;
 const MIN_NACK_DEADLINE_MARGIN_US: u64 = 10_000;
+const MIN_NEWER_FRAME_TRAILING_IDLE_US: u64 = 12_000;
 const MAX_TRACKED_AWAITING_KEYFRAME_DROPS: usize = 128;
 
 /// Reason a video frame or datagram was dropped by [`FrameReassembler`].
@@ -500,7 +501,9 @@ impl InflightFrame {
             .iter()
             .map(move |(&idx, &since)| (idx, since.saturating_add(min_gap_age_us)));
         let idle = if newer_frame_arrived {
-            min_gap_age_us / 2
+            (min_gap_age_us / 2)
+                .max(MIN_NEWER_FRAME_TRAILING_IDLE_US)
+                .min(min_gap_age_us)
         } else {
             min_gap_age_us
         };
@@ -853,8 +856,8 @@ impl FrameReassembler {
     ///   for at least `min_gap_age_us`, preventing spurious NACKs during packet reordering on large
     ///   frames.
     /// - Trailing missing fragments (`idx > highest_received_idx`) become eligible once the frame
-    ///   has been idle for at least `min_gap_age_us`, or `min_gap_age_us / 2` when a newer frame
-    ///   is already in flight.
+    ///   has been idle for at least `min_gap_age_us`, or `min_gap_age_us / 2` (floored at `12 ms`
+    ///   and never exceeding `min_gap_age_us`) when a newer frame is already in flight.
     ///
     /// Frames whose remaining expiry budget is smaller than `rtt_us.max(10_000)` are skipped
     /// because a retransmission would not arrive in time. Frames with more than 32 qualifying

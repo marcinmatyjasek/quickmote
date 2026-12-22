@@ -770,58 +770,41 @@ private func queryHardwareAccelerated(_ session: VTCompressionSession) -> Bool {
     return false
 }
 
-/// Applies `ConstantBitRate` when supported, or falls back to `AverageBitRate` plus
-/// `DataRateLimits` (`bytesPerSec * 5 / 4` cap over a 0.5s window, falling back to 1.0s) so
-/// `ConstantBitRate` and `DataRateLimits` are never configured simultaneously.
+/// Applies `AverageBitRate` plus `DataRateLimits` (`bytesPerSec * 5 / 4` cap over a 0.5s window,
+/// falling back to 1.0s).
+///
+/// VideoToolbox `ConstantBitRate` is intentionally avoided because it pads static-screen frames
+/// with large 0xFF filler NAL units to force constant bit output.
 private func applyVideoToolboxBitrate(
     session: VTCompressionSession,
-    bitrateKbps: UInt32,
-    preferConstantBitRate: Bool
-) -> Bool {
+    bitrateKbps: UInt32
+) {
     let bitrateBps = max(1_000, Int64(bitrateKbps) * 1_000)
-    var usingCbr = false
 
-    if preferConstantBitRate {
-        let cbrStatus = VTSessionSetProperty(
-            session,
-            key: kVTCompressionPropertyKey_ConstantBitRate,
-            value: NSNumber(value: bitrateBps)
-        )
-        if cbrStatus == noErr {
-            usingCbr = true
-        }
-    }
+    _ = VTSessionSetProperty(
+        session,
+        key: kVTCompressionPropertyKey_AverageBitRate,
+        value: NSNumber(value: bitrateBps)
+    )
 
-    if !usingCbr {
+    // Cap short-window bursts at 1.25x target bitrate over a 0.5s window (with 1.0s fallback).
+    let bytesPerSec = max(1, bitrateBps / 8)
+    let bytesPerHalfSec = max(1, (bytesPerSec * 5) / 8)
+    let halfSecLimits: [NSNumber] = [NSNumber(value: bytesPerHalfSec), NSNumber(value: 0.5)]
+    let limitStatus = VTSessionSetProperty(
+        session,
+        key: kVTCompressionPropertyKey_DataRateLimits,
+        value: halfSecLimits as CFArray
+    )
+    if limitStatus != noErr {
+        let oneSecBytes = max(1, (bytesPerSec * 5) / 4)
+        let oneSecLimits: [NSNumber] = [NSNumber(value: oneSecBytes), NSNumber(value: 1.0)]
         _ = VTSessionSetProperty(
             session,
-            key: kVTCompressionPropertyKey_AverageBitRate,
-            value: NSNumber(value: bitrateBps)
-        )
-
-        // Cap short-window bursts at 1.25x target bitrate over a 0.5s window (with 1.0s fallback)
-        // only in AverageBitRate mode, since ConstantBitRate and DataRateLimits are mutually
-        // exclusive in VideoToolbox.
-        let bytesPerSec = max(1, bitrateBps / 8)
-        let bytesPerHalfSec = max(1, (bytesPerSec * 5) / 8)
-        let halfSecLimits: [NSNumber] = [NSNumber(value: bytesPerHalfSec), NSNumber(value: 0.5)]
-        let limitStatus = VTSessionSetProperty(
-            session,
             key: kVTCompressionPropertyKey_DataRateLimits,
-            value: halfSecLimits as CFArray
+            value: oneSecLimits as CFArray
         )
-        if limitStatus != noErr {
-            let oneSecBytes = max(1, (bytesPerSec * 5) / 4)
-            let oneSecLimits: [NSNumber] = [NSNumber(value: oneSecBytes), NSNumber(value: 1.0)]
-            _ = VTSessionSetProperty(
-                session,
-                key: kVTCompressionPropertyKey_DataRateLimits,
-                value: oneSecLimits as CFArray
-            )
-        }
     }
-
-    return usingCbr
 }
 
 /// Checks whether a VideoToolbox compressed `CMSampleBuffer` is marked as a sync (keyframe) sample.
@@ -978,7 +961,7 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
     private let maxFrames: UInt64
 
     // Lock discipline:
-    // - `sessionLock` protects `session`, `sessionInvalidated`, `forceNextKeyframe`, `useConstantBitRate`.
+    // - `sessionLock` protects `session`, `sessionInvalidated`, `forceNextKeyframe`, `encodedFrameIndex`.
     // - `writeLock` serializes `QMEH` packet writes to `STDOUT_FILENO`.
     // - `stateLock` is a leaf lock protecting `emittedFrames`, `finished`, `exitCode`.
     // `handleEncodedSample` MUST NOT acquire `sessionLock` because VideoToolbox may invoke the
@@ -991,7 +974,7 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
     private var session: VTCompressionSession?
     private var sessionInvalidated = false
     private var forceNextKeyframe = true
-    private var useConstantBitRate = true
+    private var encodedFrameIndex: Int64 = 0
     private var emittedFrames: UInt64 = 0
     private var finished = false
     private var exitCode: Int32 = 0
@@ -1093,10 +1076,9 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
             }
         }
 
-        self.useConstantBitRate = applyVideoToolboxBitrate(
+        applyVideoToolboxBitrate(
             session: vtSession,
-            bitrateKbps: bitrateKbps,
-            preferConstantBitRate: true
+            bitrateKbps: bitrateKbps
         )
 
         let prepStatus = VTCompressionSessionPrepareToEncodeFrames(vtSession)
@@ -1123,10 +1105,9 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         guard bitrateKbps > 0 else { return }
         sessionLock.lock()
         if !sessionInvalidated, let vtSession = session {
-            useConstantBitRate = applyVideoToolboxBitrate(
+            applyVideoToolboxBitrate(
                 session: vtSession,
-                bitrateKbps: bitrateKbps,
-                preferConstantBitRate: useConstantBitRate
+                bitrateKbps: bitrateKbps
             )
         }
         sessionLock.unlock()
@@ -1194,9 +1175,6 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         let encodeStartUs = monotonicNowUs()
-        let encodePts = pts.isNumeric
-            ? pts
-            : CMTime(value: Int64(bitPattern: encodeStartUs), timescale: 1_000_000)
         let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
 
         sessionLock.lock()
@@ -1206,6 +1184,13 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
         let shouldForceKeyframe = forceNextKeyframe
         forceNextKeyframe = false
+
+        // Feed a steady monotonic PTS based on frame index rather than raw wall-clock capture PTS
+        // so idle gaps on a static screen do not cause VideoToolbox rate control to emit a huge
+        // catch-up burst on the next frame.
+        let frameIndex = encodedFrameIndex
+        encodedFrameIndex += 1
+        let encodePts = CMTime(value: frameIndex, timescale: CMTimeScale(fps))
 
         let frameProperties: CFDictionary? = shouldForceKeyframe
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
@@ -1308,8 +1293,12 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         do {
             let annexB = try QmehFrameCodec.convertLengthPrefixedToAnnexB(
                 lengthPrefixed,
-                parameterSets: parameterSets
+                parameterSets: parameterSets,
+                isHevc: isHevc
             )
+            guard !annexB.isEmpty else {
+                return
+            }
             let packet = QmehFramePacket(
                 isKeyframe: isKeyframe,
                 isHevc: isHevc,

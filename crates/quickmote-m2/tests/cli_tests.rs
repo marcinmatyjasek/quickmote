@@ -684,3 +684,104 @@ fn recommended_bitrate_is_smooth_and_monotonic_without_2_3m_pixel_cliff() {
         90_000
     );
 }
+
+#[test]
+fn client_and_connect_parse_preferred_dimensions_and_help_documents_them() {
+    let help = help_text();
+    assert!(help.contains("--preferred-width"));
+    assert!(help.contains("--preferred-height"));
+
+    // Defaults to 0x0 (unspecified)
+    let client_default = parse_args(&s(&["client", "--connect", "127.0.0.1:4433"])).unwrap();
+    let CliAction::Client(client_cfg) = client_default else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(client_cfg.preferred_width, 0);
+    assert_eq!(client_cfg.preferred_height, 0);
+
+    let connect_default = parse_args(&s(&["connect", "ubuntu-box"])).unwrap();
+    let CliAction::Connect(connect_cfg) = connect_default else {
+        panic!("expected CliAction::Connect");
+    };
+    assert_eq!(connect_cfg.preferred_width, 0);
+    assert_eq!(connect_cfg.preferred_height, 0);
+
+    // Explicit values including 0
+    let client_custom = parse_args(&s(&[
+        "client",
+        "--connect",
+        "127.0.0.1:4433",
+        "--preferred-width",
+        "1920",
+        "--preferred-height",
+        "1200",
+    ]))
+    .unwrap();
+    let CliAction::Client(client_custom_cfg) = client_custom else {
+        panic!("expected CliAction::Client");
+    };
+    assert_eq!(client_custom_cfg.preferred_width, 1920);
+    assert_eq!(client_custom_cfg.preferred_height, 1200);
+
+    let connect_custom = parse_args(&s(&[
+        "connect",
+        "mac-host",
+        "--preferred-width",
+        "2560",
+        "--preferred-height",
+        "1440",
+    ]))
+    .unwrap();
+    let CliAction::Connect(connect_custom_cfg) = connect_custom else {
+        panic!("expected CliAction::Connect");
+    };
+    assert_eq!(connect_custom_cfg.preferred_width, 2560);
+    assert_eq!(connect_custom_cfg.preferred_height, 1440);
+
+    let connect_zero = parse_args(&s(&[
+        "connect",
+        "mac-host",
+        "--preferred-width",
+        "0",
+        "--preferred-height",
+        "0",
+    ]))
+    .unwrap();
+    let CliAction::Connect(connect_zero_cfg) = connect_zero else {
+        panic!("expected CliAction::Connect");
+    };
+    assert_eq!(connect_zero_cfg.preferred_width, 0);
+    assert_eq!(connect_zero_cfg.preferred_height, 0);
+
+    // Half-specified preferred dimensions rejected
+    assert!(matches!(
+        parse_args(&s(&[
+            "client",
+            "--connect",
+            "127.0.0.1:4433",
+            "--preferred-width",
+            "1920",
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+    assert!(matches!(
+        parse_args(&s(&["connect", "mac-host", "--preferred-height", "1200"])),
+        Err(M2Error::Cli(_))
+    ));
+
+    // Invalid values rejected
+    assert!(matches!(
+        parse_args(&s(&[
+            "client",
+            "--connect",
+            "127.0.0.1:4433",
+            "--preferred-width",
+            "abc",
+        ])),
+        Err(M2Error::Cli(_))
+    ));
+    assert!(matches!(
+        parse_args(&s(&["connect", "mac-host", "--preferred-height", "-100"])),
+        Err(M2Error::Cli(_))
+    ));
+}

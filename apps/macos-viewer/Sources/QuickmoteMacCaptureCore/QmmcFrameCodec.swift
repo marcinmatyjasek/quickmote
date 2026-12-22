@@ -402,10 +402,12 @@ public enum QmehFrameCodec {
     }
 
     /// Converts 4-byte big-endian length-prefixed AVCC/HVCC NAL units into an Annex-B byte stream
-    /// (`00 00 00 01` start codes), prepending any non-empty parameter sets (VPS/SPS/PPS) first.
+    /// (`00 00 00 01` start codes), prepending any non-empty parameter sets (VPS/SPS/PPS) first and
+    /// stripping filler data NAL units (HEVC FD_NUT type 38 / H.264 filler data type 12).
     public static func convertLengthPrefixedToAnnexB(
         _ lengthPrefixed: Data,
-        parameterSets: [Data] = []
+        parameterSets: [Data] = [],
+        isHevc: Bool
     ) throws -> Data {
         var extraBytes = 0
         for ps in parameterSets where !ps.isEmpty {
@@ -449,8 +451,17 @@ public enum QmehFrameCodec {
                 )
             }
 
-            output.append(contentsOf: annexBStartCode)
             let nalStart = start + offset
+            let firstByte = lengthPrefixed[nalStart]
+            let isFiller = isHevc
+                ? ((firstByte >> 1) & 0x3F) == 38
+                : (firstByte & 0x1F) == 12
+            if isFiller {
+                offset += nalLen
+                continue
+            }
+
+            output.append(contentsOf: annexBStartCode)
             output.append(lengthPrefixed[nalStart..<(nalStart + nalLen)])
             offset += nalLen
         }

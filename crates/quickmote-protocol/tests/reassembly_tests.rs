@@ -1128,7 +1128,7 @@ fn collect_nacks_emits_exact_missing_fragments_once_and_retransmission_completes
 }
 
 #[test]
-fn collect_nacks_triggers_at_half_gap_age_when_newer_frame_is_inflight() {
+fn collect_nacks_triggers_early_when_newer_frame_is_inflight_with_jitter_safe_floor() {
     let mut reassembler = FrameReassembler::new(FrameReassemblerConfig::low_latency());
 
     let idr1 = fragment_encoded_packet(&make_idr(1, 300), 1_200).unwrap();
@@ -1143,14 +1143,50 @@ fn collect_nacks_triggers_at_half_gap_age_when_newer_frame_is_inflight() {
     let p3_frags = fragment_encoded_packet(&make_p_frame(3, 300), 1_200).unwrap();
     reassembler.push_datagram(&p3_frags[0], 12_000).unwrap();
 
-    let min_gap_age_us = 8_000;
-    // Before min_gap_age_us / 2 (age = 3_999 us): not yet triggered.
-    assert!(reassembler.collect_nacks(13_999, min_gap_age_us).is_empty());
-    // At min_gap_age_us / 2 (age = 4_000 us): triggered early for frame 2.
+    // With min_gap_age_us = 14_000 (28 ms RTT), halving is floored at 12_000 us so 10 ms jitter
+    // does not trigger premature trailing NACKs, while still firing 2 ms earlier than 14_000 us.
+    assert!(reassembler.collect_nacks(21_999, 14_000).is_empty());
     assert_eq!(
-        reassembler.collect_nacks(14_000, min_gap_age_us),
+        reassembler.collect_nacks(22_000, 14_000),
         vec![NackRequest {
             frame_seq: 2,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    // Complete frame 2 (flushing queued frame 3) and test a larger explicit min_gap_age_us = 30_000
+    // where min_gap_age_us / 2 (15_000) exceeds the 12_000 us floor and triggers at half gap age.
+    let out2 = reassembler.push_datagram(&p2_frags[1], 23_000).unwrap();
+    assert_eq!(out2.ready_frames.len(), 2);
+
+    let p4_frags = fragment_encoded_packet(&make_p_frame(4, 1_600), 900).unwrap();
+    let p5_frags = fragment_encoded_packet(&make_p_frame(5, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p4_frags[0], 30_000).unwrap();
+    reassembler.push_datagram(&p5_frags[0], 32_000).unwrap();
+
+    assert!(reassembler.collect_nacks(44_999, 30_000).is_empty());
+    assert_eq!(
+        reassembler.collect_nacks(45_000, 30_000),
+        vec![NackRequest {
+            frame_seq: 4,
+            missing_fragments: vec![1],
+        }]
+    );
+
+    // Small explicit min_gap_age_us (e.g. 4_000) is never inflated above min_gap_age_us.
+    let out4 = reassembler.push_datagram(&p4_frags[1], 46_000).unwrap();
+    assert_eq!(out4.ready_frames.len(), 2);
+
+    let p6_frags = fragment_encoded_packet(&make_p_frame(6, 1_600), 900).unwrap();
+    let p7_frags = fragment_encoded_packet(&make_p_frame(7, 300), 1_200).unwrap();
+    reassembler.push_datagram(&p6_frags[0], 50_000).unwrap();
+    reassembler.push_datagram(&p7_frags[0], 51_000).unwrap();
+
+    assert!(reassembler.collect_nacks(53_999, 4_000).is_empty());
+    assert_eq!(
+        reassembler.collect_nacks(54_000, 4_000),
+        vec![NackRequest {
+            frame_seq: 6,
             missing_fragments: vec![1],
         }]
     );
@@ -2036,4 +2072,107 @@ fn missing_frame_probe_skips_big_gaps_imminent_expiry_and_keyframe_jumps() {
         assert_eq!(rx.next_nack_delay_with_rtt_us(1_000, 10_000, rtt), None);
         assert!(rx.collect_nacks_with_rtt(11_000, 10_000, rtt).is_empty());
     }
+}
+
+#[test]
+fn wifi_28ms_rtt_10ms_jitter_with_zero_loss_emits_zero_false_nacks() {
+    // Simulate a 60 fps stream over a 28 ms RTT path with up to 10 ms one-way jitter and 0% loss,
+    // using min_gap_age_us = 14_000 (matching nack_grace_us(28_000) = rtt_us / 2).
+    // Include both out-of-order interior fragments and delayed trailing fragments that arrive
+    // after the next frame's first fragments (exercising newer_frame_arrived = true).
+    let rtt_us = 28_000;
+    let min_gap_age_us = 14_000;
+    let max_dgram = 1_150;
+    let frame_interval_us = 16_667;
+    let one_way_base_us = rtt_us / 2;
+
+    let mut reassembler = FrameReassembler::new(FrameReassemblerConfig {
+        max_inflight_frames: 8,
+        max_frame_age_us: 2 * rtt_us + 40_000,
+        ..FrameReassemblerConfig::low_latency()
+    });
+
+    let mut expected_payloads: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut events: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    for seq in 0u64..20 {
+        let frame = if seq == 0 {
+            make_idr(seq, 64_000)
+        } else {
+            make_p_frame(seq, if seq % 5 == 0 { 24_000 } else { 12_000 })
+        };
+        expected_payloads.push((seq, frame.payload.clone()));
+        let frags = fragment_encoded_packet(&frame, max_dgram).unwrap();
+        let frag_count = frags.len();
+        let frame_send_start = seq * frame_interval_us;
+
+        for (idx, dgram) in frags.into_iter().enumerate() {
+            // Pace bursts of 8 fragments every 2 ms, matching VideoPacer.
+            let burst_offset_us = (idx / 8) as u64 * 2_000 + (idx % 8) as u64 * 50;
+            let send_us = frame_send_start + burst_offset_us;
+
+            // Deterministic 0..=10 ms jitter pattern that explicitly stresses:
+            // - interior fragment reordering (idx == 2 delayed by 10 ms, later frags at 0 ms),
+            // - trailing fragment delay across frame boundary (last fragment delayed by 10 ms
+            //   while the next frame's early fragments arrive with 0 ms jitter).
+            let jitter_us = if idx + 1 == frag_count || idx == 2 {
+                10_000
+            } else if idx == 0 {
+                0
+            } else {
+                ((seq * 7 + idx as u64 * 3) % 9) * 1_000
+            };
+
+            let arrival_us = send_us + one_way_base_us + jitter_us;
+            events.push((arrival_us, dgram));
+        }
+    }
+
+    events.sort_by_key(|(ts, _)| *ts);
+
+    let mut delivered = Vec::new();
+    let mut false_nacks = Vec::new();
+    let mut prev_ts = 0u64;
+
+    for (arrival_us, dgram) in events {
+        // Also simulate the receiver's NACK timer waking up between datagram arrivals if due.
+        if prev_ts < arrival_us {
+            if let Some(delay) =
+                reassembler.next_nack_delay_with_rtt_us(prev_ts, min_gap_age_us, rtt_us)
+            {
+                let wake_us = prev_ts.saturating_add(delay);
+                if wake_us < arrival_us {
+                    let timer_nacks =
+                        reassembler.collect_nacks_with_rtt(wake_us, min_gap_age_us, rtt_us);
+                    false_nacks.extend(timer_nacks);
+                }
+            }
+        }
+
+        let out = reassembler.push_datagram(&dgram, arrival_us).unwrap();
+        assert!(
+            out.dropped.is_empty(),
+            "zero-loss jittery path must not drop frames, got {:?}",
+            out.dropped
+        );
+        assert!(
+            !out.request_keyframe,
+            "zero-loss jittery path must not request keyframes"
+        );
+        for frame in out.ready_frames {
+            delivered.push((frame.sequence, frame.payload));
+        }
+
+        let nacks = reassembler.collect_nacks_with_rtt(arrival_us, min_gap_age_us, rtt_us);
+        false_nacks.extend(nacks);
+        prev_ts = arrival_us;
+    }
+
+    assert!(
+        false_nacks.is_empty(),
+        "28 ms RTT + 10 ms jitter with 0% loss must emit 0 false NACKs, got {false_nacks:?}"
+    );
+    assert_eq!(delivered, expected_payloads);
+    assert_eq!(reassembler.dependency_drops(), 0);
+    assert_eq!(reassembler.nack_recovered_frames(), 0);
 }

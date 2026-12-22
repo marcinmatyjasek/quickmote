@@ -289,7 +289,9 @@ public enum CliCommandBuilder {
         configDir: String? = nil,
         useStdioPipe: Bool = false,
         pairOnConnect: Bool = false,
-        fingerprint: String? = nil
+        fingerprint: String? = nil,
+        preferredWidth: Int? = nil,
+        preferredHeight: Int? = nil
     ) -> [String] {
         var args = [
             "connect", target,
@@ -313,6 +315,12 @@ public enum CliCommandBuilder {
         }
         if allowLoopback {
             args.append("--allow-loopback")
+        }
+        if let preferredWidth, let preferredHeight, preferredWidth > 0, preferredHeight > 0 {
+            args.append(contentsOf: [
+                "--preferred-width", String(preferredWidth),
+                "--preferred-height", String(preferredHeight),
+            ])
         }
         if let configDir, !configDir.isEmpty {
             args.append(contentsOf: ["--config-dir", configDir])

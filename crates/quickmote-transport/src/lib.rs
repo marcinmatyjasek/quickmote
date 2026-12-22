@@ -32,9 +32,10 @@ pub use quic::{
 };
 pub use session::{
     effective_reassembly_age_us, pair_over_quic, wan_pacing_burst_fragments, ClientConnectConfig,
-    ClientRecvEvent, ClientVideoSession, HostControlEvent, HostControlSession, HostStreamConfig,
-    HostTransportStats, HostVideoSession, IncomingPeerConnection, IncomingPeerConnectionWithState,
-    QuicPairApproval, QuicPairResult, QuicVideoServer, VideoStreamParams,
+    ClientRecvEvent, ClientStreamPreferences, ClientVideoSession, HostControlEvent,
+    HostControlSession, HostStreamConfig, HostTransportStats, HostVideoSession,
+    IncomingPeerConnection, IncomingPeerConnectionWithState, QuicPairApproval, QuicPairResult,
+    QuicVideoServer, VideoStreamParams,
 };
 pub use tailscale::{
     classify_network_path, detect_path_transition, is_tailscale_ip, validate_socket_addr,

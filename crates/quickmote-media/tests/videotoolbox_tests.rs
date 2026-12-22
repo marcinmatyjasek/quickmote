@@ -916,3 +916,68 @@ fn hevc_annexb_hvcc_roundtrip_and_recommended_codec() {
     .expect("convert HVCC back to Annex-B");
     assert_eq!(rebuilt, annex_b);
 }
+
+#[test]
+fn avcc_to_annexb_strips_h264_filler_nals_and_preserves_other_nals() {
+    let sps = [0x67u8, 0x64, 0x00, 0x1F];
+    let pps = [0x68u8, 0xEB, 0xE3, 0xCB];
+    let filler = [0x0Cu8, 0xFF, 0xFF, 0xFF, 0x80]; // H.264 NAL type 12 (filler)
+    let idr = [0x65u8, 0x88, 0x84, 0x21]; // H.264 NAL type 5 (IDR)
+    let non_idr = [0x41u8, 0x9A, 0x24, 0x00]; // H.264 NAL type 1 (non-IDR)
+    // 0x4D has HEVC type 38 bits ((0x4D >> 1) & 0x3F == 38), but H.264 type 13 (not filler).
+    let sps_ext = [0x4Du8, 0x01, 0xAA, 0xBB];
+
+    let mut avcc = Vec::new();
+    for nal in [&filler[..], &idr[..], &filler[..], &sps_ext[..], &non_idr[..]] {
+        avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        avcc.extend_from_slice(nal);
+    }
+
+    let annex_b =
+        avcc_to_annexb(&avcc, Some(&sps), Some(&pps), true).expect("convert AVCC with filler");
+
+    let mut expected = Vec::new();
+    for nal in [&sps[..], &pps[..], &idr[..], &sps_ext[..], &non_idr[..]] {
+        expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        expected.extend_from_slice(nal);
+    }
+    assert_eq!(annex_b, expected);
+}
+
+#[test]
+fn hvcc_to_annexb_strips_hevc_filler_nals_and_preserves_other_nals() {
+    use quickmote_media::hvcc_to_annexb;
+
+    let vps = [0x40u8, 0x01, 0x0C, 0x01]; // HEVC type 32
+    let sps = [0x42u8, 0x01, 0x01, 0x60]; // HEVC type 33
+    let pps = [0x44u8, 0x01, 0xC1, 0x73]; // HEVC type 34
+    let filler_a = [0x4Cu8, 0x01, 0xFF, 0xFF, 0x80]; // HEVC type 38 (FD_NUT)
+    let filler_b = [0x4Du8, 0x01, 0xFF, 0x80]; // HEVC type 38 (FD_NUT)
+    let idr = [0x26u8, 0x01, 0xAF, 0x08]; // HEVC type 19 (IDR_W_RADL)
+    let non_idr = [0x02u8, 0x01, 0xD0, 0x11]; // HEVC type 1 (TRAIL_R)
+    // 0x0C has lower 5 bits == 12 (H.264 filler), but HEVC type 6 (RADL_N, not filler).
+    let radl = [0x0Cu8, 0x01, 0xCC, 0xDD];
+
+    let mut hvcc = Vec::new();
+    for nal in [&filler_a[..], &idr[..], &filler_b[..], &radl[..], &non_idr[..]] {
+        hvcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        hvcc.extend_from_slice(nal);
+    }
+
+    let annex_b = hvcc_to_annexb(&hvcc, Some(&vps), Some(&sps), Some(&pps), true)
+        .expect("convert HVCC with filler");
+
+    let mut expected = Vec::new();
+    for nal in [
+        &vps[..],
+        &sps[..],
+        &pps[..],
+        &idr[..],
+        &radl[..],
+        &non_idr[..],
+    ] {
+        expected.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        expected.extend_from_slice(nal);
+    }
+    assert_eq!(annex_b, expected);
+}

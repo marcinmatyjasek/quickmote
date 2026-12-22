@@ -21,7 +21,7 @@ pub enum DecoderBackendKind {
     /// Linux VA-API hardware decoder (`-hwaccel vaapi`).
     VaApi,
     /// NVIDIA CUDA/NVDEC hardware decoder (`-hwaccel cuda`).
-    Nvenc,
+    Nvdec,
     /// CPU software H.264 decoder.
     SoftwareH264,
     /// Deterministic in-memory test decoder.
@@ -35,7 +35,7 @@ impl DecoderBackendKind {
         match self {
             Self::VideoToolbox => "videotoolbox",
             Self::VaApi => "vaapi",
-            Self::Nvenc => "nvenc",
+            Self::Nvdec => "nvdec",
             Self::SoftwareH264 => "software-h264",
             Self::Fake => "fake",
         }
@@ -44,7 +44,7 @@ impl DecoderBackendKind {
     /// Returns `true` for hardware-accelerated decoder backends.
     #[must_use]
     pub const fn is_hardware(self) -> bool {
-        matches!(self, Self::VideoToolbox | Self::VaApi | Self::Nvenc)
+        matches!(self, Self::VideoToolbox | Self::VaApi | Self::Nvdec)
     }
 
     /// Returns the FFmpeg `-hwaccel` option value for this backend, or `None` for software/fake
@@ -54,7 +54,7 @@ impl DecoderBackendKind {
         match self {
             Self::VideoToolbox => Some("videotoolbox"),
             Self::VaApi => Some("vaapi"),
-            Self::Nvenc => Some("cuda"),
+            Self::Nvdec => Some("cuda"),
             Self::SoftwareH264 | Self::Fake => None,
         }
     }
@@ -69,7 +69,7 @@ impl fmt::Display for DecoderBackendKind {
 /// Policy controlling how a video decoder backend is selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecoderSelectionPolicy {
-    /// Prefer platform hardware decoding (`VideoToolbox` on macOS; `VaApi` -> `Nvenc` on Linux),
+    /// Prefer platform hardware decoding (`VideoToolbox` on macOS; `VaApi` -> `Nvdec` on Linux),
     /// falling back to [`DecoderBackendKind::SoftwareH264`] when no hardware decoder is available.
     AutoHardwareFirst,
     /// Always use CPU software H.264 decoding ([`DecoderBackendKind::SoftwareH264`]).
@@ -200,7 +200,7 @@ impl DecodedFrame {
 /// Recognized FFmpeg hwaccel names:
 /// - `videotoolbox` -> [`DecoderBackendKind::VideoToolbox`]
 /// - `vaapi` -> [`DecoderBackendKind::VaApi`]
-/// - `cuda` -> [`DecoderBackendKind::Nvenc`]
+/// - `cuda` -> [`DecoderBackendKind::Nvdec`]
 #[must_use]
 pub fn parse_ffmpeg_hwaccels_output(output: &str) -> Vec<DecoderBackendKind> {
     let mut backends = Vec::new();
@@ -209,7 +209,7 @@ pub fn parse_ffmpeg_hwaccels_output(output: &str) -> Vec<DecoderBackendKind> {
         let mapped = match token {
             "videotoolbox" => Some(DecoderBackendKind::VideoToolbox),
             "vaapi" => Some(DecoderBackendKind::VaApi),
-            "cuda" => Some(DecoderBackendKind::Nvenc),
+            "cuda" => Some(DecoderBackendKind::Nvdec),
             _ => None,
         };
         if let Some(kind) = mapped {
@@ -226,12 +226,12 @@ const fn preferred_hw_decoder_backends() -> [DecoderBackendKind; 3] {
         [
             DecoderBackendKind::VideoToolbox,
             DecoderBackendKind::VaApi,
-            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::Nvdec,
         ]
     } else {
         [
             DecoderBackendKind::VaApi,
-            DecoderBackendKind::Nvenc,
+            DecoderBackendKind::Nvdec,
             DecoderBackendKind::VideoToolbox,
         ]
     }
@@ -242,7 +242,7 @@ const fn preferred_hw_decoder_backends() -> [DecoderBackendKind; 3] {
 ///
 /// Under [`DecoderSelectionPolicy::AutoHardwareFirst`], macOS prefers
 /// [`DecoderBackendKind::VideoToolbox`] while Linux and other platforms prefer
-/// [`DecoderBackendKind::VaApi`] followed by [`DecoderBackendKind::Nvenc`], falling back to
+/// [`DecoderBackendKind::VaApi`] followed by [`DecoderBackendKind::Nvdec`], falling back to
 /// [`DecoderBackendKind::SoftwareH264`] if no hardware accelerator is available.
 ///
 /// # Errors
