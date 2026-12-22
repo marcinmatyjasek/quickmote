@@ -320,9 +320,7 @@ mod tests {
         assert!(pacer
             .begin_frame(start, 0, 0, 500, Duration::ZERO)
             .is_none());
-        assert!(pacer
-            .begin_frame(start, 12, 0, 8, Duration::ZERO)
-            .is_none());
+        assert!(pacer.begin_frame(start, 12, 0, 8, Duration::ZERO).is_none());
         assert!(pacer
             .begin_frame(start, 12, 0, 24, Duration::ZERO)
             .is_some());
@@ -351,13 +349,9 @@ mod tests {
     fn repeated_small_losses_trigger_pacing_but_isolated_loss_does_not() {
         let start = Instant::now();
         let mut pacer = VideoPacer::new(60);
-        assert!(pacer
-            .begin_frame(start, 2, 0, 70, Duration::ZERO)
-            .is_none());
+        assert!(pacer.begin_frame(start, 2, 0, 70, Duration::ZERO).is_none());
         let later = start + Duration::from_secs(1);
-        assert!(pacer
-            .begin_frame(later, 3, 0, 70, Duration::ZERO)
-            .is_none());
+        assert!(pacer.begin_frame(later, 3, 0, 70, Duration::ZERO).is_none());
         assert!(pacer
             .begin_frame(later + Duration::from_millis(25), 4, 0, 70, Duration::ZERO)
             .is_some());
@@ -370,9 +364,7 @@ mod tests {
         let mut pacer = VideoPacer::new(60);
 
         // Advance past the opening phase with zero loss and zero NACKs.
-        assert!(pacer
-            .begin_frame(start, 0, 0, 24, rtt)
-            .is_some());
+        assert!(pacer.begin_frame(start, 0, 0, 24, rtt).is_some());
         let steady = start + Duration::from_secs(1);
         assert!(pacer.begin_frame(steady, 0, 0, 24, rtt).is_none());
 
@@ -432,9 +424,7 @@ mod tests {
                 .collect();
             assert!(!deadlines.is_empty());
             assert!(deadlines.len() <= 7);
-            assert!(
-                deadlines.last().unwrap().duration_since(start) < Duration::from_secs(1) / fps
-            );
+            assert!(deadlines.last().unwrap().duration_since(start) < Duration::from_secs(1) / fps);
         }
     }
 }

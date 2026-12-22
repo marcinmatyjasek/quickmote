@@ -924,11 +924,17 @@ fn avcc_to_annexb_strips_h264_filler_nals_and_preserves_other_nals() {
     let filler = [0x0Cu8, 0xFF, 0xFF, 0xFF, 0x80]; // H.264 NAL type 12 (filler)
     let idr = [0x65u8, 0x88, 0x84, 0x21]; // H.264 NAL type 5 (IDR)
     let non_idr = [0x41u8, 0x9A, 0x24, 0x00]; // H.264 NAL type 1 (non-IDR)
-    // 0x4D has HEVC type 38 bits ((0x4D >> 1) & 0x3F == 38), but H.264 type 13 (not filler).
+                                              // 0x4D has HEVC type 38 bits ((0x4D >> 1) & 0x3F == 38), but H.264 type 13 (not filler).
     let sps_ext = [0x4Du8, 0x01, 0xAA, 0xBB];
 
     let mut avcc = Vec::new();
-    for nal in [&filler[..], &idr[..], &filler[..], &sps_ext[..], &non_idr[..]] {
+    for nal in [
+        &filler[..],
+        &idr[..],
+        &filler[..],
+        &sps_ext[..],
+        &non_idr[..],
+    ] {
         avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         avcc.extend_from_slice(nal);
     }
@@ -955,11 +961,17 @@ fn hvcc_to_annexb_strips_hevc_filler_nals_and_preserves_other_nals() {
     let filler_b = [0x4Du8, 0x01, 0xFF, 0x80]; // HEVC type 38 (FD_NUT)
     let idr = [0x26u8, 0x01, 0xAF, 0x08]; // HEVC type 19 (IDR_W_RADL)
     let non_idr = [0x02u8, 0x01, 0xD0, 0x11]; // HEVC type 1 (TRAIL_R)
-    // 0x0C has lower 5 bits == 12 (H.264 filler), but HEVC type 6 (RADL_N, not filler).
+                                              // 0x0C has lower 5 bits == 12 (H.264 filler), but HEVC type 6 (RADL_N, not filler).
     let radl = [0x0Cu8, 0x01, 0xCC, 0xDD];
 
     let mut hvcc = Vec::new();
-    for nal in [&filler_a[..], &idr[..], &filler_b[..], &radl[..], &non_idr[..]] {
+    for nal in [
+        &filler_a[..],
+        &idr[..],
+        &filler_b[..],
+        &radl[..],
+        &non_idr[..],
+    ] {
         hvcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         hvcc.extend_from_slice(nal);
     }

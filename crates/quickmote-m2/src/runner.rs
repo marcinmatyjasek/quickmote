@@ -4620,8 +4620,11 @@ pub async fn run_host_cli(
                 Vec::new(),
             )
         } else {
-            let prepared =
-                build_host_pipeline_for_session(config, max_frames, ClientStreamPreferences::default())?;
+            let prepared = build_host_pipeline_for_session(
+                config,
+                max_frames,
+                ClientStreamPreferences::default(),
+            )?;
             let vp = prepared.video_params.clone();
             let offer = prepared.host_offer.clone();
             let label = prepared.pipeline_label.clone();
@@ -4728,7 +4731,9 @@ pub async fn run_host_cli(
         let prebuilt_for_accept = pending_pipeline.take();
         let cfg_for_accept = config.clone();
         let resolve_stream =
-            move |_peer_fp, _client_offer: &NegotiationOffer, client_prefs: ClientStreamPreferences| async move {
+            move |_peer_fp,
+                  _client_offer: &NegotiationOffer,
+                  client_prefs: ClientStreamPreferences| async move {
                 let prepared = if let Some(prebuilt) = prebuilt_for_accept {
                     prebuilt
                 } else {
@@ -6738,7 +6743,8 @@ mod tests {
     }
 
     #[test]
-    fn live_host_abr_backs_off_45mbps_stream_below_7500kbps_down_to_2000kbps_under_sustained_loss() {
+    fn live_host_abr_backs_off_45mbps_stream_below_7500kbps_down_to_2000kbps_under_sustained_loss()
+    {
         let base_stats = HostTransportStats {
             rtt: Duration::from_millis(12),
             cwnd_bytes: 1_000_000,
