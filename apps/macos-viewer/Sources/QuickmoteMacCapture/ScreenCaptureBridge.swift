@@ -673,7 +673,7 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
     sigtermSource.setEventHandler { writer.requestStop(exitCode: 0) }
     sigtermSource.resume()
 
-    // Watch stdin EOF when launched by quickmote-m2 over a pipe so a SIGKILLed parent never
+    // Watch stdin EOF when launched by quickmote-cli over a pipe so a SIGKILLed parent never
     // leaves an orphaned QuickmoteMacCapture process holding ScreenCaptureKit open.
     if isatty(STDIN_FILENO) == 0 {
         DispatchQueue.global(qos: .utility).async {

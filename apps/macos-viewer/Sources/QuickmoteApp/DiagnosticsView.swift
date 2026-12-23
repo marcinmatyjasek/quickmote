@@ -1,7 +1,7 @@
 import QuickmoteAppCore
 import SwiftUI
 
-/// Live telemetry and sanitized diagnostics dashboard backed by `quickmote-m2 diagnostics --json` & `status --json`.
+/// Live telemetry and sanitized diagnostics dashboard backed by `quickmote-cli diagnostics --json` & `status --json`.
 struct DiagnosticsView: View {
     @ObservedObject var store: QuickmoteStore
     @State private var copiedFp: Bool = false

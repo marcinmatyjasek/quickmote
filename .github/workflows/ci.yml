@@ -81,7 +81,7 @@ jobs:
       - name: Test Rust, versioning and pairing
         run: |
           cargo test --release --workspace --locked -- --test-threads=1
-          cargo build --locked -p quickmote-m2
+          cargo build --locked -p quickmote-cli
           /usr/bin/python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Test the GTK desktop with a display and session bus
         run: |

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Pure argument builders for every `quickmote-m2` CLI subcommand orchestrated by Quickmote.
+/// Pure argument builders for every `quickmote-cli` CLI subcommand orchestrated by Quickmote.
 public enum CliCommandBuilder {
     public static func devicesList(
         search: String? = nil,
@@ -341,7 +341,7 @@ public enum CliCommandBuilder {
     }
 }
 
-/// Parser for structured `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-m2 host --serve`.
+/// Parser for structured `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-cli host --serve`.
 public enum HostEventParser {
     private static let prefix = "QUICKMOTE_HOST_EVENT "
 
@@ -396,7 +396,7 @@ public enum HostEventParser {
     }
 }
 
-/// Negotiated client session capabilities emitted on stderr by `quickmote-m2 connect --render stdio-pipe`.
+/// Negotiated client session capabilities emitted on stderr by `quickmote-cli connect --render stdio-pipe`.
 public struct ClientNegotiatedEvent: Equatable, Sendable {
     public let inputEnabled: Bool
     public let touchpadPassthrough: Bool
@@ -409,7 +409,7 @@ public struct ClientNegotiatedEvent: Equatable, Sendable {
     }
 }
 
-/// Parser for structured `QUICKMOTE_CLIENT_EVENT` stderr lines emitted by `quickmote-m2 connect`.
+/// Parser for structured `QUICKMOTE_CLIENT_EVENT` stderr lines emitted by `quickmote-cli connect`.
 public enum ClientEventParser {
     public static func retryRemaining(line: String) -> UInt64? {
         let prefix = "QUICKMOTE_CLIENT_EVENT retry remaining_secs="
@@ -460,7 +460,7 @@ public enum ClientEventParser {
     }
 }
 
-/// Resolves executable paths for `quickmote-m2` and `QuickmoteViewer` following bundle -> release -> debug -> PATH order.
+/// Resolves executable paths for `quickmote-cli` and `QuickmoteViewer` following bundle -> release -> debug -> PATH order.
 public struct BinaryPathResolver: Sendable {
     private let bundleExecutableDir: String?
     private let workingDirectory: String
@@ -483,10 +483,10 @@ public struct BinaryPathResolver: Sendable {
 
     public func resolveQuickmoteCli() -> String? {
         resolveBinary(
-            named: "quickmote-m2",
+            named: "quickmote-cli",
             repoRelativeCandidates: [
-                "target/release/quickmote-m2",
-                "target/debug/quickmote-m2",
+                "target/release/quickmote-cli",
+                "target/debug/quickmote-cli",
             ]
         )
     }

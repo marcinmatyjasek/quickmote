@@ -9,7 +9,7 @@ import QuickmoteAppCore
 import QuickmoteViewerCore
 import QuickmoteViewerUI
 
-/// Errors raised when orchestrating the `quickmote-m2` CLI engine.
+/// Errors raised when orchestrating the `quickmote-cli` CLI engine.
 enum QuickmoteEngineError: LocalizedError {
     case cliNotFound(AppLanguage)
     case commandFailed(status: Int32, message: String)
@@ -38,7 +38,7 @@ private struct ProcessOutput: Sendable {
     let stderr: String
 }
 
-/// Central `@MainActor` state store orchestrating `quickmote-m2` CLI commands,
+/// Central `@MainActor` state store orchestrating `quickmote-cli` CLI commands,
 /// the background `host --serve` listener, and per-device `connect` viewer sessions.
 @MainActor
 final class QuickmoteStore: ObservableObject {

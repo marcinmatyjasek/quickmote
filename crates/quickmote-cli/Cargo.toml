@@ -1,0 +1,25 @@
+[package]
+name = "quickmote-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "QUIC video host streamer, desktop viewer bridge, input control, pairing, and benchmark CLI for Quickmote"
+
+[lib]
+name = "quickmote_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quickmote-cli"
+path = "src/main.rs"
+
+[dependencies]
+quickmote-capture = { path = "../quickmote-capture" }
+quickmote-core = { path = "../quickmote-core" }
+quickmote-input = { path = "../quickmote-input" }
+quickmote-media = { path = "../quickmote-media" }
+quickmote-probe = { path = "../quickmote-probe" }
+quickmote-protocol = { path = "../quickmote-protocol" }
+quickmote-transport = { path = "../quickmote-transport" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }

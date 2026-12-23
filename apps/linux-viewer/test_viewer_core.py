@@ -324,7 +324,7 @@ class TestPipeProtocolDecoder(unittest.TestCase):
 
 
 class TestInputPipeEncoder(unittest.TestCase):
-    """Slice 2: Big-endian QM3P and QM3I wire framing matching quickmote-m2."""
+    """Slice 2: Big-endian QM3P and QM3I wire framing matching quickmote-cli."""
 
     def test_encode_pointer_exact_20_bytes_big_endian(self) -> None:
         packet = InputPipeEncoder.encode_pointer(32768, 65535, 0x0102030405060708)

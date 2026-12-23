@@ -1,0 +1,20 @@
+[package]
+name = "quickmote-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Capture-to-H.264-encode pipeline runner, latency benchmark, and Ubuntu verification CLI for Quickmote"
+
+[lib]
+name = "quickmote_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "quickmote-bench"
+path = "src/main.rs"
+
+[dependencies]
+quickmote-capture = { path = "../quickmote-capture" }
+quickmote-media = { path = "../quickmote-media" }
+quickmote-probe = { path = "../quickmote-probe" }

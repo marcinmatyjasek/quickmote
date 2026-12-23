@@ -382,21 +382,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickmote-capture"
-version = "0.1.4"
-
-[[package]]
-name = "quickmote-input"
-version = "0.1.4"
-dependencies = [
- "libc",
- "quickmote-capture",
- "quickmote-protocol",
-]
-
-[[package]]
-name = "quickmote-m1-bench"
-version = "0.1.4"
+name = "quickmote-bench"
+version = "0.1.5"
 dependencies = [
  "quickmote-capture",
  "quickmote-media",
@@ -404,13 +391,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickmote-m2"
-version = "0.1.4"
+name = "quickmote-capture"
+version = "0.1.5"
+
+[[package]]
+name = "quickmote-cli"
+version = "0.1.5"
 dependencies = [
  "quickmote-capture",
+ "quickmote-core",
  "quickmote-input",
  "quickmote-media",
- "quickmote-mvp",
  "quickmote-probe",
  "quickmote-protocol",
  "quickmote-transport",
@@ -418,12 +409,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickmote-media"
-version = "0.1.4"
-
-[[package]]
-name = "quickmote-mvp"
-version = "0.1.4"
+name = "quickmote-core"
+version = "0.1.5"
 dependencies = [
  "quickmote-probe",
  "quickmote-protocol",
@@ -432,19 +419,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickmote-input"
+version = "0.1.5"
+dependencies = [
+ "libc",
+ "quickmote-capture",
+ "quickmote-protocol",
+]
+
+[[package]]
+name = "quickmote-media"
+version = "0.1.5"
+
+[[package]]
 name = "quickmote-probe"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "quickmote-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "quickmote-media",
 ]
 
 [[package]]
 name = "quickmote-transport"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "quickmote-media",
  "quickmote-protocol",

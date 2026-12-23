@@ -3,7 +3,7 @@ import Foundation
 import QuickmoteViewerCore
 
 /// Standalone `NSApplicationDelegate` wrapping [`ViewerSessionWindowController`] for the
-/// `QuickmoteViewer` CLI binary (used when `quickmote-m2` runs from the terminal).
+/// `QuickmoteViewer` CLI binary (used when `quickmote-cli` runs from the terminal).
 @MainActor
 final class ViewerAppDelegate: NSObject, NSApplicationDelegate {
     private let controller: ViewerSessionWindowController

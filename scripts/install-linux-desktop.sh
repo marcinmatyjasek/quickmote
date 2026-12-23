@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install Quickmote's native Linux GTK4 desktop application launcher (.desktop).
 #
-# Builds the release `quickmote-m2` binary (unless `--skip-build` is passed) and
+# Builds the release `quickmote-cli` binary (unless `--skip-build` is passed) and
 # installs an XDG desktop entry under `${XDG_DATA_HOME:-$HOME/.local/share}/applications/quickmote.desktop`.
 
 set -euo pipefail
@@ -14,10 +14,10 @@ usage() {
   cat <<'EOF'
 Usage: install-linux-desktop.sh [OPTIONS]
 
-Build the release quickmote-m2 binary and install the Quickmote XDG .desktop launcher.
+Build the release quickmote-cli binary and install the Quickmote XDG .desktop launcher.
 
 Options:
-  --skip-build   Skip `cargo build --release -p quickmote-m2`
+  --skip-build   Skip `cargo build --release -p quickmote-cli`
   -h, --help     Show this help message and exit
 EOF
 }
@@ -47,11 +47,11 @@ fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   if ! command -v cargo >/dev/null 2>&1; then
-    echo "Error: cargo not found in PATH. Install Rust or pass --skip-build if quickmote-m2 is already built." >&2
+    echo "Error: cargo not found in PATH. Install Rust or pass --skip-build if quickmote-cli is already built." >&2
     exit 1
   fi
-  echo "Building quickmote-m2 (--release)..."
-  (cd "${REPO_ROOT}" && cargo build --release -p quickmote-m2)
+  echo "Building quickmote-cli (--release)..."
+  (cd "${REPO_ROOT}" && cargo build --release -p quickmote-cli)
 fi
 
 XDG_APPS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"

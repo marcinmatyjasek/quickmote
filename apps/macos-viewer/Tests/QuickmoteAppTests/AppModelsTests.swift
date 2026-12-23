@@ -6,7 +6,7 @@ final class AppModelsTests: XCTestCase {
     private static let sampleFingerprint = String(repeating: "ab", count: 32)
     private static let sampleColonFingerprint = Array(repeating: "ab", count: 32).joined(separator: ":")
 
-    func testDecodeDevicesListResponseMatchesQuickmoteM2Json() throws {
+    func testDecodeDevicesListResponseMatchesQuickmoteCliJson() throws {
         let json = """
         {
           "schema_version": 1,
