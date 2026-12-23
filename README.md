@@ -96,8 +96,38 @@ The bot runs trusted base code, reads only the two version files from the PR, an
 
 ### Review each release
 
-Pull request CI runs on Ubuntu (`version-check`, `Linux`, and `ci-check`) so pull requests stay fast and do not block on macOS runner queues. On Apple silicon, run `scripts/verify-macos.sh` locally before pushing (pass `--dmg` to also build and verify an isolated test disk image).
+GitHub Actions runs `version-check`, `Linux` and `ci-check` on Ubuntu. Run `scripts/verify-macos.sh --dmg` on Apple silicon before pushing to test Swift, Rust, pairing and the packaged Mac app.
 
-After a merge, `release.yml` retests that commit on Ubuntu and Apple silicon, tests the Debian and macOS packages, and prepares an unpublished release draft for `vX.Y.Z` with generated notes, both installers, and `SHA256SUMS`. Failed checks prevent release creation. Reruns preserve existing tags and drafts. Inspect partial uploads manually.
+On each push to `main`, `release.yml` runs the same Ubuntu checks and retains the tested `linux-amd64` artifact for seven days. The local Mac agent builds the matching DMG and prepares the GitHub release draft. A green Release run confirms the Ubuntu checks. Inspect the draft for both installers and `SHA256SUMS` before publishing.
+
+### Build a macOS installer manually
+
+On an Apple silicon Mac with Swift, Rust, FFmpeg, Python 3.11+ and `jq`, build from a trusted release commit. The following commands use the latest merged version without switching branches or including local edits.
+
+```sh
+git fetch origin main
+scripts/build-local-release.sh origin/main
+```
+
+The script checks the version bump, runs the macOS tests, builds an ad hoc signed DMG and tests the mounted app. It prints a new directory under `dist/local/` containing `Quickmote.dmg` and `SHA256SUMS`. This path needs no GitHub runner or signing credentials.
+
+To include the tested Debian installer, use `scripts/build-local-release.sh <commit> <release-run-id>` with an authenticated GitHub CLI. Use the commit and numeric ID from the same **Release** run on `main`. The script checks Ubuntu verification, the artifact digest and package metadata before including the DEB. The manual build keeps all output local. Check for an existing draft before preparing one manually.
+
+### Automatically prepare release drafts on a Mac
+
+Maintainers can opt in by running `scripts/install-release-agent.sh` once as the signed-in user on an Apple silicon Mac. This gives code merged into Quickmote's `main` branch permission to run as that user. Install only on a trusted build machine. The agent uses the local GitHub CLI account with release write access, Homebrew tools and Rust from rustup.
+
+The LaunchAgent checks at login and every five minutes while the Mac is awake. It starts with the current tip of `main` and catches up on later merges after sleep. Once Ubuntu verification passes, it downloads the Linux artifact and builds and tests a DMG from the same commit. The Linux artifact must still be available. The agent uploads both packages and `SHA256SUMS` to an unpublished draft and checks the uploaded digests. It never publishes, replaces assets or creates tags.
+
+The agent runs installed copies of the scripts in a separate repository under `~/Library/Application Support/QuickmoteRelease`. Check `agent.log`, `last-build.log` and `state.json` there for progress or failures. Pending commits are checked again on the next run. Verified packages are cached by commit for upload retries. A successful check exits until the next interval.
+
+Inspect the agent with `launchctl print "gui/$(id -u)/io.quickmote.local-release"`. To uninstall or update it, wait for any active build to finish, then run the following commands. Reinstall from a reviewed checkout to pick up script changes.
+
+```sh
+agent="$HOME/Library/LaunchAgents/io.quickmote.local-release.plist"
+launchctl bootout "gui/$(id -u)" "$agent" && rm "$agent"
+```
+
+### Publish a reviewed release
 
 The draft contains an ad hoc signed, unnotarized DMG and an unsigned DEB. Before publishing, [prepare the signed Mac release](docs/development.md#prepare-a-mac-release), sign the Linux distribution, replace the test artifacts, regenerate the checksums, and review the notes. Verify installation, pairing, revocation and reconnect in both directions on real desktops. An administrator publishes the draft manually. The protected tag is created at publication from the tested commit.

@@ -7,78 +7,7 @@ permissions:
   contents: read
 
 jobs:
+  # The local Mac release agent matches this job and the linux-amd64 artifact by commit.
   verify:
     if: github.event.repository.visibility == 'public'
     uses: ./.github/workflows/ci.yml
-
-  mac:
-    name: macOS
-    if: github.event.repository.visibility == 'public'
-    runs-on: macos-26
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - id: version
-        name: Check release version
-        run: |
-          version=$(python3 -I scripts/version.py release --base HEAD^1)
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          cargo metadata --format-version 1 --no-deps --locked |
-            jq -e --arg v "$version" 'all(.packages[]; .version == $v)'
-      - name: Test Swift, viewer and capture
-        working-directory: apps/macos-viewer
-        run: |
-          test "$(uname -m)" = arm64
-          swift test
-          swift build
-          .build/debug/QuickmoteViewer --self-test
-          .build/debug/QuickmoteMacCapture --self-test
-      - name: Test Rust and pairing on Apple silicon
-        run: |
-          command -v ffmpeg || brew install ffmpeg
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --release --workspace --locked -- --test-threads=1
-          cargo build --locked -p quickmote-m2
-          python3 -m unittest scripts.test_setup
-      - name: Build and verify an ad hoc test image
-        env:
-          QUICKMOTE_CODESIGN_IDENTITY: '-'
-          QUICKMOTE_EXPECTED_VERSION: ${{ steps.version.outputs.version }}
-          QUICKMOTE_BUILD_NUMBER: ${{ github.run_number }}
-        run: |
-          scripts/build-dmg.sh
-          scripts/test-package.sh dist/Quickmote.dmg
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos-arm64
-          path: dist/Quickmote.dmg
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
-  draft:
-    needs: [verify, mac]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: macos-arm64
-          path: packages
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linux-amd64
-          path: packages
-      - name: Prepare a draft for the tested commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: scripts/ci/draft.sh
