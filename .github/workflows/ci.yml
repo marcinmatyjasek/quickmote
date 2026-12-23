@@ -4,9 +4,6 @@ on:
     branches: [main]
     types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
   workflow_call:
-    outputs:
-      version:
-        value: ${{ jobs.version.outputs.version }}
 
 permissions:
   contents: read
@@ -67,8 +64,8 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/lint.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/lint.tgz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint"
-          for script in scripts/*.sh scripts/ci/*.sh; do bash -n "$script"; done
-          shellcheck scripts/ci/*.sh
+          for script in scripts/*.sh; do bash -n "$script"; done
+          shellcheck scripts/build-local-release.sh scripts/install-release-agent.sh
       - name: Install Linux test dependencies
         run: |
           sudo apt-get update
