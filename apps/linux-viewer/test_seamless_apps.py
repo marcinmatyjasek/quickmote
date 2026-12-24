@@ -270,6 +270,9 @@ class TestPermissionPresetsAndCapabilities(unittest.TestCase):
             os_version="13.6",
         )
         self.assertIn("macos_13_capture_limits", mac13_cap.limitation_codes)
+        self.assertFalse(mac13_cap.supports_seamless_apps)
+        self.assertEqual(app_core.get_permission_preset("apps_only").cli_permissions, ())
+        self.assertEqual(app_core.get_permission_preset("selected_apps").cli_permissions, ())
         mac13_en = " ".join(mac13_cap.localized_notices("en"))
         mac13_pl = " ".join(mac13_cap.localized_notices("pl"))
         self.assertIn("13", mac13_en)
@@ -312,8 +315,8 @@ class TestDesktopLauncherGeneratorAndRevocation(unittest.TestCase):
         self.assertEqual(len(exec_lines), 1)
         exec_val = exec_lines[0]
         self.assertIn("/usr/bin/quickmote-cli", exec_val)
-        self.assertIn("--host", exec_val)
-        self.assertIn("--app", exec_val)
+        self.assertIn("apps launch qm-host-01 --app", exec_val)
+        self.assertNotIn("--host", exec_val)
         self.assertIn("--project", exec_val)
         for forbidden in ("--token", "--secret", "--code", "--password", "--fingerprint", "100.64."):
             self.assertNotIn(forbidden, exec_val)
@@ -747,12 +750,15 @@ class TestZeroGtkImportsPreserved(unittest.TestCase):
     def test_viewer_eof_enters_dimmed_reconnect_instead_of_quitting(self) -> None:
         base = Path(__file__).resolve().parent
         viewer_src = (base / "quickmote_linux_viewer.py").read_text(encoding="utf-8")
-        # Verify _drain_mailbox routes ended/error into _enter_dimmed_reconnect, not _app.quit()
+        # Verify _drain_mailbox enters dimmed reconnect on transient errors/reconnect status while
+        # exiting cleanly on permanent QM2E EOS so LinuxWindowSink::finish() never deadlocks.
         drain_start = viewer_src.index("def _drain_mailbox")
         drain_end = viewer_src.index("def _on_fresh_frame_received", drain_start)
         drain_body = viewer_src[drain_start:drain_end]
         self.assertIn("_enter_dimmed_reconnect", drain_body)
-        self.assertNotIn("self._app.quit()", drain_body)
+        self.assertIn("if config.app_window:", drain_body)
+        self.assertIn('"reconnect" in status_lower', drain_body)
+        self.assertIn("self._app.quit()", drain_body)
 
 
 if __name__ == "__main__":

@@ -2051,9 +2051,14 @@ struct PosixPollFd {
     revents: i16,
 }
 
+#[cfg(all(unix, target_os = "macos"))]
+type PosixNfds = u32;
+#[cfg(all(unix, not(target_os = "macos")))]
+type PosixNfds = usize;
+
 #[cfg(unix)]
 extern "C" {
-    fn poll(fds: *mut PosixPollFd, nfds: usize, timeout: i32) -> i32;
+    fn poll(fds: *mut PosixPollFd, nfds: PosixNfds, timeout: i32) -> i32;
 }
 
 #[cfg(unix)]

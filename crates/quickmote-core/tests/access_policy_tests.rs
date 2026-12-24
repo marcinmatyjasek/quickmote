@@ -261,7 +261,7 @@ fn pairing_approval_required_blocks_redemption_until_host_approves() {
             "host-1",
             "Host Workstation",
             host_fp,
-            "100.64.1.1:4433",
+            "192.0.2.1:4433",
             1_000,
             DEFAULT_PAIRING_TTL_SECS,
             true,

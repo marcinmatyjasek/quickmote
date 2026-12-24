@@ -484,15 +484,15 @@ _PERMISSION_PRESETS: dict[str, PermissionPreset] = {
         preset_id="apps_only",
         label_key="preset_apps_only_label",
         description_key="preset_apps_only_desc",
-        grants=frozenset({"view", "control", "clipboard", "apps_catalog", "apps_launch"}),
-        cli_permissions=("view", "control", "clipboard"),
+        grants=frozenset({"apps_catalog", "apps_launch", "control", "clipboard"}),
+        cli_permissions=(),
     ),
     "selected_apps": PermissionPreset(
         preset_id="selected_apps",
         label_key="preset_selected_apps_label",
         description_key="preset_selected_apps_desc",
-        grants=frozenset({"view", "control", "apps_selected"}),
-        cli_permissions=("view", "control"),
+        grants=frozenset({"apps_selected", "control"}),
+        cli_permissions=(),
     ),
     "view_only": PermissionPreset(
         preset_id="view_only",
@@ -679,6 +679,7 @@ def build_host_capability_summary(
     os_norm = (os_kind or "").strip().lower()
     de_norm = (desktop_environment or "").strip().lower()
     limitations: list[str] = []
+    supports_seamless = True
     supports_virtual = True
     supports_isolation = True
 
@@ -689,10 +690,13 @@ def build_host_capability_summary(
     elif os_norm == "macos":
         ver = _parse_version_tuple(os_version)
         if ver and ver < (14, 2):
+            supports_seamless = False
             supports_virtual = False
+            supports_isolation = False
             limitations.append("macos_13_capture_limits")
         else:
             supports_virtual = False
+            supports_isolation = False
             limitations.append("macos_14_2_picker_grants")
 
     return HostCapabilitySummary(
@@ -702,7 +706,7 @@ def build_host_capability_summary(
         desktop_environment=desktop_environment,
         os_version=os_version,
         supports_desktop=True,
-        supports_seamless_apps=True,
+        supports_seamless_apps=supports_seamless,
         supports_virtual_app_windows=supports_virtual,
         supports_window_isolation=supports_isolation,
         max_concurrent_app_windows=max_concurrent_app_windows,
@@ -795,7 +799,6 @@ class DesktopLauncherEntry:
             shlex.quote(safe_bin),
             "apps",
             "launch",
-            "--host",
             shlex.quote(self.sanitized_host_id),
             "--app",
             shlex.quote(self.sanitized_app_id),
@@ -806,9 +809,8 @@ class DesktopLauncherEntry:
 
     def render_desktop_file(self) -> str:
         """Renders a complete XDG ``.desktop`` file string."""
-        safe_name = _sanitize_desktop_text(self.name) or self.sanitized_app_id
-        # Strip any key=value injection fragments after newline sanitization
-        safe_name = safe_name.split("Injected=")[0].strip() or self.sanitized_app_id
+        first_line = (self.name or "").splitlines()[0] if (self.name or "").splitlines() else ""
+        safe_name = _sanitize_desktop_text(first_line) or self.sanitized_app_id
         safe_host = _sanitize_desktop_text(self.host_name) or self.sanitized_host_id
         safe_icon = sanitize_launcher_token(self.icon, "quickmote")
         cats = ";".join(sanitize_launcher_token(c, "Network") for c in self.categories) + ";"
@@ -2586,6 +2588,22 @@ class CliCommandBuilder:
         cmd = [self.binary, "apps", "windows"]
         if target:
             cmd.append(target)
+        self._append_config_dir(cmd)
+        cmd.append("--json")
+        return cmd
+
+    def access_set_preset_cmd(
+        self,
+        device_id: str,
+        preset_id: str,
+        allowed_app_ids: Sequence[str] = (),
+    ) -> list[str]:
+        token = preset_id.strip().lower().replace("_", "-")
+        cmd = [self.binary, "access", "set-preset", "--device", device_id, "--preset", token]
+        for app_id in allowed_app_ids:
+            cleaned = app_id.strip()
+            if cleaned:
+                cmd.extend(["--app", cleaned])
         self._append_config_dir(cmd)
         cmd.append("--json")
         return cmd

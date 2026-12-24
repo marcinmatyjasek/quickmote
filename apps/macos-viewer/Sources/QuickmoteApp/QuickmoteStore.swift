@@ -758,6 +758,21 @@ final class QuickmoteStore: ObservableObject {
         refreshAll(silent: true)
     }
 
+    func applyAccessPreset(
+        deviceId: String,
+        preset: PermissionPresetChoice,
+        allowedAppIds: [String] = []
+    ) async throws {
+        _ = try await runCliRaw(
+            CliCommandBuilder.accessSetPreset(
+                deviceId: deviceId,
+                preset: preset,
+                allowedAppIds: allowedAppIds
+            )
+        )
+        refreshAll(silent: true)
+    }
+
     func toggleFavorite(device: DeviceEntry) {
         Task {
             do {

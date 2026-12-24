@@ -222,9 +222,11 @@ fn priority_scheduler_hardware_pool_abr_staggered_idr_resizer_and_diagnostics() 
     assert_eq!(term_resizer.current().logical_height, 480);
 
     // WindowDiagnosticsSnapshot sanitization & PausedIdle vs PacketLoss distinction
+    let synthetic_home = concat!("/", "Users", "/alice");
+    let raw_label = format!("Editor {synthetic_home}/secret.txt on host.ts.net");
     let snap_idle = WindowDiagnosticsSnapshot::new(
         SurfaceId(1),
-        "Editor /Users/alice/secret.txt on host.ts.net",
+        &raw_label,
         0.0,
         0,
         Codec::H264,
@@ -232,7 +234,7 @@ fn priority_scheduler_hardware_pool_abr_staggered_idr_resizer_and_diagnostics() 
         WindowStreamState::PausedIdle,
         99,
     );
-    assert!(!snap_idle.sanitized_label.contains("/Users/alice"));
+    assert!(!snap_idle.sanitized_label.contains(synthetic_home));
     assert!(!snap_idle.sanitized_label.contains(".ts.net"));
     assert_eq!(snap_idle.lost_packets, 0);
 

@@ -296,8 +296,11 @@ public enum PermissionPresetChoice: String, Codable, CaseIterable, Identifiable,
 
     public var defaultPermissionSet: PermissionSet {
         switch self {
-        case .myDevices, .desktopOnly, .appsOnly, .selectedApps, .custom:
+        case .myDevices, .desktopOnly, .custom:
             return .mvpDefault
+        case .appsOnly, .selectedApps:
+            // Rollback-safe: Apps-only and Selected Apps must never grant legacy Desktop `view`.
+            return PermissionSet(view: false, control: false, clipboard: false)
         case .viewOnly:
             return .viewOnly
         }

@@ -592,6 +592,10 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         guard isEventTargetedAtThisViewerWindow(event) else {
             return event
         }
+        if state.reconnectState.blocksInput {
+            // Allow local keyboard focus (e.g. Return/Escape on Cancel button) while disconnected.
+            return event
+        }
         let modifiers = Self.extractModifiers(from: event.modifierFlags)
         let captureActive = state.inputEnabled && state.inputCaptureActive
 

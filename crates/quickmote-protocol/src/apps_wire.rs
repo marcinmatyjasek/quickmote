@@ -1269,7 +1269,9 @@ impl MultiWindowReassembler {
             .iter()
             .all(|f| f.sequence != header.frame_seq)
             && output.dropped.iter().all(|&(s, _)| s != header.frame_seq);
-        if frame_still_inflight {
+        if frame_still_inflight
+            && (!header.is_fec_parity() || entry.frame_meta.contains_key(&header.frame_seq))
+        {
             entry.frame_meta.entry(header.frame_seq).or_insert(meta);
         }
 

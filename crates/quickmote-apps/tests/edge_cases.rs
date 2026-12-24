@@ -255,6 +255,30 @@ fn launcher_all_target_kinds_url_overrides_and_dnd_notifications() {
 #[test]
 fn transfer_limits_cancel_cleanup_and_open_with_edit_copy() {
     let mut xfer = TransferManager::new(PathBuf::from("/tmp/qm-test-stage"), 500);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("qm-dangling-symlink-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dangling_file = root.join("escape-file");
+        symlink("/nonexistent-outside-root/secret.txt", &dangling_file).unwrap();
+        let err =
+            quickmote_apps::transfers::PathSanitizer::verify_confined_within(&root, &dangling_file);
+        assert!(err.is_err(), "dangling symlink must be rejected");
+        let nested_via_dangling = root.join("escape-dir/sub/file.txt");
+        symlink("/nonexistent-outside-root", root.join("escape-dir")).unwrap();
+        let err2 = quickmote_apps::transfers::PathSanitizer::verify_confined_within(
+            &root,
+            &nested_via_dangling,
+        );
+        assert!(
+            err2.is_err(),
+            "nested path through dangling symlink must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
     xfer.upsert_grant(TransferGrant {
         owner_id: "alice".to_string(),
         host_device_id: "ubuntu-1".to_string(),

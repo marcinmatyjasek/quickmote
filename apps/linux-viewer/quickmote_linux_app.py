@@ -2872,19 +2872,24 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             save_btn.set_css_classes(["qm-action", "qm-primary"])
 
             def on_save(_btn: Any) -> None:
-                perms = [
-                    p
-                    for p, chk in (
-                        ("view", chk_view),
-                        ("control", chk_ctrl),
-                        ("clipboard", chk_clip),
-                    )
-                    if chk.get_active()
-                ]
                 assert self._builder is not None
-                cmd = self._builder.devices_set_permissions_cmd(
-                    device.device_id, perms or ["view"]
-                )
+                idx = int(preset_dd.get_selected())
+                chosen = presets[idx] if 0 <= idx < len(presets) else None
+                if chosen is not None and chosen.preset_id != "custom":
+                    cmd = self._builder.access_set_preset_cmd(device.device_id, chosen.preset_id)
+                else:
+                    perms = [
+                        p
+                        for p, chk in (
+                            ("view", chk_view),
+                            ("control", chk_ctrl),
+                            ("clipboard", chk_clip),
+                        )
+                        if chk.get_active()
+                    ]
+                    cmd = self._builder.devices_set_permissions_cmd(
+                        device.device_id, perms or ["view"]
+                    )
                 self._run_cli_async(
                     cmd,
                     lambda _out: (dialog.close(), self._refresh_all()),

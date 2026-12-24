@@ -95,11 +95,12 @@ impl PathSanitizer {
     }
 
     /// Verifies that `candidate` resides strictly inside `confined_root` after resolving
-    /// filesystem symlinks when both exist on disk.
+    /// filesystem symlinks (including rejecting dangling symlinks pointing outside `confined_root`).
     ///
     /// # Errors
     ///
-    /// Returns [`PathSanitizeError::SymlinkEscape`] if the resolved path leaves `confined_root`.
+    /// Returns [`PathSanitizeError::SymlinkEscape`] if the resolved path or any symlink component
+    /// leaves `confined_root` or is dangling.
     pub fn verify_confined_within(
         confined_root: &Path,
         candidate: &Path,
@@ -107,6 +108,30 @@ impl PathSanitizer {
         let canonical_root = confined_root
             .canonicalize()
             .map_err(|_| PathSanitizeError::SymlinkEscape)?;
+
+        // Walk each prefix component using `symlink_metadata` (which does NOT follow symlinks)
+        // so dangling symlinks inside the share root can never bypass confinement.
+        let mut cursor = PathBuf::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::ParentDir => return Err(PathSanitizeError::TraversalRejected),
+                other => cursor.push(other),
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                if meta.file_type().is_symlink() {
+                    let resolved = cursor
+                        .canonicalize()
+                        .map_err(|_| PathSanitizeError::SymlinkEscape)?;
+                    // Allow OS ancestor symlinks (e.g. macOS `/var` -> `/private/var`) that
+                    // are prefixes of `canonical_root`, while rejecting any symlink leaving root.
+                    if !resolved.starts_with(&canonical_root)
+                        && !canonical_root.starts_with(&resolved)
+                    {
+                        return Err(PathSanitizeError::SymlinkEscape);
+                    }
+                }
+            }
+        }
 
         if candidate.exists() {
             let canonical_target = candidate
@@ -118,11 +143,14 @@ impl PathSanitizer {
             return Ok(canonical_target);
         }
 
-        // For not-yet-created files, verify the nearest existing ancestor is inside canonical_root
-        // and no remaining component contains `..`.
+        // For not-yet-created files, verify the nearest existing ancestor is inside canonical_root.
         let mut ancestor = candidate.to_path_buf();
         let mut tail_components = Vec::new();
         while !ancestor.exists() {
+            if std::fs::symlink_metadata(&ancestor).is_ok() {
+                // Path exists as a dangling symlink — never permit writing through it.
+                return Err(PathSanitizeError::SymlinkEscape);
+            }
             let Some(name) = ancestor.file_name().map(std::ffi::OsStr::to_os_string) else {
                 return Err(PathSanitizeError::SymlinkEscape);
             };

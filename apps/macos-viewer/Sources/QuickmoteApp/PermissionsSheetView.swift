@@ -197,7 +197,11 @@ struct PermissionsSheetView: View {
         Task {
             defer { isSaving = false }
             do {
-                try await store.updatePermissions(deviceId: device.deviceId, permissions: permissions)
+                if selectedPreset == .custom {
+                    try await store.updatePermissions(deviceId: device.deviceId, permissions: permissions)
+                } else {
+                    try await store.applyAccessPreset(deviceId: device.deviceId, preset: selectedPreset)
+                }
                 dismiss()
             } catch {
                 localError = error.localizedDescription

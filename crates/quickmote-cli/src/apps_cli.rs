@@ -11,8 +11,8 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use quickmote_apps::admin_sync::{
-    CutoffSignalChannel, GuestBoundaryEnforcer, GuestSharingDecision, LiveRevocationCoordinator,
-    RevocationAction, RevocationScope,
+    GuestBoundaryEnforcer, GuestSharingDecision, LiveRevocationCoordinator, RevocationAction,
+    RevocationScope,
 };
 use quickmote_apps::catalog::{
     is_quickmote_self_app, AppCatalog, AppEntry, CatalogQuery, LaunchDecision, LaunchDedupeKey,
@@ -540,13 +540,13 @@ pub fn read_policy_generation(config_dir: &Path) -> u64 {
     numeric.trim().parse::<u64>().unwrap_or(0)
 }
 
-/// Bumps the live policy/revocation generation marker inside `config_dir` via
-/// [`LiveRevocationCoordinator`] so any active `host --serve` process enforces the updated policy
-/// within `< 100 ms`.
+/// Bumps the live policy/revocation generation marker inside `config_dir` atomically under an
+/// advisory lock so any active `host --serve` process observes a strictly monotonic generation
+/// bump within `< 100 ms` with zero torn or downgraded reads.
 ///
 /// # Errors
 ///
-/// Returns [`M2Error::Io`] if creating `config_dir` or writing the marker file fails.
+/// Returns [`M2Error::Io`] if creating `config_dir` or atomically updating the marker file fails.
 pub fn bump_policy_generation(
     config_dir: &Path,
     action: RevocationAction,
@@ -554,16 +554,46 @@ pub fn bump_policy_generation(
 ) -> Result<u64, M2Error> {
     fs::create_dir_all(config_dir)?;
     let path = config_dir.join(POLICY_GENERATION_FILE);
+    let lock_path = config_dir.join(format!("{POLICY_GENERATION_FILE}.lock"));
+
+    #[cfg(unix)]
+    let _lock_file = {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        loop {
+            // SAFETY: valid open file descriptor held for the duration of this function.
+            let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Err(M2Error::Io(std::io::Error::last_os_error()));
+            }
+        }
+        f
+    };
+
     let prev = read_policy_generation(config_dir);
-
     let mut coordinator = LiveRevocationCoordinator::new();
-    coordinator.add_signal_channel(CutoffSignalChannel::GenerationFile(path.clone()));
     let receipt = coordinator.revoke(action, scope);
-
     let next_gen = prev.saturating_add(1).max(receipt.generation);
-    if next_gen != receipt.generation {
-        fs::write(&path, format!("cutoff-gen:{next_gen}\n"))?;
-    }
+
+    // Atomic write-then-rename so concurrent 20 ms host pollers never observe truncated/stale bytes.
+    let tmp_path = config_dir.join(format!(
+        ".{POLICY_GENERATION_FILE}.tmp.{}",
+        std::process::id()
+    ));
+    fs::write(&tmp_path, format!("cutoff-gen:{next_gen}\n"))?;
+    fs::rename(&tmp_path, &path)?;
     Ok(next_gen)
 }
 

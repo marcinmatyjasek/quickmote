@@ -1259,6 +1259,10 @@ impl FileAccessPolicyStore {
 
     /// Unpairs a single device across both the policy store and the provided `trust` store.
     ///
+    /// Revokes `trust` before acquiring the policy file lock so trust-store reload/locking is
+    /// never nested inside the policy lock and stale in-memory caches cannot leave a paired peer
+    /// active on disk.
+    ///
     /// # Errors
     ///
     /// Returns [`MvpError::InvalidInput`] if `device_id` is blank, or propagates storage/trust errors.
@@ -1267,7 +1271,26 @@ impl FileAccessPolicyStore {
         device_id: &str,
         trust: &mut dyn TrustStore,
     ) -> Result<(), MvpError> {
-        self.mutate_locked(|store| store.unpair_device(device_id, trust))
+        if device_id.trim().is_empty() {
+            return Err(MvpError::InvalidInput(
+                "device_id must not be empty".to_string(),
+            ));
+        }
+        match trust.revoke(device_id) {
+            Ok(_) => {}
+            Err(MvpError::Unauthorized(_)) => {}
+            Err(err) => return Err(err),
+        }
+        self.mutate_locked(|store| {
+            store.policies.remove(device_id);
+            for person in store.people.values_mut() {
+                person.approved_device_ids.retain(|id| id != device_id);
+            }
+            for group in store.groups.values_mut() {
+                group.member_device_ids.retain(|id| id != device_id);
+            }
+            Ok(())
+        })
     }
 
     /// Inserts or updates a [`PersonRecord`] atomically on disk.

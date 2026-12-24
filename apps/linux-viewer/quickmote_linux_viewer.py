@@ -33,6 +33,7 @@ from evdev_touchpad import (  # noqa: E402
     EvdevTouchpadReader,
     SharedTouchpadBroker,
     TouchpadCaptureStatus,
+    get_shared_touchpad_broker,
 )
 from viewer_core import (  # noqa: E402
     DecodedNv12Frame,
@@ -1106,7 +1107,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 has_dmabuf_caps=has_dmabuf_builder,
                 supports_memory_nv12=nv12_supported,
             )
-            self._touchpad_broker = SharedTouchpadBroker(
+            self._touchpad_broker = get_shared_touchpad_broker(
                 reader_factory=lambda on_contacts: EvdevTouchpadReader(on_contacts=on_contacts)
             )
             self._touchpad_registered = False
@@ -1735,16 +1736,26 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     if self._hud_visible:
                         self._refresh_hud()
                     return False
+                if "reconnect" in status_lower:
+                    self._enter_dimmed_reconnect(reason=telemetry.status_text)
+                    if self._hud_visible:
+                        self._refresh_hud()
+                    return False
 
             if self._hud_visible:
                 self._refresh_hud()
 
             if error is not None:
-                self._enter_dimmed_reconnect(reason=f"{loc.stream_error}: {error}")
+                if config.app_window:
+                    self._enter_dimmed_reconnect(reason=f"{loc.stream_error}: {error}")
+                    return False
+                self._app.quit()
                 return False
 
             if ended:
-                self._enter_dimmed_reconnect(reason=loc.reconnecting_banner)
+                # Clean QM2E / stdin EOF closes the pipe permanently; exit cleanly so
+                # LinuxWindowSink::finish() never deadlocks waiting for the viewer process.
+                self._app.quit()
                 return False
 
             return False
@@ -1768,6 +1779,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             tr = self._reconnect.on_disconnect(reason=reason)
             if tr.emit_release_all:
                 self._emit_release_all()
+            if kind in ("host_locked", "revoked"):
+                # Redact stale screen contents immediately on host lock or access revocation.
+                self._last_frame = None
+                self._last_frame_gbytes = None
+                if self._picture is not None:
+                    self._picture.set_paintable(None)
             if self._picture is not None:
                 self._picture.set_opacity(tr.brightness)
             if self._status_label is not None:
@@ -1798,6 +1815,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 msg = loc.reconnect_cancelled_notice
             if tr.emit_release_all:
                 self._emit_release_all()
+            if kind in ("host_locked", "revoked"):
+                # Redact stale screen contents immediately on host lock or access revocation.
+                self._last_frame = None
+                self._last_frame_gbytes = None
+                if self._picture is not None:
+                    self._picture.set_paintable(None)
             if self._picture is not None:
                 self._picture.set_opacity(tr.brightness)
             if self._reconnect_label is not None:
