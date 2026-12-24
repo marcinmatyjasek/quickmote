@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
     CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
@@ -19,8 +20,8 @@ use quickmote_capture::{
 };
 use quickmote_core::{
     default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
-    DisplayLayoutSnapshot, DisplayMode, FileTrustStore, HostLifecycleManager, HostRestoreSettings,
-    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend, TrustStore,
+    DisplayLayoutSnapshot, DisplayMode, HostLifecycleManager, HostRestoreSettings,
+    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend,
 };
 use quickmote_input::{
     evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
@@ -300,12 +301,30 @@ pub fn negotiation_offer_for_codec(
         Codec::Av1 => vec![Codec::Av1, Codec::Hevc, Codec::H264],
     };
     NegotiationOffer {
-        min_version: ProtocolVersion::CURRENT,
+        min_version: ProtocolVersion::V1_0,
         max_version: ProtocolVersion::CURRENT,
         features,
         codecs,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// Builds a protocol negotiation offer for v1.1 Seamless Apps sessions while keeping `v1.0` as
+/// `min_version` so v0.1.5 desktop peers continue negotiating `v1.0` cleanly.
+#[must_use]
+pub fn negotiation_offer_for_apps(
+    enable_input: bool,
+    enable_touchpad_multitouch: bool,
+    preferred_codec: Codec,
+) -> NegotiationOffer {
+    let mut offer =
+        negotiation_offer_for_codec(enable_input, enable_touchpad_multitouch, preferred_codec);
+    offer.max_version = ProtocolVersion::V1_1;
+    offer.features = offer
+        .features
+        .union(FeatureFlags::APPS_SESSION)
+        .union(FeatureFlags::WINDOW_MULTIPLEX);
+    offer
 }
 
 /// Builds the default protocol negotiation offer supporting H.264, keyframe requests,
@@ -2011,11 +2030,72 @@ impl ClientDecodeStage {
 /// # Errors
 ///
 /// Returns [`M2Error`] if QUIC transport, decoding, or frame sink presentation fails.
+#[cfg(unix)]
+struct StoppableFdReader<R> {
+    inner: R,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> StoppableFdReader<R> {
+    fn new(inner: R, stop: Arc<AtomicBool>) -> Self {
+        Self { inner, stop }
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct PosixPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn poll(fds: *mut PosixPollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> Read for StoppableFdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const POLLIN: i16 = 0x0001;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let mut pfd = PosixPollFd {
+                fd: self.inner.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `PosixPollFd` for the duration of `poll(2)`.
+            let rc = unsafe { poll(&mut pfd, 1, 25) };
+            if rc > 0 {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                return self.inner.read(buf);
+            }
+            if rc == 0 {
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
 struct ClientInputBridge {
     stop_tx: watch::Sender<bool>,
+    reader_stop: Arc<AtomicBool>,
     events_sent: Arc<AtomicU64>,
     warnings: Arc<Mutex<Vec<String>>>,
     sender_task: tokio::task::JoinHandle<()>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2025,8 +2105,37 @@ enum ClientInputDirection {
 }
 
 impl ClientInputBridge {
-    fn start<R: Read + Send + 'static>(
+    #[cfg(unix)]
+    fn start_fd<R: Read + std::os::fd::AsRawFd + Send + 'static>(
+        input_reader: R,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let wrapped = StoppableFdReader::new(input_reader, Arc::clone(&reader_stop));
+        Self::start_with_stop(wrapped, reader_stop, input_sender, mode, direction)
+    }
+
+    #[cfg(not(unix))]
+    fn start_fd<R: Read + Send + 'static>(
+        input_reader: R,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        Self::start_with_stop(
+            input_reader,
+            Arc::new(AtomicBool::new(false)),
+            input_sender,
+            mode,
+            direction,
+        )
+    }
+
+    fn start_with_stop<R: Read + Send + 'static>(
         mut input_reader: R,
+        reader_stop: Arc<AtomicBool>,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
         direction: ClientInputDirection,
@@ -2039,6 +2148,7 @@ impl ClientInputBridge {
         let sent_counter = Arc::clone(&events_sent);
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let reader_warnings = Arc::clone(&warnings);
+        let thread_stop = Arc::clone(&reader_stop);
 
         let key_mode = match mode {
             InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
@@ -2049,12 +2159,15 @@ impl ClientInputBridge {
             InputModeChoice::Physical => LinuxKeyMappingMode::Physical,
         };
 
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut mac_translator = InputTranslator::new(key_mode);
             let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
-            loop {
+            while !thread_stop.load(Ordering::Acquire) {
                 match read_next_viewer_input(&mut input_reader) {
                     Ok(Some(msg)) => {
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let translated = match direction {
                             ClientInputDirection::MacToLinux => {
                                 translate_viewer_input(msg, &mut mac_translator)
@@ -2078,7 +2191,9 @@ impl ClientInputBridge {
                                 client_ts_us,
                                 payloads,
                             } => {
-                                if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
+                                if thread_stop.load(Ordering::Acquire)
+                                    || event_tx.blocking_send((client_ts_us, payloads)).is_err()
+                                {
                                     break;
                                 }
                             }
@@ -2086,12 +2201,14 @@ impl ClientInputBridge {
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        let mut guard = reader_warnings
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push(sanitize_text(&format!(
-                            "Viewer input pipe reader stopped on protocol error: {err}"
-                        )));
+                        if !thread_stop.load(Ordering::Acquire) {
+                            let mut guard = reader_warnings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push(sanitize_text(&format!(
+                                "Viewer input pipe reader stopped on protocol error: {err}"
+                            )));
+                        }
                         break;
                     }
                 }
@@ -2141,9 +2258,11 @@ impl ClientInputBridge {
 
         Self {
             stop_tx,
+            reader_stop,
             events_sent,
             warnings,
             sender_task,
+            reader_handle: Some(reader_handle),
         }
     }
 
@@ -2151,9 +2270,23 @@ impl ClientInputBridge {
         Arc::clone(&self.events_sent)
     }
 
-    async fn stop(self) -> Vec<String> {
+    fn signal_stop(&self) {
+        self.reader_stop.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
+    }
+
+    async fn stop(mut self) -> Vec<String> {
+        self.signal_stop();
         let _ = tokio::time::timeout(Duration::from_millis(200), self.sender_task).await;
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                }),
+            )
+            .await;
+        }
         self.warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2185,7 +2318,7 @@ fn spawn_macos_window_with_input(
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
@@ -2218,7 +2351,7 @@ fn spawn_stdio_pipe_with_input(
     let sink = PipeViewerSink::new(std::io::stdout());
     let input_bridge = if input_active {
         let sender = session.take_input_sender()?;
-        Some(ClientInputBridge::start(
+        Some(ClientInputBridge::start_fd(
             std::io::stdin(),
             sender,
             config.input_mode,
@@ -2249,7 +2382,7 @@ fn spawn_linux_window_with_input(
     let input_bridge = if input_active {
         if let Some(stdout) = linux_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
@@ -3221,12 +3354,15 @@ async fn run_client_stream_inner(
     fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
 
     drop(tx);
-    if let Some(bridge) = input_bridge {
-        warnings.extend(bridge.stop().await);
+    if let Some(ref bridge) = input_bridge {
+        bridge.signal_stop();
     }
     let worker_res = worker
         .await
         .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
+    if let Some(bridge) = input_bridge {
+        warnings.extend(bridge.stop().await);
+    }
     session.close();
 
     if let Some(err) = recv_error {
@@ -4752,7 +4888,7 @@ pub async fn run_host_cli(
             };
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
-            let trust_path = cfg_dir.join("trust-store.json");
+            let auth_dir = cfg_dir.clone();
             let pair_dir = cfg_dir.clone();
             tokio::select! {
                 res = server.accept_session_or_pair_with_stream_resolver(
@@ -4760,14 +4896,13 @@ pub async fn run_host_cli(
                         let Some(fp) = peer_fp else {
                             return Err("client did not present a mutual-TLS device certificate".to_string());
                         };
-                        let store = FileTrustStore::open(&trust_path)
-                            .map_err(|err| format!("failed to open host trust store: {err}"))?;
                         let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
                             .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
-                        let authorized = store
-                            .authorize_connection(&dev_fp, offer.features)
-                            .map_err(|err| err.to_string())?;
-                        Ok(authorized.effective_features)
+                        crate::apps_cli::authorize_live_desktop_peer(
+                            &auth_dir,
+                            &dev_fp,
+                            offer.features,
+                        )
                     },
                     move |peer_fp, peer_remote_addr, code, client_name| {
                         let Some(fp) = peer_fp else {
@@ -4863,6 +4998,51 @@ pub async fn run_host_cli(
             None
         };
 
+        let (session_shutdown, revocation_watcher) = if let (Some(ref cfg_dir), Some(peer_fp)) =
+            (&trust_store_dir, session.peer_fingerprint())
+        {
+            let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+            let mut outer_shutdown = shutdown.clone();
+            let watch_dir = cfg_dir.clone();
+            let peer_hex = peer_fp.to_hex_colon();
+            let watcher = tokio::spawn(async move {
+                let Ok(dev_fp) = DeviceFingerprint::parse_hex(&peer_hex) else {
+                    return;
+                };
+                let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                let mut interval = tokio::time::interval(Duration::from_millis(20));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut outer_shutdown) => {
+                            let _ = sess_stop_tx.send(true);
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            let current_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                            if current_gen != last_gen {
+                                last_gen = current_gen;
+                                if crate::apps_cli::authorize_live_desktop_peer(
+                                    &watch_dir,
+                                    &dev_fp,
+                                    FeatureFlags::VIDEO_H264,
+                                )
+                                .is_err()
+                                {
+                                    eprintln!("QUICKMOTE_HOST_EVENT revoked peer={}", sanitize_text(&peer_hex));
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(sess_stop_rx), Some(watcher))
+        } else {
+            (shutdown.clone(), None)
+        };
+
         let run_params = HostStreamRunParams {
             video: active_video_params,
             max_frames: config.frames,
@@ -4880,7 +5060,7 @@ pub async fn run_host_cli(
                     direct_source,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
@@ -4891,12 +5071,15 @@ pub async fn run_host_cli(
                     encoder,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
         };
 
+        if let Some(watcher) = revocation_watcher {
+            watcher.abort();
+        }
         if let Some(task) = clipboard_task {
             task.abort();
         }
@@ -4958,8 +5141,15 @@ impl SafeLiveHostStateBackend {
 
 impl HostStateBackend for SafeLiveHostStateBackend {
     fn capture_pre_session_state(&self) -> Result<PreSessionState, MvpError> {
+        let lock_state = crate::apps_cli::detect_live_host_lock_state();
+        let was_locked = matches!(
+            lock_state,
+            HostLockState::LockedDesktop
+                | HostLockState::NoSession
+                | HostLockState::PrebootUnavailable
+        );
         Ok(PreSessionState {
-            was_locked: false,
+            was_locked,
             display_layout: DisplayLayoutSnapshot {
                 displays: vec![DisplayMode {
                     display_id: "active-display".to_string(),
@@ -6882,6 +7072,31 @@ mod tests {
         assert_eq!(
             direct_encoder_backend_kind(DirectEncoderKind::VideoToolbox),
             EncoderBackendKind::VideoToolbox
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stoppable_fd_reader_unblocks_and_joins_when_pipe_remains_open() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader_end, _writer_end) = UnixStream::pair().expect("create unix stream pair");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut reader = StoppableFdReader::new(reader_end, Arc::clone(&stop_flag));
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        let res = handle.join().expect("reader thread must join cleanly");
+        assert_eq!(res.expect("EOF on stop"), 0);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "expected fast stop unblock, got {:?}",
+            start.elapsed()
         );
     }
 }

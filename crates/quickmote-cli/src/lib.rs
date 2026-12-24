@@ -2,6 +2,7 @@
 //! remote input pipe & injector integration, frame sinks, loopback video benchmark, and
 //! click-to-display latency benchmark.
 
+pub mod apps_cli;
 pub mod cli;
 pub mod error;
 pub mod format;
@@ -12,8 +13,17 @@ pub mod m6_mvp;
 pub mod runner;
 pub mod sink;
 
+pub use apps_cli::{
+    bump_policy_generation, capability_matrix_for_macos_version, detect_host_capability_matrix,
+    detect_live_host_lock_state, load_workspace_store, lock_state_as_str,
+    normalize_macos_ioreg_console_users, parse_macos_product_version, read_policy_generation,
+    run_access_cli, run_apps_cli, save_workspace_store, scan_app_catalog_in_dirs,
+    scan_local_app_catalog, validate_launch_arguments, ACCESS_POLICY_FILE, POLICY_GENERATION_FILE,
+    WORKSPACES_FILE,
+};
 pub use cli::{
-    help_text, parse_args, recommended_bitrate_kbps, version_text, CliAction,
+    help_text, parse_args, recommended_bitrate_kbps, version_text, AccessAction, AccessCheckKind,
+    AccessCliConfig, AppsAction, AppsCliConfig, AppsLaunchPolicyChoice, CliAction,
     ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
     CursorModeChoice, DecoderChoice, DevicesAction, DevicesCliConfig, DiagnosticsCliConfig,
     DisconnectCliConfig, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
@@ -63,10 +73,10 @@ pub use m6_mvp::{
 pub use runner::{
     build_decoder, build_decoder_with_format, build_decoder_with_format_and_codec, build_encoder,
     current_platform_id, default_negotiation_offer, host_keyframe_interval, negotiation_offer,
-    negotiation_offer_for_codec, negotiation_offer_with_touchpad, parse_macos_source_display_id,
-    parse_tailscale_peer_direct, preferred_wayland_capture_format, resolve_macos_capture_bounds,
-    resolve_network_path_label, run_click_latency_bench, run_client_cli,
-    run_client_passthrough_stream, run_client_stream, run_host_cli,
+    negotiation_offer_for_apps, negotiation_offer_for_codec, negotiation_offer_with_touchpad,
+    parse_macos_source_display_id, parse_tailscale_peer_direct, preferred_wayland_capture_format,
+    resolve_macos_capture_bounds, resolve_network_path_label, run_click_latency_bench,
+    run_client_cli, run_client_passthrough_stream, run_client_stream, run_host_cli,
     run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
     run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport,
     HostRunReport, HostStreamRunParams, M2SessionReport, M3FunctionalChecks,

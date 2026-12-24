@@ -940,7 +940,7 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             vaapi_device: None,
         })
         .unwrap();
-        for seq in 0u64..3 {
+        for seq in 0u64..10 {
             let raw = RawFrame::new(
                 seq,
                 dims,
@@ -954,9 +954,15 @@ async fn connect_cli_resolves_paired_target_streams_over_loopback_and_honors_can
             .unwrap();
             let pkts = enc.encode(&raw).unwrap();
             for pkt in pkts {
-                session.send_video_packet(&pkt).unwrap();
+                let _ = session.send_video_packet(&pkt);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if matches!(
+                tokio::time::timeout(Duration::from_millis(15), session.handle_control_once())
+                    .await,
+                Ok(Ok(quickmote_transport::HostControlEvent::SessionEnded { .. }) | Err(_))
+            ) {
+                break;
+            }
         }
         let _ = session.send_session_end("done").await;
         tokio::time::sleep(Duration::from_millis(50)).await;

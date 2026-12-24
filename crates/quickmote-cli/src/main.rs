@@ -3,6 +3,7 @@
 use std::env;
 use std::process::ExitCode;
 
+use quickmote_cli::apps_cli::{run_access_cli, run_apps_cli};
 use quickmote_cli::cli::{help_text, parse_args, version_text, CliAction, OutputFormat};
 use quickmote_cli::format::{
     format_click_latency_report, render_host_report_json, render_host_report_text,
@@ -225,6 +226,26 @@ async fn main() -> ExitCode {
         CliAction::VerifyMvp(config) => match run_verify_mvp(&config).await {
             Ok(report) => {
                 let rendered = format_m6_verify_report(&report, config.output_format);
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Apps(config) => match run_apps_cli(&config) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_text(&err.to_string()));
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Access(config) => match run_access_cli(&config) {
+            Ok(rendered) => {
                 print!("{rendered}");
                 ExitCode::SUCCESS
             }

@@ -613,6 +613,23 @@ pub fn run_devices_cli_with_peers(
         }
         DevicesAction::Revoke { device_id } => {
             let updated = store.revoke(device_id)?;
+            let policy_path = dir.join(crate::apps_cli::ACCESS_POLICY_FILE);
+            if policy_path.exists() {
+                if let Ok(mut policy_store) =
+                    quickmote_core::FileAccessPolicyStore::open(&policy_path)
+                {
+                    if policy_store.get_policy(device_id).is_some() {
+                        let _ = policy_store.revoke_device(device_id);
+                    }
+                }
+            }
+            let _ = crate::apps_cli::bump_policy_generation(
+                &dir,
+                quickmote_apps::admin_sync::RevocationAction::Unpair,
+                &quickmote_apps::admin_sync::RevocationScope::SingleDevice {
+                    device_id: device_id.clone(),
+                },
+            );
             Ok(render_device_mutation(
                 "revoke",
                 &updated,

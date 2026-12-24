@@ -127,6 +127,87 @@ class PortableConnection(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, expected)
 
 
+    def test_apps_only_and_selected_apps_rollback_never_expose_desktop_to_previous_host(self):
+        previous = os.environ.get("QUICKMOTE_PREVIOUS_BIN")
+        require_previous = os.environ.get("QUICKMOTE_REQUIRE_PREVIOUS_BIN") == "1"
+        if require_previous:
+            self.assertTrue(
+                previous and os.path.isfile(previous) and os.access(previous, os.X_OK),
+                f"QUICKMOTE_REQUIRE_PREVIOUS_BIN=1 requires executable QUICKMOTE_PREVIOUS_BIN (got {previous!r})",
+            )
+        if not previous:
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Path(tmp) / "host"
+            client = Path(tmp) / "client"
+            client.mkdir()
+            # 1) Pair client against candidate host
+            with subprocess.Popen(
+                [CLI, "host", "--serve", "--config-dir", host, "--bind", "127.0.0.1:0",
+                 "--allow-loopback", "--source", "synthetic", "--encoder", "fake",
+                 "--input", "none", "--width", "64", "--height", "64", "--pace-realtime"],
+                stderr=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stderr], [], [], 10)[0])
+                    ready = next((line for line in proc.stderr if "ready port=" in line), "")
+                    address = "127.0.0.1:" + re.search(r"port=(\d+)", ready)[1]
+                    invite = json.loads(subprocess.check_output(
+                        [CLI, "pair", "--config-dir", host, "--addr", address, "--require-approval", "--json"]
+                    ))
+                    subprocess.run(
+                        [CLI, "pair", "--config-dir", host, "--approve-stdin"],
+                        input=invite["code"] + "\n", text=True, capture_output=True, check=True, timeout=5,
+                    )
+                    pair = subprocess.run(
+                        [CLI, "pair", "--remote", address, "--code", invite["code"],
+                         "--fingerprint", invite["host_fingerprint"], "--config-dir", client,
+                         "--allow-loopback", "--json"],
+                        text=True, capture_output=True, timeout=15, check=True,
+                    )
+                    host_id = json.loads(pair.stdout)["host_device_id"]
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+            # 2) Restrict paired client to apps-only on candidate host
+            devices = json.loads(subprocess.check_output(
+                [CLI, "devices", "--config-dir", host, "--json"], text=True
+            ))["devices"]
+            paired_client_id = next(d["device_id"] for d in devices if d.get("paired"))
+            for preset in ("apps-only", "selected-apps"):
+                cmd = [CLI, "access", "set-preset", "--device", paired_client_id, "--preset", preset, "--config-dir", host, "--json"]
+                if preset == "selected-apps":
+                    cmd.extend(["--app", "app.editor"])
+                res = subprocess.run(cmd, text=True, capture_output=True, timeout=10)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                trust = json.loads((host / "trust-store.json").read_text(encoding="utf-8"))
+                rec = next(d for d in trust["devices"] if d["device_id"] == paired_client_id)
+                self.assertEqual(rec["permissions_bits"], 0, f"{preset} must never set legacy VIEW bit")
+
+                # 3) Roll back host to previous v0.1.5 binary reading candidate-written storage -> Desktop MUST be denied
+                with subprocess.Popen(
+                    [previous, "host", "--serve", "--require-trust", "--config-dir", host, "--bind", "127.0.0.1:0",
+                     "--allow-loopback", "--source", "synthetic", "--encoder", "fake",
+                     "--input", "none", "--width", "64", "--height", "64", "--pace-realtime"],
+                    stderr=subprocess.PIPE, text=True,
+                ) as old_host:
+                    try:
+                        self.assertTrue(select.select([old_host.stderr], [], [], 10)[0])
+                        ready = next((line for line in old_host.stderr if "ready port=" in line), "")
+                        old_addr = "127.0.0.1:" + re.search(r"port=(\d+)", ready)[1]
+                        denied = subprocess.run(
+                            [previous, "connect", old_addr, "--config-dir", client, "--allow-loopback",
+                             "--max-frames", "1", "--decoder", "fake", "--reconnect-window-secs", "0"],
+                            text=True, capture_output=True, timeout=15,
+                        )
+                        self.assertNotEqual(denied.returncode, 0, f"previous host must deny Desktop after {preset} rollback")
+                    finally:
+                        old_host.terminate()
+                        old_host.wait(timeout=5)
+            self.assertTrue(host_id)
+
+
 class NetworkSetup(unittest.TestCase):
     def test_idle_tailscale_is_not_ready_even_when_it_lists_peers(self):
         with tempfile.TemporaryDirectory() as tmp:
