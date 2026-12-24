@@ -110,6 +110,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var fps: UInt32
     public var pixelFormat: MacCapturePixelFormat
     public var displayId: UInt32?
+    public var windowId: UInt32?
     public var frames: UInt64
     public var hideCursor: Bool
     public var encode: Bool
@@ -128,6 +129,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         fps: UInt32 = 60,
         pixelFormat: MacCapturePixelFormat = .nv12,
         displayId: UInt32? = nil,
+        windowId: UInt32? = nil,
         frames: UInt64 = 0,
         hideCursor: Bool = false,
         encode: Bool = false,
@@ -145,6 +147,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.fps = fps
         self.pixelFormat = pixelFormat
         self.displayId = displayId
+        self.windowId = windowId
         self.frames = frames
         self.hideCursor = hideCursor
         self.encode = encode
@@ -167,6 +170,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --fps <u32>                   Target frame rate (default: 60)
       --pixel-format <nv12|bgra8>   Output pixel layout for raw QMMC mode (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
+      --window-id <u32>             CGWindowID for single-window Seamless Apps capture (macOS 14.2+)
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
       --encode                      Encode directly with VideoToolbox and stream QMEH packets
@@ -250,6 +254,13 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
                 }
                 options.displayId = parsed
+
+            case "--window-id":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = UInt32(raw), parsed > 0 else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.windowId = parsed
 
             case "--frames":
                 let raw = try requireValue(flag: flag, inline: inlineValue)

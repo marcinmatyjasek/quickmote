@@ -21,6 +21,21 @@ struct SessionTitlebar: View {
         let strings = state.strings
         let status = connectionStatus
         HStack(spacing: 4) {
+            if let badge = state.deviceBadge, !badge.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: state.isAppWindow ? "macwindow" : "desktopcomputer")
+                        .font(.system(size: 10))
+                    Text(badge)
+                        .font(.system(size: 10, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .help(badge)
+            }
+
             HStack(spacing: 5) {
                 Circle().fill(status.color).frame(width: 7, height: 7)
                 Text(status.label)
@@ -29,7 +44,7 @@ struct SessionTitlebar: View {
                     .truncationMode(.tail)
             }
             .help(status.label)
-            .padding(.trailing, 6)
+            .padding(.trailing, 4)
 
             if state.inputEnabled {
                 control(
@@ -52,6 +67,21 @@ struct SessionTitlebar: View {
                 Button(action: state.requestToggleFullscreen) {
                     Label(strings.toggleFullscreen, systemImage: "arrow.up.left.and.arrow.down.right")
                 }
+                if state.inputEnabled {
+                    Button(action: state.toggleGameMode) {
+                        Label(
+                            strings.gameModeLabel,
+                            systemImage: state.gameModeEnabled ? "checkmark.circle.fill" : "gamecontroller"
+                        )
+                    }
+                    Button(action: state.toggleCornerDwell) {
+                        Label(
+                            strings.cornerDwellLabel,
+                            systemImage: state.isCornerDwellEffective ? "checkmark.circle.fill" : "square.dashed"
+                        )
+                    }
+                    .disabled(state.gameModeEnabled)
+                }
                 if state.inputEnabled && state.inputCaptureActive && state.gestureInterception != .disabled
                     && !state.gestureInterception.isBlockingMacOsGestures {
                     Section(strings.trackpadGesturesLabel) {
@@ -71,7 +101,10 @@ struct SessionTitlebar: View {
                 }
                 Divider()
                 Button(role: .destructive, action: state.requestClose) {
-                    Label(strings.endSession, systemImage: "xmark.circle")
+                    Label(
+                        state.isAppWindow ? strings.closeRemoteWindow : strings.endSession,
+                        systemImage: "xmark.circle"
+                    )
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -83,7 +116,7 @@ struct SessionTitlebar: View {
             .accessibilityLabel(strings.sessionControls)
             .help(strings.sessionControls)
         }
-        .frame(width: 212, height: 22, alignment: .trailing)
+        .frame(width: state.deviceBadge?.isEmpty == false ? 290 : 212, height: 22, alignment: .trailing)
         .padding(.trailing, 8)
     }
 

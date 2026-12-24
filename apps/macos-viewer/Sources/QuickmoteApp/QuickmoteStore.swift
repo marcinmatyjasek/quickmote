@@ -55,6 +55,9 @@ final class QuickmoteStore: ObservableObject {
         }
     }
     @Published var devices: [DeviceEntry] = []
+    @Published var catalogApps: [CatalogAppEntry] = []
+    @Published var workspaces: [WorkspaceSummary] = []
+    @Published var hostCapabilitiesByDeviceId: [String: HostCapabilitiesSummary] = [:]
     @Published var status: StatusResponse?
     @Published var diagnostics: DiagnosticsResponse?
     @Published var localTailscaleIp: String?
@@ -206,6 +209,89 @@ final class QuickmoteStore: ObservableObject {
 
     var pairedDevices: [DeviceEntry] {
         devices.filter { $0.paired }
+    }
+
+    var pinnedCatalogApps: [CatalogAppEntry] {
+        CatalogFilterEngine.filter(catalogApps, query: CatalogQuery(view: .pinned))
+    }
+
+    func capabilityNotice(for device: DeviceEntry) -> HostCapabilityNotice? {
+        HostCapabilityNotice.evaluate(
+            device: device,
+            capabilities: hostCapabilitiesByDeviceId[device.deviceId]
+        )
+    }
+
+    func togglePinCatalogApp(_ entry: CatalogAppEntry) {
+        CatalogFilterEngine.togglePin(
+            appId: entry.appId,
+            hostDeviceId: entry.hostDeviceId,
+            in: &catalogApps
+        )
+    }
+
+    func setHiddenCatalogApp(_ entry: CatalogAppEntry, hidden: Bool) {
+        CatalogFilterEngine.setHidden(
+            hidden,
+            appId: entry.appId,
+            hostDeviceId: entry.hostDeviceId,
+            in: &catalogApps
+        )
+    }
+
+    func launchCatalogApp(_ entry: CatalogAppEntry) {
+        guard entry.isAccessible else { return }
+        guard let device = devices.first(where: { $0.deviceId == entry.hostDeviceId }) else { return }
+        let deviceIsLoopback = device.address?.hasPrefix("127.0.0.1:") == true
+            || device.address?.hasPrefix("[::1]:") == true
+        let args = CliCommandBuilder.appsLaunch(
+            target: device.deviceId,
+            appId: entry.appId,
+            allowLoopback: settings.allowLoopback || deviceIsLoopback
+        )
+        Task {
+            do {
+                _ = try await runCliRaw(args)
+                self.refreshAll(silent: true)
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func launchWorkspace(_ workspace: WorkspaceSummary) {
+        for target in workspace.targets {
+            if let entry = catalogApps.first(where: {
+                $0.hostDeviceId == target.hostDeviceId && $0.appId == target.appId && $0.isAccessible
+            }) {
+                launchCatalogApp(entry)
+            }
+        }
+    }
+
+    /// Returns `true` if `window` is a remote Seamless Apps or Desktop viewer window managed by Quickmote.
+    func isRemoteViewerWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if activeViewers.values.contains(where: { $0.ownsWindow(window) }) {
+            return true
+        }
+        return window.identifier?.rawValue.hasPrefix(ViewerSessionWindowController.remoteWindowIdentifierPrefix) == true
+    }
+
+    /// Closes ONLY the focused remote viewer window without terminating Quickmote, the host server,
+    /// or any sibling remote windows.
+    @discardableResult
+    func closeFocusedRemoteViewerWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if let match = activeViewers.first(where: { $0.value.ownsWindow(window) }) {
+            disconnect(deviceId: match.key)
+            return true
+        }
+        if window.identifier?.rawValue.hasPrefix(ViewerSessionWindowController.remoteWindowIdentifierPrefix) == true {
+            window.close()
+            return true
+        }
+        return false
     }
 
     func startAutoRefresh(atLogin: Bool) {
@@ -508,7 +594,11 @@ final class QuickmoteStore: ObservableObject {
             enableInput: true,
             inputModeLabel: settings.inputMode.rawValue,
             touchpadPassthrough: true,
-            showLocalCursor: settings.cursorMode == .local
+            showLocalCursor: settings.cursorMode == .local,
+            isAppWindow: false,
+            deviceBadge: device.name,
+            enableCornerDwell: settings.enableCornerDwell,
+            gameModeEnabled: settings.gameModeEnabled
         )
         let viewerController = ViewerSessionWindowController(
             options: viewerOptions,
@@ -537,6 +627,9 @@ final class QuickmoteStore: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self, self.activeConnections[deviceId] === process else { return }
                         self.waitForFrame(deviceId, state: .retry(seconds))
+                        self.activeViewers[deviceId]?.beginReconnecting(
+                            reason: WaitingState.retry(seconds).label(self.setup)
+                        )
                     }
                 } else if let negotiated = ClientEventParser.parse(line: line) {
                     Task { @MainActor [weak self] in

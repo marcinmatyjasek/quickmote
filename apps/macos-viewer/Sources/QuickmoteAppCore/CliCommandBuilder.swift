@@ -339,6 +339,98 @@ public enum CliCommandBuilder {
         args.append("--json")
         return args
     }
+
+    // MARK: - Seamless Apps & Guided Access CLI Builders
+
+    public static func appsCatalog(
+        target: String? = nil,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["apps", "catalog"]
+        if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func appsLaunch(
+        target: String,
+        appId: String,
+        allowLoopback: Bool = false,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = [
+            "apps", "launch",
+            target.trimmingCharacters(in: .whitespacesAndNewlines),
+            "--app", appId.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if allowLoopback {
+            args.append("--allow-loopback")
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func appsWindows(
+        target: String? = nil,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["apps", "windows"]
+        if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func accessSetPreset(
+        deviceId: String,
+        preset: PermissionPresetChoice,
+        allowedAppIds: [String] = [],
+        configDir: String? = nil
+    ) -> [String] {
+        var args = [
+            "access",
+            "--device", deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+            "--preset", preset.cliToken,
+        ]
+        for appId in allowedAppIds {
+            let trimmed = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(contentsOf: ["--allow-app", trimmed])
+            }
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func accessList(
+        deviceId: String? = nil,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["access", "list"]
+        if let deviceId, !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--device", deviceId.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
 }
 
 /// Parser for structured `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-cli host --serve`.

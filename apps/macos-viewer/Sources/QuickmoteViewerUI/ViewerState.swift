@@ -53,6 +53,27 @@ final class ViewerState: ObservableObject {
     @Published var gestureInterception: GestureInterceptionState = .unavailable
     @Published var touchpadPassthroughEnabled: Bool
     @Published var showLocalCursor: Bool
+    @Published var isAppWindow: Bool
+    @Published var deviceBadge: String?
+    @Published var enableCornerDwell: Bool
+    @Published var gameModeEnabled: Bool
+    @Published private(set) var reconnectState: ReconnectOverlayState = .active
+
+    /// Per-window touch identity mapper shared between `VideoLayerNSView` and the window controller.
+    let touchIdentityMapper = TrackpadTouchIdentityMapper()
+
+    /// Optional restored-window identity required to match before clearing reconnect dimming.
+    private(set) var expectedWindowIdentity: String?
+
+    /// Corner dwell is automatically suppressed whenever Game Mode relative pointer capture is active.
+    var isCornerDwellEffective: Bool {
+        enableCornerDwell && !gameModeEnabled
+    }
+
+    /// Dimming opacity applied over the canvas (`0.0` = full 100% brightness).
+    var overlayDimmingOpacity: Double {
+        reconnectState.dimmingOpacity
+    }
 
     /// Latest presented frame kept outside `@Published` so steady-state 60/120 FPS frames
     /// render directly onto `CALayer.contents` without re-evaluating SwiftUI.
@@ -124,6 +145,10 @@ final class ViewerState: ObservableObject {
         self.inputModeLabel = options.inputModeLabel
         self.touchpadPassthroughEnabled = options.touchpadPassthrough
         self.showLocalCursor = options.showLocalCursor
+        self.isAppWindow = options.isAppWindow
+        self.deviceBadge = options.deviceBadge
+        self.enableCornerDwell = options.enableCornerDwell
+        self.gameModeEnabled = options.gameModeEnabled
         self.videoReadHandle = videoReadHandle
         self.videoReadFd = videoReadHandle?.fileDescriptor ?? STDIN_FILENO
         if options.enableInput {
@@ -166,10 +191,65 @@ final class ViewerState: ObservableObject {
         onRequestClose?()
     }
 
+    func setExpectedWindowIdentity(_ identity: String?) {
+        expectedWindowIdentity = identity
+    }
+
+    func beginReconnecting(reason: String) {
+        guard reconnectState.allowsRetry || reconnectState == .active else { return }
+        reconnectState = .dimmedReconnecting(reason: reason)
+        emitReleaseAll()
+    }
+
+    func handleFreshFrame(windowIdentity: String? = nil) {
+        guard case .dimmedReconnecting = reconnectState else { return }
+        if let expected = expectedWindowIdentity, let actual = windowIdentity, expected != actual {
+            return
+        }
+        reconnectState = .active
+    }
+
+    func cancelReconnect() {
+        requestClose()
+    }
+
+    func markHostLocked() {
+        reconnectState = .hostLocked
+        emitReleaseAll()
+        clearStaleFrame()
+    }
+
+    func markRevoked() {
+        reconnectState = .revoked
+        emitReleaseAll()
+        clearStaleFrame()
+    }
+
+    func markProcessExited() {
+        reconnectState = .processExited
+        emitReleaseAll()
+        clearStaleFrame()
+    }
+
+    func clearStaleFrame() {
+        lastPresentedFrame = nil
+        lastPresentedSequence = 0
+        hasActiveFrame = false
+        videoView?.present(frame: nil, sequence: 0) { _ in }
+    }
+
+    func toggleGameMode() {
+        gameModeEnabled.toggle()
+    }
+
+    func toggleCornerDwell() {
+        enableCornerDwell.toggle()
+    }
+
     // MARK: - M3 Input Emission (stdout QM3P / QM3I)
 
     func emitPointerMove(xNorm: UInt16, yNorm: UInt16) {
-        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard inputEnabled, inputCaptureActive, !reconnectState.blocksInput, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()
         writer.enqueuePointer(.pointer(xNorm: xNorm, yNorm: yNorm, clientTsUs: ts))
         rawInputEventsEmitted &+= 1
@@ -186,7 +266,7 @@ final class ViewerState: ObservableObject {
         xNorm: UInt16,
         yNorm: UInt16
     ) {
-        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard inputEnabled, inputCaptureActive, !reconnectState.blocksInput, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()
         writer.enqueueDiscrete(
             .mouseButton(
@@ -202,7 +282,7 @@ final class ViewerState: ObservableObject {
     }
 
     func emitMouseScroll(dx120: Int32, dy120: Int32) {
-        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard inputEnabled, inputCaptureActive, !reconnectState.blocksInput, let writer = inputWriter else { return }
         guard dx120 != 0 || dy120 != 0 else { return }
         let ts = Self.monotonicTimestampUs()
         writer.enqueueDiscrete(.mouseScroll(dx120: dx120, dy120: dy120, clientTsUs: ts))
@@ -216,7 +296,7 @@ final class ViewerState: ObservableObject {
         modifiers: InputModifiers,
         characters: String?
     ) {
-        guard inputEnabled, inputCaptureActive, let writer = inputWriter else { return }
+        guard inputEnabled, inputCaptureActive, !reconnectState.blocksInput, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()
         writer.enqueueDiscrete(
             .key(
@@ -232,7 +312,7 @@ final class ViewerState: ObservableObject {
     }
 
     func emitUnicodeText(_ text: String) {
-        guard inputEnabled, inputCaptureActive, !text.isEmpty, let writer = inputWriter else { return }
+        guard inputEnabled, inputCaptureActive, !reconnectState.blocksInput, !text.isEmpty, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()
         writer.enqueueDiscrete(.unicodeText(text: text, clientTsUs: ts))
         rawInputEventsEmitted &+= 1
@@ -249,7 +329,7 @@ final class ViewerState: ObservableObject {
 
     func emitTouchpadFrame(contacts: [TouchpadContact]) {
         guard inputEnabled, touchpadPassthroughEnabled, let writer = inputWriter else { return }
-        if !contacts.isEmpty && !inputCaptureActive {
+        if !contacts.isEmpty && (!inputCaptureActive || reconnectState.blocksInput) {
             return
         }
         let ts = Self.monotonicTimestampUs()
@@ -497,6 +577,9 @@ final class ViewerState: ObservableObject {
         videoView?.present(frame: presented, sequence: sequence) { durationUs in
             recordRenderCommit(durationUs: durationUs)
         }
+
+        // First fresh frame clears transient reconnect dimming back to 100% brightness immediately.
+        handleFreshFrame(windowIdentity: expectedWindowIdentity)
 
         // Only update @Published SwiftUI state when UI-visible transitions occur.
         if !hasActiveFrame {
