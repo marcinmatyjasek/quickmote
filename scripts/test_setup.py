@@ -20,6 +20,12 @@ class PortableConnection(unittest.TestCase):
     def test_paired_device_can_reconnect_without_another_code(self):
         self.check_stream(CLI, CLI)
         previous = os.environ.get("QUICKMOTE_PREVIOUS_BIN")
+        require_previous = os.environ.get("QUICKMOTE_REQUIRE_PREVIOUS_BIN") == "1"
+        if require_previous:
+            self.assertTrue(
+                previous and os.path.isfile(previous) and os.access(previous, os.X_OK),
+                f"QUICKMOTE_REQUIRE_PREVIOUS_BIN=1 requires executable QUICKMOTE_PREVIOUS_BIN (got {previous!r})",
+            )
         if previous:
             with self.subTest("upgrade client"):
                 self.check_stream(previous, CLI)
