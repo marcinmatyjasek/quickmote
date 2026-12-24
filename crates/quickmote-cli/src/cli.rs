@@ -897,11 +897,15 @@ pub enum AppsAction {
         search: Option<String>,
         /// Whether running application status should be included (default: `true`).
         include_running: bool,
+        /// Permit explicit loopback target addresses for local testing.
+        allow_loopback: bool,
     },
     /// Enumerate live application windows honoring host OS capability limits.
     Windows {
         /// Optional target paired host device ID or name.
         target: Option<String>,
+        /// Permit explicit loopback target addresses for local testing.
+        allow_loopback: bool,
     },
     /// Validate policy/arguments and resolve a Seamless App launch plan.
     Launch {
@@ -1217,8 +1221,8 @@ MVP CLI OPTIONS (`devices`, `pair`, `connect`, `status`, `disconnect`, `diagnost
     --text | --json                                  Output format (default: --text)\n\
 \n\
 SEAMLESS APPS & ACCESS OPTIONS (`apps`, `access`):\n\
-    apps catalog [target] [--search <q>] [--no-running] [--config-dir <dir>] [--json|--text]\n\
-    apps windows [target] [--config-dir <dir>] [--json|--text]\n\
+    apps catalog [target] [--search <q>] [--no-running] [--allow-loopback] [--config-dir <dir>] [--json|--text]\n\
+    apps windows [target] [--allow-loopback] [--config-dir <dir>] [--json|--text]\n\
     apps launch <target> --app <id> [--render <sink>] [--lang <en|pl>] [--input-mode <mode>] [--project <id>] [--policy <p>]\n\
     apps capabilities [--json|--text]\n\
     apps lock-state [--json|--text]\n\
@@ -2787,6 +2791,7 @@ fn parse_apps_catalog_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut target: Option<String> = None;
     let mut search: Option<String> = None;
     let mut include_running = true;
+    let mut allow_loopback = false;
     let mut config_dir: Option<PathBuf> = None;
     let mut selected_format: Option<OutputFormat> = None;
 
@@ -2800,6 +2805,7 @@ fn parse_apps_catalog_args(args: &[String]) -> Result<CliAction, M2Error> {
                 search = Some(val.to_string());
             }
             "--no-running" => include_running = false,
+            "--allow-loopback" => allow_loopback = true,
             "--config-dir" => {
                 let val = next_value(args, &mut idx, "--config-dir")?;
                 config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
@@ -2829,6 +2835,7 @@ fn parse_apps_catalog_args(args: &[String]) -> Result<CliAction, M2Error> {
             target,
             search,
             include_running,
+            allow_loopback,
         },
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
@@ -2836,6 +2843,7 @@ fn parse_apps_catalog_args(args: &[String]) -> Result<CliAction, M2Error> {
 
 fn parse_apps_windows_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut target: Option<String> = None;
+    let mut allow_loopback = false;
     let mut config_dir: Option<PathBuf> = None;
     let mut selected_format: Option<OutputFormat> = None;
 
@@ -2844,6 +2852,7 @@ fn parse_apps_windows_args(args: &[String]) -> Result<CliAction, M2Error> {
         match args[idx].as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--allow-loopback" => allow_loopback = true,
             "--config-dir" => {
                 let val = next_value(args, &mut idx, "--config-dir")?;
                 config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
@@ -2869,7 +2878,10 @@ fn parse_apps_windows_args(args: &[String]) -> Result<CliAction, M2Error> {
 
     Ok(CliAction::Apps(AppsCliConfig {
         config_dir,
-        action: AppsAction::Windows { target },
+        action: AppsAction::Windows {
+            target,
+            allow_loopback,
+        },
         output_format: selected_format.unwrap_or(OutputFormat::Text),
     }))
 }

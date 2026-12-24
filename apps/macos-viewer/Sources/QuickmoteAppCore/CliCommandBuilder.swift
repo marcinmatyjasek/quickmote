@@ -344,11 +344,15 @@ public enum CliCommandBuilder {
 
     public static func appsCatalog(
         target: String? = nil,
+        allowLoopback: Bool = false,
         configDir: String? = nil
     ) -> [String] {
         var args = ["apps", "catalog"]
         if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if allowLoopback {
+            args.append("--allow-loopback")
         }
         if let configDir, !configDir.isEmpty {
             args.append(contentsOf: ["--config-dir", configDir])
@@ -360,6 +364,9 @@ public enum CliCommandBuilder {
     public static func appsLaunch(
         target: String,
         appId: String,
+        render: String? = nil,
+        lang: AppLanguage? = nil,
+        inputMode: InputMode? = nil,
         allowLoopback: Bool = false,
         configDir: String? = nil
     ) -> [String] {
@@ -368,23 +375,38 @@ public enum CliCommandBuilder {
             target.trimmingCharacters(in: .whitespacesAndNewlines),
             "--app", appId.trimmingCharacters(in: .whitespacesAndNewlines),
         ]
+        if let render, !render.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--render", render.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        if let lang {
+            args.append(contentsOf: ["--lang", lang.rawValue])
+        }
+        if let inputMode {
+            args.append(contentsOf: ["--input-mode", inputMode.rawValue])
+        }
         if allowLoopback {
             args.append("--allow-loopback")
         }
         if let configDir, !configDir.isEmpty {
             args.append(contentsOf: ["--config-dir", configDir])
         }
-        args.append("--json")
+        if render == nil {
+            args.append("--json")
+        }
         return args
     }
 
     public static func appsWindows(
         target: String? = nil,
+        allowLoopback: Bool = false,
         configDir: String? = nil
     ) -> [String] {
         var args = ["apps", "windows"]
         if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if allowLoopback {
+            args.append("--allow-loopback")
         }
         if let configDir, !configDir.isEmpty {
             args.append(contentsOf: ["--config-dir", configDir])

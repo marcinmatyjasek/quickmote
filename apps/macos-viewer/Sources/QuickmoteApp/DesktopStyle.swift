@@ -74,8 +74,9 @@ struct DesktopChoice: View {
                 Button { select(i) } label: {
                     Text(labels[i])
                         .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
                         .foregroundColor(selection == i ? Desktop.ink : Desktop.muted)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(selection == i ? Desktop.surface : Color.clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())

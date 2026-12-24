@@ -1027,10 +1027,35 @@ pub(crate) fn redeem_pending_pairing_and_trust_client(
 /// Returns [`M2Error`] if the target is a revoked device, lacks `VIEW` permission, has no stored
 /// address, or is neither a paired device nor a valid `ip:port`.
 pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConnectTarget, M2Error> {
-    if let Ok(socket_addr) = config.target.parse::<SocketAddr>() {
+    resolve_connect_target_inner(
+        &config.target,
+        config.config_dir.as_deref(),
+        config.fingerprint,
+        true,
+    )
+}
+
+/// Resolves a Seamless Apps `<target>` argument against the local trust store (by device ID or
+/// name) or as a direct `ip:port` socket address, enforcing revocation and TLS fingerprint pinning
+/// without requiring the legacy Desktop `VIEW` bit (since Apps access is authorized by the host's
+/// v2 access policy).
+pub(crate) fn resolve_apps_connect_target(
+    target: &str,
+    config_dir: &Path,
+) -> Result<ResolvedConnectTarget, M2Error> {
+    resolve_connect_target_inner(target, Some(config_dir), None, false)
+}
+
+fn resolve_connect_target_inner(
+    target: &str,
+    config_dir: Option<&Path>,
+    explicit_fingerprint: Option<CertificateFingerprint>,
+    require_legacy_view: bool,
+) -> Result<ResolvedConnectTarget, M2Error> {
+    if let Ok(socket_addr) = target.parse::<SocketAddr>() {
         // Check trust store even for direct ip:port so revoked hosts are rejected and paired
         // hosts automatically enforce their pinned TLS fingerprint (no silent TOFU bypass).
-        if let Ok(dir) = resolve_effective_config_dir(config.config_dir.as_deref()) {
+        if let Ok(dir) = resolve_effective_config_dir(config_dir) {
             let trust_path = dir.join(TRUST_STORE_FILE);
             if trust_path.exists() {
                 let store = FileTrustStore::open(trust_path)?;
@@ -1050,14 +1075,15 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
                             ),
                         )));
                     }
-                    if !device.permissions.contains(DevicePermissions::VIEW) {
+                    if require_legacy_view && !device.permissions.contains(DevicePermissions::VIEW)
+                    {
                         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
                             format!("paired device `{}` lacks `view` permission", device.name),
                         )));
                     }
                     let pinned =
                         CertificateFingerprint::parse_hex(&device.fingerprint.to_hex_colon())?;
-                    if let Some(explicit_fp) = config.fingerprint {
+                    if let Some(explicit_fp) = explicit_fingerprint {
                         if explicit_fp != pinned {
                             return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
                                 format!(
@@ -1077,7 +1103,7 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             }
         }
 
-        let pinned_fingerprint = config.fingerprint.ok_or_else(|| {
+        let pinned_fingerprint = explicit_fingerprint.ok_or_else(|| {
             M2Error::Mvp(quickmote_core::MvpError::Unauthorized(format!(
                 "unpaired target `{socket_addr}` requires pairing (`pair` / `devices --add`) or an explicit `--fingerprint <hex>`"
             )))
@@ -1086,26 +1112,24 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             socket_addr,
             pinned_fingerprint: Some(pinned_fingerprint),
             device_id: None,
-            display_name: config.target.clone(),
+            display_name: target.to_string(),
         });
     }
 
-    let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
+    let dir = resolve_effective_config_dir(config_dir)?;
     let trust_path = dir.join(TRUST_STORE_FILE);
     if !trust_path.exists() {
         return Err(M2Error::Cli(format!(
-            "unknown target `{}`: not a valid ip:port and no paired trust store exists",
-            config.target
+            "unknown target `{target}`: not a valid ip:port and no paired trust store exists"
         )));
     }
     let store = FileTrustStore::open(trust_path)?;
     let device = store
-        .get_by_id(&config.target)
-        .or_else(|| store.get_by_name(&config.target))
+        .get_by_id(target)
+        .or_else(|| store.get_by_name(target))
         .ok_or_else(|| {
             M2Error::Cli(format!(
-                "unknown target `{}`: not found in paired devices and not a valid ip:port",
-                config.target
+                "unknown target `{target}`: not found in paired devices and not a valid ip:port"
             ))
         })?;
 
@@ -1117,7 +1141,7 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             ),
         )));
     }
-    if !device.permissions.contains(DevicePermissions::VIEW) {
+    if require_legacy_view && !device.permissions.contains(DevicePermissions::VIEW) {
         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
             format!("paired device `{}` lacks `view` permission", device.name),
         )));

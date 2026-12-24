@@ -3,11 +3,13 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use quickmote_apps::catalog::CatalogQuery;
 use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
     default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
@@ -19,9 +21,10 @@ use quickmote_capture::{
     WaylandPortalFrameSource,
 };
 use quickmote_core::{
-    default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
-    DisplayLayoutSnapshot, DisplayMode, HostLifecycleManager, HostRestoreSettings,
-    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend,
+    default_config_dir, load_existing_identity, load_or_create_identity, ClipboardSyncEngine,
+    DeviceFingerprint, DisplayLayoutSnapshot, DisplayMode, HostLifecycleManager,
+    HostRestoreSettings, HostStateBackend, MvpError, PermissionPreset, PreSessionState,
+    StorageMode, SystemClipboardBackend,
 };
 use quickmote_input::{
     evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
@@ -42,11 +45,12 @@ use quickmote_media::{
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
 use quickmote_probe::model::Platform;
-use quickmote_probe::sanitize::{parse_json, sanitize_text};
+use quickmote_probe::sanitize::{parse_json, sanitize_text, JsonValue};
 use quickmote_protocol::{
     ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
     FrameReassemblerConfig, InputEvent, InputEventPayload, KeyState, KeyframeRequestReason,
     ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram, ProtocolVersion,
+    StreamPreamble, TlvField,
 };
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
@@ -4497,6 +4501,16 @@ struct PreparedHostPipeline {
     warnings: Vec<String>,
 }
 
+struct AppsHostSessionContext {
+    peer_fp: Option<DeviceFingerprint>,
+    client_prefs: ClientStreamPreferences,
+}
+
+enum ResolvedHostSession {
+    Desktop(Box<PreparedHostPipeline>),
+    Apps(AppsHostSessionContext),
+}
+
 fn build_host_offer_for_config(
     config: &HostCliConfig,
     offer_touchpad: bool,
@@ -4872,24 +4886,61 @@ pub async fn run_host_cli(
         let prebuilt_for_accept = pending_pipeline.take();
         let cfg_for_accept = config.clone();
         let resolve_stream =
-            move |_peer_fp,
-                  _client_offer: &NegotiationOffer,
-                  client_prefs: ClientStreamPreferences| async move {
-                let prepared = if let Some(prebuilt) = prebuilt_for_accept {
-                    prebuilt
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        build_host_pipeline_for_session(&cfg_for_accept, max_frames, client_prefs)
-                    })
-                    .await
-                    .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
-                    .map_err(|err| sanitize_text(&err.to_string()))?
-                };
-                Ok((
-                    prepared.host_offer.clone(),
-                    prepared.video_params.clone(),
-                    prepared,
-                ))
+            move |peer_fp: Option<quickmote_transport::CertificateFingerprint>,
+                  client_offer: &NegotiationOffer,
+                  client_prefs: ClientStreamPreferences| {
+                let is_apps_session = client_offer.max_version >= ProtocolVersion::V1_1
+                    && client_offer.features.contains(FeatureFlags::APPS_SESSION);
+                let dev_fp =
+                    peer_fp.and_then(|fp| DeviceFingerprint::parse_hex(&fp.to_hex_colon()).ok());
+                async move {
+                    if is_apps_session {
+                        let mut apps_offer =
+                            negotiation_offer_for_apps(offer_input, offer_touchpad, active_codec);
+                        apps_offer.features =
+                            apps_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
+                        if cfg_for_accept.cursor != CursorModeChoice::Local {
+                            apps_offer.features = FeatureFlags::from_bits(
+                                apps_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+                            );
+                        }
+                        let minimal_video = VideoStreamParams {
+                            width: 64,
+                            height: 64,
+                            fps: 1,
+                            encoder_backend: EncoderBackendKind::Fake,
+                            hardware_accelerated: false,
+                        };
+                        return Ok((
+                            apps_offer,
+                            minimal_video,
+                            ResolvedHostSession::Apps(AppsHostSessionContext {
+                                peer_fp: dev_fp,
+                                client_prefs,
+                            }),
+                        ));
+                    }
+
+                    let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                        prebuilt
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            build_host_pipeline_for_session(
+                                &cfg_for_accept,
+                                max_frames,
+                                client_prefs,
+                            )
+                        })
+                        .await
+                        .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                        .map_err(|err| sanitize_text(&err.to_string()))?
+                    };
+                    Ok((
+                        prepared.host_offer.clone(),
+                        prepared.video_params.clone(),
+                        ResolvedHostSession::Desktop(Box::new(prepared)),
+                    ))
+                }
             };
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
@@ -4903,11 +4954,32 @@ pub async fn run_host_cli(
                         };
                         let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
                             .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
-                        crate::apps_cli::authorize_live_desktop_peer(
-                            &auth_dir,
-                            &dev_fp,
-                            offer.features,
-                        )
+                        if offer.max_version >= ProtocolVersion::V1_1
+                            && offer.features.contains(FeatureFlags::APPS_SESSION)
+                        {
+                            crate::apps_cli::authorize_live_apps_peer(
+                                &auth_dir,
+                                &dev_fp,
+                                offer.features,
+                            )?;
+                            Ok(FeatureFlags::APPS_SESSION
+                                .union(FeatureFlags::WINDOW_MULTIPLEX)
+                                .union(FeatureFlags::VIDEO_H264)
+                                .union(FeatureFlags::VIDEO_HEVC)
+                                .union(FeatureFlags::KEYFRAME_REQUEST)
+                                .union(FeatureFlags::DIAGNOSTICS)
+                                .union(FeatureFlags::VIDEO_FEC)
+                                .union(FeatureFlags::INPUT_CONTROL)
+                                .union(FeatureFlags::CLIENT_CURSOR)
+                                .union(FeatureFlags::CLIPBOARD_TEXT)
+                                .union(FeatureFlags::TOUCHPAD_MULTITOUCH))
+                        } else {
+                            crate::apps_cli::authorize_live_desktop_peer(
+                                &auth_dir,
+                                &dev_fp,
+                                offer.features,
+                            )
+                        }
                     },
                     move |peer_fp, peer_remote_addr, code, client_name| {
                         let Some(fp) = peer_fp else {
@@ -4950,7 +5022,7 @@ pub async fn run_host_cli(
             )));
         };
 
-        let (session, prepared_pipeline) = match incoming_res {
+        let (session, resolved_session) = match incoming_res {
             Ok(IncomingPeerConnectionWithState::Session { session, state }) => (session, state),
             Ok(IncomingPeerConnectionWithState::Paired { client_name, .. }) => {
                 let clean = sanitize_text(&client_name);
@@ -4966,6 +5038,25 @@ pub async fn run_host_cli(
                 server.close();
                 return Err(M2Error::Transport(err));
             }
+        };
+
+        let prepared_pipeline = match resolved_session {
+            ResolvedHostSession::Apps(ctx) => {
+                handle_live_apps_host_session(
+                    session,
+                    ctx,
+                    config,
+                    trust_store_dir.as_deref(),
+                    max_frames,
+                    &mut shutdown,
+                )
+                .await;
+                if config.serve {
+                    continue;
+                }
+                break;
+            }
+            ResolvedHostSession::Desktop(prepared) => *prepared,
         };
 
         eprintln!(
@@ -5130,6 +5221,460 @@ pub async fn run_host_cli(
     }))
 }
 
+fn resolve_host_identity_for_apps(trust_store_dir: Option<&Path>) -> (String, String) {
+    if let Some(dir) = trust_store_dir {
+        if let Ok(Some(identity)) = load_existing_identity(dir) {
+            return (identity.device_id, identity.device_name);
+        }
+    }
+    let host_name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local-host".to_string());
+    ("local".to_string(), host_name)
+}
+
+async fn send_apps_host_error(session: &mut HostVideoSession, msg: &str) {
+    let clean = sanitize_text(msg);
+    let _ = session
+        .send_apps_envelope(vec![TlvField {
+            tag: crate::apps_cli::TLV_APPS_RESP_ERROR,
+            flags: 0,
+            value: clean.as_bytes().to_vec(),
+        }])
+        .await;
+    let _ = session.send_session_end(clean).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed()).await;
+}
+
+async fn handle_live_apps_host_session(
+    mut session: HostVideoSession,
+    ctx: AppsHostSessionContext,
+    config: &HostCliConfig,
+    trust_store_dir: Option<&Path>,
+    max_frames: Option<u64>,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) {
+    let incoming_tlvs = {
+        let mut received = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let event = tokio::select! {
+                res = tokio::time::timeout(remaining, session.handle_control_once()) => res,
+                () = wait_for_shutdown(shutdown) => break,
+            };
+            match event {
+                Ok(Ok(HostControlEvent::PingReplied { .. })) => continue,
+                Ok(Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope { tlvs, .. }))) => {
+                    received = Some(tlvs);
+                    break;
+                }
+                Ok(Ok(HostControlEvent::SessionEnded { .. })) | Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    break
+                }
+            }
+        }
+        received
+    };
+
+    let Some(tlvs) = incoming_tlvs else {
+        return;
+    };
+    let Some(first_tlv) = tlvs.first() else {
+        send_apps_host_error(&mut session, "empty Seamless Apps request envelope").await;
+        return;
+    };
+
+    let (host_device_id, host_name) = resolve_host_identity_for_apps(trust_store_dir);
+    let matrix = crate::apps_cli::detect_host_capability_matrix();
+
+    match first_tlv.tag {
+        crate::apps_cli::TLV_APPS_REQ_CATALOG => {
+            let peer_policy = if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref())
+            {
+                match crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    Ok((_feats, _dev_id, policy)) => policy,
+                    Err(reason) => {
+                        send_apps_host_error(&mut session, &reason).await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog_denied");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let search = std::str::from_utf8(&first_tlv.value)
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let query = CatalogQuery {
+                search,
+                ..CatalogQuery::default()
+            };
+            let mut entries = catalog.query(&query);
+            if let Some(ref policy) = peer_policy {
+                if policy.preset == PermissionPreset::SelectedApps
+                    || !policy.allowed_app_ids.is_empty()
+                {
+                    entries.retain(|entry| {
+                        policy
+                            .allowed_app_ids
+                            .iter()
+                            .any(|allowed| allowed == &entry.app_id)
+                    });
+                }
+            }
+
+            let payload = crate::apps_cli::render_catalog_json(&entries, &host_name, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("catalog delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog");
+        }
+        crate::apps_cli::TLV_APPS_REQ_WINDOWS => {
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) =
+                    crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows_denied");
+                    return;
+                }
+            }
+
+            let payload = crate::apps_cli::render_windows_json(&host_device_id, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("windows delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows");
+        }
+        crate::apps_cli::TLV_APPS_REQ_LAUNCH => {
+            let Ok(req_str) = std::str::from_utf8(&first_tlv.value) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid UTF-8")
+                    .await;
+                return;
+            };
+            let Ok(req_json) = parse_json(req_str) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid JSON")
+                    .await;
+                return;
+            };
+            let Some(app_id) = req_json
+                .get("app_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string)
+            else {
+                send_apps_host_error(&mut session, "launch request is missing `app_id`").await;
+                return;
+            };
+            let project_id = req_json
+                .get("project_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let policy_label = req_json
+                .get("policy")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("reuse-or-launch")
+                .to_string();
+            let stream_requested = req_json
+                .get("stream")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            if let Err(err) =
+                crate::apps_cli::validate_launch_arguments(&app_id, project_id.as_deref())
+            {
+                send_apps_host_error(&mut session, &err.to_string()).await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) = crate::apps_cli::authorize_live_apps_launch_on_host(
+                    dir,
+                    fp,
+                    &app_id,
+                    project_id.as_deref(),
+                    &matrix,
+                ) {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                    return;
+                }
+            }
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let found_entry = catalog
+                .query(&CatalogQuery::default())
+                .into_iter()
+                .find(|entry| entry.app_id == app_id)
+                .cloned();
+            if found_entry.is_none() && config.source != HostSourceChoice::Synthetic {
+                send_apps_host_error(
+                    &mut session,
+                    &format!(
+                        "application `{}` was not found in host catalog",
+                        sanitize_text(&app_id)
+                    ),
+                )
+                .await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if !stream_requested {
+                let ack = crate::apps_cli::render_launch_ack_json(
+                    &app_id,
+                    &host_device_id,
+                    &host_name,
+                    &policy_label,
+                    project_id.as_deref(),
+                    false,
+                    None,
+                );
+                match session
+                    .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                    .await
+                {
+                    Ok(mut send) => {
+                        if send.write_all(ack.as_bytes()).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    }
+                    Err(_) => return,
+                }
+                let _ = session.send_session_end("launch resolved").await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                        .await;
+                eprintln!(
+                    "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=false",
+                    sanitize_text(&app_id)
+                );
+                return;
+            }
+
+            if config.source != HostSourceChoice::Synthetic {
+                if let Some(ref entry) = found_entry {
+                    if let Err(err) = crate::apps_cli::spawn_catalog_app_safely(entry) {
+                        send_apps_host_error(&mut session, &err).await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                        return;
+                    }
+                }
+            }
+
+            let cfg_clone = config.clone();
+            let client_prefs = ctx.client_prefs;
+            let prepared = match tokio::task::spawn_blocking(move || {
+                build_host_pipeline_for_session(&cfg_clone, max_frames, client_prefs)
+            })
+            .await
+            {
+                Ok(Ok(prepared)) => prepared,
+                Ok(Err(err)) => {
+                    send_apps_host_error(&mut session, &err.to_string()).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                    return;
+                }
+                Err(err) => {
+                    send_apps_host_error(
+                        &mut session,
+                        &format!("host capture/encoder setup task failed: {err}"),
+                    )
+                    .await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                    return;
+                }
+            };
+
+            let ack = crate::apps_cli::render_launch_ack_json(
+                &app_id,
+                &host_device_id,
+                &host_name,
+                &policy_label,
+                project_id.as_deref(),
+                true,
+                Some((
+                    prepared.video_params.width,
+                    prepared.video_params.height,
+                    prepared.video_params.fps,
+                )),
+            );
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(ack.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            eprintln!(
+                "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=true",
+                sanitize_text(&app_id)
+            );
+
+            let clipboard_task = if let Ok(acceptor) = session.clipboard_acceptor() {
+                let host_origin_id =
+                    u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x484F_5354;
+                Some(tokio::spawn(async move {
+                    if let Ok(channel) = acceptor.accept().await {
+                        run_clipboard_sync_loop(channel, host_origin_id).await;
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let (session_shutdown, revocation_watcher) =
+                if let (Some(cfg_dir), Some(peer_fp)) = (trust_store_dir, ctx.peer_fp) {
+                    let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+                    let mut outer_shutdown = shutdown.clone();
+                    let watch_dir = cfg_dir.to_path_buf();
+                    let watch_app_id = app_id.clone();
+                    let watch_project_id = project_id.clone();
+                    let watch_matrix = matrix.clone();
+                    let peer_hex = peer_fp.to_hex_colon();
+                    let watcher = tokio::spawn(async move {
+                        let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                        let mut interval = tokio::time::interval(Duration::from_millis(20));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                () = wait_for_shutdown(&mut outer_shutdown) => {
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                                _ = interval.tick() => {
+                                    let current_gen =
+                                        crate::apps_cli::read_policy_generation(&watch_dir);
+                                    if current_gen != last_gen {
+                                        last_gen = current_gen;
+                                        if crate::apps_cli::authorize_live_apps_launch_on_host(
+                                            &watch_dir,
+                                            &peer_fp,
+                                            &watch_app_id,
+                                            watch_project_id.as_deref(),
+                                            &watch_matrix,
+                                        )
+                                        .is_err()
+                                        {
+                                            eprintln!(
+                                                "QUICKMOTE_HOST_EVENT revoked peer={}",
+                                                sanitize_text(&peer_hex)
+                                            );
+                                            let _ = sess_stop_tx.send(true);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    (Some(sess_stop_rx), Some(watcher))
+                } else {
+                    (shutdown.clone(), None)
+                };
+
+            let PreparedHostPipeline {
+                pipeline: active_pipeline,
+                injector: active_injector,
+                video_params: active_video_params,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+                warnings: active_warnings,
+                ..
+            } = prepared;
+
+            let run_params = HostStreamRunParams {
+                video: active_video_params,
+                max_frames: config.frames,
+                warnings: active_warnings,
+                quality_profile: config.quality_profile,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+            };
+
+            let _ = match active_pipeline {
+                HostPipelineChoice::DirectEncoded(mut direct_source) => {
+                    if config.frames == 0 {
+                        let _ = direct_source.request_keyframe();
+                    }
+                    run_host_encoded_stream_with_input(
+                        session,
+                        direct_source,
+                        run_params,
+                        active_injector,
+                        session_shutdown,
+                    )
+                    .await
+                }
+                HostPipelineChoice::RawAndEncoder { source, encoder } => {
+                    run_host_stream_with_input(
+                        session,
+                        source,
+                        encoder,
+                        run_params,
+                        active_injector,
+                        session_shutdown,
+                    )
+                    .await
+                }
+            };
+
+            if let Some(watcher) = revocation_watcher {
+                watcher.abort();
+            }
+            if let Some(task) = clipboard_task {
+                task.abort();
+            }
+            eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+        }
+        other => {
+            send_apps_host_error(
+                &mut session,
+                &format!("unsupported Seamless Apps request TLV tag 0x{other:04x}"),
+            )
+            .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=unsupported");
+        }
+    }
+}
+
 /// Safe, non-destructive [`HostStateBackend`] for live host sessions that snapshots the active
 /// stream dimensions and guarantees open applications and user sign-in are always preserved.
 struct SafeLiveHostStateBackend {
@@ -5282,10 +5827,22 @@ pub async fn run_client_cli(
 /// [`ClientInputBridge`] forwarding (pointer datagrams, clicks, scroll, keyboard, and touchpad
 /// gestures). Shared by both `client` and `connect`.
 pub(crate) async fn run_connected_client_session(
+    session: ClientVideoSession,
+    config: &ClientCliConfig,
+    window_title: Option<&str>,
+    mode: &str,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
+    run_connected_client_session_with_dims(session, config, window_title, mode, None, shutdown)
+        .await
+}
+
+pub(crate) async fn run_connected_client_session_with_dims(
     mut session: ClientVideoSession,
     config: &ClientCliConfig,
     window_title: Option<&str>,
     mode: &str,
+    override_dimensions: Option<VideoDimensions>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
@@ -5335,8 +5892,12 @@ pub(crate) async fn run_connected_client_session(
                 (Box::new(mac_sink), bridge, DecoderBackendKind::VideoToolbox)
             }
         };
-        let dimensions =
-            VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+        let dimensions = match override_dimensions {
+            Some(dims) => dims,
+            None => {
+                VideoDimensions::new(session.video_params().width, session.video_params().height)?
+            }
+        };
         return run_client_stream_inner(
             session,
             ClientDecodeStage::EncodedPassthrough {
@@ -5355,7 +5916,10 @@ pub(crate) async fn run_connected_client_session(
         .await;
     }
 
-    let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+    let dims = match override_dimensions {
+        Some(dims) => dims,
+        None => VideoDimensions::new(session.video_params().width, session.video_params().height)?,
+    };
     let decoder = build_decoder_with_format_and_codec(
         config.decoder,
         dims,

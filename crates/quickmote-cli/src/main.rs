@@ -3,7 +3,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use quickmote_cli::apps_cli::{run_access_cli, run_apps_cli};
+use quickmote_cli::apps_cli::{run_access_cli, run_apps_cli_async};
 use quickmote_cli::cli::{help_text, parse_args, version_text, CliAction, OutputFormat};
 use quickmote_cli::format::{
     format_click_latency_report, render_host_report_json, render_host_report_text,
@@ -234,16 +234,19 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::Apps(config) => match run_apps_cli(&config) {
-            Ok(rendered) => {
-                print!("{rendered}");
-                ExitCode::SUCCESS
+        CliAction::Apps(config) => {
+            let shutdown = spawn_ctrl_c_watcher();
+            match run_apps_cli_async(&config, Some(shutdown)).await {
+                Ok(rendered) => {
+                    print!("{rendered}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {}", sanitize_text(&err.to_string()));
+                    ExitCode::FAILURE
+                }
             }
-            Err(err) => {
-                eprintln!("error: {}", sanitize_text(&err.to_string()));
-                ExitCode::FAILURE
-            }
-        },
+        }
         CliAction::Access(config) => match run_access_cli(&config) {
             Ok(rendered) => {
                 print!("{rendered}");

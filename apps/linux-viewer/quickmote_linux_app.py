@@ -56,8 +56,11 @@ from app_core import (  # noqa: E402
     default_host_name,
     connect_tailscale,
     filter_catalog_entries,
+    format_catalog_error_notice,
     get_permission_preset,
+    is_loopback_address,
     list_permission_presets,
+    merge_remote_catalog_entries,
     parse_catalog_apps_json,
     preset_description,
     preset_label,
@@ -191,6 +194,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             self._devices: list[DeviceEntry] = []
             self._catalog_apps: list[CatalogAppEntry] = []
+            self._apps_remote_notices: dict[str, str] = {}
+            self._active_tab_name: str = "devices"
             self._apps_search_query: str = ""
             self._apps_view_override: Optional[str] = None
             self._apps_host_filter_id: Optional[str] = None
@@ -351,7 +356,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 width_request=32,
                 css_classes=["qm-action", "qm-icon"],
             )
-            self._refresh_btn.connect("clicked", lambda _: self._refresh_all())
+            self._refresh_btn.connect("clicked", lambda _: self._on_refresh_clicked())
             header.append(self._refresh_btn)
             self._add_device_btn = Gtk.Button(css_classes=["qm-action", "qm-primary"])
             self._add_label = self._button_content(self._add_device_btn, "list-add-symbolic")
@@ -384,12 +389,21 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 window.present()
             self._refresh_all()
 
+        def _on_refresh_clicked(self) -> None:
+            self._refresh_all()
+            if self._stack.get_visible_child_name() == "apps":
+                self._refresh_apps_catalog(target=self._apps_host_filter_id)
+
         def _update_header(self, *_args: Any) -> None:
             tab = self._stack.get_visible_child_name()
+            prev_tab = self._active_tab_name
+            self._active_tab_name = tab
             self._heading.set_label(self._t("tab_" + tab))
             self._nav[tab][0].set_active(True)
             self._add_device_btn.set_visible(tab == "devices")
             self._refresh_btn.set_visible(tab != "settings")
+            if tab == "apps" and prev_tab != "apps":
+                self._refresh_apps_catalog(target=self._apps_host_filter_id)
 
         def _button_content(self, button: Any, icon: str) -> Any:
             content = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
@@ -671,25 +685,67 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         def _open_apps_for_device(self, device: DeviceEntry) -> None:
             self._apps_host_filter_id = device.device_id
             self._apps_view_override = None
+            was_apps = self._stack.get_visible_child_name() == "apps"
             self._stack.set_visible_child_name("apps")
             self._sync_apps_host_filter_dropdown()
             self._render_apps_catalog()
-            self._refresh_apps_catalog(target=device.device_id)
+            if was_apps:
+                self._refresh_apps_catalog(target=device.device_id)
 
         def _refresh_apps_catalog(self, target: Optional[str] = None) -> None:
             if self._builder is None or self._settings.portable:
                 return
-            cmd = self._builder.apps_catalog_cmd(target=target)
 
-            def on_ok(out: str) -> None:
-                try:
-                    self._catalog_apps = parse_catalog_apps_json(out)
-                except AppCoreError:
-                    return
-                self._sync_apps_host_filter_dropdown()
-                self._render_apps_catalog()
+            targets: list[tuple[str, str, bool]] = []
+            if target is not None:
+                matched = next((d for d in self._devices if d.device_id == target), None)
+                if matched is not None:
+                    allow_lb = self._settings.allow_loopback or (
+                        bool(matched.address) and is_loopback_address(matched.address)
+                    )
+                    targets.append((matched.device_id, matched.name, allow_lb))
+                else:
+                    targets.append((target, target, self._settings.allow_loopback))
+            else:
+                for dev in self._devices:
+                    if dev.paired and dev.online:
+                        allow_lb = self._settings.allow_loopback or (
+                            bool(dev.address) and is_loopback_address(dev.address)
+                        )
+                        targets.append((dev.device_id, dev.name, allow_lb))
 
-            self._run_cli_async(cmd, on_ok, on_error=lambda _msg: None)
+            if not targets:
+                return
+
+            for dev_id, dev_name, allow_lb in targets:
+                cmd = self._builder.apps_catalog_cmd(
+                    target=dev_id,
+                    allow_loopback=allow_lb,
+                )
+
+                def on_ok(out: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    try:
+                        incoming = parse_catalog_apps_json(out)
+                    except AppCoreError as exc:
+                        self._apps_remote_notices[host_id] = format_catalog_error_notice(
+                            host_name, str(exc), self._settings.lang
+                        )
+                        self._render_apps_catalog()
+                        return
+                    self._catalog_apps = merge_remote_catalog_entries(
+                        self._catalog_apps, incoming, host_id
+                    )
+                    self._apps_remote_notices.pop(host_id, None)
+                    self._sync_apps_host_filter_dropdown()
+                    self._render_apps_catalog()
+
+                def on_err(msg: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    self._apps_remote_notices[host_id] = format_catalog_error_notice(
+                        host_name, msg, self._settings.lang
+                    )
+                    self._render_apps_catalog()
+
+                self._run_cli_async(cmd, on_ok, on_error=on_err)
 
         def _sync_apps_host_filter_dropdown(self) -> None:
             self._updating_apps_filters = True
@@ -723,12 +779,16 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         def _launch_catalog_app(self, entry: CatalogAppEntry) -> None:
             if self._builder is None:
                 return
+            dev = next((d for d in self._devices if d.device_id == entry.host_device_id), None)
+            allow_lb = self._settings.allow_loopback or (
+                bool(dev and dev.address) and is_loopback_address(dev.address)
+            )
             cmd = self._builder.apps_launch_cmd(
                 target=entry.host_device_id,
                 app_id=entry.app_id,
                 lang=self._settings.lang,
                 input_mode=self._settings.input_mode,
-                allow_loopback=self._settings.allow_loopback,
+                allow_loopback=allow_lb,
                 portable=self._settings.portable,
             )
             self._set_status_bar(
@@ -775,9 +835,12 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 os_kind="linux" if sys.platform.startswith("linux") else "macos",
                 desktop_environment=cap_de or None,
             )
-            notices = local_cap.localized_notices(self._settings.lang)
+            notices = list(local_cap.localized_notices(self._settings.lang))
+            for host_id, notice_text in sorted(self._apps_remote_notices.items()):
+                if self._apps_host_filter_id is None or host_id == self._apps_host_filter_id:
+                    notices.append(notice_text)
             if notices:
-                self._apps_cap_notice.set_label(" · ".join(notices))
+                self._apps_cap_notice.set_label("\n".join(notices))
                 self._apps_cap_notice.set_visible(True)
             else:
                 self._apps_cap_notice.set_visible(False)
@@ -1022,6 +1085,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._devices = parse_devices_json(out)
                 self._render_device_lists()
                 self._set_status_bar(self._t("status_bar_ready"))
+                if self._stack.get_visible_child_name() == "apps":
+                    self._refresh_apps_catalog(target=self._apps_host_filter_id)
 
             def on_status(out: str) -> None:
                 if portable != self._settings.portable:

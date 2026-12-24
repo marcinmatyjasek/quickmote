@@ -425,6 +425,11 @@ class TestAppSettingsSeamlessExtensionsAndCliBuilder(unittest.TestCase):
         self.assertIn("--search", cat_cmd)
         self.assertIn("--json", cat_cmd)
         self.assertIn("--config-dir", cat_cmd)
+        self.assertNotIn("--allow-loopback", cat_cmd)
+
+        cat_lb_cmd = builder.apps_catalog_cmd(target="qm-mac", allow_loopback=True)
+        self.assertIn("--allow-loopback", cat_lb_cmd)
+        self.assertIn("--json", cat_lb_cmd)
 
         launch_cmd = builder.apps_launch_cmd(
             target="qm-mac",
@@ -446,6 +451,115 @@ class TestAppSettingsSeamlessExtensionsAndCliBuilder(unittest.TestCase):
         self.assertEqual(win_cmd[:3], ["/usr/bin/quickmote-cli", "apps", "windows"])
         self.assertIn("qm-mac", win_cmd)
         self.assertIn("--json", win_cmd)
+        self.assertNotIn("--allow-loopback", win_cmd)
+
+        win_lb_cmd = builder.apps_windows_cmd(target="qm-mac", allow_loopback=True)
+        self.assertIn("--allow-loopback", win_lb_cmd)
+
+    def test_merge_remote_catalog_entries_preserves_local_pins_and_combines_hosts(self) -> None:
+        existing = [
+            app_core.CatalogAppEntry(
+                app_id="org.mozilla.firefox",
+                name="Firefox",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=True,
+                pin_order=3,
+                hidden=False,
+            ),
+            app_core.CatalogAppEntry(
+                app_id="org.gnome.Calculator",
+                name="Calculator",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=False,
+                hidden=True,
+            ),
+            app_core.CatalogAppEntry(
+                app_id="removed-app",
+                name="Old App",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=True,
+            ),
+            app_core.CatalogAppEntry(
+                app_id="com.apple.Safari",
+                name="Safari",
+                host_device_id="host-b",
+                host_name="Mac Studio",
+                os_kind="macos",
+                pinned=True,
+                pin_order=1,
+            ),
+        ]
+        incoming = [
+            app_core.CatalogAppEntry(
+                app_id="org.mozilla.firefox",
+                name="Firefox Nightly",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=False,
+                running=True,
+            ),
+            app_core.CatalogAppEntry(
+                app_id="org.gnome.Calculator",
+                name="Calculator",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=False,
+                hidden=False,
+            ),
+            app_core.CatalogAppEntry(
+                app_id="com.visualstudio.code",
+                name="VS Code",
+                host_device_id="host-a",
+                host_name="Host A",
+                os_kind="linux",
+                pinned=False,
+            ),
+        ]
+
+        merged = app_core.merge_remote_catalog_entries(existing, incoming, "host-a")
+        by_key = {(e.host_device_id, e.app_id): e for e in merged}
+
+        # Other host preserved
+        self.assertIn(("host-b", "com.apple.Safari"), by_key)
+        self.assertTrue(by_key[("host-b", "com.apple.Safari")].pinned)
+        self.assertEqual(by_key[("host-b", "com.apple.Safari")].pin_order, 1)
+
+        # Removed app dropped
+        self.assertNotIn(("host-a", "removed-app"), by_key)
+
+        # Local pin & pin_order preserved while fresh remote fields updated
+        ff = by_key[("host-a", "org.mozilla.firefox")]
+        self.assertEqual(ff.name, "Firefox Nightly")
+        self.assertTrue(ff.running)
+        self.assertTrue(ff.pinned)
+        self.assertEqual(ff.pin_order, 3)
+
+        # Local hidden preserved
+        self.assertTrue(by_key[("host-a", "org.gnome.Calculator")].hidden)
+
+        # New app added
+        self.assertIn(("host-a", "com.visualstudio.code"), by_key)
+
+    def test_format_catalog_error_notice_en_and_pl(self) -> None:
+        en_perm = app_core.format_catalog_error_notice(
+            "Mac Studio", "unauthorized: missing apps capability", "en"
+        )
+        pl_perm = app_core.format_catalog_error_notice(
+            "Mac Studio", "unauthorized: missing apps capability", "pl"
+        )
+        self.assertIn("Mac Studio", en_perm)
+        self.assertIn("My Devices", en_perm)
+        self.assertIn("Mac Studio", pl_perm)
+        self.assertIn("Moje urządzenia", pl_perm)
+        self.assertNotEqual(en_perm, pl_perm)
 
 
 class TestReconnectOverlayGameModeAndPresentation(unittest.TestCase):

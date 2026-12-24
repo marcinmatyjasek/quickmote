@@ -440,6 +440,89 @@ def set_catalog_entry_hidden(
     ]
 
 
+def merge_remote_catalog_entries(
+    existing: Sequence[CatalogAppEntry],
+    incoming: Sequence[CatalogAppEntry],
+    host_device_id: str,
+) -> list[CatalogAppEntry]:
+    """Replaces entries for ``host_device_id`` while preserving local pin and hidden state."""
+    prior_by_key: dict[tuple[str, str], CatalogAppEntry] = {}
+    retained: list[CatalogAppEntry] = []
+    for entry in existing:
+        if entry.host_device_id == host_device_id:
+            prior_by_key[(entry.host_device_id, entry.app_id)] = entry
+        else:
+            retained.append(entry)
+
+    merged_incoming: list[CatalogAppEntry] = []
+    for item in incoming:
+        effective_host_id = (
+            host_device_id
+            if (not item.host_device_id or item.host_device_id == "local")
+            else item.host_device_id
+        )
+        normalized = (
+            item
+            if effective_host_id == item.host_device_id
+            else replace(item, host_device_id=effective_host_id)
+        )
+        prior = prior_by_key.get((normalized.host_device_id, normalized.app_id))
+        if prior is not None:
+            merged_incoming.append(
+                replace(
+                    normalized,
+                    pinned=prior.pinned,
+                    pin_order=prior.pin_order,
+                    hidden=prior.hidden,
+                )
+            )
+        else:
+            merged_incoming.append(normalized)
+
+    return retained + merged_incoming
+
+
+def format_catalog_error_notice(host_name: str, error_message: str, lang: str = "en") -> str:
+    """Formats a clear, localized EN/PL notice for a remote host catalog error."""
+    loc = AppLocalization.for_language(lang)
+    trimmed = (error_message or "").strip()
+    lower = trimmed.lower()
+    if any(
+        tok in lower
+        for tok in (
+            "unauthorized",
+            "permission",
+            "denied",
+            "forbidden",
+            "preset",
+            "capability",
+            "not permitted",
+        )
+    ):
+        detail = loc.t("apps_notice_permission_denied")
+    elif any(
+        tok in lower
+        for tok in (
+            "protocol",
+            "unsupported",
+            "older",
+            "version",
+            "unimplemented",
+            "unknown request",
+            "unknown command",
+        )
+    ):
+        detail = loc.t("apps_notice_older_peer")
+    elif any(
+        tok in lower
+        for tok in ("refused", "timed out", "timeout", "unreachable", "no route", "offline")
+    ):
+        detail = loc.t("apps_notice_unreachable")
+    else:
+        detail = trimmed or loc.t("apps_notice_unreachable")
+    return f"{host_name}: {detail}"
+
+
 # ---------------------------------------------------------------------------
 # 6 Guided Permission Presets
 # ---------------------------------------------------------------------------
@@ -1747,6 +1830,9 @@ _EN_STRINGS: dict[str, str] = {
     "apps_empty_title": "No remote apps available",
     "apps_empty_subtitle": "Connect or pair with a host that permits remote applications to browse and launch apps here.",
     "apps_launching": "Launching {name} on {host}…",
+    "apps_notice_permission_denied": "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
+    "apps_notice_older_peer": "This host is running an older Quickmote version without Seamless Apps support. Remote Desktop still works; update Quickmote on the host to browse apps.",
+    "apps_notice_unreachable": "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
     "preset_title": "Access Preset",
     "preset_my_devices_label": "My Devices (Full Access)",
     "preset_my_devices_desc": "Full desktop, seamless apps, remote input, and clipboard for your own devices.",
@@ -1990,6 +2076,9 @@ _PL_STRINGS: dict[str, str] = {
     "apps_empty_title": "Brak dostępnych zdalnych aplikacji",
     "apps_empty_subtitle": "Połącz się lub sparuj z hostem zezwalającym na zdalne aplikacje, aby przeglądać je i uruchamiać tutaj.",
     "apps_launching": "Uruchamianie {name} na {host}…",
+    "apps_notice_permission_denied": "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
+    "apps_notice_older_peer": "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
+    "apps_notice_unreachable": "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
     "preset_title": "Profil uprawnień",
     "preset_my_devices_label": "Moje urządzenia (pełny dostęp)",
     "preset_my_devices_desc": "Pełny pulpit, zdalne aplikacje, sterowanie i schowek dla Twoich urządzeń.",
@@ -2537,6 +2626,7 @@ class CliCommandBuilder:
         target: Optional[str] = None,
         search: Optional[str] = None,
         include_running: bool = True,
+        allow_loopback: bool = False,
     ) -> list[str]:
         cmd = [self.binary, "apps", "catalog"]
         if target:
@@ -2545,6 +2635,8 @@ class CliCommandBuilder:
             cmd.extend(["--search", search])
         if not include_running:
             cmd.append("--no-running")
+        if allow_loopback:
+            cmd.append("--allow-loopback")
         self._append_config_dir(cmd)
         cmd.append("--json")
         return cmd
@@ -2584,10 +2676,16 @@ class CliCommandBuilder:
         self._append_config_dir(cmd)
         return cmd
 
-    def apps_windows_cmd(self, target: Optional[str] = None) -> list[str]:
+    def apps_windows_cmd(
+        self,
+        target: Optional[str] = None,
+        allow_loopback: bool = False,
+    ) -> list[str]:
         cmd = [self.binary, "apps", "windows"]
         if target:
             cmd.append(target)
+        if allow_loopback:
+            cmd.append("--allow-loopback")
         self._append_config_dir(cmd)
         cmd.append("--json")
         return cmd

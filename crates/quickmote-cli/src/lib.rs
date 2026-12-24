@@ -17,9 +17,10 @@ pub use apps_cli::{
     bump_policy_generation, capability_matrix_for_macos_version, detect_host_capability_matrix,
     detect_live_host_lock_state, load_workspace_store, lock_state_as_str,
     normalize_macos_ioreg_console_users, parse_macos_product_version, read_policy_generation,
-    run_access_cli, run_apps_cli, save_workspace_store, scan_app_catalog_in_dirs,
-    scan_local_app_catalog, validate_launch_arguments, ACCESS_POLICY_FILE, POLICY_GENERATION_FILE,
-    WORKSPACES_FILE,
+    run_access_cli, run_apps_cli, run_apps_cli_async, save_workspace_store,
+    scan_app_catalog_in_dirs, scan_local_app_catalog, validate_launch_arguments,
+    ACCESS_POLICY_FILE, POLICY_GENERATION_FILE, TLV_APPS_REQ_CATALOG, TLV_APPS_REQ_LAUNCH,
+    TLV_APPS_REQ_WINDOWS, TLV_APPS_RESP_ERROR, WORKSPACES_FILE,
 };
 pub use cli::{
     help_text, parse_args, recommended_bitrate_kbps, version_text, AccessAction, AccessCheckKind,

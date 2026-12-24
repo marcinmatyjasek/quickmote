@@ -344,12 +344,38 @@ final class SeamlessAppsTests: XCTestCase {
             ["apps", "catalog", "qm-dev-1", "--json"]
         )
         XCTAssertEqual(
+            CliCommandBuilder.appsCatalog(target: "qm-dev-1", allowLoopback: true),
+            ["apps", "catalog", "qm-dev-1", "--allow-loopback", "--json"]
+        )
+        XCTAssertEqual(
             CliCommandBuilder.appsLaunch(target: "qm-dev-1", appId: "org.mozilla.firefox", allowLoopback: true),
             ["apps", "launch", "qm-dev-1", "--app", "org.mozilla.firefox", "--allow-loopback", "--json"]
         )
         XCTAssertEqual(
+            CliCommandBuilder.appsLaunch(
+                target: "qm-dev-1",
+                appId: "org.mozilla.firefox",
+                render: "stdio-pipe",
+                lang: .pl,
+                inputMode: .autoTranslate,
+                allowLoopback: true
+            ),
+            [
+                "apps", "launch", "qm-dev-1",
+                "--app", "org.mozilla.firefox",
+                "--render", "stdio-pipe",
+                "--lang", "pl",
+                "--input-mode", "auto-translate",
+                "--allow-loopback",
+            ]
+        )
+        XCTAssertEqual(
             CliCommandBuilder.appsWindows(target: "qm-dev-1"),
             ["apps", "windows", "qm-dev-1", "--json"]
+        )
+        XCTAssertEqual(
+            CliCommandBuilder.appsWindows(target: "qm-dev-1", allowLoopback: true),
+            ["apps", "windows", "qm-dev-1", "--allow-loopback", "--json"]
         )
         XCTAssertEqual(
             CliCommandBuilder.accessSetPreset(
@@ -359,6 +385,221 @@ final class SeamlessAppsTests: XCTestCase {
             ),
             ["access", "--device", "qm-dev-1", "--preset", "selected-apps", "--allow-app", "code", "--allow-app", "firefox", "--json"]
         )
+    }
+
+    // MARK: - Remote Catalog JSON Decoding, Capabilities Parsing & Merge
+
+    func testCatalogResponseParserDecodesSnakeCaseJsonAndCapabilities() throws {
+        let json = """
+        {
+          "schema_version": 1,
+          "apps": [
+            {
+              "app_id": "org.mozilla.firefox",
+              "name": "Firefox",
+              "host_device_id": "qm-linux-1",
+              "host_name": "Ubuntu Workstation",
+              "os_kind": "linux",
+              "pinned": false,
+              "running": true,
+              "recent": false,
+              "hidden": false,
+              "manual": false,
+              "group_ids": ["browser"],
+              "launch_policy": "allowed",
+              "pin_order": null
+            },
+            {
+              "app_id": "com.visualstudio.code",
+              "name": "VS Code",
+              "host_device_id": "",
+              "host_name": "",
+              "os_kind": "linux"
+            }
+          ],
+          "capabilities": {
+            "os_family": "linux-wayland",
+            "os_version": "6.8.0",
+            "apps_host_supported": true,
+            "desktop_host_supported": true,
+            "default_session_ownership": "independent",
+            "independent_sessions": {"status": "supported"},
+            "existing_window_enumerate": {
+              "status": "limited",
+              "reason_en": "GNOME Wayland physical window enumeration is limited.",
+              "reason_pl": "Wykrywanie fizycznych okien na GNOME Wayland jest ograniczone."
+            }
+          }
+        }
+        """
+
+        let parsed = try CatalogResponseParser.parse(
+            data: Data(json.utf8),
+            fallbackHostId: "qm-linux-1",
+            fallbackHostName: "Ubuntu Workstation"
+        )
+
+        XCTAssertEqual(parsed.apps.count, 2)
+        XCTAssertEqual(parsed.apps[0].appId, "org.mozilla.firefox")
+        XCTAssertEqual(parsed.apps[0].name, "Firefox")
+        XCTAssertEqual(parsed.apps[0].hostDeviceId, "qm-linux-1")
+        XCTAssertEqual(parsed.apps[0].hostName, "Ubuntu Workstation")
+        XCTAssertEqual(parsed.apps[0].osKind, "linux")
+        XCTAssertTrue(parsed.apps[0].running)
+        XCTAssertTrue(parsed.apps[0].isAccessible)
+        XCTAssertEqual(parsed.apps[0].groupIds, ["browser"])
+        XCTAssertNil(parsed.apps[0].pinOrder)
+
+        // Safe defaults & fallback host identity for minimal entry
+        XCTAssertEqual(parsed.apps[1].appId, "com.visualstudio.code")
+        XCTAssertEqual(parsed.apps[1].hostDeviceId, "qm-linux-1")
+        XCTAssertEqual(parsed.apps[1].hostName, "Ubuntu Workstation")
+        XCTAssertFalse(parsed.apps[1].pinned)
+        XCTAssertFalse(parsed.apps[1].running)
+        XCTAssertFalse(parsed.apps[1].hidden)
+        XCTAssertTrue(parsed.apps[1].isAccessible)
+
+        let caps = try XCTUnwrap(parsed.capabilities)
+        XCTAssertEqual(caps.osKind, "linux")
+        XCTAssertEqual(caps.osVersion, "6.8.0")
+        XCTAssertTrue(caps.appsHostSupported)
+        XCTAssertTrue(caps.appsSupported)
+        XCTAssertTrue(caps.desktopSupported)
+        XCTAssertTrue(caps.independentSessionsSupported)
+        XCTAssertFalse(caps.independentSessionsLimited)
+        XCTAssertFalse(caps.existingWindowEnumerateSupported)
+    }
+
+    func testMergeRemoteCatalogPreservesLocalPinnedPinOrderAndHiddenState() {
+        let existing = [
+            CatalogAppEntry(
+                appId: "firefox",
+                name: "Firefox",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: true,
+                running: false,
+                hidden: false,
+                pinOrder: 2
+            ),
+            CatalogAppEntry(
+                appId: "htop",
+                name: "htop",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: false,
+                hidden: true
+            ),
+            CatalogAppEntry(
+                appId: "stale-app",
+                name: "Removed App",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: true,
+                pinOrder: 0
+            ),
+            CatalogAppEntry(
+                appId: "safari",
+                name: "Safari",
+                hostDeviceId: "host-mac",
+                hostName: "Mac Studio",
+                osKind: "macos",
+                pinned: true,
+                pinOrder: 1
+            ),
+        ]
+
+        let incoming = [
+            CatalogAppEntry(
+                appId: "firefox",
+                name: "Firefox ESR",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: false,
+                running: true,
+                hidden: false,
+                pinOrder: nil
+            ),
+            CatalogAppEntry(
+                appId: "htop",
+                name: "htop",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: false,
+                hidden: false
+            ),
+            CatalogAppEntry(
+                appId: "code",
+                name: "VS Code",
+                hostDeviceId: "host-linux",
+                hostName: "Ubuntu",
+                osKind: "linux",
+                pinned: false,
+                hidden: false
+            ),
+        ]
+
+        let merged = CatalogFilterEngine.mergeRemoteCatalog(
+            existing: existing,
+            incoming: incoming,
+            forHostId: "host-linux"
+        )
+
+        // Other host entries remain intact
+        let macEntry = merged.first { $0.hostDeviceId == "host-mac" && $0.appId == "safari" }
+        XCTAssertNotNil(macEntry)
+        XCTAssertEqual(macEntry?.pinned, true)
+        XCTAssertEqual(macEntry?.pinOrder, 1)
+
+        // Removed app on host-linux is pruned
+        XCTAssertFalse(merged.contains { $0.hostDeviceId == "host-linux" && $0.appId == "stale-app" })
+
+        // Preserved pinned + pinOrder while adopting fresh remote metadata (name, running)
+        let firefox = merged.first { $0.hostDeviceId == "host-linux" && $0.appId == "firefox" }
+        XCTAssertEqual(firefox?.name, "Firefox ESR")
+        XCTAssertEqual(firefox?.running, true)
+        XCTAssertEqual(firefox?.pinned, true)
+        XCTAssertEqual(firefox?.pinOrder, 2)
+
+        // Preserved hidden state
+        let htop = merged.first { $0.hostDeviceId == "host-linux" && $0.appId == "htop" }
+        XCTAssertEqual(htop?.hidden, true)
+
+        // Newly discovered remote app included
+        XCTAssertTrue(merged.contains { $0.hostDeviceId == "host-linux" && $0.appId == "code" })
+    }
+
+    func testCatalogNoticeFormatterExplainsPermissionDeniedAndOlderPeerInEnAndPl() {
+        let permEn = CatalogNoticeFormatter.format(
+            errorMessage: "unauthorized: missing apps capability for peer",
+            language: .en
+        )
+        let permPl = CatalogNoticeFormatter.format(
+            errorMessage: "unauthorized: missing apps capability for peer",
+            language: .pl
+        )
+        XCTAssertTrue(permEn.contains("My Devices"))
+        XCTAssertTrue(permEn.contains("Apps Only"))
+        XCTAssertTrue(permPl.contains("Moje urządzenia"))
+        XCTAssertTrue(permPl.contains("Tylko aplikacje"))
+        XCTAssertNotEqual(permEn, permPl)
+
+        let oldEn = CatalogNoticeFormatter.format(
+            errorMessage: "unsupported protocol version 1",
+            language: .en
+        )
+        let oldPl = CatalogNoticeFormatter.format(
+            errorMessage: "unsupported protocol version 1",
+            language: .pl
+        )
+        XCTAssertFalse(oldEn.isEmpty)
+        XCTAssertFalse(oldPl.isEmpty)
+        XCTAssertNotEqual(oldEn, oldPl)
     }
 
     // MARK: - EN & PL Localization Completeness for All New Strings
@@ -389,6 +630,10 @@ final class SeamlessAppsTests: XCTestCase {
             ("catalogEmptyTitle", en.catalogEmptyTitle, pl.catalogEmptyTitle),
             ("catalogEmptySubtitle", en.catalogEmptySubtitle, pl.catalogEmptySubtitle),
             ("catalogChooseAppPrompt", en.catalogChooseAppPrompt, pl.catalogChooseAppPrompt),
+            ("catalogLoadingLabel", en.catalogLoadingLabel, pl.catalogLoadingLabel),
+            ("catalogPermissionDeniedNotice", en.catalogPermissionDeniedNotice, pl.catalogPermissionDeniedNotice),
+            ("catalogOlderPeerNotice", en.catalogOlderPeerNotice, pl.catalogOlderPeerNotice),
+            ("catalogUnreachableNotice", en.catalogUnreachableNotice, pl.catalogUnreachableNotice),
             ("workspacesEmptyTitle", en.workspacesEmptyTitle, pl.workspacesEmptyTitle),
             ("workspacesEmptySubtitle", en.workspacesEmptySubtitle, pl.workspacesEmptySubtitle),
             ("workspaceLaunchAll", en.workspaceLaunchAll, pl.workspaceLaunchAll),

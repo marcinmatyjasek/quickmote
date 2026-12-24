@@ -221,6 +221,10 @@ public struct AppStrings: Equatable, Sendable {
     public let catalogEmptySubtitle: String
     public let catalogChooseAppPrompt: String
     public let catalogRunningBadge: String
+    public let catalogLoadingLabel: String
+    public let catalogPermissionDeniedNotice: String
+    public let catalogOlderPeerNotice: String
+    public let catalogUnreachableNotice: String
     public let workspacesEmptyTitle: String
     public let workspacesEmptySubtitle: String
     public let workspaceLaunchAll: String
@@ -464,6 +468,10 @@ public struct AppStrings: Equatable, Sendable {
         catalogEmptySubtitle: "Connect a paired computer with Seamless Apps enabled, or pick an app to pin here for one-click launch.",
         catalogChooseAppPrompt: "Browse all apps",
         catalogRunningBadge: "Running",
+        catalogLoadingLabel: "Loading remote apps…",
+        catalogPermissionDeniedNotice: "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
+        catalogOlderPeerNotice: "This host is running an older Quickmote version that does not support Seamless Apps yet. Remote Desktop still works; update Quickmote on the host to browse apps.",
+        catalogUnreachableNotice: "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
         workspacesEmptyTitle: "No saved workspaces",
         workspacesEmptySubtitle: "Group frequently used remote apps across your computers to launch them together.",
         workspaceLaunchAll: "Open Workspace",
@@ -701,6 +709,10 @@ public struct AppStrings: Equatable, Sendable {
         catalogEmptySubtitle: "Połącz sparowany komputer z włączonymi Zdalnymi Aplikacjami lub przypnij aplikacje do szybkiego uruchamiania.",
         catalogChooseAppPrompt: "Przeglądaj wszystkie aplikacje",
         catalogRunningBadge: "Działa",
+        catalogLoadingLabel: "Wczytywanie zdalnych aplikacji…",
+        catalogPermissionDeniedNotice: "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
+        catalogOlderPeerNotice: "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
+        catalogUnreachableNotice: "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
         workspacesEmptyTitle: "Brak zapisanych przestrzeni",
         workspacesEmptySubtitle: "Grupuj często używane zdalne aplikacje z różnych komputerów, aby uruchamiać je razem.",
         workspaceLaunchAll: "Otwórz przestrzeń",

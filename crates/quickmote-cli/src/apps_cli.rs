@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use quickmote_apps::admin_sync::{
     GuestBoundaryEnforcer, GuestSharingDecision, LiveRevocationCoordinator, RevocationAction,
@@ -24,18 +24,28 @@ use quickmote_apps::contracts::{
 use quickmote_apps::unattended_peripherals::{HostLockState, HostLockStateMonitor};
 use quickmote_apps::workspaces::{WorkspaceDefinition, WorkspaceLaunchIntent, WorkspaceStore};
 use quickmote_core::{
-    default_config_dir, load_existing_identity, AccessCapabilities, AuthorizedSessionV2,
-    DeviceCollectionKind, DeviceFingerprint, DevicePermissions, FileAccessPolicyStore,
-    FileTrustStore, GrantDuration, MvpError, PeerAccessPolicy, PermissionPreset,
-    RequestedSessionKind, Role, TrustStore,
+    default_config_dir, load_existing_identity, load_or_create_identity, AccessCapabilities,
+    AccessCapability, AuthorizedSessionV2, DeviceCollectionKind, DeviceFingerprint,
+    DevicePermissions, FileAccessPolicyStore, FileTrustStore, GrantDuration, MvpError,
+    PeerAccessPolicy, PermissionPreset, RequestedSessionKind, Role, StorageMode, TrustStore,
 };
+use quickmote_media::{Codec, VideoDimensions};
 use quickmote_probe::sanitize::{json_quote, parse_json, sanitize_text, JsonValue};
+use quickmote_protocol::{
+    ControlMessage, FeatureFlags, FrameReassemblerConfig, ProtocolVersion, StreamPreamble, TlvField,
+};
+use quickmote_transport::{
+    accept_prefixed_uni_stream, ClientConnectConfig, ClientVideoSession, EphemeralIdentity,
+    NetworkPolicy, TransportError, TransportTimeouts, TrustPolicy, DEFAULT_MAX_IDLE_TIMEOUT,
+};
+use tokio::sync::watch;
 
 use crate::cli::{
     AccessAction, AccessCheckKind, AccessCliConfig, AppsAction, AppsCliConfig,
-    AppsLaunchPolicyChoice, OutputFormat,
+    AppsLaunchPolicyChoice, ClientCliConfig, DecoderChoice, OutputFormat, RenderSinkChoice,
 };
 use crate::error::M2Error;
+use crate::format::{render_m2_report_json, render_m2_report_text};
 
 /// File name for persisted v2 access policies inside Quickmote's config directory.
 pub const ACCESS_POLICY_FILE: &str = "access-policy.json";
@@ -46,8 +56,28 @@ pub const POLICY_GENERATION_FILE: &str = "policy-generation";
 /// File name for persisted portable workspace definitions.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
 
+/// v1.1 `AppsEnvelope` TLV tag: client requests the host's application catalog
+/// (value: optional UTF-8 search query).
+pub const TLV_APPS_REQ_CATALOG: u16 = 0x0101;
+
+/// v1.1 `AppsEnvelope` TLV tag: client requests the host's live windows list (empty value).
+pub const TLV_APPS_REQ_WINDOWS: u16 = 0x0102;
+
+/// v1.1 `AppsEnvelope` TLV tag: client requests launching/attaching an application
+/// (value: UTF-8 JSON `{"app_id":"...","project_id":null,"policy":"...","stream":true|false}`).
+pub const TLV_APPS_REQ_LAUNCH: u16 = 0x0103;
+
+/// v1.1 `AppsEnvelope` TLV tag: host reports an application-layer Seamless Apps error
+/// (value: UTF-8 error message).
+pub const TLV_APPS_RESP_ERROR: u16 = 0x02FF;
+
 const TRUST_STORE_FILE: &str = "trust-store.json";
 const SCHEMA_VERSION: u32 = 1;
+const MAX_REMOTE_APPS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const REMOTE_APPS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_APPS_V1_0_HOST_ERROR: &str =
+    "Remote host does not support Seamless Apps (protocol v1.0). Update Quickmote on the host.";
+const LEGACY_PEER_APPS_DENIED_ERROR: &str = "Apps access is not enabled for this device on the host yet. Open Permissions on the host and choose My Devices or Apps Only.";
 
 /// Executes a parsed `quickmote-cli apps ...` subcommand and returns the rendered text or JSON.
 ///
@@ -74,6 +104,7 @@ pub fn run_apps_cli(config: &AppsCliConfig) -> Result<String, M2Error> {
             target,
             search,
             include_running,
+            allow_loopback: _,
         } => run_apps_catalog(
             target.as_deref(),
             search.as_deref(),
@@ -81,7 +112,10 @@ pub fn run_apps_cli(config: &AppsCliConfig) -> Result<String, M2Error> {
             config.config_dir.as_deref(),
             config.output_format,
         ),
-        AppsAction::Windows { target } => run_apps_windows(
+        AppsAction::Windows {
+            target,
+            allow_loopback: _,
+        } => run_apps_windows(
             target.as_deref(),
             config.config_dir.as_deref(),
             config.output_format,
@@ -632,6 +666,263 @@ pub(crate) fn authorize_live_desktop_peer(
     Ok(authorized.effective_features)
 }
 
+/// Checks whether a live mutual-TLS Seamless Apps peer identified by `peer_fp` is currently
+/// authorized by both `trust-store.json` and `access-policy.json` in `config_dir`.
+///
+/// Legacy v0.1.5 pairings with no explicit v2 access policy are strictly denied so existing
+/// Desktop-only pairings are never silently widened into Seamless Apps access.
+///
+/// # Errors
+///
+/// Returns a human-readable denial reason string if the peer is unknown, revoked, lacks an
+/// explicit v2 policy, or is blocked/expired/restricted to Desktop-only access.
+pub(crate) fn authorize_live_apps_peer(
+    config_dir: &Path,
+    peer_fp: &DeviceFingerprint,
+    requested_features: FeatureFlags,
+) -> Result<(FeatureFlags, String, Option<PeerAccessPolicy>), String> {
+    let trust_path = config_dir.join(TRUST_STORE_FILE);
+    let trust = FileTrustStore::open(&trust_path)
+        .map_err(|err| format!("failed to open host trust store: {err}"))?;
+    let Some(device) = trust.get_by_fingerprint(peer_fp) else {
+        return Err(
+            "unpaired device fingerprint: Tailscale membership alone does not grant host access"
+                .to_string(),
+        );
+    };
+    if device.revoked {
+        return Err(format!(
+            "device `{}` trust has been revoked",
+            device.device_id
+        ));
+    }
+    let policy_path = config_dir.join(ACCESS_POLICY_FILE);
+    let policy_store = FileAccessPolicyStore::open(&policy_path)
+        .map_err(|err| format!("failed to open host access policy store: {err}"))?;
+    let Some(existing_policy) = policy_store.get_policy(&device.device_id) else {
+        return Err(LEGACY_PEER_APPS_DENIED_ERROR.to_string());
+    };
+    let auth = if existing_policy.preset == PermissionPreset::SelectedApps {
+        let first_allowed = existing_policy.allowed_app_ids.first().map(String::as_str);
+        policy_store
+            .authorize_session_v2(
+                &trust,
+                peer_fp,
+                RequestedSessionKind::SelectedApp,
+                first_allowed,
+                unix_now_secs(),
+            )
+            .map_err(|err| err.to_string())?
+    } else {
+        policy_store
+            .authorize_session_v2(
+                &trust,
+                peer_fp,
+                RequestedSessionKind::AppsCatalog,
+                None,
+                unix_now_secs(),
+            )
+            .map_err(|err| err.to_string())?
+    };
+    let mut effective_bits = requested_features.bits();
+    if !auth
+        .policy
+        .capabilities
+        .contains(AccessCapability::AppsInput)
+    {
+        effective_bits &= !(FeatureFlags::INPUT_CONTROL.bits()
+            | FeatureFlags::TOUCHPAD_MULTITOUCH.bits()
+            | FeatureFlags::RELATIVE_POINTER.bits());
+    }
+    if !auth
+        .policy
+        .capabilities
+        .contains(AccessCapability::ClipboardText)
+    {
+        effective_bits &=
+            !(FeatureFlags::CLIPBOARD_TEXT.bits() | FeatureFlags::RICH_CLIPBOARD.bits());
+    }
+    Ok((
+        FeatureFlags::from_bits(effective_bits),
+        device.device_id.clone(),
+        Some(auth.policy),
+    ))
+}
+
+/// Validates and authorizes a live remote `apps launch` request on the host against
+/// `trust-store.json`, `access-policy.json`, and [`GuestBoundaryEnforcer`].
+///
+/// # Errors
+///
+/// Returns a sanitized error message if arguments are unsafe, the peer lacks a v2 Apps policy,
+/// the requested `app_id` is outside a Selected-Apps allowlist, or guest isolation is refused.
+pub(crate) fn authorize_live_apps_launch_on_host(
+    config_dir: &Path,
+    peer_fp: &DeviceFingerprint,
+    app_id: &str,
+    project_id: Option<&str>,
+    matrix: &HostCapabilityMatrix,
+) -> Result<AuthorizedSessionV2, String> {
+    validate_launch_arguments(app_id, project_id).map_err(|err| err.to_string())?;
+    let trust_path = config_dir.join(TRUST_STORE_FILE);
+    let trust = FileTrustStore::open(&trust_path)
+        .map_err(|err| format!("failed to open host trust store: {err}"))?;
+    let Some(device) = trust.get_by_fingerprint(peer_fp) else {
+        return Err(
+            "unpaired device fingerprint: Tailscale membership alone does not grant host access"
+                .to_string(),
+        );
+    };
+    if device.revoked {
+        return Err(format!(
+            "device `{}` trust has been revoked",
+            device.device_id
+        ));
+    }
+    let policy_path = config_dir.join(ACCESS_POLICY_FILE);
+    let policy_store = FileAccessPolicyStore::open(&policy_path)
+        .map_err(|err| format!("failed to open host access policy store: {err}"))?;
+    let Some(existing_policy) = policy_store.get_policy(&device.device_id) else {
+        return Err(LEGACY_PEER_APPS_DENIED_ERROR.to_string());
+    };
+    let req_kind = if existing_policy.preset == PermissionPreset::SelectedApps {
+        RequestedSessionKind::SelectedApp
+    } else {
+        RequestedSessionKind::AppWindow
+    };
+    let auth = policy_store
+        .authorize_session_v2(&trust, peer_fp, req_kind, Some(app_id), unix_now_secs())
+        .map_err(|err| err.to_string())?;
+    if auth.policy.role == Role::Guest && auth.policy.preset == PermissionPreset::SelectedApps {
+        let allowlist: BTreeSet<String> = auth.policy.allowed_app_ids.iter().cloned().collect();
+        let enforcer = GuestBoundaryEnforcer::new(matrix.clone(), allowlist);
+        match enforcer.evaluate_guest_access(app_id) {
+            GuestSharingDecision::AllowedIsolated { .. } => {}
+            GuestSharingDecision::RefusedLimitedHost(msg) => return Err(msg.en),
+            GuestSharingDecision::RefusedAppOutsideBoundary(denied) => {
+                return Err(format!(
+                    "application `{denied}` is outside guest Selected-Apps boundary"
+                ));
+            }
+        }
+    }
+    Ok(auth)
+}
+
+/// Safely spawns an application exclusively from a host-scanned [`AppEntry`], never invoking a
+/// shell or passing untrusted client command strings.
+///
+/// # Errors
+///
+/// Returns an error string if the entry refers to Quickmote itself, has an invalid launch command,
+/// or spawning fails.
+pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
+    if is_quickmote_self_app(&entry.app_id, &entry.name, &entry.launch_command) {
+        return Err("Quickmote cannot be launched or captured as a Seamless App".to_string());
+    }
+    match entry.os_kind {
+        HostOsFamily::MacOs => {
+            let mut cmd = Command::new("open");
+            if !entry.launch_command.trim().is_empty() && Path::new(&entry.launch_command).exists()
+            {
+                cmd.arg("-a").arg(&entry.launch_command);
+            } else if !entry.app_id.starts_with("macos.bundle.") {
+                cmd.arg("-b").arg(&entry.app_id);
+            } else {
+                return Err(format!(
+                    "application `{}` has no launchable macOS bundle path",
+                    sanitize_text(&entry.app_id)
+                ));
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| format!("failed to launch macOS app: {err}"))?;
+            Ok(())
+        }
+        HostOsFamily::LinuxWayland => {
+            let argv = parse_desktop_exec_argv(&entry.launch_command);
+            let Some((program, args)) = argv.split_first() else {
+                return Err(format!(
+                    "application `{}` has an empty Linux Exec entry",
+                    sanitize_text(&entry.app_id)
+                ));
+            };
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|err| format!("failed to launch Linux app `{program}`: {err}"))?;
+            Ok(())
+        }
+        HostOsFamily::WindowsPlanned => {
+            Err("Windows Seamless Apps launching is planned and not yet available".to_string())
+        }
+    }
+}
+
+fn parse_desktop_exec_argv(exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in exec.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    tokens
+        .into_iter()
+        .filter(|tok| {
+            !matches!(
+                tok.as_str(),
+                "%f" | "%F"
+                    | "%u"
+                    | "%U"
+                    | "%d"
+                    | "%D"
+                    | "%n"
+                    | "%N"
+                    | "%i"
+                    | "%c"
+                    | "%k"
+                    | "%v"
+                    | "%m"
+            )
+        })
+        .collect()
+}
+
 /// Lazily scans application entries from explicit directories using [`AppCatalog`], always
 /// strictly excluding Quickmote itself.
 #[must_use]
@@ -855,6 +1146,685 @@ pub fn save_workspace_store(path: &Path, store: &WorkspaceStore) -> Result<(), M
     Ok(())
 }
 
+/// Executes a parsed `quickmote-cli apps ...` subcommand asynchronously, routing remote targets
+/// over live mutual-TLS QUIC v1.1 (`AppsEnvelope` TLVs + prefixed unidirectional streams) while
+/// preserving local execution for `"local"` / omitted targets and offline headless plans.
+///
+/// # Errors
+///
+/// Returns [`M2Error`] if target resolution, QUIC connection, host v2 access authorization,
+/// protocol v1.1 capability check, or argument validation fails.
+pub async fn run_apps_cli_async(
+    config: &AppsCliConfig,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<String, M2Error> {
+    match &config.action {
+        AppsAction::Capabilities | AppsAction::LockState | AppsAction::Workspaces => {
+            run_apps_cli(config)
+        }
+        AppsAction::Catalog {
+            target: Some(target_str),
+            search,
+            include_running: _,
+            allow_loopback,
+        } if target_str != "local" => {
+            run_remote_apps_catalog(
+                target_str,
+                search.as_deref(),
+                *allow_loopback,
+                config.config_dir.as_deref(),
+                config.output_format,
+            )
+            .await
+        }
+        AppsAction::Catalog { .. } => run_apps_cli(config),
+        AppsAction::Windows {
+            target: Some(target_str),
+            allow_loopback,
+        } if target_str != "local" => {
+            run_remote_apps_windows(
+                target_str,
+                *allow_loopback,
+                config.config_dir.as_deref(),
+                config.output_format,
+            )
+            .await
+        }
+        AppsAction::Windows { .. } => run_apps_cli(config),
+        AppsAction::Launch {
+            target,
+            app_id,
+            render,
+            viewer_bin,
+            lang,
+            input_mode,
+            project_id,
+            policy,
+            allow_loopback,
+            portable,
+        } => {
+            validate_launch_arguments(app_id, project_id.as_deref())?;
+            if target == "local" && *render == RenderSinkChoice::Headless {
+                return run_apps_cli(config);
+            }
+            let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
+            let resolved = match crate::m6_mvp::resolve_apps_connect_target(target, &dir) {
+                Ok(target_info) => target_info,
+                Err(err) => {
+                    if *render != RenderSinkChoice::Headless {
+                        return Err(err);
+                    }
+                    return run_apps_cli(config);
+                }
+            };
+            let connect_res = connect_live_apps_session(
+                &resolved,
+                &dir,
+                *allow_loopback,
+                *portable,
+                *render != RenderSinkChoice::Headless,
+            )
+            .await;
+            let session = match connect_res {
+                Ok(session) => session,
+                Err(err) => {
+                    if *render != RenderSinkChoice::Headless || is_definitive_remote_rejection(&err)
+                    {
+                        return Err(err);
+                    }
+                    return run_apps_cli(config);
+                }
+            };
+            run_remote_apps_launch(
+                session,
+                &resolved,
+                app_id,
+                *render,
+                viewer_bin.clone(),
+                *lang,
+                *input_mode,
+                project_id.as_deref(),
+                *policy,
+                *allow_loopback,
+                config.output_format,
+                shutdown,
+            )
+            .await
+        }
+    }
+}
+
+fn is_definitive_remote_rejection(err: &M2Error) -> bool {
+    matches!(
+        err,
+        M2Error::Transport(
+            TransportError::AccessDenied(_)
+                | TransportError::Negotiation(_)
+                | TransportError::VersionMismatch { .. }
+                | TransportError::Tls(_)
+                | TransportError::Protocol(_)
+        ) | M2Error::Mvp(MvpError::Unauthorized(_))
+    )
+}
+
+async fn connect_live_apps_session(
+    resolved: &crate::m6_mvp::ResolvedConnectTarget,
+    config_dir: &Path,
+    allow_loopback: bool,
+    portable: bool,
+    enable_clipboard: bool,
+) -> Result<ClientVideoSession, M2Error> {
+    let storage_mode = if portable {
+        StorageMode::PortableEphemeral
+    } else {
+        StorageMode::Persistent {
+            dir: config_dir.to_path_buf(),
+        }
+    };
+    let identity = load_or_create_identity(&storage_mode, "quickmote-client")?;
+    let client_tls = EphemeralIdentity::from_der(identity.cert_der, identity.key_der)?;
+    let network_policy = if allow_loopback {
+        NetworkPolicy::TailscaleOrLoopback
+    } else {
+        NetworkPolicy::TailscaleOnly
+    };
+    let trust_policy = match resolved.pinned_fingerprint {
+        Some(fp) => TrustPolicy::PinnedFingerprint(fp),
+        None => TrustPolicy::PrototypeTrustOnFirstUse,
+    };
+    let mut offer = crate::runner::negotiation_offer_for_apps(true, false, Codec::H264);
+    if enable_clipboard {
+        offer.features = offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
+    }
+    let session = ClientVideoSession::connect_with_identity(
+        resolved.socket_addr,
+        ClientConnectConfig {
+            offer,
+            preferred_width: 0,
+            preferred_height: 0,
+            preferred_fps: 0,
+            network_policy,
+            trust_policy,
+            reassembler: FrameReassemblerConfig::low_latency(),
+        },
+        TransportTimeouts::default(),
+        Some(&client_tls),
+    )
+    .await?;
+
+    if session.negotiated().version < ProtocolVersion::V1_1
+        || !session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::APPS_SESSION)
+    {
+        session.close();
+        return Err(M2Error::Cli(REMOTE_APPS_V1_0_HOST_ERROR.to_string()));
+    }
+    Ok(session)
+}
+
+async fn recv_remote_apps_uni_payload(
+    session: &mut ClientVideoSession,
+    expected_preamble: StreamPreamble,
+) -> Result<String, M2Error> {
+    let conn = session.connection().clone();
+    let mut saw_session_end: Option<String> = None;
+
+    let mut recv_stream = tokio::time::timeout(REMOTE_APPS_RESPONSE_TIMEOUT, async {
+        loop {
+            tokio::select! {
+                uni_res = accept_prefixed_uni_stream(&conn) => {
+                    match uni_res {
+                        Ok((preamble, recv)) if preamble == expected_preamble => {
+                            return Ok(recv);
+                        }
+                        Ok((other, _)) => {
+                            return Err(M2Error::Cli(format!(
+                                "unexpected Seamless Apps stream preamble from host: {other:?}"
+                            )));
+                        }
+                        Err(err) => {
+                            if let Some(reason) = saw_session_end.take() {
+                                return Err(M2Error::Transport(TransportError::SessionEnded(reason)));
+                            }
+                            return Err(M2Error::Transport(err));
+                        }
+                    }
+                }
+                ctrl_res = session.recv_control_message() => {
+                    match ctrl_res {
+                        Ok(ControlMessage::AppsEnvelope { tlvs, .. }) => {
+                            if let Some(err_tlv) =
+                                tlvs.iter().find(|t| t.tag == TLV_APPS_RESP_ERROR)
+                            {
+                                let msg = String::from_utf8_lossy(&err_tlv.value).into_owned();
+                                return Err(M2Error::Cli(msg));
+                            }
+                        }
+                        Ok(ControlMessage::AccessDenied { reason }) => {
+                            return Err(M2Error::Transport(TransportError::AccessDenied(reason)));
+                        }
+                        Ok(ControlMessage::SessionEnd { reason })
+                        | Ok(ControlMessage::SessionCancel { reason }) => {
+                            saw_session_end = Some(reason);
+                            // The host may send SessionEnd immediately after finishing the
+                            // unidirectional response stream; wait briefly for the uni stream
+                            // before surfacing SessionEnded.
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Control stream ended or signaled SessionEnd; still accept any in-flight uni stream.
+        match tokio::time::timeout(Duration::from_secs(2), accept_prefixed_uni_stream(&conn)).await
+        {
+            Ok(Ok((preamble, recv))) if preamble == expected_preamble => Ok(recv),
+            Ok(Ok((other, _))) => Err(M2Error::Cli(format!(
+                "unexpected Seamless Apps stream preamble from host: {other:?}"
+            ))),
+            Ok(Err(err)) => {
+                if let Some(reason) = saw_session_end {
+                    Err(M2Error::Transport(TransportError::SessionEnded(reason)))
+                } else {
+                    Err(M2Error::Transport(err))
+                }
+            }
+            Err(_) => Err(M2Error::Transport(TransportError::SessionEnded(
+                saw_session_end.unwrap_or_else(|| {
+                    "host closed Seamless Apps session without response payload".to_string()
+                }),
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| M2Error::Cli("timed out waiting for Seamless Apps response from host".to_string()))??;
+
+    let bytes = tokio::time::timeout(
+        REMOTE_APPS_RESPONSE_TIMEOUT,
+        recv_stream.read_to_end(MAX_REMOTE_APPS_RESPONSE_BYTES),
+    )
+    .await
+    .map_err(|_| M2Error::Cli("timed out reading Seamless Apps response stream".to_string()))?
+    .map_err(|err| {
+        M2Error::Cli(format!(
+            "failed to read Seamless Apps response stream: {err}"
+        ))
+    })?;
+
+    String::from_utf8(bytes).map_err(|err| {
+        M2Error::Cli(format!(
+            "host returned invalid UTF-8 Seamless Apps payload: {err}"
+        ))
+    })
+}
+
+async fn run_remote_apps_catalog(
+    target: &str,
+    search: Option<&str>,
+    allow_loopback: bool,
+    config_dir: Option<&Path>,
+    format: OutputFormat,
+) -> Result<String, M2Error> {
+    let dir = resolve_effective_config_dir(config_dir)?;
+    let resolved = crate::m6_mvp::resolve_apps_connect_target(target, &dir)?;
+    let mut session =
+        connect_live_apps_session(&resolved, &dir, allow_loopback, false, false).await?;
+
+    let search_bytes = search.unwrap_or("").as_bytes().to_vec();
+    session
+        .send_apps_envelope(vec![TlvField {
+            tag: TLV_APPS_REQ_CATALOG,
+            flags: 0,
+            value: search_bytes,
+        }])
+        .await?;
+
+    let payload =
+        recv_remote_apps_uni_payload(&mut session, StreamPreamble::CatalogLowPriority).await;
+    session.close();
+    let json_text = payload?;
+
+    match format {
+        OutputFormat::Json => Ok(ensure_trailing_newline(json_text)),
+        OutputFormat::Text => render_catalog_text_from_json(&json_text, &resolved.display_name),
+    }
+}
+
+async fn run_remote_apps_windows(
+    target: &str,
+    allow_loopback: bool,
+    config_dir: Option<&Path>,
+    format: OutputFormat,
+) -> Result<String, M2Error> {
+    let dir = resolve_effective_config_dir(config_dir)?;
+    let resolved = crate::m6_mvp::resolve_apps_connect_target(target, &dir)?;
+    let mut session =
+        connect_live_apps_session(&resolved, &dir, allow_loopback, false, false).await?;
+
+    session
+        .send_apps_envelope(vec![TlvField {
+            tag: TLV_APPS_REQ_WINDOWS,
+            flags: 0,
+            value: Vec::new(),
+        }])
+        .await?;
+
+    let payload =
+        recv_remote_apps_uni_payload(&mut session, StreamPreamble::CatalogLowPriority).await;
+    session.close();
+    let json_text = payload?;
+
+    match format {
+        OutputFormat::Json => Ok(ensure_trailing_newline(json_text)),
+        OutputFormat::Text => render_windows_text_from_json(&json_text),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_apps_launch(
+    mut session: ClientVideoSession,
+    resolved: &crate::m6_mvp::ResolvedConnectTarget,
+    app_id: &str,
+    render: RenderSinkChoice,
+    viewer_bin: Option<PathBuf>,
+    lang: crate::cli::ViewerLang,
+    input_mode: crate::cli::InputModeChoice,
+    project_id: Option<&str>,
+    policy: AppsLaunchPolicyChoice,
+    allow_loopback: bool,
+    format: OutputFormat,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<String, M2Error> {
+    let stream_requested = render != RenderSinkChoice::Headless;
+    let project_json = match project_id {
+        Some(pid) => json_quote(pid),
+        None => "null".to_string(),
+    };
+    let req_json = format!(
+        "{{\"app_id\":{},\"project_id\":{},\"policy\":{},\"stream\":{stream_requested}}}",
+        json_quote(app_id),
+        project_json,
+        json_quote(policy.as_str()),
+    );
+    session
+        .send_apps_envelope(vec![TlvField {
+            tag: TLV_APPS_REQ_LAUNCH,
+            flags: 0,
+            value: req_json.into_bytes(),
+        }])
+        .await?;
+
+    let ack_text =
+        match recv_remote_apps_uni_payload(&mut session, StreamPreamble::AppsControl).await {
+            Ok(text) => text,
+            Err(err) => {
+                session.close();
+                return Err(err);
+            }
+        };
+
+    let parsed_ack = parse_json(&ack_text)
+        .map_err(|err| M2Error::Cli(format!("invalid host launch ack JSON: {err}")))?;
+    let launched = parsed_ack
+        .get("launched")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if !launched {
+        let reason = parsed_ack
+            .get("error")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("host declined Seamless App launch");
+        session.close();
+        return Err(M2Error::Cli(reason.to_string()));
+    }
+
+    if !stream_requested {
+        session.close();
+        return match format {
+            OutputFormat::Json => Ok(ensure_trailing_newline(ack_text)),
+            OutputFormat::Text => render_launch_ack_text_from_json(&ack_text),
+        };
+    }
+
+    let ack_width = json_u32(parsed_ack.get("width"));
+    let ack_height = json_u32(parsed_ack.get("height"));
+    let override_dims = ack_width
+        .zip(ack_height)
+        .and_then(|(w, h)| VideoDimensions::new(w, h).ok());
+
+    let clipboard_task = if session.clipboard_enabled() {
+        match session.open_clipboard_channel().await {
+            Ok(channel) => {
+                let client_origin_id =
+                    u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x434C_4E54;
+                Some(tokio::spawn(async move {
+                    crate::runner::run_clipboard_sync_loop(channel, client_origin_id).await;
+                }))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let client_cli_cfg = ClientCliConfig {
+        connect: resolved.socket_addr,
+        allow_loopback,
+        fingerprint: resolved.pinned_fingerprint,
+        decoder: DecoderChoice::Auto,
+        render,
+        viewer_bin,
+        lang,
+        max_frames: 0,
+        preferred_width: 0,
+        preferred_height: 0,
+        enable_input: true,
+        input_mode,
+        idle_timeout_secs: DEFAULT_MAX_IDLE_TIMEOUT.as_secs(),
+        output_format: format,
+    };
+    let window_title = format!("{} - {}", resolved.display_name, sanitize_text(app_id));
+    let stream_res = crate::runner::run_connected_client_session_with_dims(
+        session,
+        &client_cli_cfg,
+        Some(&window_title),
+        "apps-launch",
+        override_dims,
+        shutdown,
+    )
+    .await;
+
+    if let Some(task) = clipboard_task {
+        task.abort();
+    }
+
+    let report = stream_res?;
+    if render == RenderSinkChoice::StdioPipe {
+        return Ok(String::new());
+    }
+    match format {
+        OutputFormat::Json => Ok(render_m2_report_json(&report)),
+        OutputFormat::Text => Ok(render_m2_report_text(&report)),
+    }
+}
+
+fn ensure_trailing_newline(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+fn json_u32(val: Option<&JsonValue>) -> Option<u32> {
+    match val {
+        Some(JsonValue::Number(raw)) => raw.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn render_catalog_text_from_json(json_text: &str, fallback_host: &str) -> Result<String, M2Error> {
+    let root = parse_json(json_text)
+        .map_err(|err| M2Error::Cli(format!("invalid remote catalog JSON: {err}")))?;
+    let apps = root
+        .get("apps")
+        .and_then(JsonValue::as_array)
+        .unwrap_or(&[]);
+    let host_name = apps
+        .first()
+        .and_then(|item| item.get("host_name"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or(fallback_host);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Quickmote Seamless Apps Catalog ({} apps on {})",
+        apps.len(),
+        sanitize_text(host_name)
+    );
+    for item in apps {
+        let name = item.get("name").and_then(JsonValue::as_str).unwrap_or("");
+        let app_id = item.get("app_id").and_then(JsonValue::as_str).unwrap_or("");
+        let os_kind = item
+            .get("os_kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("unknown");
+        let _ = writeln!(
+            out,
+            "  - {} ({}) [os={}]",
+            sanitize_text(name),
+            sanitize_text(app_id),
+            sanitize_text(os_kind)
+        );
+    }
+    Ok(out)
+}
+
+fn render_windows_text_from_json(json_text: &str) -> Result<String, M2Error> {
+    let root = parse_json(json_text)
+        .map_err(|err| M2Error::Cli(format!("invalid remote windows JSON: {err}")))?;
+    let host_id = root
+        .get("host_device_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("remote");
+    let count = root
+        .get("windows")
+        .and_then(JsonValue::as_array)
+        .map_or(0, <[JsonValue]>::len);
+    let notice_status = root
+        .get("notice")
+        .and_then(|n| n.get("status"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown");
+    let notice_en = root
+        .get("notice")
+        .and_then(|n| n.get("en"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    Ok(format!(
+        "Quickmote Seamless Apps Windows (host={}): {count} live windows [{}]\n  {}\n",
+        sanitize_text(host_id),
+        sanitize_text(notice_status),
+        sanitize_text(notice_en)
+    ))
+}
+
+fn render_launch_ack_text_from_json(json_text: &str) -> Result<String, M2Error> {
+    let root = parse_json(json_text)
+        .map_err(|err| M2Error::Cli(format!("invalid remote launch ack JSON: {err}")))?;
+    let app_id = root.get("app_id").and_then(JsonValue::as_str).unwrap_or("");
+    let host_id = root
+        .get("host_device_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("remote");
+    let streaming = root
+        .get("streaming")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    Ok(format!(
+        "Launched `{}` on `{}` (streaming={streaming})\n",
+        sanitize_text(app_id),
+        sanitize_text(host_id)
+    ))
+}
+
+/// Renders a list of discovered [`AppEntry`] items into the canonical Seamless Apps catalog JSON.
+pub(crate) fn render_catalog_json(
+    entries: &[&AppEntry],
+    host_name: &str,
+    matrix: &HostCapabilityMatrix,
+) -> String {
+    let os_kind_str = os_family_short_str(matrix.os_family);
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
+    if entries.is_empty() {
+        out.push_str("  \"apps\": [],\n");
+    } else {
+        out.push_str("  \"apps\": [\n");
+        for (idx, entry) in entries.iter().enumerate() {
+            write_catalog_entry_json(&mut out, entry, host_name, os_kind_str);
+            if idx + 1 < entries.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ],\n");
+    }
+    out.push_str("  \"capabilities\": ");
+    write_capabilities_object_json(&mut out, matrix, "  ");
+    out.push_str("\n}\n");
+    out
+}
+
+/// Renders the canonical Seamless Apps windows JSON for `host_device_id`.
+pub(crate) fn render_windows_json(host_device_id: &str, matrix: &HostCapabilityMatrix) -> String {
+    let (notice_status, notice_en, notice_pl) = windows_notice_for_matrix(matrix);
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
+    let _ = writeln!(out, "  \"host_device_id\": {},", json_quote(host_device_id));
+    out.push_str("  \"windows\": [],\n");
+    out.push_str("  \"notice\": {\n");
+    let _ = writeln!(out, "    \"status\": {},", json_quote(notice_status));
+    let _ = writeln!(out, "    \"en\": {},", json_quote(notice_en));
+    let _ = writeln!(out, "    \"pl\": {}", json_quote(notice_pl));
+    out.push_str("  },\n");
+    out.push_str("  \"capabilities\": ");
+    write_capabilities_object_json(&mut out, matrix, "  ");
+    out.push_str("\n}\n");
+    out
+}
+
+/// Renders the host-side JSON acknowledgement sent over `StreamPreamble::AppsControl` in reply
+/// to `TLV_APPS_REQ_LAUNCH`.
+pub(crate) fn render_launch_ack_json(
+    app_id: &str,
+    host_device_id: &str,
+    host_name: &str,
+    policy: &str,
+    project_id: Option<&str>,
+    streaming: bool,
+    video_dims: Option<(u32, u32, u32)>,
+) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
+    out.push_str("  \"launched\": true,\n");
+    let _ = writeln!(out, "  \"app_id\": {},", json_quote(app_id));
+    let _ = writeln!(out, "  \"streaming\": {streaming},");
+    let _ = writeln!(out, "  \"host_device_id\": {},", json_quote(host_device_id));
+    let _ = writeln!(out, "  \"host_name\": {},", json_quote(host_name));
+    let _ = writeln!(out, "  \"policy\": {},", json_quote(policy));
+    match project_id {
+        Some(pid) => {
+            let _ = writeln!(out, "  \"project_id\": {},", json_quote(pid));
+        }
+        None => out.push_str("  \"project_id\": null,\n"),
+    }
+    if let Some((w, h, fps)) = video_dims {
+        let _ = writeln!(out, "  \"width\": {w},");
+        let _ = writeln!(out, "  \"height\": {h},");
+        let _ = writeln!(out, "  \"fps\": {fps},");
+    }
+    out.push_str("  \"authorized\": true\n");
+    out.push_str("}\n");
+    out
+}
+
+const fn windows_notice_for_matrix(
+    matrix: &HostCapabilityMatrix,
+) -> (&'static str, &'static str, &'static str) {
+    match matrix.os_family {
+        HostOsFamily::MacOs if !matrix.apps_host_supported() => (
+            "limited",
+            "Seamless Apps window enumeration requires macOS 14.2 or newer (Desktop hosting remains available on macOS 13.0+).",
+            "Wykrywanie okien Seamless Apps wymaga systemu macOS 14.2 lub nowszego (pulpit zdalny działa od macOS 13.0+).",
+        ),
+        HostOsFamily::MacOs => (
+            "supported-shared-mirror",
+            "macOS 14.2+ supports ScreenCaptureKit per-window capture on the shared Aqua desktop seat.",
+            "System macOS 14.2+ obsługuje przechwytywanie pojedynczych okien ScreenCaptureKit na współdzielonej sesji Aqua.",
+        ),
+        HostOsFamily::LinuxWayland => (
+            "DONE-LIMITED",
+            "Ubuntu GNOME Wayland physical-window enumeration is DONE-LIMITED without compositor migration; independent nested Wayland session windows are fully supported.",
+            "Wykrywanie fizycznych okien na Ubuntu GNOME Wayland ma status DONE-LIMITED bez migracji między kompozytorami; okna w niezależnych sesjach Wayland są w pełni obsługiwane.",
+        ),
+        HostOsFamily::WindowsPlanned => (
+            "unsupported",
+            "Windows Seamless Apps window enumeration adapter is planned and not yet available.",
+            "Adapter wykrywania okien Windows Seamless Apps jest planowany i nie jest jeszcze dostępny.",
+        ),
+    }
+}
+
 fn run_apps_catalog(
     target: Option<&str>,
     search: Option<&str>,
@@ -876,28 +1846,7 @@ fn run_apps_catalog(
     let os_kind_str = os_family_short_str(matrix.os_family);
 
     match format {
-        OutputFormat::Json => {
-            let mut out = String::new();
-            out.push_str("{\n");
-            let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
-            if entries.is_empty() {
-                out.push_str("  \"apps\": [],\n");
-            } else {
-                out.push_str("  \"apps\": [\n");
-                for (idx, entry) in entries.iter().enumerate() {
-                    write_catalog_entry_json(&mut out, entry, &host_name, os_kind_str);
-                    if idx + 1 < entries.len() {
-                        out.push(',');
-                    }
-                    out.push('\n');
-                }
-                out.push_str("  ],\n");
-            }
-            out.push_str("  \"capabilities\": ");
-            write_capabilities_object_json(&mut out, &matrix, "  ");
-            out.push_str("\n}\n");
-            Ok(out)
-        }
+        OutputFormat::Json => Ok(render_catalog_json(&entries, &host_name, &matrix)),
         OutputFormat::Text => {
             let mut out = String::new();
             let _ = writeln!(
@@ -928,51 +1877,10 @@ fn run_apps_windows(
     let matrix = detect_host_capability_matrix();
     let dir = resolve_effective_config_dir(config_dir)?;
     let (host_device_id, _) = resolve_catalog_host_identity(&dir, target);
-
-    let (notice_status, notice_en, notice_pl) = match matrix.os_family {
-        HostOsFamily::MacOs if !matrix.apps_host_supported() => (
-            "limited",
-            "Seamless Apps window enumeration requires macOS 14.2 or newer (Desktop hosting remains available on macOS 13.0+).",
-            "Wykrywanie okien Seamless Apps wymaga systemu macOS 14.2 lub nowszego (pulpit zdalny działa od macOS 13.0+).",
-        ),
-        HostOsFamily::MacOs => (
-            "supported-shared-mirror",
-            "macOS 14.2+ supports ScreenCaptureKit per-window capture on the shared Aqua desktop seat.",
-            "System macOS 14.2+ obsługuje przechwytywanie pojedynczych okien ScreenCaptureKit na współdzielonej sesji Aqua.",
-        ),
-        HostOsFamily::LinuxWayland => (
-            "DONE-LIMITED",
-            "Ubuntu GNOME Wayland physical-window enumeration is DONE-LIMITED without compositor migration; independent nested Wayland session windows are fully supported.",
-            "Wykrywanie fizycznych okien na Ubuntu GNOME Wayland ma status DONE-LIMITED bez migracji między kompozytorami; okna w niezależnych sesjach Wayland są w pełni obsługiwane.",
-        ),
-        HostOsFamily::WindowsPlanned => (
-            "unsupported",
-            "Windows Seamless Apps window enumeration adapter is planned and not yet available.",
-            "Adapter wykrywania okien Windows Seamless Apps jest planowany i nie jest jeszcze dostępny.",
-        ),
-    };
+    let (notice_status, notice_en, _) = windows_notice_for_matrix(&matrix);
 
     match format {
-        OutputFormat::Json => {
-            let mut out = String::new();
-            out.push_str("{\n");
-            let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
-            let _ = writeln!(
-                out,
-                "  \"host_device_id\": {},",
-                json_quote(&host_device_id)
-            );
-            out.push_str("  \"windows\": [],\n");
-            out.push_str("  \"notice\": {\n");
-            let _ = writeln!(out, "    \"status\": {},", json_quote(notice_status));
-            let _ = writeln!(out, "    \"en\": {},", json_quote(notice_en));
-            let _ = writeln!(out, "    \"pl\": {}", json_quote(notice_pl));
-            out.push_str("  },\n");
-            out.push_str("  \"capabilities\": ");
-            write_capabilities_object_json(&mut out, &matrix, "  ");
-            out.push_str("\n}\n");
-            Ok(out)
-        }
+        OutputFormat::Json => Ok(render_windows_json(&host_device_id, &matrix)),
         OutputFormat::Text => Ok(format!(
             "Quickmote Seamless Apps Windows (host={}): 0 live windows [{}]\n  {}\n",
             sanitize_text(&host_device_id),

@@ -101,6 +101,239 @@ public struct CatalogAppEntry: Codable, Equatable, Identifiable, Hashable, Senda
         case launchPolicy = "launch_policy"
         case pinOrder = "pin_order"
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        appId = try container.decode(String.self, forKey: .appId)
+        name = try container.decode(String.self, forKey: .name)
+        hostDeviceId = try container.decodeIfPresent(String.self, forKey: .hostDeviceId) ?? ""
+        hostName = try container.decodeIfPresent(String.self, forKey: .hostName) ?? ""
+        osKind = try container.decodeIfPresent(String.self, forKey: .osKind) ?? ""
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        running = try container.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        recent = try container.decodeIfPresent(Bool.self, forKey: .recent) ?? false
+        hidden = try container.decodeIfPresent(Bool.self, forKey: .hidden) ?? false
+        manual = try container.decodeIfPresent(Bool.self, forKey: .manual) ?? false
+        groupIds = try container.decodeIfPresent([String].self, forKey: .groupIds) ?? []
+        launchPolicy = try container.decodeIfPresent(String.self, forKey: .launchPolicy) ?? "allowed"
+        pinOrder = try container.decodeIfPresent(Int.self, forKey: .pinOrder)
+    }
+}
+
+/// Capability support object emitted in `quickmote-cli apps catalog --json`.
+public struct CapabilitySupportStatus: Codable, Equatable, Sendable {
+    public let status: String
+    public let helper: String?
+    public let reasonEn: String?
+    public let reasonPl: String?
+
+    public var isSupported: Bool {
+        status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "supported"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case helper
+        case reasonEn = "reason_en"
+        case reasonPl = "reason_pl"
+    }
+}
+
+/// Raw capabilities object emitted inside `quickmote-cli apps catalog --json`.
+public struct RawCatalogCapabilities: Decodable, Equatable, Sendable {
+    public let osFamily: String?
+    public let osKind: String?
+    public let osVersion: String?
+    public let appsHostSupported: Bool?
+    public let desktopHostSupported: Bool?
+    public let defaultSessionOwnership: String?
+    public let protocolVersion: Int?
+    public let independentSessions: CapabilitySupportStatus?
+    public let independentSessionsSupported: Bool?
+    public let existingWindowEnumerate: CapabilitySupportStatus?
+    public let existingWindowEnumerateSupported: Bool?
+    public let missingPermissions: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case osFamily = "os_family"
+        case osKind = "os_kind"
+        case osVersion = "os_version"
+        case appsHostSupported = "apps_host_supported"
+        case desktopHostSupported = "desktop_host_supported"
+        case defaultSessionOwnership = "default_session_ownership"
+        case protocolVersion = "protocol_version"
+        case independentSessions = "independent_sessions"
+        case independentSessionsSupported = "independent_sessions_supported"
+        case existingWindowEnumerate = "existing_window_enumerate"
+        case existingWindowEnumerateSupported = "existing_window_enumerate_supported"
+        case missingPermissions = "missing_permissions"
+    }
+
+    func normalizedOsKind() -> String? {
+        if let kind = osKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !kind.isEmpty {
+            return kind
+        }
+        guard let family = osFamily?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !family.isEmpty else {
+            return nil
+        }
+        if family.hasPrefix("linux") { return "linux" }
+        if family.hasPrefix("macos") { return "macos" }
+        if family.hasPrefix("windows") { return "windows" }
+        return family
+    }
+
+    func toHostCapabilitiesSummary() -> HostCapabilitiesSummary {
+        let resolvedOsKind = normalizedOsKind()
+        let appsHost = appsHostSupported ?? true
+        let desktopHost = desktopHostSupported ?? true
+        let indepSupported: Bool
+        if let explicit = independentSessionsSupported {
+            indepSupported = explicit
+        } else if let status = independentSessions {
+            indepSupported = status.isSupported
+        } else if let ownership = defaultSessionOwnership?.lowercased() {
+            indepSupported = (ownership == "independent")
+        } else {
+            indepSupported = true
+        }
+        let existingEnumSupported: Bool
+        if let explicit = existingWindowEnumerateSupported {
+            existingEnumSupported = explicit
+        } else if let status = existingWindowEnumerate {
+            existingEnumSupported = status.isSupported
+        } else {
+            existingEnumSupported = true
+        }
+        let macOsApps = (resolvedOsKind == "macos") ? appsHost : true
+        return HostCapabilitiesSummary(
+            desktopSupported: desktopHost,
+            appsSupported: appsHost,
+            protocolVersion: protocolVersion ?? 2,
+            independentSessionsLimited: !indepSupported,
+            macOsAppsHostSupported: macOsApps,
+            osKind: resolvedOsKind,
+            osVersion: osVersion,
+            missingPermissions: missingPermissions ?? [],
+            appsHostSupported: appsHost,
+            independentSessionsSupported: indepSupported,
+            existingWindowEnumerateSupported: existingEnumSupported
+        )
+    }
+}
+
+/// Top-level JSON response emitted by `quickmote-cli apps catalog --json`.
+public struct CatalogAppsResponse: Decodable, Equatable, Sendable {
+    public let schemaVersion: Int?
+    public let apps: [CatalogAppEntry]
+    public let capabilities: RawCatalogCapabilities?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case apps
+        case capabilities
+    }
+}
+
+/// Parsed output of `CatalogResponseParser.parse(data:fallbackHostId:fallbackHostName:)`.
+public struct ParsedCatalogResult: Equatable, Sendable {
+    public let apps: [CatalogAppEntry]
+    public let capabilities: HostCapabilitiesSummary?
+
+    public init(apps: [CatalogAppEntry], capabilities: HostCapabilitiesSummary?) {
+        self.apps = apps
+        self.capabilities = capabilities
+    }
+}
+
+/// Pure parser for `quickmote-cli apps catalog --json` payloads.
+public enum CatalogResponseParser {
+    public static func parse(
+        data: Data,
+        fallbackHostId: String,
+        fallbackHostName: String
+    ) throws -> ParsedCatalogResult {
+        let decoded = try JSONDecoder().decode(CatalogAppsResponse.self, from: data)
+        let caps = decoded.capabilities?.toHostCapabilitiesSummary()
+        let fallbackOs = caps?.osKind ?? "unknown"
+
+        let normalizedApps = decoded.apps.map { entry -> CatalogAppEntry in
+            let rawHostId = entry.hostDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedHostId = (rawHostId.isEmpty || (rawHostId == "local" && !fallbackHostId.isEmpty))
+                ? fallbackHostId
+                : rawHostId
+            let rawHostName = entry.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedHostName = rawHostName.isEmpty ? fallbackHostName : rawHostName
+            let rawOs = entry.osKind.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedOs = rawOs.isEmpty ? fallbackOs : rawOs
+
+            if resolvedHostId == entry.hostDeviceId
+                && resolvedHostName == entry.hostName
+                && resolvedOs == entry.osKind
+            {
+                return entry
+            }
+            return CatalogAppEntry(
+                appId: entry.appId,
+                name: entry.name,
+                hostDeviceId: resolvedHostId,
+                hostName: resolvedHostName,
+                osKind: resolvedOs,
+                pinned: entry.pinned,
+                running: entry.running,
+                recent: entry.recent,
+                hidden: entry.hidden,
+                manual: entry.manual,
+                groupIds: entry.groupIds,
+                launchPolicy: entry.launchPolicy,
+                pinOrder: entry.pinOrder
+            )
+        }
+
+        return ParsedCatalogResult(apps: normalizedApps, capabilities: caps)
+    }
+}
+
+/// Maps raw CLI catalog/launch errors into clear, actionable EN/PL user notices.
+public enum CatalogNoticeFormatter {
+    public static func format(errorMessage: String, language: AppLanguage) -> String {
+        let strings = AppStrings.forLanguage(language)
+        let trimmed = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        if lower.contains("unauthorized")
+            || lower.contains("permission")
+            || lower.contains("denied")
+            || lower.contains("forbidden")
+            || lower.contains("preset")
+            || lower.contains("capability")
+            || lower.contains("not permitted")
+        {
+            return strings.catalogPermissionDeniedNotice
+        }
+
+        if lower.contains("protocol")
+            || lower.contains("unsupported")
+            || lower.contains("older")
+            || lower.contains("version")
+            || lower.contains("unimplemented")
+            || lower.contains("unknown request")
+            || lower.contains("unknown command")
+        {
+            return strings.catalogOlderPeerNotice
+        }
+
+        if lower.contains("refused")
+            || lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("unreachable")
+            || lower.contains("no route")
+            || lower.contains("offline")
+        {
+            return strings.catalogUnreachableNotice
+        }
+
+        return trimmed.isEmpty ? strings.catalogUnreachableNotice : trimmed
+    }
 }
 
 /// Catalog sub-view selector inside the Apps tab.
@@ -278,6 +511,39 @@ public enum CatalogFilterEngine {
         }
         entries[idx].hidden = hidden
     }
+
+    /// Replaces catalog entries for `forHostId` while preserving user-local `pinned`, `pinOrder`,
+    /// and `hidden` state on matching `(hostDeviceId, appId)` pairs.
+    public static func mergeRemoteCatalog(
+        existing: [CatalogAppEntry],
+        incoming: [CatalogAppEntry],
+        forHostId hostId: String
+    ) -> [CatalogAppEntry] {
+        var priorByKey: [String: CatalogAppEntry] = [:]
+        var retained: [CatalogAppEntry] = []
+        retained.reserveCapacity(existing.count + incoming.count)
+
+        for entry in existing {
+            if entry.hostDeviceId == hostId {
+                priorByKey[entry.id] = entry
+            } else {
+                retained.append(entry)
+            }
+        }
+
+        for var item in incoming {
+            let effectiveHostId = item.hostDeviceId.isEmpty ? hostId : item.hostDeviceId
+            let lookupKey = "\(effectiveHostId)::\(item.appId)"
+            if let prior = priorByKey[lookupKey] {
+                item.pinned = prior.pinned
+                item.pinOrder = prior.pinOrder
+                item.hidden = prior.hidden
+            }
+            retained.append(item)
+        }
+
+        return retained
+    }
 }
 
 /// Six guided permission presets presented during pairing and device access editing.
@@ -365,6 +631,9 @@ public struct HostCapabilitiesSummary: Codable, Equatable, Sendable {
     public let osKind: String?
     public let osVersion: String?
     public let missingPermissions: [String]
+    public let appsHostSupported: Bool
+    public let independentSessionsSupported: Bool
+    public let existingWindowEnumerateSupported: Bool
 
     public init(
         desktopSupported: Bool = true,
@@ -374,7 +643,10 @@ public struct HostCapabilitiesSummary: Codable, Equatable, Sendable {
         macOsAppsHostSupported: Bool = true,
         osKind: String? = nil,
         osVersion: String? = nil,
-        missingPermissions: [String] = []
+        missingPermissions: [String] = [],
+        appsHostSupported: Bool? = nil,
+        independentSessionsSupported: Bool? = nil,
+        existingWindowEnumerateSupported: Bool = true
     ) {
         self.desktopSupported = desktopSupported
         self.appsSupported = appsSupported
@@ -384,6 +656,9 @@ public struct HostCapabilitiesSummary: Codable, Equatable, Sendable {
         self.osKind = osKind
         self.osVersion = osVersion
         self.missingPermissions = missingPermissions
+        self.appsHostSupported = appsHostSupported ?? appsSupported
+        self.independentSessionsSupported = independentSessionsSupported ?? !independentSessionsLimited
+        self.existingWindowEnumerateSupported = existingWindowEnumerateSupported
     }
 
     enum CodingKeys: String, CodingKey {
@@ -395,6 +670,24 @@ public struct HostCapabilitiesSummary: Codable, Equatable, Sendable {
         case osKind = "os_kind"
         case osVersion = "os_version"
         case missingPermissions = "missing_permissions"
+        case appsHostSupported = "apps_host_supported"
+        case independentSessionsSupported = "independent_sessions_supported"
+        case existingWindowEnumerateSupported = "existing_window_enumerate_supported"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        desktopSupported = try container.decodeIfPresent(Bool.self, forKey: .desktopSupported) ?? true
+        appsSupported = try container.decodeIfPresent(Bool.self, forKey: .appsSupported) ?? true
+        protocolVersion = try container.decodeIfPresent(Int.self, forKey: .protocolVersion) ?? 2
+        independentSessionsLimited = try container.decodeIfPresent(Bool.self, forKey: .independentSessionsLimited) ?? false
+        macOsAppsHostSupported = try container.decodeIfPresent(Bool.self, forKey: .macOsAppsHostSupported) ?? true
+        osKind = try container.decodeIfPresent(String.self, forKey: .osKind)
+        osVersion = try container.decodeIfPresent(String.self, forKey: .osVersion)
+        missingPermissions = try container.decodeIfPresent([String].self, forKey: .missingPermissions) ?? []
+        appsHostSupported = try container.decodeIfPresent(Bool.self, forKey: .appsHostSupported) ?? appsSupported
+        independentSessionsSupported = try container.decodeIfPresent(Bool.self, forKey: .independentSessionsSupported) ?? !independentSessionsLimited
+        existingWindowEnumerateSupported = try container.decodeIfPresent(Bool.self, forKey: .existingWindowEnumerateSupported) ?? true
     }
 }
 

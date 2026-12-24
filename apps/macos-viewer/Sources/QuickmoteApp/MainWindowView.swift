@@ -37,6 +37,7 @@ struct MainWindowView: View {
     @State private var catalogHostFilter: String = ""
     @State private var catalogOsFilter: String = ""
     @State private var didPickInitialCatalogView: Bool = false
+    @State private var previousCatalogCount: Int = 0
 
     private var s: AppStrings { store.strings }
 
@@ -61,6 +62,16 @@ struct MainWindowView: View {
         .foregroundStyle(Desktop.ink)
         .tint(Desktop.primary)
         .frame(minWidth: 860, minHeight: 600)
+        .onChange(of: selectedTab) { newTab in
+            if newTab == .apps {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
+        .onChange(of: store.devices.count) { newCount in
+            if selectedTab == .apps && newCount > 0 && store.catalogApps.isEmpty && !store.isLoadingCatalog {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
         .alert(store.setup.share, isPresented: $confirmSharing) {
             Button(s.cancel, role: .cancel) {}
             Button(store.setup.invite) {
@@ -386,15 +397,25 @@ struct MainWindowView: View {
                 .font(.system(size: 26, weight: .bold))
             Spacer()
             if selectedTab != .settings {
-                Button { store.refreshAll() } label: {
-                    if store.isRefreshing {
+                let busy = store.isRefreshing || (selectedTab == .apps && store.isLoadingCatalog)
+                Button {
+                    if selectedTab == .apps {
+                        store.refreshAll(
+                            alsoRefreshCatalog: true,
+                            catalogTargetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter
+                        )
+                    } else {
+                        store.refreshAll()
+                    }
+                } label: {
+                    if busy {
                         ProgressView().controlSize(.small).frame(width: 32)
                     } else {
                         Image(systemName: "arrow.clockwise").font(.system(size: 16)).frame(width: 32)
                     }
                 }
                 .buttonStyle(DesktopButton(.icon))
-                .disabled(store.isRefreshing)
+                .disabled(busy)
                 .keyboardShortcut("r")
                 .accessibilityLabel(s.refreshAction)
                 .help(s.refreshAction)
@@ -514,6 +535,7 @@ struct MainWindowView: View {
                                     for: store.catalogApps.filter { $0.hostDeviceId == device.deviceId }
                                 )
                                 selectedTab = .apps
+                                store.refreshCatalog(targetDeviceId: device.deviceId)
                             },
                             onShowDetails: { detailsDevice = device },
                             onPair: { pairingTargetDevice = device },
@@ -562,6 +584,21 @@ struct MainWindowView: View {
         let filteredApps = CatalogFilterEngine.filter(store.catalogApps, query: query)
         let uniqueHosts = Array(Set(store.catalogApps.map { "\($0.hostDeviceId)||\($0.hostName)" })).sorted()
         let uniqueOs = Array(Set(store.catalogApps.map(\.osKind))).sorted()
+        let hostOptions: [(value: String, label: String)] = [(value: "", label: s.catalogAllHosts)] + uniqueHosts.compactMap { compound in
+            let parts = compound.components(separatedBy: "||")
+            guard parts.count == 2 else { return nil }
+            return (value: parts[0], label: parts[1])
+        }
+        let osOptions: [(value: String, label: String)] = [(value: "", label: s.catalogAllOs)] + uniqueOs.map { os in
+            (value: os, label: os.capitalized)
+        }
+        let visibleNotices: [(deviceId: String, deviceName: String, message: String)] = store.catalogNoticesByDeviceId
+            .filter { catalogHostFilter.isEmpty || $0.key == catalogHostFilter }
+            .sorted { $0.key < $1.key }
+            .map { deviceId, message in
+                let name = store.devices.first(where: { $0.deviceId == deviceId })?.name ?? deviceId
+                return (deviceId: deviceId, deviceName: name, message: message)
+            }
 
         return VStack(spacing: 14) {
             // Sub-view tabs (Pinned / Running / Recent / All) + List/Grid layout toggle
@@ -572,9 +609,9 @@ struct MainWindowView: View {
                 ) { idx in
                     catalogView = CatalogViewFilter.allCases[idx]
                 }
-                .frame(maxWidth: 380, minHeight: 34, maxHeight: 34)
+                .frame(minWidth: store.settings.language == .pl ? 430 : 350, maxWidth: 450, minHeight: 34, maxHeight: 34)
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 DesktopChoice(
                     labels: [s.catalogListLayout, s.catalogGridLayout],
@@ -582,7 +619,7 @@ struct MainWindowView: View {
                 ) { idx in
                     catalogLayout = idx == 0 ? .list : .grid
                 }
-                .frame(width: 140, height: 34)
+                .frame(width: 128, height: 34)
             }
             .padding(.horizontal, 28)
 
@@ -604,49 +641,90 @@ struct MainWindowView: View {
                 .frame(height: 34)
                 .desktopPanel(radius: 9)
 
-                Picker(s.catalogAllHosts, selection: $catalogHostFilter) {
-                    Text(s.catalogAllHosts).tag("")
-                    ForEach(uniqueHosts, id: \.self) { compound in
-                        let parts = compound.components(separatedBy: "||")
-                        if parts.count == 2 {
-                            Text(parts[1]).tag(parts[0])
-                        }
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 160)
+                DesktopDropdown(
+                    title: s.catalogAllHosts,
+                    selection: $catalogHostFilter,
+                    options: hostOptions
+                )
 
-                Picker(s.catalogAllOs, selection: $catalogOsFilter) {
-                    Text(s.catalogAllOs).tag("")
-                    ForEach(uniqueOs, id: \.self) { os in
-                        Text(os.capitalized).tag(os)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 120)
+                DesktopDropdown(
+                    title: s.catalogAllOs,
+                    selection: $catalogOsFilter,
+                    options: osOptions
+                )
             }
             .padding(.horizontal, 28)
 
+            if store.isLoadingCatalog {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(s.catalogLoadingLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Desktop.muted)
+                    Spacer()
+                }
+                .padding(.horizontal, 28)
+            }
+
+            if !visibleNotices.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(visibleNotices, id: \.deviceId) { item in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.deviceName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(item.message)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Desktop.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if let device = store.devices.first(where: { $0.deviceId == item.deviceId && $0.paired }) {
+                                Button(s.permissions) {
+                                    editingPermissionsDevice = device
+                                }
+                                .buttonStyle(DesktopButton(.secondary))
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(Color.orange.opacity(0.3))
+                        )
+                    }
+                }
+                .padding(.horizontal, 28)
+            }
+
             if filteredApps.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(.system(size: 32))
-                        .foregroundStyle(Desktop.muted)
-                    Text(s.catalogEmptyTitle)
-                        .font(.system(size: 18, weight: .bold))
-                    Text(s.catalogEmptySubtitle)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Desktop.muted)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 380)
-                    if catalogView != .all || !catalogSearch.isEmpty || !catalogHostFilter.isEmpty || !catalogOsFilter.isEmpty {
-                        Button(s.catalogChooseAppPrompt) {
-                            catalogView = .all
-                            catalogSearch = ""
-                            catalogHostFilter = ""
-                            catalogOsFilter = ""
+                    if store.isLoadingCatalog {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 32))
+                            .foregroundStyle(Desktop.muted)
+                        Text(s.catalogEmptyTitle)
+                            .font(.system(size: 18, weight: .bold))
+                        Text(s.catalogEmptySubtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Desktop.muted)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 380)
+                        if catalogView != .all || !catalogSearch.isEmpty || !catalogHostFilter.isEmpty || !catalogOsFilter.isEmpty {
+                            Button(s.catalogChooseAppPrompt) {
+                                catalogView = .all
+                                catalogSearch = ""
+                                catalogHostFilter = ""
+                                catalogOsFilter = ""
+                            }
+                            .buttonStyle(DesktopButton(.secondary))
                         }
-                        .buttonStyle(DesktopButton(.secondary))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -680,9 +758,23 @@ struct MainWindowView: View {
             }
         }
         .onAppear {
+            previousCatalogCount = store.catalogApps.count
             if !didPickInitialCatalogView {
                 didPickInitialCatalogView = true
                 catalogView = CatalogFilterEngine.recommendedInitialView(for: store.catalogApps)
+            }
+            if !store.isLoadingCatalog {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
+        .onChange(of: store.catalogApps.count) { newCount in
+            let transitionedFromEmpty = previousCatalogCount == 0 && newCount > 0
+            previousCatalogCount = newCount
+            if transitionedFromEmpty && catalogView == .pinned {
+                let hasPinned = store.catalogApps.contains { $0.isAccessible && !$0.hidden && $0.pinned }
+                if !hasPinned {
+                    catalogView = .all
+                }
             }
         }
     }
@@ -886,6 +978,7 @@ struct MainWindowView: View {
                     detailsDevice = nil
                     catalogHostFilter = device.deviceId
                     selectedTab = .apps
+                    store.refreshCatalog(targetDeviceId: device.deviceId)
                 }
                 .buttonStyle(DesktopButton(.secondary))
                 .disabled(!device.paired || !device.online)

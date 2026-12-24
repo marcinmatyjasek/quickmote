@@ -114,6 +114,7 @@ fn cli_parses_apps_and_access_subcommands_and_aliases() {
         "--search",
         "term",
         "--no-running",
+        "--allow-loopback",
         "--config-dir",
         "/tmp/qm-cfg",
         "--json",
@@ -129,17 +130,30 @@ fn cli_parses_apps_and_access_subcommands_and_aliases() {
                         target: Some(ref t),
                         search: Some(ref q),
                         include_running: false,
+                        allow_loopback: true,
                     } if t == "dev-mac" && q == "term"
                 )
     ));
 
     // apps windows
-    let win =
-        parse_args(&s(&["apps", "windows", "dev-linux", "--json"])).expect("parse apps windows");
+    let win = parse_args(&s(&[
+        "apps",
+        "windows",
+        "dev-linux",
+        "--allow-loopback",
+        "--json",
+    ]))
+    .expect("parse apps windows");
     assert!(matches!(
         win,
         CliAction::Apps(ref cfg)
-            if matches!(cfg.action, AppsAction::Windows { target: Some(ref t) } if t == "dev-linux")
+            if matches!(
+                cfg.action,
+                AppsAction::Windows {
+                    target: Some(ref t),
+                    allow_loopback: true,
+                } if t == "dev-linux"
+            )
     ));
 
     // apps launch (including --viewer-bin from Linux UI builder)
@@ -1158,4 +1172,477 @@ async fn live_host_serve_cuts_off_revoked_peer_under_100ms() {
 
     // Sanity check address helper so clippy doesn't warn on unused imports
     let _ = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+}
+
+struct ChildProcessGuard {
+    child: std::process::Child,
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_grant() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    let cli_bin = env!("CARGO_BIN_EXE_quickmote-cli");
+    let tmp = TempDirGuard::new("live-quic-apps-e2e");
+    let host_dir = tmp.path.join("host");
+    let client_dir = tmp.path.join("client");
+    fs::create_dir_all(&host_dir).expect("create host dir");
+    fs::create_dir_all(&client_dir).expect("create client dir");
+
+    let host_dir_str = host_dir.to_str().expect("utf8 host dir").to_string();
+    let client_dir_str = client_dir.to_str().expect("utf8 client dir").to_string();
+
+    // Spawn real `quickmote-cli host --serve` on ephemeral loopback port.
+    let mut child = Command::new(cli_bin)
+        .args([
+            "host",
+            "--serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--require-trust",
+            "--allow-loopback",
+            "--source",
+            "synthetic",
+            "--encoder",
+            "fake",
+            "--input",
+            "fake",
+            "--config-dir",
+            &host_dir_str,
+            "--json",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quickmote-cli host --serve");
+
+    let stderr = child.stderr.take().expect("host stderr piped");
+    let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stderr_collector = Arc::clone(&stderr_lines);
+    let _reader_thread = std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(mut guard) = stderr_collector.lock() {
+                guard.push(line);
+            }
+        }
+    });
+    let _host_guard = ChildProcessGuard { child };
+
+    // Wait for `QUICKMOTE_HOST_EVENT ready port=<P> fingerprint=<FP>` on host stderr.
+    let mut ready_port: Option<u16> = None;
+    let ready_deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < ready_deadline {
+        if let Ok(guard) = stderr_lines.lock() {
+            for line in guard.iter() {
+                if let Some(rest) = line.strip_prefix("QUICKMOTE_HOST_EVENT ready ") {
+                    for part in rest.split_whitespace() {
+                        if let Some(p) = part.strip_prefix("port=") {
+                            if let Ok(parsed) = p.parse::<u16>() {
+                                ready_port = Some(parsed);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ready_port.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let host_port = ready_port.expect("host must emit QUICKMOTE_HOST_EVENT ready with port");
+    let host_addr = format!("127.0.0.1:{host_port}");
+
+    // Pair client normally with the live host via `pair` + `pair --remote`.
+    let pair_gen_out = Command::new(cli_bin)
+        .args([
+            "pair",
+            "--name",
+            "E2E Host",
+            "--addr",
+            &host_addr,
+            "--config-dir",
+            &host_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run host pair generate");
+    assert!(
+        pair_gen_out.status.success(),
+        "host pair generate failed: {}",
+        String::from_utf8_lossy(&pair_gen_out.stderr)
+    );
+    let pair_gen_json =
+        parse_json(&String::from_utf8_lossy(&pair_gen_out.stdout)).expect("valid pair gen JSON");
+    let pair_code = pair_gen_json
+        .get("code")
+        .and_then(JsonValue::as_str)
+        .expect("pair code")
+        .to_string();
+
+    let pair_remote_out = Command::new(cli_bin)
+        .args([
+            "pair",
+            "--remote",
+            &host_addr,
+            "--code",
+            &pair_code,
+            "--name",
+            "E2E Client",
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run client pair --remote");
+    assert!(
+        pair_remote_out.status.success(),
+        "client pair --remote failed: {}",
+        String::from_utf8_lossy(&pair_remote_out.stderr)
+    );
+    let pair_remote_json = parse_json(&String::from_utf8_lossy(&pair_remote_out.stdout))
+        .expect("valid pair --remote JSON");
+    let host_id = pair_remote_json
+        .get("host_device_id")
+        .and_then(JsonValue::as_str)
+        .expect("host_device_id from pair --remote")
+        .to_string();
+
+    let client_identity = quickmote_core::load_existing_identity(&client_dir)
+        .expect("load client identity")
+        .expect("client identity exists");
+    let client_id = client_identity.device_id;
+
+    // Step 1: Legacy Desktop-only pairing MUST be denied for Seamless Apps (NO local fallback!).
+    let step1_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "catalog",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 1 apps catalog");
+    assert!(
+        !step1_out.status.success(),
+        "Step 1 MUST FAIL for legacy paired peer without v2 Apps grant; stdout={}",
+        String::from_utf8_lossy(&step1_out.stdout)
+    );
+    let step1_err = String::from_utf8_lossy(&step1_out.stderr);
+    assert!(
+        step1_err.contains("Apps access is not enabled"),
+        "Step 1 must explain Apps permission denial clearly, got: {step1_err}"
+    );
+
+    // Step 2: Host grants `apps-only` preset to the paired client.
+    let step2_out = Command::new(cli_bin)
+        .args([
+            "access",
+            "set-preset",
+            "--device",
+            &client_id,
+            "--preset",
+            "apps-only",
+            "--config-dir",
+            &host_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 2 access set-preset");
+    assert!(
+        step2_out.status.success(),
+        "Step 2 set-preset failed: {}",
+        String::from_utf8_lossy(&step2_out.stderr)
+    );
+
+    // Step 3: Client runs `apps catalog <host_id>` -> MUST SUCCEED over real QUIC v1.1!
+    let step3_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "catalog",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 3 apps catalog");
+    assert!(
+        step3_out.status.success(),
+        "Step 3 apps catalog failed: {}",
+        String::from_utf8_lossy(&step3_out.stderr)
+    );
+    let step3_json =
+        parse_json(&String::from_utf8_lossy(&step3_out.stdout)).expect("valid step 3 catalog JSON");
+    assert_eq!(json_u64(step3_json.get("schema_version")), Some(1));
+    let step3_apps = step3_json
+        .get("apps")
+        .and_then(JsonValue::as_array)
+        .expect("step 3 apps array");
+    for item in step3_apps {
+        assert_eq!(
+            item.get("host_device_id").and_then(JsonValue::as_str),
+            Some(host_id.as_str()),
+            "every catalog app must carry the HOST's device_id"
+        );
+    }
+
+    // Also verify `apps windows <host_id>` over real QUIC v1.1!
+    let win_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "windows",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run remote apps windows");
+    assert!(
+        win_out.status.success(),
+        "remote apps windows failed: {}",
+        String::from_utf8_lossy(&win_out.stderr)
+    );
+    let win_json =
+        parse_json(&String::from_utf8_lossy(&win_out.stdout)).expect("valid remote windows JSON");
+    assert_eq!(
+        win_json.get("host_device_id").and_then(JsonValue::as_str),
+        Some(host_id.as_str())
+    );
+
+    // Pick the first real app from the host's scanned catalog (or a synthetic ID if the test
+    // environment has zero installed GUI apps).
+    let (first_app_id, expect_single_filtered_entry) = match step3_apps.first() {
+        Some(first) => (
+            first
+                .get("app_id")
+                .and_then(JsonValue::as_str)
+                .expect("first app_id")
+                .to_string(),
+            true,
+        ),
+        None => ("com.example.synthetic".to_string(), false),
+    };
+
+    // Step 4: Host sets `--preset selected-apps --app <first_app_id>` -> catalog returns ONLY that app!
+    let step4_set_out = Command::new(cli_bin)
+        .args([
+            "access",
+            "set-preset",
+            "--device",
+            &client_id,
+            "--preset",
+            "selected-apps",
+            "--app",
+            &first_app_id,
+            "--config-dir",
+            &host_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 4 set-preset selected-apps");
+    assert!(
+        step4_set_out.status.success(),
+        "Step 4 set-preset failed: {}",
+        String::from_utf8_lossy(&step4_set_out.stderr)
+    );
+
+    let step4_cat_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "catalog",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 4 apps catalog");
+    assert!(
+        step4_cat_out.status.success(),
+        "Step 4 apps catalog failed: {}",
+        String::from_utf8_lossy(&step4_cat_out.stderr)
+    );
+    let step4_cat_json = parse_json(&String::from_utf8_lossy(&step4_cat_out.stdout))
+        .expect("valid step 4 catalog JSON");
+    let step4_apps = step4_cat_json
+        .get("apps")
+        .and_then(JsonValue::as_array)
+        .expect("step 4 apps array");
+    if expect_single_filtered_entry {
+        assert_eq!(
+            step4_apps.len(),
+            1,
+            "SelectedApps catalog must return ONLY the 1 allowlisted app"
+        );
+        assert_eq!(
+            step4_apps[0].get("app_id").and_then(JsonValue::as_str),
+            Some(first_app_id.as_str())
+        );
+    }
+
+    // Verify a disallowed app is rejected over QUIC under `selected-apps`!
+    let denied_launch_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "launch",
+            &host_id,
+            "--app",
+            "com.example.not-allowlisted",
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run disallowed apps launch");
+    assert!(
+        !denied_launch_out.status.success(),
+        "launch of non-allowlisted app under selected-apps MUST fail; stdout={}",
+        String::from_utf8_lossy(&denied_launch_out.stdout)
+    );
+
+    // Step 5: Client runs `apps launch <host_id> --app <first_app_id>` -> MUST SUCCEED over real QUIC v1.1!
+    let step5_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "launch",
+            &host_id,
+            "--app",
+            &first_app_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 5 apps launch");
+    assert!(
+        step5_out.status.success(),
+        "Step 5 apps launch failed: {}",
+        String::from_utf8_lossy(&step5_out.stderr)
+    );
+    let step5_json =
+        parse_json(&String::from_utf8_lossy(&step5_out.stdout)).expect("valid step 5 launch JSON");
+    assert_eq!(
+        step5_json.get("launched").and_then(JsonValue::as_bool),
+        Some(true),
+        "Step 5 must return launched == true"
+    );
+    assert_eq!(
+        step5_json.get("app_id").and_then(JsonValue::as_str),
+        Some(first_app_id.as_str())
+    );
+    assert_eq!(
+        step5_json.get("host_device_id").and_then(JsonValue::as_str),
+        Some(host_id.as_str())
+    );
+
+    // Allow host stderr lines to flush briefly, then verify host events!
+    std::thread::sleep(Duration::from_millis(100));
+    let host_stderr = stderr_lines.lock().expect("lock host stderr").join("\n");
+    assert!(
+        host_stderr.contains("QUICKMOTE_HOST_EVENT apps_served kind=catalog"),
+        "host stderr must record apps_served kind=catalog:\n{host_stderr}"
+    );
+    assert!(
+        host_stderr.contains("QUICKMOTE_HOST_EVENT apps_served kind=windows"),
+        "host stderr must record apps_served kind=windows:\n{host_stderr}"
+    );
+    assert!(
+        host_stderr.contains("QUICKMOTE_HOST_EVENT apps_served kind=launch"),
+        "host stderr must record apps_served kind=launch:\n{host_stderr}"
+    );
+    assert!(
+        !host_stderr.contains("connected pipeline="),
+        "Apps-only requests MUST start ZERO Desktop capture pipelines:\n{host_stderr}"
+    );
+
+    // Step 6: Switching peer back to `desktop-only` denies Apps catalog again while keeping
+    // v1.0 Desktop sessions working on the exact same live `host --serve` process.
+    let step6_set_out = Command::new(cli_bin)
+        .args([
+            "access",
+            "set-preset",
+            "--device",
+            &client_id,
+            "--preset",
+            "desktop-only",
+            "--config-dir",
+            &host_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 6 set-preset desktop-only");
+    assert!(
+        step6_set_out.status.success(),
+        "Step 6 set-preset desktop-only failed: {}",
+        String::from_utf8_lossy(&step6_set_out.stderr)
+    );
+    let step6_cat_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "catalog",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 6 apps catalog under desktop-only");
+    assert!(
+        !step6_cat_out.status.success(),
+        "desktop-only peer MUST be denied Apps catalog over QUIC"
+    );
+    let step6_connect_out = Command::new(cli_bin)
+        .args([
+            "connect",
+            &host_id,
+            "--allow-loopback",
+            "--decoder",
+            "fake",
+            "--render",
+            "headless",
+            "--max-frames",
+            "3",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run step 6 v1.0 desktop connect");
+    assert!(
+        step6_connect_out.status.success(),
+        "v1.0 Desktop connect MUST succeed for desktop-only peer: {}",
+        String::from_utf8_lossy(&step6_connect_out.stderr)
+    );
+    let step6_connect_json = parse_json(&String::from_utf8_lossy(&step6_connect_out.stdout))
+        .expect("valid desktop connect JSON");
+    assert_eq!(
+        step6_connect_json
+            .get("protocol_version")
+            .and_then(JsonValue::as_str),
+        Some("1.0"),
+        "Desktop connect must remain on protocol v1.0 for v0.1.5 backward compatibility"
+    );
 }
