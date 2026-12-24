@@ -382,6 +382,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickmote-apps"
+version = "0.1.5"
+dependencies = [
+ "quickmote-media",
+ "quickmote-probe",
+ "sha2",
+]
+
+[[package]]
 name = "quickmote-bench"
 version = "0.1.5"
 dependencies = [
@@ -398,6 +407,7 @@ version = "0.1.5"
 name = "quickmote-cli"
 version = "0.1.5"
 dependencies = [
+ "quickmote-apps",
  "quickmote-capture",
  "quickmote-core",
  "quickmote-input",
@@ -446,6 +456,7 @@ dependencies = [
 name = "quickmote-transport"
 version = "0.1.5"
 dependencies = [
+ "bytes",
  "quickmote-media",
  "quickmote-protocol",
  "quinn",

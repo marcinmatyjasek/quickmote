@@ -9,6 +9,7 @@ members = [
     "crates/quickmote-input",
     "crates/quickmote-transport",
     "crates/quickmote-core",
+    "crates/quickmote-apps",
     "crates/quickmote-cli",
 ]
 

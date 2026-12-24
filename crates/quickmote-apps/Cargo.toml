@@ -1,0 +1,16 @@
+[package]
+name = "quickmote-apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared Seamless Apps engine: platform contracts, app catalog, launch policies, independent sessions, multi-window scheduling, clipboard/input isolation, file transfers, workspaces, administration, unattended lock state, media forwarding, and Game Mode"
+
+[lib]
+name = "quickmote_apps"
+path = "src/lib.rs"
+
+[dependencies]
+quickmote-media = { path = "../quickmote-media" }
+quickmote-probe = { path = "../quickmote-probe" }
+sha2 = "0.10"
