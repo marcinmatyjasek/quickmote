@@ -1,6 +1,6 @@
 """Pure Python 3 standard-library core for Quickmote's native Linux GTK4 desktop app.
 
-Provides JSON parsers for the ``quickmote-m2`` MVP CLI surface, ``quickmote://pair``
+Provides JSON parsers for the ``quickmote-cli`` MVP CLI surface, ``quickmote://pair``
 QR URI parsing, ``QUICKMOTE_HOST_EVENT`` stderr parsing, ``0600`` GUI settings
 persistence (disabled in portable mode), complete English/Polish localization,
 binary discovery, CLI command construction, and an offline self-test suite with
@@ -32,7 +32,7 @@ class AppCoreError(ValueError):
 
 
 # ---------------------------------------------------------------------------
-# JSON helpers & data models matching quickmote-m2 MVP JSON schema
+# JSON helpers & data models matching quickmote-cli MVP JSON schema
 # ---------------------------------------------------------------------------
 
 
@@ -98,7 +98,7 @@ def _opt_float(data: Mapping[str, Any], key: str, context: str) -> Optional[floa
 
 @dataclass(frozen=True)
 class DeviceEntry:
-    """Single device record returned by ``quickmote-m2 devices --json``."""
+    """Single device record returned by ``quickmote-cli devices --json``."""
 
     device_id: str
     name: str
@@ -144,7 +144,7 @@ class DeviceEntry:
 
 
 def parse_devices_json(raw: Union[str, Mapping[str, Any]]) -> list[DeviceEntry]:
-    """Parses ``quickmote-m2 devices --json`` output into a list of ``DeviceEntry``."""
+    """Parses ``quickmote-cli devices --json`` output into a list of ``DeviceEntry``."""
     obj = _load_json_object(raw, "devices")
     raw_list = obj.get("devices")
     if not isinstance(raw_list, list):
@@ -243,7 +243,7 @@ class StatusSnapshot:
 
 
 def parse_status_json(raw: Union[str, Mapping[str, Any]]) -> StatusSnapshot:
-    """Parses ``quickmote-m2 status --json`` output."""
+    """Parses ``quickmote-cli status --json`` output."""
     return StatusSnapshot.from_dict(_load_json_object(raw, "status"))
 
 
@@ -283,7 +283,7 @@ class PairChallengeView:
 
 
 def parse_pair_challenge_json(raw: Union[str, Mapping[str, Any]]) -> PairChallengeView:
-    """Parses ``quickmote-m2 pair --json`` challenge output."""
+    """Parses ``quickmote-cli pair --json`` challenge output."""
     return PairChallengeView.from_dict(_load_json_object(raw, "pair"))
 
 
@@ -311,7 +311,7 @@ class PairAcceptResult:
 
 
 def parse_pair_accept_json(raw: Union[str, Mapping[str, Any]]) -> PairAcceptResult:
-    """Parses ``quickmote-m2 pair --accept-code ... --json`` output."""
+    """Parses ``quickmote-cli pair --accept-code ... --json`` output."""
     return PairAcceptResult.from_dict(_load_json_object(raw, "pair-accept"))
 
 
@@ -339,13 +339,13 @@ class PairRemoteResult:
 
 
 def parse_pair_remote_json(raw: Union[str, Mapping[str, Any]]) -> PairRemoteResult:
-    """Parses ``quickmote-m2 pair --remote ... --code ... --json`` output."""
+    """Parses ``quickmote-cli pair --remote ... --code ... --json`` output."""
     return PairRemoteResult.from_dict(_load_json_object(raw, "pair-remote"))
 
 
 @dataclass(frozen=True)
 class DiagnosticsSnapshot:
-    """Sanitized local diagnostics returned by ``quickmote-m2 diagnostics --json``."""
+    """Sanitized local diagnostics returned by ``quickmote-cli diagnostics --json``."""
 
     schema_version: int
     platform: str
@@ -381,7 +381,7 @@ class DiagnosticsSnapshot:
 
 
 def parse_diagnostics_json(raw: Union[str, Mapping[str, Any]]) -> DiagnosticsSnapshot:
-    """Parses ``quickmote-m2 diagnostics --json`` output."""
+    """Parses ``quickmote-cli diagnostics --json`` output."""
     return DiagnosticsSnapshot.from_dict(_load_json_object(raw, "diagnostics"))
 
 
@@ -470,7 +470,7 @@ _HOST_EVENT_PREFIX = "QUICKMOTE_HOST_EVENT "
 
 @dataclass(frozen=True)
 class HostEvent:
-    """Structured event parsed from ``quickmote-m2 host --serve`` stderr lines."""
+    """Structured event parsed from ``quickmote-cli host --serve`` stderr lines."""
 
     kind: str  # "ready", "connected", "disconnected", "rejected", "paired"
     port: Optional[int] = None
@@ -504,7 +504,7 @@ def session_progress(line: str) -> Optional[SessionProgress]:
 
 
 def parse_host_event_line(line: str) -> Optional[HostEvent]:
-    """Parses a single stderr line from ``quickmote-m2 host`` into a ``HostEvent``."""
+    """Parses a single stderr line from ``quickmote-cli host`` into a ``HostEvent``."""
     if not isinstance(line, str):
         return None
     stripped = line.strip()
@@ -1192,7 +1192,7 @@ def resolve_quickmote_binary(
     repo_root: Optional[Path] = None,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
 ) -> Optional[Path]:
-    """Resolves ``quickmote-m2`` checking ``QUICKMOTE_BIN``, target/release, target/debug, and PATH."""
+    """Resolves ``quickmote-cli`` checking ``QUICKMOTE_BIN``, target/release, target/debug, and PATH."""
     environ = os.environ if env is None else env
     env_override = environ.get("QUICKMOTE_BIN", "").strip()
     if env_override:
@@ -1201,12 +1201,12 @@ def resolve_quickmote_binary(
             return candidate
 
     root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent.parent
-    for rel in (Path("target") / "release" / "quickmote-m2", Path("target") / "debug" / "quickmote-m2"):
+    for rel in (Path("target") / "release" / "quickmote-cli", Path("target") / "debug" / "quickmote-cli"):
         candidate = root / rel
         if _is_executable_file(candidate):
             return candidate
 
-    found = which_fn("quickmote-m2")
+    found = which_fn("quickmote-cli")
     if found:
         candidate = Path(found)
         if _is_executable_file(candidate):
@@ -1349,7 +1349,7 @@ def _format_permissions(permissions: Union[str, Sequence[str]]) -> str:
 
 
 class CliCommandBuilder:
-    """Builds exact ``quickmote-m2`` CLI argument vectors for all desktop app actions."""
+    """Builds exact ``quickmote-cli`` CLI argument vectors for all desktop app actions."""
 
     def __init__(
         self,
@@ -1884,7 +1884,7 @@ def run_self_test() -> str:
     assert all(en.strings[k].strip() and pl.strings[k].strip() for k in en.strings)
 
     # 9. CLI command builder
-    builder = CliCommandBuilder("quickmote-m2", viewer_bin="quickmote_linux_viewer.py")
+    builder = CliCommandBuilder("quickmote-cli", viewer_bin="quickmote_linux_viewer.py")
     assert "--json" in builder.devices_list_cmd()
     assert "--allow-loopback" in builder.host_cmd("127.0.0.1:4433")
     assert "--allow-loopback" not in builder.host_cmd(sample_addr)

@@ -2,14 +2,14 @@
 # Build natively on the target Debian architecture. No installation or service changes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --locked --release -p quickmote-m2
+cargo build --locked --release -p quickmote-cli
 arch="$(dpkg --print-architecture)"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 base="$stage/usr/share/quickmote"
 mkdir -p "$stage"/{DEBIAN,usr/bin,usr/share/applications,usr/share/icons/hicolor/scalable/apps} \
     "$base"/{linux-viewer,desktop/Artwork} dist
-install -m755 target/release/quickmote-m2 "$stage/usr/bin/"
+install -m755 target/release/quickmote-cli "$stage/usr/bin/"
 install -m644 apps/linux-viewer/{app_core,evdev_touchpad,quickmote_linux_app,quickmote_linux_viewer,viewer_core}.py \
     apps/linux-viewer/desktop.css "$base/linux-viewer/"
 install -m644 apps/desktop/Artwork/* "$base/desktop/Artwork/"
@@ -18,7 +18,7 @@ cat > "$stage/usr/bin/quickmote" <<'LAUNCH'
 #!/bin/sh
 set -eu
 bin=$(dirname "$(readlink -f "$0")")
-export QUICKMOTE_BIN="$bin/quickmote-m2"
+export QUICKMOTE_BIN="$bin/quickmote-cli"
 exec /usr/bin/python3 -B "$bin/../share/quickmote/linux-viewer/quickmote_linux_app.py" "$@"
 LAUNCH
 chmod 755 "$stage/usr/bin/quickmote"

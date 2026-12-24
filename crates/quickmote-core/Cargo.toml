@@ -1,0 +1,17 @@
+[package]
+name = "quickmote-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Core Quickmote library: persistent device identity, pairing, trust and permissions, Tailscale discovery, auto-reconnection, host state restoration, bidirectional clipboard sync, and resource evaluation"
+
+[lib]
+name = "quickmote_core"
+path = "src/lib.rs"
+
+[dependencies]
+quickmote-probe = { path = "../quickmote-probe" }
+quickmote-protocol = { path = "../quickmote-protocol" }
+rcgen = "0.13"
+sha2 = "0.10"

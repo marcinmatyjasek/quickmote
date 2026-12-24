@@ -13,9 +13,9 @@ Quickmote is a cross-platform remote desktop stack split across a Rust core engi
 | `crates/quickmote-media` | Rust | Hardware/software H.264 and HEVC encode/decode, in-process VideoToolbox, ABR controller, and quality profiles |
 | `crates/quickmote-capture` | Rust | macOS ScreenCaptureKit bridge, Linux PipeWire/XDG Portal capture, and synthetic test sources |
 | `crates/quickmote-input` | Rust | CoreGraphics `CGEvent` injection, Wayland/uinput input backends, keymap translation, and latency measurement |
-| `crates/quickmote-mvp` | Rust | Device identity, two-screen one-time pairing, trust store, permissions, reconnect state, and clipboard sync |
+| `crates/quickmote-core` | Rust | Device identity, two-screen one-time pairing, trust store, permissions, reconnect state, and clipboard sync |
 | `crates/quickmote-probe` | Rust | Read-only host capability inspector distinguishing confirmed, unavailable, missing-permission, and unknown states |
-| `crates/quickmote-m2` | Rust | CLI entry point, host/viewer session orchestration, and benchmark runners |
+| `crates/quickmote-cli` | Rust | CLI entry point, host/viewer session orchestration, and benchmark runners |
 | `apps/macos-viewer` | Swift / SwiftUI | Native macOS desktop app, menu bar agent, in-process viewer window, and ScreenCaptureKit helper |
 | `apps/linux-viewer` | Python / GTK 4 | Native Linux desktop app, in-process GStreamer NV12 viewer, and `evdev`/GTK 4 trackpad gesture capture |
 
@@ -62,7 +62,7 @@ Quickmote separates latency-sensitive traffic from state-sensitive traffic on a 
 
 **Problem.** Sending multi-finger trackpad gestures from Linux GNOME Wayland to macOS requires raw touch-slot fidelity that standard window events drop, and guest connections must avoid leaving persistent credentials on a borrowed computer.
 
-**Solution.** `apps/linux-viewer/evdev_touchpad.py` captures multi-slot `evdev` touchpad frames (with a GTK 4 anchor fallback) and translates them into macOS staggered-lift touch events. For trust, `crates/quickmote-mvp/src/pairing.rs` keeps one-time pairing codes inactive until the host operator confirms matching codes on both screens, and portable mode runs pairing and streaming in one process with an in-memory identity that writes zero client credential files to disk.
+**Solution.** `apps/linux-viewer/evdev_touchpad.py` captures multi-slot `evdev` touchpad frames (with a GTK 4 anchor fallback) and translates them into macOS staggered-lift touch events. For trust, `crates/quickmote-core/src/pairing.rs` keeps one-time pairing codes inactive until the host operator confirms matching codes on both screens, and portable mode runs pairing and streaming in one process with an in-memory identity that writes zero client credential files to disk.
 
 ## Further reading
 

@@ -13,8 +13,8 @@ case "$artifact" in
     dpkg-deb -f "$artifact" Depends | grep -qw ca-certificates
     grep -q '^Exec=/usr/bin/quickmote$' usr/share/applications/quickmote.desktop
     test -e usr/share/quickmote/desktop/Artwork/Quickmote.svg
-    test -x usr/bin/quickmote-m2
-    cli_version="$(usr/bin/quickmote-m2 --version | awk '{print $2}')"
+    test -x usr/bin/quickmote-cli
+    cli_version="$(usr/bin/quickmote-cli --version | awk '{print $2}')"
     deb_version="$(dpkg-deb -f "$artifact" Version)"
     test -n "$cli_version" && test "$deb_version" = "$cli_version"
     dpkg-deb -f "$artifact" Maintainer | grep -vq '\.invalid'
@@ -36,7 +36,7 @@ PYTHON
     test -L image/Applications
     codesign --verify --deep --strict image/Quickmote.app
     image/Quickmote.app/Contents/MacOS/Quickmote --self-test
-    cli_version="$(image/Quickmote.app/Contents/MacOS/quickmote-m2 --version | awk '{print $2}')"
+    cli_version="$(image/Quickmote.app/Contents/MacOS/quickmote-cli --version | awk '{print $2}')"
     plist_version="$(plutil -extract CFBundleShortVersionString raw image/Quickmote.app/Contents/Info.plist)"
     test -n "$cli_version" && test "$plist_version" = "$cli_version"
     ;;

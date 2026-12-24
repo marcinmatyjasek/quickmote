@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import unittest
 
-CLI = os.environ.get("QUICKMOTE_BIN", "target/debug/quickmote-m2")
+CLI = os.environ.get("QUICKMOTE_BIN", "target/debug/quickmote-cli")
 
 
 class PortableConnection(unittest.TestCase):

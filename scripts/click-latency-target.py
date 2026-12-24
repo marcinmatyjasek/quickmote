@@ -2,7 +2,7 @@
 """Minimal click-to-color-flip target for Quickmote M3 click-to-display latency benchmarks.
 
 Alternates the full window background immediately between dark gray (#101010) and bright
-green (#10F010) on every left mouse press so `quickmote-m2 click-latency-bench --connect ...`
+green (#10F010) on every left mouse press so `quickmote-cli click-latency-bench --connect ...`
 can measure single-clock click-to-display latency against a live Ubuntu Wayland or macOS host.
 
 Prefers GTK3 (PyGObject / `gi`) on Linux Wayland and falls back to Tkinter when GTK3 is

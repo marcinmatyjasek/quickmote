@@ -10,7 +10,7 @@ private func writeStderr(_ message: String) {
 
 let arguments = Array(CommandLine.arguments.dropFirst())
 
-// When spawned as a viewer subprocess by `quickmote-m2 connect --viewer-bin .../Quickmote.app/Contents/MacOS/Quickmote`,
+// When spawned as a viewer subprocess by `quickmote-cli connect --viewer-bin .../Quickmote.app/Contents/MacOS/Quickmote`,
 // execute the embedded native viewer under the exact same `io.quickmote.app` bundle identity so macOS
 // Accessibility & Input Monitoring TCC permissions granted to Quickmote.app apply directly to CGEventTap.
 if AppLaunchMode.isViewerInvocation(arguments) {

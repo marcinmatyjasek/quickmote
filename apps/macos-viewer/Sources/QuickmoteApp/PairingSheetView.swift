@@ -4,7 +4,7 @@ import QuickmoteAppCore
 import SwiftUI
 
 /// Modal sheet for generating a 5-minute single-use pairing code + CoreImage QR code
-/// and authorizing a connecting client (`quickmote-m2 pair --accept-code`).
+/// and authorizing a connecting client (`quickmote-cli pair --accept-code`).
 struct PairingSheetView: View {
     @ObservedObject var store: QuickmoteStore
     @Environment(\.dismiss) private var dismiss

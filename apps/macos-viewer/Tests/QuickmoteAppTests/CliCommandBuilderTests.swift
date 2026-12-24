@@ -428,9 +428,9 @@ final class CliCommandBuilderTests: XCTestCase {
 
     func testBinaryPathResolverFollowsBundleReleaseDebugPathPriority() {
         let existingBundle: Set<String> = [
-            "/Applications/Quickmote.app/Contents/MacOS/quickmote-m2",
-            "/workspace/quickmote/target/release/quickmote-m2",
-            "/usr/local/bin/quickmote-m2",
+            "/Applications/Quickmote.app/Contents/MacOS/quickmote-cli",
+            "/workspace/quickmote/target/release/quickmote-cli",
+            "/usr/local/bin/quickmote-cli",
         ]
         let bundleResolver = BinaryPathResolver(
             bundleExecutableDir: "/Applications/Quickmote.app/Contents/MacOS",
@@ -440,12 +440,12 @@ final class CliCommandBuilderTests: XCTestCase {
         )
         XCTAssertEqual(
             bundleResolver.resolveQuickmoteCli(),
-            "/Applications/Quickmote.app/Contents/MacOS/quickmote-m2"
+            "/Applications/Quickmote.app/Contents/MacOS/quickmote-cli"
         )
 
         let existingReleaseAndDebug: Set<String> = [
-            "/workspace/quickmote/target/release/quickmote-m2",
-            "/workspace/quickmote/target/debug/quickmote-m2",
+            "/workspace/quickmote/target/release/quickmote-cli",
+            "/workspace/quickmote/target/debug/quickmote-cli",
         ]
         let repoResolver = BinaryPathResolver(
             bundleExecutableDir: nil,
@@ -455,11 +455,11 @@ final class CliCommandBuilderTests: XCTestCase {
         )
         XCTAssertEqual(
             repoResolver.resolveQuickmoteCli(),
-            "/workspace/quickmote/target/release/quickmote-m2"
+            "/workspace/quickmote/target/release/quickmote-cli"
         )
 
         let existingDebugOnly: Set<String> = [
-            "/workspace/quickmote/target/debug/quickmote-m2",
+            "/workspace/quickmote/target/debug/quickmote-cli",
             "/workspace/quickmote/apps/macos-viewer/.build/debug/QuickmoteViewer",
         ]
         let debugResolver = BinaryPathResolver(
@@ -470,14 +470,14 @@ final class CliCommandBuilderTests: XCTestCase {
         )
         XCTAssertEqual(
             debugResolver.resolveQuickmoteCli(),
-            "/workspace/quickmote/target/debug/quickmote-m2"
+            "/workspace/quickmote/target/debug/quickmote-cli"
         )
         XCTAssertEqual(
             debugResolver.resolveViewerBinary(),
             "/workspace/quickmote/apps/macos-viewer/.build/debug/QuickmoteViewer"
         )
 
-        let pathOnly: Set<String> = ["/opt/homebrew/bin/quickmote-m2"]
+        let pathOnly: Set<String> = ["/opt/homebrew/bin/quickmote-cli"]
         let pathResolver = BinaryPathResolver(
             bundleExecutableDir: nil,
             workingDirectory: "/tmp",
@@ -486,7 +486,7 @@ final class CliCommandBuilderTests: XCTestCase {
         )
         XCTAssertEqual(
             pathResolver.resolveQuickmoteCli(),
-            "/opt/homebrew/bin/quickmote-m2"
+            "/opt/homebrew/bin/quickmote-cli"
         )
     }
 

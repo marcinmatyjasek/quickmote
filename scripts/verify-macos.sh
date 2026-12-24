@@ -28,7 +28,7 @@ echo "==> Checking Rust formatting, lint, tests, and pairing..."
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --release --workspace --locked -- --test-threads=1
-cargo build --locked -p quickmote-m2
+cargo build --locked -p quickmote-cli
 python3 -m unittest scripts.test_setup
 
 if [[ "$build_dmg" == true ]]; then

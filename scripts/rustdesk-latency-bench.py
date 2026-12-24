@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stdlib-only helper for recording RustDesk click-to-display latency and quality
 measurements into the `RustDeskMeasurement` JSON schema consumed by
-`quickmote-m2 compare-rustdesk`.
+`quickmote-cli compare-rustdesk`.
 
 Supports:
   - `--template`  : Emit a clean, ready-to-fill `RustDeskMeasurement` JSON template.
@@ -202,7 +202,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Record RustDesk click-to-display timing and quality metrics in the "
-            "RustDeskMeasurement JSON schema for `quickmote-m2 compare-rustdesk`."
+            "RustDeskMeasurement JSON schema for `quickmote-cli compare-rustdesk`."
         )
     )
     parser.add_argument(

@@ -607,15 +607,15 @@ class TestAppLocalization(unittest.TestCase):
 
 
 class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
-    """Tests for quickmote-m2 binary resolution and exact CLI command construction."""
+    """Tests for quickmote-cli binary resolution and exact CLI command construction."""
 
     def test_resolve_quickmote_binary_precedence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
-            rel_bin = repo / "target" / "release" / "quickmote-m2"
-            dbg_bin = repo / "target" / "debug" / "quickmote-m2"
-            env_bin = Path(tmp) / "custom-quickmote-m2"
-            path_bin = Path(tmp) / "path-quickmote-m2"
+            rel_bin = repo / "target" / "release" / "quickmote-cli"
+            dbg_bin = repo / "target" / "debug" / "quickmote-cli"
+            env_bin = Path(tmp) / "custom-quickmote-cli"
+            path_bin = Path(tmp) / "path-quickmote-cli"
 
             for p in (rel_bin, dbg_bin, env_bin, path_bin):
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -692,7 +692,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         bare_tailnet = f"{100}.{64}.10.88"
         addr_with_port = _sample_tailnet_addr(88, 5443)
         builder = CliCommandBuilder(
-            binary="/opt/quickmote-m2",
+            binary="/opt/quickmote-cli",
             config_dir="/tmp/qm-cfg",
             viewer_bin="/opt/quickmote_linux_viewer.py",
         )
@@ -701,7 +701,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.pair_remote(remote_address=bare_tailnet, code="ABCD-EFGH"),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "pair",
                 "--remote",
                 f"{bare_tailnet}:4433",
@@ -725,7 +725,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
                 allow_loopback=True,
             ),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "pair",
                 "--remote",
                 addr_with_port,
@@ -758,14 +758,14 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
     def test_command_builder_all_subcommands(self) -> None:
         addr = _sample_tailnet_addr(77, 4433)
         builder = CliCommandBuilder(
-            binary="/opt/quickmote-m2",
+            binary="/opt/quickmote-cli",
             config_dir="/tmp/qm-cfg",
             viewer_bin="/opt/quickmote_linux_viewer.py",
         )
 
         self.assertEqual(
             builder.devices_list_cmd(),
-            ["/opt/quickmote-m2", "devices", "--config-dir", "/tmp/qm-cfg", "--json"],
+            ["/opt/quickmote-cli", "devices", "--config-dir", "/tmp/qm-cfg", "--json"],
         )
         self.assertEqual(
             builder.devices_add_cmd(
@@ -776,7 +776,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
                 favorite=True,
             ),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "devices",
                 "--add",
                 "Mac Host",
@@ -795,7 +795,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.devices_set_permissions_cmd("dev-1", ["view", "clipboard"]),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "devices",
                 "--set-permissions",
                 "dev-1",
@@ -808,7 +808,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.devices_set_favorite_cmd("dev-1", True),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "devices",
                 "--favorite-set",
                 "dev-1",
@@ -821,7 +821,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.devices_revoke_cmd("dev-1"),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "devices",
                 "--revoke",
                 "dev-1",
@@ -838,7 +838,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
                 portable=True,
             ),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "pair",
                 "--name",
                 "Ubuntu Desk",
@@ -860,7 +860,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
                 permissions="view,control,clipboard",
             ),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "pair",
                 "--accept-code",
                 "ABCD-EFGH",
@@ -878,7 +878,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.status_cmd(portable=True),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "status",
                 "--portable",
                 "--config-dir",
@@ -888,14 +888,14 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         )
         self.assertEqual(
             builder.diagnostics_cmd(),
-            ["/opt/quickmote-m2", "diagnostics", "--config-dir", "/tmp/qm-cfg", "--json"],
+            ["/opt/quickmote-cli", "diagnostics", "--config-dir", "/tmp/qm-cfg", "--json"],
         )
 
         # Host command on tailnet address (no --allow-loopback)
         self.assertEqual(
             builder.host_cmd(bind_addr=addr, cursor_mode="local", fps=60),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "host",
                 "--bind",
                 addr,
@@ -984,7 +984,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
                 allow_loopback=True,
             ),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "connect",
                 "Mac Studio",
                 "--render",
@@ -1009,7 +1009,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
         self.assertEqual(
             builder.disconnect_cmd("Mac Studio"),
             [
-                "/opt/quickmote-m2",
+                "/opt/quickmote-cli",
                 "disconnect",
                 "Mac Studio",
                 "--config-dir",
@@ -1020,7 +1020,7 @@ class TestCliCommandBuilderAndBinaryResolver(unittest.TestCase):
 
     def test_connect_cmd_preferred_display_size(self) -> None:
         builder = CliCommandBuilder(
-            binary="/opt/quickmote-m2",
+            binary="/opt/quickmote-cli",
             config_dir="/tmp/qm-cfg",
             viewer_bin="/opt/quickmote_linux_viewer.py",
         )
@@ -1103,7 +1103,7 @@ class TestAppCliAndSelfTest(unittest.TestCase):
         import quickmote_linux_app
 
         proc = subprocess.CompletedProcess(
-            args=["quickmote-m2", "host"],
+            args=["quickmote-cli", "host"],
             returncode=1,
             stdout="",
             stderr="Error: Wayland portal capture failed\nHint: grant ScreenCast permission\n",
@@ -1160,7 +1160,7 @@ class SessionProgressTests(unittest.TestCase):
         self.assertIn("connect", loc.t("connectHelp").lower())
 
     def test_invitation_starts_locked(self):
-        args = CliCommandBuilder("quickmote-m2").pair_generate_cmd("Office", "192.0.2.1:4433", require_approval=True)
+        args = CliCommandBuilder("quickmote-cli").pair_generate_cmd("Office", "192.0.2.1:4433", require_approval=True)
         self.assertIn("--require-approval", args)
 
     def test_wait_for_presentation_and_show_retry_window(self):
@@ -1228,7 +1228,7 @@ class LoginSetupTests(unittest.TestCase):
 class PortableSessionTests(unittest.TestCase):
     def test_guest_pairing_keeps_the_pin_for_one_in_memory_session(self):
         from app_core import CliCommandBuilder
-        cmd = CliCommandBuilder("quickmote-m2").connect_cmd(
+        cmd = CliCommandBuilder("quickmote-cli").connect_cmd(
             "192.0.2.1:4433", portable=True, pair_on_connect=True, fingerprint="expected"
         )
         self.assertIn("--portable", cmd)

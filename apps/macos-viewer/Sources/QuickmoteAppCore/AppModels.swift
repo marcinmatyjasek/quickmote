@@ -19,19 +19,19 @@ public enum AppLanguage: String, Codable, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// Host cursor rendering mode passed to `quickmote-m2 host --cursor`.
+/// Host cursor rendering mode passed to `quickmote-cli host --cursor`.
 public enum CursorMode: String, Codable, CaseIterable, Equatable, Sendable {
     case local
     case embedded
 }
 
-/// Client keyboard translation mode passed to `quickmote-m2 connect --input-mode`.
+/// Client keyboard translation mode passed to `quickmote-cli connect --input-mode`.
 public enum InputMode: String, Codable, CaseIterable, Equatable, Sendable {
     case autoTranslate = "auto-translate"
     case physical
 }
 
-/// Host encoding quality profile passed to `quickmote-m2 host --quality-profile`.
+/// Host encoding quality profile passed to `quickmote-cli host --quality-profile`.
 public enum QualityProfileChoice: String, Codable, CaseIterable, Equatable, Sendable {
     case auto
     case coding
@@ -40,7 +40,7 @@ public enum QualityProfileChoice: String, Codable, CaseIterable, Equatable, Send
     case maxQuality = "max-quality"
 }
 
-/// Host resolution scaling mode passed to `quickmote-m2 host --resolution-scale`.
+/// Host resolution scaling mode passed to `quickmote-cli host --resolution-scale`.
 public enum ResolutionScaleChoice: String, Codable, CaseIterable, Equatable, Sendable {
     case auto
     case native
@@ -64,7 +64,7 @@ public struct PermissionSet: Codable, Equatable, Hashable, Sendable {
     public static let viewOnly = PermissionSet(view: true, control: false, clipboard: false)
     public static let empty = PermissionSet(view: false, control: false, clipboard: false)
 
-    /// Parses a comma-separated permission list returned by `quickmote-m2`.
+    /// Parses a comma-separated permission list returned by `quickmote-cli`.
     public static func parseCSV(_ csv: String?) -> PermissionSet {
         guard let raw = csv?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return .empty
@@ -98,14 +98,14 @@ public struct PermissionSet: Codable, Equatable, Hashable, Sendable {
         return tokens
     }
 
-    /// Canonical comma-separated permission string accepted by `quickmote-m2`.
+    /// Canonical comma-separated permission string accepted by `quickmote-cli`.
     public var csvString: String {
         let tokens = activeTokens
         return tokens.isEmpty ? "none" : tokens.joined(separator: ",")
     }
 }
 
-/// Device entry emitted by `quickmote-m2 devices --json`.
+/// Device entry emitted by `quickmote-cli devices --json`.
 public struct DeviceEntry: Codable, Equatable, Identifiable, Sendable {
     public var id: String { deviceId }
     public let deviceId: String
@@ -162,7 +162,7 @@ public struct DeviceEntry: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 devices --json`.
+/// Response emitted by `quickmote-cli devices --json`.
 public struct DevicesListResponse: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let command: String
@@ -214,7 +214,7 @@ public struct TailscaleSummary: Codable, Equatable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 status --json`.
+/// Response emitted by `quickmote-cli status --json`.
 public struct StatusResponse: Codable, Equatable, Sendable {
     public let schemaVersion: Int?
     public let command: String?
@@ -237,7 +237,7 @@ public struct StatusResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 pair --name ... --addr ... --json`.
+/// Response emitted by `quickmote-cli pair --name ... --addr ... --json`.
 public struct PairGenerateResponse: Codable, Equatable, Sendable {
     public let schemaVersion: Int?
     public let command: String?
@@ -266,7 +266,7 @@ public struct PairGenerateResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 pair --accept-code ... --json`.
+/// Response emitted by `quickmote-cli pair --accept-code ... --json`.
 public struct PairAcceptResponse: Codable, Equatable, Sendable {
     public let schemaVersion: Int?
     public let command: String?
@@ -291,7 +291,7 @@ public struct PairAcceptResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 pair --remote ... --json`.
+/// Response emitted by `quickmote-cli pair --remote ... --json`.
 public struct PairRemoteResponse: Codable, Equatable, Sendable {
     public let schemaVersion: Int?
     public let command: String?
@@ -316,7 +316,7 @@ public struct PairRemoteResponse: Codable, Equatable, Sendable {
     }
 }
 
-/// Response emitted by `quickmote-m2 diagnostics --json`.
+/// Response emitted by `quickmote-cli diagnostics --json`.
 /// Supports both `encoder_capabilities`/`decoder_capabilities` (canonical Rust CLI output)
 /// and `encoders`/`decoders` keys.
 public struct DiagnosticsResponse: Codable, Equatable, Sendable {
@@ -468,7 +468,7 @@ public struct QrPairingUri: Equatable, Sendable {
     }
 }
 
-/// Live runtime state of the background `quickmote-m2 host --serve` child process.
+/// Live runtime state of the background `quickmote-cli host --serve` child process.
 public enum HostRuntimeState: Equatable, Sendable {
     case stopped
     case starting
@@ -504,7 +504,7 @@ public enum HostRuntimeState: Equatable, Sendable {
     }
 }
 
-/// Structured event parsed from `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-m2 host --serve`.
+/// Structured event parsed from `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-cli host --serve`.
 public enum HostEvent: Equatable, Sendable {
     case ready(port: UInt16, fingerprint: String)
     case connected

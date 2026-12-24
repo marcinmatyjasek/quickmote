@@ -23,7 +23,7 @@ from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
 
 
 # ---------------------------------------------------------------------------
-# Stdin video & telemetry pipe protocol constants (matches quickmote-m2 sink.rs)
+# Stdin video & telemetry pipe protocol constants (matches quickmote-cli sink.rs)
 # ---------------------------------------------------------------------------
 
 PIPE_HEADER_BYTES = 8
@@ -467,7 +467,7 @@ class PipeProtocolDecoder:
 
 
 # ---------------------------------------------------------------------------
-# Stdout remote input pipe protocol constants (matches quickmote-m2 input_pipe.rs)
+# Stdout remote input pipe protocol constants (matches quickmote-cli input_pipe.rs)
 # ---------------------------------------------------------------------------
 
 PIPE_INPUT_HEADER_BYTES = 8
@@ -525,7 +525,7 @@ def _frame_qm3i_json(payload_obj: dict[str, Any]) -> bytes:
 
 
 class InputPipeEncoder:
-    """Encodes stdout ``QM3P`` and ``QM3I`` packets matching ``quickmote-m2``."""
+    """Encodes stdout ``QM3P`` and ``QM3I`` packets matching ``quickmote-cli``."""
 
     @staticmethod
     def encode_pointer(x_norm: int, y_norm: int, client_ts_us: int) -> bytes:
@@ -637,7 +637,7 @@ class InputPipeEncoder:
         contacts: Sequence[tuple[int, int, int]],
         client_ts_us: int,
     ) -> bytes:
-        """Encodes a binary ``QM3T`` multitouch touchpad snapshot matching ``quickmote-m2``."""
+        """Encodes a binary ``QM3T`` multitouch touchpad snapshot matching ``quickmote-cli``."""
         ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
         if len(contacts) > MAX_TOUCHPAD_CONTACTS:
             raise InputPipeError(

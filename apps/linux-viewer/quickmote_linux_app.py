@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native Linux GTK4 desktop application for Quickmote.
 
-Orchestrates the ``quickmote-m2`` Rust binary to manage paired & Tailscale
+Orchestrates the ``quickmote-cli`` Rust binary to manage paired & Tailscale
 devices, generate/redeem single-use pairing codes and ``quickmote://pair`` QR
 URIs, toggle incoming Wayland host connections, configure permissions and
 settings, inspect sanitized diagnostics, and launch remote desktop sessions

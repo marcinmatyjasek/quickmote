@@ -19,8 +19,8 @@ CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-echo "==> Building release Rust CLI (quickmote-m2)..."
-(cd "${REPO_ROOT}" && cargo build --locked --release -p quickmote-m2)
+echo "==> Building release Rust CLI (quickmote-cli)..."
+(cd "${REPO_ROOT}" && cargo build --locked --release -p quickmote-cli)
 
 echo "==> Building release Swift macOS targets (Quickmote, QuickmoteViewer, QuickmoteMacCapture)..."
 (
@@ -31,7 +31,7 @@ echo "==> Building release Swift macOS targets (Quickmote, QuickmoteViewer, Quic
 )
 
 SWIFT_BIN_DIR="$(cd "${SWIFT_PKG_DIR}" && swift build -c release --show-bin-path)"
-RUST_CLI_BIN="${REPO_ROOT}/target/release/quickmote-m2"
+RUST_CLI_BIN="${REPO_ROOT}/target/release/quickmote-cli"
 
 for required_bin in \
     "${RUST_CLI_BIN}" \
@@ -49,12 +49,12 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
 cp -R "${SWIFT_BIN_DIR}/QuickmoteDesktop_QuickmoteDesktop.bundle" "${RESOURCES_DIR}/"
 cp "${SWIFT_BIN_DIR}/Quickmote" "${MACOS_DIR}/Quickmote"
-cp "${RUST_CLI_BIN}" "${MACOS_DIR}/quickmote-m2"
+cp "${RUST_CLI_BIN}" "${MACOS_DIR}/quickmote-cli"
 cp "${SWIFT_BIN_DIR}/QuickmoteViewer" "${MACOS_DIR}/QuickmoteViewer"
 cp "${SWIFT_BIN_DIR}/QuickmoteMacCapture" "${MACOS_DIR}/QuickmoteMacCapture"
 chmod +x \
     "${MACOS_DIR}/Quickmote" \
-    "${MACOS_DIR}/quickmote-m2" \
+    "${MACOS_DIR}/quickmote-cli" \
     "${MACOS_DIR}/QuickmoteViewer" \
     "${MACOS_DIR}/QuickmoteMacCapture"
 
@@ -207,7 +207,7 @@ sign_component() {
         codesign --force --timestamp=none --sign "$identity" -i "$1" "$2"
     fi
 }
-sign_component "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-m2"
+sign_component "io.quickmote.app.cli" "${MACOS_DIR}/quickmote-cli"
 sign_component "io.quickmote.app.viewer" "${MACOS_DIR}/QuickmoteViewer"
 sign_component "io.quickmote.app.capture" "${MACOS_DIR}/QuickmoteMacCapture"
 sign_component "io.quickmote.app" "${APP_BUNDLE}"
