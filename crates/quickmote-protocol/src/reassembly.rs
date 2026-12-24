@@ -696,6 +696,15 @@ impl FrameReassembler {
         now_us: u64,
     ) -> Result<ReassemblyOutput, ProtocolError> {
         let (header, slice) = parse_video_datagram(bytes)?;
+        self.push_parsed_datagram(header, slice, now_us)
+    }
+
+    pub(crate) fn push_parsed_datagram(
+        &mut self,
+        header: VideoDatagramHeader,
+        slice: &[u8],
+        now_us: u64,
+    ) -> Result<ReassemblyOutput, ProtocolError> {
         let mut output = ReassemblyOutput::default();
 
         if self.is_late_or_discarded(header.frame_seq, header.is_keyframe()) {
