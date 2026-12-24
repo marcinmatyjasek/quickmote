@@ -1244,15 +1244,28 @@ fn maybe_apply_keyframe_request(
 ///
 /// Returns [`M2Error`] if capture, encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn FrameSource + Send>,
+    encoder: Box<dyn VideoEncoder + Send>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_stream_with_input_codec(session, source, encoder, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_stream_with_input_codec(
     mut session: HostVideoSession,
     mut source: Box<dyn FrameSource + Send>,
     mut encoder: Box<dyn VideoEncoder + Send>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
-    let initial_abr_kbps =
-        resolve_host_abr_initial_bitrate_kbps(&params, session.negotiated().codec);
+    let active_codec = codec_override.unwrap_or(session.negotiated().codec);
+    let initial_abr_kbps = resolve_host_abr_initial_bitrate_kbps(&params, active_codec);
     let HostStreamRunParams {
         video,
         max_frames,
@@ -1261,7 +1274,7 @@ pub async fn run_host_stream_with_input(
         initial_bitrate_kbps: _,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = active_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -2412,6 +2425,8 @@ struct ClientStreamOptions<'a> {
     warnings: Vec<String>,
     shutdown: Option<watch::Receiver<bool>>,
     input_bridge: Option<ClientInputBridge>,
+    override_codec: Option<Codec>,
+    override_video_params: Option<VideoStreamParams>,
 }
 
 pub async fn run_client_stream(
@@ -2433,6 +2448,8 @@ pub async fn run_client_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -2479,6 +2496,8 @@ pub async fn run_client_passthrough_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -3118,10 +3137,12 @@ async fn run_client_stream_inner(
         mut warnings,
         mut shutdown,
         input_bridge,
+        override_codec,
+        override_video_params,
     } = options;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec;
-    let video_params = session.video_params().clone();
+    let codec = override_codec.unwrap_or(session.negotiated().codec);
+    let video_params = override_video_params.unwrap_or_else(|| session.video_params().clone());
     let remote_addr = session.remote_addr();
     let decoder_backend = decode_stage.backend();
     let decoder_hardware_accelerated = decode_stage.is_hardware();
@@ -4069,10 +4090,22 @@ impl LiveHostAbrState {
 ///
 /// Returns [`M2Error`] if capture/encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_encoded_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn EncodedFrameSource>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_encoded_stream_with_input_codec(session, source, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_encoded_stream_with_input_codec(
     mut session: HostVideoSession,
     source: Box<dyn EncodedFrameSource>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let HostStreamRunParams {
@@ -4082,8 +4115,9 @@ pub async fn run_host_encoded_stream_with_input(
         quality_profile: _,
         initial_bitrate_kbps: param_initial_bitrate_kbps,
     } = params;
+    let effective_codec = codec_override.unwrap_or(session.negotiated().codec);
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = effective_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -4124,7 +4158,7 @@ pub async fn run_host_encoded_stream_with_input(
     let direct_stop_trigger = source.stop_trigger();
     let mut source = source;
 
-    let negotiated_codec = session.negotiated().codec;
+    let negotiated_codec = effective_codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
         let mut keyframe_throttle = KeyframeThrottle::new();
@@ -4878,7 +4912,10 @@ pub async fn run_host_cli(
 
     let mut last_report: Option<HostRunReport> = None;
 
+    let mut bg_apps_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     loop {
+        bg_apps_tasks.retain(|h| !h.is_finished());
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
@@ -4957,22 +4994,21 @@ pub async fn run_host_cli(
                         if offer.max_version >= ProtocolVersion::V1_1
                             && offer.features.contains(FeatureFlags::APPS_SESSION)
                         {
-                            crate::apps_cli::authorize_live_apps_peer(
-                                &auth_dir,
-                                &dev_fp,
-                                offer.features,
-                            )?;
-                            Ok(FeatureFlags::APPS_SESSION
+                            let (effective_features, _, _) =
+                                crate::apps_cli::authorize_live_apps_peer(
+                                    &auth_dir,
+                                    &dev_fp,
+                                    offer.features,
+                                )?;
+                            Ok(effective_features
+                                .union(FeatureFlags::APPS_SESSION)
                                 .union(FeatureFlags::WINDOW_MULTIPLEX)
                                 .union(FeatureFlags::VIDEO_H264)
                                 .union(FeatureFlags::VIDEO_HEVC)
                                 .union(FeatureFlags::KEYFRAME_REQUEST)
                                 .union(FeatureFlags::DIAGNOSTICS)
                                 .union(FeatureFlags::VIDEO_FEC)
-                                .union(FeatureFlags::INPUT_CONTROL)
-                                .union(FeatureFlags::CLIENT_CURSOR)
-                                .union(FeatureFlags::CLIPBOARD_TEXT)
-                                .union(FeatureFlags::TOUCHPAD_MULTITOUCH))
+                                .union(FeatureFlags::CLIENT_CURSOR))
                         } else {
                             crate::apps_cli::authorize_live_desktop_peer(
                                 &auth_dir,
@@ -5016,6 +5052,9 @@ pub async fn run_host_cli(
             if config.serve {
                 break;
             }
+            for handle in bg_apps_tasks {
+                handle.abort();
+            }
             server.close();
             return Err(M2Error::Transport(TransportError::SessionEnded(
                 "host interrupted before a client connected".to_string(),
@@ -5035,6 +5074,9 @@ pub async fn run_host_cli(
                 if config.serve {
                     continue;
                 }
+                for handle in bg_apps_tasks {
+                    handle.abort();
+                }
                 server.close();
                 return Err(M2Error::Transport(err));
             }
@@ -5042,6 +5084,23 @@ pub async fn run_host_cli(
 
         let prepared_pipeline = match resolved_session {
             ResolvedHostSession::Apps(ctx) => {
+                if config.serve {
+                    let task_cfg = config.clone();
+                    let task_dir = trust_store_dir.clone();
+                    let mut task_shutdown = shutdown.clone();
+                    bg_apps_tasks.push(tokio::spawn(async move {
+                        handle_live_apps_host_session(
+                            session,
+                            ctx,
+                            &task_cfg,
+                            task_dir.as_deref(),
+                            max_frames,
+                            &mut task_shutdown,
+                        )
+                        .await;
+                    }));
+                    continue;
+                }
                 handle_live_apps_host_session(
                     session,
                     ctx,
@@ -5051,9 +5110,6 @@ pub async fn run_host_cli(
                     &mut shutdown,
                 )
                 .await;
-                if config.serve {
-                    continue;
-                }
                 break;
             }
             ResolvedHostSession::Desktop(prepared) => *prepared,
@@ -5191,6 +5247,9 @@ pub async fn run_host_cli(
             }
             Err(err) => {
                 if !config.serve {
+                    for handle in bg_apps_tasks {
+                        handle.abort();
+                    }
                     server.close();
                     return Err(err);
                 }
@@ -5198,6 +5257,9 @@ pub async fn run_host_cli(
         }
     }
 
+    for handle in bg_apps_tasks {
+        handle.abort();
+    }
     server.close();
     Ok(last_report.unwrap_or(HostRunReport {
         schema_version: SCHEMA_VERSION,
@@ -5532,6 +5594,7 @@ async fn handle_live_apps_host_session(
                     prepared.video_params.width,
                     prepared.video_params.height,
                     prepared.video_params.fps,
+                    prepared.active_codec,
                 )),
             );
             match session
@@ -5616,6 +5679,7 @@ async fn handle_live_apps_host_session(
                 pipeline: active_pipeline,
                 injector: active_injector,
                 video_params: active_video_params,
+                active_codec: stream_codec,
                 initial_bitrate_kbps: active_initial_bitrate_kbps,
                 warnings: active_warnings,
                 ..
@@ -5634,22 +5698,24 @@ async fn handle_live_apps_host_session(
                     if config.frames == 0 {
                         let _ = direct_source.request_keyframe();
                     }
-                    run_host_encoded_stream_with_input(
+                    run_host_encoded_stream_with_input_codec(
                         session,
                         direct_source,
                         run_params,
                         active_injector,
+                        Some(stream_codec),
                         session_shutdown,
                     )
                     .await
                 }
                 HostPipelineChoice::RawAndEncoder { source, encoder } => {
-                    run_host_stream_with_input(
+                    run_host_stream_with_input_codec(
                         session,
                         source,
                         encoder,
                         run_params,
                         active_injector,
+                        Some(stream_codec),
                         session_shutdown,
                     )
                     .await
@@ -5833,23 +5899,51 @@ pub(crate) async fn run_connected_client_session(
     mode: &str,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
-    run_connected_client_session_with_dims(session, config, window_title, mode, None, shutdown)
-        .await
+    run_connected_client_session_with_video(
+        session,
+        config,
+        window_title,
+        mode,
+        None,
+        None,
+        None,
+        shutdown,
+    )
+    .await
 }
 
-pub(crate) async fn run_connected_client_session_with_dims(
+/// Runs a connected client session with optional video dimension, FPS, and codec overrides
+/// (used by Seamless Apps launch streams where the host builds its encoder after `Welcome`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_connected_client_session_with_video(
     mut session: ClientVideoSession,
     config: &ClientCliConfig,
     window_title: Option<&str>,
     mode: &str,
     override_dimensions: Option<VideoDimensions>,
+    override_fps: Option<u32>,
+    override_codec: Option<Codec>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
 
-    let negotiated_codec = session.negotiated().codec;
+    let effective_codec = override_codec.unwrap_or(session.negotiated().codec);
+    let override_video_params = if override_dimensions.is_some() || override_fps.is_some() {
+        let mut vp = session.video_params().clone();
+        if let Some(dims) = override_dimensions {
+            vp.width = dims.width;
+            vp.height = dims.height;
+        }
+        if let Some(fps) = override_fps.filter(|&f| f > 0) {
+            vp.fps = fps;
+        }
+        Some(vp)
+    } else {
+        None
+    };
+
     let linux_gst_available = cfg!(target_os = "linux")
-        && crate::sink::is_linux_gst_decoder_available_for_codec(negotiated_codec);
+        && crate::sink::is_linux_gst_decoder_available_for_codec(effective_codec);
     if should_use_encoded_passthrough(
         config.render,
         config.decoder,
@@ -5878,7 +5972,7 @@ pub(crate) async fn run_connected_client_session_with_dims(
                     input_active,
                 )?;
                 let hw_decoders =
-                    crate::sink::probe_linux_gst_hw_decoders_for_codec(negotiated_codec);
+                    crate::sink::probe_linux_gst_hw_decoders_for_codec(effective_codec);
                 let backend = select_linux_passthrough_decoder_backend(&hw_decoders);
                 (Box::new(linux_sink), bridge, backend)
             }
@@ -5911,6 +6005,8 @@ pub(crate) async fn run_connected_client_session_with_dims(
                 warnings: Vec::new(),
                 shutdown,
                 input_bridge,
+                override_codec: Some(effective_codec),
+                override_video_params,
             },
         )
         .await;
@@ -5924,7 +6020,7 @@ pub(crate) async fn run_connected_client_session_with_dims(
         config.decoder,
         dims,
         PixelFormat::Bgra8,
-        session.negotiated().codec,
+        effective_codec,
     )?;
     let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
     {
@@ -5956,6 +6052,8 @@ pub(crate) async fn run_connected_client_session_with_dims(
             warnings: Vec::new(),
             shutdown,
             input_bridge,
+            override_codec: Some(effective_codec),
+            override_video_params,
         },
     )
     .await

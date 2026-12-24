@@ -1557,6 +1557,69 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
         Some(host_id.as_str())
     );
 
+    // Step 5b: Live streaming `apps launch --render stdio-pipe` delivers real QM2H/QM2F frames
+    // with the host pipeline's actual dimensions/codec, AND concurrent `apps catalog` succeeds
+    // without blocking while the app stream is open.
+    let mut stream_child = Command::new(cli_bin)
+        .args([
+            "apps",
+            "launch",
+            &host_id,
+            "--app",
+            &first_app_id,
+            "--render",
+            "stdio-pipe",
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn streaming apps launch");
+
+    let mut stream_stdout = stream_child.stdout.take().expect("stream stdout pipe");
+    let mut hdr = [0u8; 32];
+    std::io::Read::read_exact(&mut stream_stdout, &mut hdr)
+        .expect("read initial QM2H/QM2F frame header from streaming apps launch");
+    assert!(
+        &hdr[0..4] == b"QM2H" || &hdr[0..4] == b"QM2F",
+        "expected QM2H or QM2F frame header, got {:?}",
+        &hdr[0..4]
+    );
+    if &hdr[0..4] == b"QM2H" {
+        let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        assert_eq!(
+            (w, h),
+            (1280, 720),
+            "QM2H dimensions must match host pipeline (not 64x64 handshake placeholder)"
+        );
+    }
+
+    // While the streaming app session is active, a concurrent catalog query MUST succeed immediately.
+    let concurrent_cat_out = Command::new(cli_bin)
+        .args([
+            "apps",
+            "catalog",
+            &host_id,
+            "--allow-loopback",
+            "--config-dir",
+            &client_dir_str,
+            "--json",
+        ])
+        .output()
+        .expect("run concurrent apps catalog while app stream active");
+    assert!(
+        concurrent_cat_out.status.success(),
+        "concurrent apps catalog failed while streaming app session was open: {}",
+        String::from_utf8_lossy(&concurrent_cat_out.stderr)
+    );
+
+    let _ = stream_child.kill();
+    let _ = stream_child.wait();
+
     // Allow host stderr lines to flush briefly, then verify host events!
     std::thread::sleep(Duration::from_millis(100));
     let host_stderr = stderr_lines.lock().expect("lock host stderr").join("\n");

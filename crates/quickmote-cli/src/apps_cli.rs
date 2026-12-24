@@ -918,6 +918,12 @@ fn parse_desktop_exec_argv(exec: &str) -> Vec<String> {
                     | "%k"
                     | "%v"
                     | "%m"
+                    | "--file-forwarding"
+                    | "@@"
+                    | "@@u"
+                    | "@@U"
+                    | "@@f"
+                    | "@@F"
             )
         })
         .collect()
@@ -1555,6 +1561,16 @@ async fn run_remote_apps_launch(
 
     let ack_width = json_u32(parsed_ack.get("width"));
     let ack_height = json_u32(parsed_ack.get("height"));
+    let ack_fps = json_u32(parsed_ack.get("fps")).filter(|&f| f > 0);
+    let ack_codec = parsed_ack
+        .get("codec")
+        .and_then(JsonValue::as_str)
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "h264" => Some(Codec::H264),
+            "hevc" | "h265" => Some(Codec::Hevc),
+            "av1" => Some(Codec::Av1),
+            _ => None,
+        });
     let override_dims = ack_width
         .zip(ack_height)
         .and_then(|(w, h)| VideoDimensions::new(w, h).ok());
@@ -1591,12 +1607,14 @@ async fn run_remote_apps_launch(
         output_format: format,
     };
     let window_title = format!("{} - {}", resolved.display_name, sanitize_text(app_id));
-    let stream_res = crate::runner::run_connected_client_session_with_dims(
+    let stream_res = crate::runner::run_connected_client_session_with_video(
         session,
         &client_cli_cfg,
         Some(&window_title),
         "apps-launch",
         override_dims,
+        ack_fps,
+        ack_codec,
         shutdown,
     )
     .await;
@@ -1764,6 +1782,7 @@ pub(crate) fn render_windows_json(host_device_id: &str, matrix: &HostCapabilityM
 
 /// Renders the host-side JSON acknowledgement sent over `StreamPreamble::AppsControl` in reply
 /// to `TLV_APPS_REQ_LAUNCH`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_launch_ack_json(
     app_id: &str,
     host_device_id: &str,
@@ -1771,7 +1790,7 @@ pub(crate) fn render_launch_ack_json(
     policy: &str,
     project_id: Option<&str>,
     streaming: bool,
-    video_dims: Option<(u32, u32, u32)>,
+    video_meta: Option<(u32, u32, u32, Codec)>,
 ) -> String {
     let mut out = String::new();
     out.push_str("{\n");
@@ -1788,10 +1807,11 @@ pub(crate) fn render_launch_ack_json(
         }
         None => out.push_str("  \"project_id\": null,\n"),
     }
-    if let Some((w, h, fps)) = video_dims {
+    if let Some((w, h, fps, codec)) = video_meta {
         let _ = writeln!(out, "  \"width\": {w},");
         let _ = writeln!(out, "  \"height\": {h},");
         let _ = writeln!(out, "  \"fps\": {fps},");
+        let _ = writeln!(out, "  \"codec\": {},", json_quote(codec.as_str()));
     }
     out.push_str("  \"authorized\": true\n");
     out.push_str("}\n");
@@ -2694,5 +2714,26 @@ fn render_revocation_summary(
             revoked_device_ids.len(),
             generation
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_desktop_exec_argv;
+
+    #[test]
+    fn parse_desktop_exec_argv_strips_flatpak_file_forwarding_markers() {
+        let exec = "/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=launch-script.sh --file-forwarding app.zen_browser.zen @@u %u @@";
+        assert_eq!(
+            parse_desktop_exec_argv(exec),
+            vec![
+                "/usr/bin/flatpak",
+                "run",
+                "--branch=stable",
+                "--arch=x86_64",
+                "--command=launch-script.sh",
+                "app.zen_browser.zen",
+            ]
+        );
     }
 }

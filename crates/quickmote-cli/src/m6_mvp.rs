@@ -1061,11 +1061,15 @@ fn resolve_connect_target_inner(
                 let store = FileTrustStore::open(trust_path)?;
                 let addr_text = socket_addr.to_string();
                 if let Some(device) = store.list_all().into_iter().find(|d| {
-                    d.address
-                        .as_deref()
+                    let stored = d.address.as_deref();
+                    stored
                         .and_then(|a| parse_device_socket_addr(a).ok())
-                        .is_some_and(|parsed| parsed == socket_addr)
-                        || d.address.as_deref() == Some(addr_text.as_str())
+                        .is_some_and(|parsed| {
+                            parsed == socket_addr
+                                || (stored.is_some_and(|raw| raw.parse::<IpAddr>().is_ok())
+                                    && parsed.ip() == socket_addr.ip())
+                        })
+                        || stored == Some(addr_text.as_str())
                 }) {
                     if device.revoked {
                         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
