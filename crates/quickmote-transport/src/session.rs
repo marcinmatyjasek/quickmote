@@ -8,14 +8,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    classify_datagram_channel, fragment_encoded_packet, fragment_encoded_packet_with_fec,
-    negotiate_session, parse_video_datagram, ControlMessage, DatagramChannel, DropReason,
+    classify_datagram_channel_for_version, encode_audio_datagram, encode_window_pointer_datagram,
+    fragment_encoded_packet, fragment_encoded_packet_with_fec, fragment_window_packet,
+    fragment_window_packet_with_fec, negotiate_session, parse_video_datagram,
+    parse_window_video_datagram, AudioDatagram, ControlMessage, DatagramChannel, DropReason,
     FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason, NackRequest,
-    NegotiatedSession, NegotiationError, NegotiationOffer, ReassembledFrame, TrafficClass,
-    FLAG_FEC_PARITY,
+    NegotiatedSession, NegotiationError, NegotiationOffer, ProtocolError, ProtocolVersion,
+    ReassembledFrame, StreamPreamble, TlvField, TrafficClass, WindowFrameMeta,
+    WindowPointerDatagram, FLAG_FEC_PARITY, MAX_NACK_FRAGMENTS,
 };
+use tokio::sync::Semaphore;
 
 use rustls::pki_types::CertificateDer;
 
@@ -25,11 +30,12 @@ use crate::clipboard::{
 use crate::error::TransportError;
 use crate::impairment::{DatagramDecision, ImpairedDatagramShaper};
 use crate::input::{ClientInputSender, HostInputReceiver};
+use crate::multiplex::{accept_prefixed_uni_stream, open_prefixed_uni_stream};
 use crate::pacing::{nack_grace_us, VideoPacer};
 use crate::quic::{
     bind_tuned_udp_socket, build_transport_config_with_timeouts, read_control_message,
-    write_control_message, ControlStreamReader, TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL,
-    TAILSCALE_SAFE_DATAGRAM_BYTES,
+    write_control_message, write_control_message_for_version, ControlStreamReader,
+    TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL, TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use crate::tailscale::{is_tailscale_ip, validate_socket_addr, NetworkPolicy};
 use crate::tls::{
@@ -50,10 +56,15 @@ const SEND_BUFFER_LOW_WATER_BYTES: usize = 256 * 1024;
 const NACK_RETRANSMIT_BURST_FRAGMENTS: usize = 6;
 const NACK_RETRANSMIT_CONGESTED_CAP: usize = 4;
 const NACK_RETRANSMIT_BURST_INTERVAL: Duration = Duration::from_millis(1);
+const MAX_CONCURRENT_NACK_RETRANSMIT_TASKS: usize = 4;
 const KEYFRAME_FEC_REINFORCE_RTT_THRESHOLD_MS: u128 = 15;
 const RTT_REASSEMBLY_JITTER_MARGIN_US: u64 = 40_000;
 const RTT_REASSEMBLY_AGE_CAP_US: u64 = 300_000;
-const RETRANSMIT_CACHE_CAPACITY: usize = 16;
+const LEGACY_DESKTOP_WINDOW_ID: u32 = 0;
+const APPS_ENVELOPE_WIRE_VERSION: u16 = 1;
+
+/// Default maximum number of `(window_id, frame_seq)` frames retained in [`RetransmitCache`].
+pub const DEFAULT_RETRANSMIT_CACHE_CAPACITY: usize = 64;
 
 /// Returns the outbound datagram burst size before inserting a brief 1 ms pacing pause on high-RTT
 /// WAN/DERP paths (`rtt >= 40 ms`), or `None` on `< 40 ms` LAN/Direct links.
@@ -770,6 +781,7 @@ impl QuicVideoServer {
             connection: connection.clone(),
             control_send,
             control_reader: ControlStreamReader::new(control_recv),
+            negotiated_version: negotiated.version,
             shared: Arc::clone(&shared),
         };
 
@@ -787,49 +799,118 @@ impl QuicVideoServer {
         })
     }
 
+    /// Accepts the next raw incoming QUIC connection handle without blocking on the TLS or
+    /// control-stream handshake, allowing callers to pair `endpoint.accept()` with
+    /// [`crate::ConcurrencyGate`] and spawn handshakes concurrently.
+    pub async fn accept_incoming(&self) -> Option<quinn::Incoming> {
+        self.endpoint.accept().await
+    }
+
     /// Closes the server endpoint immediately.
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"server closed");
     }
 }
 
-/// Bounded ring buffer of recently transmitted non-FEC data fragment datagrams for selective NACK
-/// retransmission.
-#[derive(Debug, Default)]
-struct RetransmitCache {
-    frames: VecDeque<(u64, Vec<Vec<u8>>)>,
+type RetransmitKey = (u32, u64);
+type CachedFragments = Vec<Arc<Bytes>>;
+
+/// Bounded ring buffer of recently transmitted non-FEC data fragment datagrams keyed by
+/// `(window_id, frame_seq)` for zero-copy selective NACK retransmission.
+///
+/// Legacy v1.0 desktop frames use `window_id = 0`, while negotiated v1.1+ multi-window streams
+/// use their assigned `window_id`. Each cached fragment is stored as [`Arc<Bytes>`] so lookups
+/// under a `Mutex` only clone reference-counted pointers without copying payload bytes.
+#[derive(Debug)]
+pub struct RetransmitCache {
+    capacity: usize,
+    frames: VecDeque<(RetransmitKey, CachedFragments)>,
+}
+
+impl Default for RetransmitCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RetransmitCache {
-    fn insert_frame(&mut self, frame_seq: u64, fragments: &[Vec<u8>]) {
-        let data_fragments: Vec<Vec<u8>> = fragments
+    /// Creates a new [`RetransmitCache`] with [`DEFAULT_RETRANSMIT_CACHE_CAPACITY`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_RETRANSMIT_CACHE_CAPACITY)
+    }
+
+    /// Creates a new [`RetransmitCache`] retaining at most `capacity` `(window_id, frame_seq)`
+    /// entries.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            frames: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// Returns the maximum number of `(window_id, frame_seq)` entries retained by this cache.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the number of cached `(window_id, frame_seq)` frame entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Returns `true` when no frame entries are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Inserts non-FEC data fragment datagrams for `(window_id, frame_seq)` by cloning only
+    /// [`Arc<Bytes>`] handles (zero payload byte copies).
+    pub fn insert_frame(&mut self, window_id: u32, frame_seq: u64, fragments: &[Arc<Bytes>]) {
+        if self.capacity == 0 {
+            return;
+        }
+        let data_fragments: Vec<Arc<Bytes>> = fragments
             .iter()
-            .filter(|frag| !is_fec_parity_datagram(frag))
-            .cloned()
+            .filter(|frag| !is_fec_parity_datagram(frag.as_ref()))
+            .map(Arc::clone)
             .collect();
         if data_fragments.is_empty() {
             return;
         }
-        if let Some(existing) = self.frames.iter_mut().find(|(seq, _)| *seq == frame_seq) {
+        let key = (window_id, frame_seq);
+        if let Some(existing) = self.frames.iter_mut().find(|(k, _)| *k == key) {
             existing.1 = data_fragments;
             return;
         }
-        if self.frames.len() >= RETRANSMIT_CACHE_CAPACITY {
+        while self.frames.len() >= self.capacity {
             self.frames.pop_front();
         }
-        self.frames.push_back((frame_seq, data_fragments));
+        self.frames.push_back((key, data_fragments));
     }
 
-    fn get_fragments(&self, frame_seq: u64, missing_fragments: &[u16]) -> Vec<Vec<u8>> {
-        let Some((_, data_fragments)) = self.frames.iter().rev().find(|(seq, _)| *seq == frame_seq)
-        else {
+    /// Returns deduplicated cached fragments for `(window_id, frame_seq)` matching
+    /// `missing_fragments`, cloning only [`Arc<Bytes>`] handles.
+    #[must_use]
+    pub fn get_fragments(
+        &self,
+        window_id: u32,
+        frame_seq: u64,
+        missing_fragments: &[u16],
+    ) -> Vec<Arc<Bytes>> {
+        let key = (window_id, frame_seq);
+        let Some((_, data_fragments)) = self.frames.iter().rev().find(|(k, _)| *k == key) else {
             return Vec::new();
         };
         let mut seen = std::collections::HashSet::with_capacity(missing_fragments.len());
         missing_fragments
             .iter()
             .filter(|&&frag_idx| seen.insert(frag_idx))
-            .filter_map(|&frag_idx| data_fragments.get(usize::from(frag_idx)).cloned())
+            .filter_map(|&frag_idx| data_fragments.get(usize::from(frag_idx)).map(Arc::clone))
             .collect()
     }
 }
@@ -838,14 +919,16 @@ struct HostControlShared {
     retransmit_cache: Mutex<RetransmitCache>,
     nack_retransmit_enabled: AtomicBool,
     nack_events: AtomicU64,
+    nack_task_permits: Arc<Semaphore>,
 }
 
 impl HostControlShared {
     fn new() -> Self {
         Self {
-            retransmit_cache: Mutex::new(RetransmitCache::default()),
+            retransmit_cache: Mutex::new(RetransmitCache::new()),
             nack_retransmit_enabled: AtomicBool::new(true),
             nack_events: AtomicU64::new(0),
+            nack_task_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_NACK_RETRANSMIT_TASKS)),
         }
     }
 }
@@ -859,6 +942,7 @@ pub struct HostControlSession {
     connection: quinn::Connection,
     control_send: quinn::SendStream,
     control_reader: ControlStreamReader,
+    negotiated_version: ProtocolVersion,
     shared: Arc<HostControlShared>,
 }
 
@@ -866,39 +950,78 @@ impl fmt::Debug for HostControlSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostControlSession")
             .field("remote_addr", &self.connection.remote_address())
+            .field("negotiated_version", &self.negotiated_version)
             .finish_non_exhaustive()
     }
 }
 
 impl HostControlSession {
+    /// Returns the negotiated [`ProtocolVersion`] enforced on this control session.
+    #[must_use]
+    pub const fn negotiated_version(&self) -> ProtocolVersion {
+        self.negotiated_version
+    }
+
+    /// Returns a shared reference to the underlying Quinn [`quinn::Connection`].
+    #[must_use]
+    pub const fn connection(&self) -> &quinn::Connection {
+        &self.connection
+    }
+
     /// Reads the next [`ControlMessage`] from the client over the reliable `SessionControl` stream.
+    ///
+    /// Enforces [`Self::negotiated_version`] so v1.1-only messages are rejected on v1.0 sessions.
     ///
     /// # Errors
     ///
     /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
     /// [`TransportError::ControlStream`] if reading fails.
     pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
-        self.control_reader.read_message().await
+        self.control_reader
+            .read_message_for_version(self.negotiated_version)
+            .await
     }
 
     /// Sends a [`ControlMessage`] to the client over the reliable `SessionControl` stream.
     ///
+    /// Enforces [`Self::negotiated_version`] so v1.1-only messages are never emitted to v1.0 peers.
+    ///
     /// # Errors
     ///
-    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding or
-    /// stream write failure.
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding,
+    /// version-guard, or stream write failure.
     pub async fn send_control_message(
         &mut self,
         msg: &ControlMessage,
     ) -> Result<(), TransportError> {
-        write_control_message(&mut self.control_send, msg).await
+        write_control_message_for_version(&mut self.control_send, msg, self.negotiated_version)
+            .await
+    }
+
+    /// Sends a v1.1+ [`ControlMessage::AppsEnvelope`] carrying `tlvs` over the reliable
+    /// `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated_version()` does not support Seamless Apps (`< 1.1`), or any framing/stream
+    /// write error.
+    pub async fn send_apps_envelope(&mut self, tlvs: Vec<TlvField>) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated_version, "apps_envelope")?;
+        self.send_control_message(&ControlMessage::AppsEnvelope {
+            version: APPS_ENVELOPE_WIRE_VERSION,
+            tlvs,
+        })
+        .await
     }
 
     /// Reads and handles one control message from the client.
     ///
     /// Automatically replies to [`ControlMessage::Ping`] with a matching [`ControlMessage::Pong`],
-    /// selectively retransmits cached data fragments for [`ControlMessage::Nack`], and surfaces
-    /// keyframe requests, session termination, or other control messages as [`HostControlEvent`].
+    /// selectively retransmits cached data fragments for [`ControlMessage::Nack`] and
+    /// [`ControlMessage::WindowNack`] without ever sleeping inline on the control task, and
+    /// surfaces keyframe requests, session termination, or v1.1+ extension messages as
+    /// [`HostControlEvent`].
     ///
     /// # Errors
     ///
@@ -927,50 +1050,52 @@ impl HostControlSession {
                 frame_seq,
                 missing_fragments,
             } => {
-                self.shared.nack_events.fetch_add(1, Ordering::Relaxed);
-                let to_resend = if self.shared.nack_retransmit_enabled.load(Ordering::Relaxed) {
-                    self.shared
-                        .retransmit_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_fragments(frame_seq, &missing_fragments)
-                } else {
-                    Vec::new()
-                };
-                let mut retransmitted = 0usize;
-                let total_to_resend = to_resend.len();
-                for (idx, bytes) in to_resend.into_iter().enumerate() {
-                    let free_space = self.connection.datagram_send_buffer_space();
-                    if free_space < bytes.len() {
-                        break;
-                    }
-                    let buffer_tight = free_space < SEND_BUFFER_LOW_WATER_BYTES;
-                    if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
-                        break;
-                    }
-                    if self.connection.send_datagram(bytes.into()).is_err() {
-                        break;
-                    }
-                    retransmitted += 1;
-                    if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
-                        break;
-                    }
-                    let sent = idx + 1;
-                    if sent < total_to_resend
-                        && (buffer_tight || sent.is_multiple_of(NACK_RETRANSMIT_BURST_FRAGMENTS))
-                    {
-                        tokio::time::sleep(NACK_RETRANSMIT_BURST_INTERVAL).await;
-                    }
-                }
+                let retransmitted = self.dispatch_cached_nack(
+                    LEGACY_DESKTOP_WINDOW_ID,
+                    frame_seq,
+                    &missing_fragments,
+                );
                 Ok(HostControlEvent::NackRequested {
                     frame_seq,
                     missing_fragments,
                     retransmitted,
                 })
             }
+            ControlMessage::WindowNack {
+                window_id,
+                frame_seq,
+                missing_fragments,
+            } => {
+                require_apps_version(self.negotiated_version, "window_nack")?;
+                let _ = self.dispatch_cached_nack(window_id, frame_seq, &missing_fragments);
+                Ok(HostControlEvent::Other(ControlMessage::WindowNack {
+                    window_id,
+                    frame_seq,
+                    missing_fragments,
+                }))
+            }
             ControlMessage::SessionEnd { reason } => Ok(HostControlEvent::SessionEnded { reason }),
             other => Ok(HostControlEvent::Other(other)),
         }
+    }
+
+    fn dispatch_cached_nack(
+        &self,
+        window_id: u32,
+        frame_seq: u64,
+        missing_fragments: &[u16],
+    ) -> usize {
+        self.shared.nack_events.fetch_add(1, Ordering::Relaxed);
+        let to_resend = if self.shared.nack_retransmit_enabled.load(Ordering::Relaxed) {
+            self.shared
+                .retransmit_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_fragments(window_id, frame_seq, missing_fragments)
+        } else {
+            Vec::new()
+        };
+        dispatch_nack_retransmit(&self.connection, &self.shared.nack_task_permits, to_resend)
     }
 
     /// Sends a graceful [`ControlMessage::SessionEnd`] notice and finishes the outbound control
@@ -1162,6 +1287,56 @@ impl HostVideoSession {
         extract_peer_fingerprint(&self.connection)
     }
 
+    /// Returns a shared reference to the underlying Quinn [`quinn::Connection`].
+    #[must_use]
+    pub const fn connection(&self) -> &quinn::Connection {
+        &self.connection
+    }
+
+    /// Reads the next raw unreliable QUIC datagram from the connected client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] on clean close or [`TransportError::QuicConnection`]
+    /// on unexpected connection failure.
+    pub async fn recv_datagram(&self) -> Result<Bytes, TransportError> {
+        self.connection
+            .read_datagram()
+            .await
+            .map_err(map_connection_error)
+    }
+
+    /// Opens a negotiated v1.1+ prefixed unidirectional QUIC stream with priority derived from
+    /// `preamble`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when the
+    /// negotiated protocol version does not support Seamless Apps (`< 1.1`), or any QUIC stream
+    /// error.
+    pub async fn open_prefixed_uni_stream(
+        &self,
+        preamble: StreamPreamble,
+    ) -> Result<quinn::SendStream, TransportError> {
+        require_apps_version(self.negotiated.version, "prefixed_uni_stream")?;
+        open_prefixed_uni_stream(&self.connection, preamble).await
+    }
+
+    /// Accepts a negotiated v1.1+ peer-initiated prefixed unidirectional QUIC stream and decodes
+    /// its 4-byte [`StreamPreamble`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when the
+    /// negotiated protocol version does not support Seamless Apps (`< 1.1`), or any stream/framing
+    /// error.
+    pub async fn accept_prefixed_uni_stream(
+        &self,
+    ) -> Result<(StreamPreamble, quinn::RecvStream), TransportError> {
+        require_apps_version(self.negotiated.version, "prefixed_uni_stream")?;
+        accept_prefixed_uni_stream(&self.connection).await
+    }
+
     /// Returns the remote peer's socket address.
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
@@ -1221,15 +1396,74 @@ impl HostVideoSession {
     /// Returns [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
     /// [`TransportError::Protocol`] if the packet cannot be fragmented.
     pub fn send_video_packet(&self, packet: &EncodedPacket) -> Result<usize, TransportError> {
-        let fragments = self.fragment_video_packet(packet)?;
-        self.cache_retransmit_fragments(packet.sequence, &fragments);
+        let fragments = fragments_to_arc_bytes(self.fragment_video_packet(packet)?);
+        self.cache_retransmit_fragments(LEGACY_DESKTOP_WINDOW_ID, packet.sequence, &fragments);
         let count = fragments.len();
         for fragment in fragments {
             self.connection
-                .send_datagram(fragment.into())
+                .send_datagram((*fragment).clone())
                 .map_err(map_send_datagram_error)?;
         }
         Ok(count)
+    }
+
+    /// Fragments a v1.1+ per-window `packet` using `meta` onto channel `3`
+    /// ([`quickmote_protocol::WINDOW_VIDEO_DATAGRAM_CHANNEL`]), caches its non-FEC data fragments
+    /// in [`RetransmitCache`] under `(meta.window_id, packet.sequence)`, and transmits each
+    /// fragment as an unreliable QUIC datagram.
+    ///
+    /// Returns the number of datagram fragments transmitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`),
+    /// [`TransportError::Datagram`] if QUIC datagrams are disabled or sending fails, or
+    /// [`TransportError::Protocol`] if the window metadata or packet fails fragmentation.
+    pub fn send_window_video_packet(
+        &mut self,
+        meta: WindowFrameMeta,
+        packet: &EncodedPacket,
+    ) -> Result<usize, TransportError> {
+        require_apps_version(self.negotiated.version, "window_video")?;
+        let fragments = fragments_to_arc_bytes(self.fragment_window_video_packet(&meta, packet)?);
+        self.cache_retransmit_fragments(meta.window_id, packet.sequence, &fragments);
+        let count = fragments.len();
+        for fragment in fragments {
+            self.connection
+                .send_datagram((*fragment).clone())
+                .map_err(map_send_datagram_error)?;
+        }
+        Ok(count)
+    }
+
+    /// Encodes and transmits a v1.1+ channel-5 [`AudioDatagram`] as an unreliable QUIC datagram.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`),
+    /// [`TransportError::Protocol`] if `datagram` fails validation/encoding, or
+    /// [`TransportError::Datagram`] / [`TransportError::SessionEnded`] if sending fails.
+    pub fn send_audio_datagram(&self, datagram: &AudioDatagram) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "audio_datagram")?;
+        let encoded = encode_audio_datagram(datagram)?;
+        self.connection
+            .send_datagram(encoded.into())
+            .map_err(map_send_datagram_error)
+    }
+
+    /// Sends a v1.1+ [`ControlMessage::AppsEnvelope`] carrying `tlvs` over the reliable
+    /// `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any control-stream
+    /// write error.
+    pub async fn send_apps_envelope(&mut self, tlvs: Vec<TlvField>) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "apps_envelope")?;
+        self.control_mut()?.send_apps_envelope(tlvs).await
     }
 
     /// Fragments `packet` to fit within the connection's active QUIC datagram MTU (clamped to
@@ -1258,16 +1492,16 @@ impl HostVideoSession {
         &self,
         packet: &EncodedPacket,
     ) -> Result<usize, TransportError> {
-        let fragments = self.fragment_video_packet(packet)?;
-        self.cache_retransmit_fragments(packet.sequence, &fragments);
+        let fragments = fragments_to_arc_bytes(self.fragment_video_packet(packet)?);
+        self.cache_retransmit_fragments(LEGACY_DESKTOP_WINDOW_ID, packet.sequence, &fragments);
         let stats = self.transport_stats();
-        let parity_reinforcements: Vec<Vec<u8>> = if self.fec_enabled()
+        let parity_reinforcements: Vec<Arc<Bytes>> = if self.fec_enabled()
             && should_reinforce_keyframe_fec(packet.is_keyframe, stats.rtt, stats.lost_packets)
         {
             fragments
                 .iter()
-                .filter(|frag| is_fec_parity_datagram(frag))
-                .cloned()
+                .filter(|frag| is_fec_parity_datagram(frag.as_ref()))
+                .map(Arc::clone)
                 .collect()
         } else {
             Vec::new()
@@ -1292,7 +1526,7 @@ impl HostVideoSession {
             .enumerate()
         {
             self.connection
-                .send_datagram_wait(fragment.into())
+                .send_datagram_wait((*fragment).clone())
                 .await
                 .map_err(map_send_datagram_error)?;
             let sent = idx + 1;
@@ -1333,9 +1567,9 @@ impl HostVideoSession {
         packet: &EncodedPacket,
         shaper: &mut ImpairedDatagramShaper,
     ) -> Result<usize, TransportError> {
-        let fragments = self.fragment_video_packet(packet)?;
+        let fragments = fragments_to_arc_bytes(self.fragment_video_packet(packet)?);
         if self.shared.nack_retransmit_enabled.load(Ordering::Relaxed) {
-            self.cache_retransmit_fragments(packet.sequence, &fragments);
+            self.cache_retransmit_fragments(LEGACY_DESKTOP_WINDOW_ID, packet.sequence, &fragments);
         }
         let mut sent_count = 0usize;
         for (frag_idx, fragment) in fragments.into_iter().enumerate() {
@@ -1346,7 +1580,7 @@ impl HostVideoSession {
                         tokio::time::sleep(wait).await;
                     }
                     self.connection
-                        .send_datagram(fragment.into())
+                        .send_datagram((*fragment).clone())
                         .map_err(map_send_datagram_error)?;
                     sent_count += 1;
                 }
@@ -1374,12 +1608,12 @@ impl HostVideoSession {
         Ok(send)
     }
 
-    fn cache_retransmit_fragments(&self, frame_seq: u64, fragments: &[Vec<u8>]) {
+    fn cache_retransmit_fragments(&self, window_id: u32, frame_seq: u64, fragments: &[Arc<Bytes>]) {
         self.shared
             .retransmit_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert_frame(frame_seq, fragments);
+            .insert_frame(window_id, frame_seq, fragments);
     }
 
     fn elapsed_us(&self) -> u64 {
@@ -1405,6 +1639,29 @@ impl HostVideoSession {
                 .map_err(TransportError::from)
         } else {
             fragment_encoded_packet(packet, max_datagram_bytes).map_err(TransportError::from)
+        }
+    }
+
+    fn fragment_window_video_packet(
+        &self,
+        meta: &WindowFrameMeta,
+        packet: &EncodedPacket,
+    ) -> Result<Vec<Vec<u8>>, TransportError> {
+        let max_datagram_bytes = self
+            .connection
+            .max_datagram_size()
+            .ok_or_else(|| {
+                TransportError::Datagram(
+                    "QUIC datagrams are not enabled on this connection".to_string(),
+                )
+            })?
+            .min(TAILSCALE_SAFE_DATAGRAM_BYTES);
+
+        if self.fec_enabled() {
+            fragment_window_packet_with_fec(meta, packet, max_datagram_bytes)
+                .map_err(TransportError::from)
+        } else {
+            fragment_window_packet(meta, packet, max_datagram_bytes).map_err(TransportError::from)
         }
     }
 
@@ -1513,6 +1770,7 @@ pub struct ClientVideoSession {
     reassembler: FrameReassembler,
     base_max_frame_age_us: u64,
     ready_frames: VecDeque<ReassembledFrame>,
+    pending_apps_envelopes: VecDeque<(u16, Vec<TlvField>)>,
     started_at: Instant,
     pending_end_reason: Option<String>,
     latest_permissions_bits: Option<u32>,
@@ -1653,6 +1911,7 @@ impl ClientVideoSession {
                 reassembler: FrameReassembler::new(config.reassembler),
                 base_max_frame_age_us: config.reassembler.max_frame_age_us,
                 ready_frames: VecDeque::new(),
+                pending_apps_envelopes: VecDeque::new(),
                 started_at: Instant::now(),
                 pending_end_reason: None,
                 latest_permissions_bits: None,
@@ -1803,6 +2062,175 @@ impl ClientVideoSession {
         &self.video_params
     }
 
+    /// Returns a shared reference to the underlying Quinn [`quinn::Connection`].
+    #[must_use]
+    pub const fn connection(&self) -> &quinn::Connection {
+        &self.connection
+    }
+
+    /// Reads the next raw unreliable QUIC datagram from the connected host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`] on clean close or [`TransportError::QuicConnection`]
+    /// on unexpected connection failure.
+    pub async fn recv_datagram(&self) -> Result<Bytes, TransportError> {
+        self.connection
+            .read_datagram()
+            .await
+            .map_err(map_connection_error)
+    }
+
+    /// Reads the next [`ControlMessage`] from the host over the reliable `SessionControl` stream,
+    /// enforcing [`Self::negotiated`]'s protocol version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::SessionEnded`], [`TransportError::Protocol`], or
+    /// [`TransportError::ControlStream`] if reading fails.
+    pub async fn recv_control_message(&mut self) -> Result<ControlMessage, TransportError> {
+        self.control_reader
+            .read_message_for_version(self.negotiated.version)
+            .await
+    }
+
+    /// Sends a [`ControlMessage`] to the host over the reliable `SessionControl` stream, enforcing
+    /// [`Self::negotiated`]'s protocol version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] or [`TransportError::ControlStream`] on encoding,
+    /// version-guard, or stream write failure.
+    pub async fn send_control_message(
+        &mut self,
+        msg: &ControlMessage,
+    ) -> Result<(), TransportError> {
+        write_control_message_for_version(&mut self.control_send, msg, self.negotiated.version)
+            .await
+    }
+
+    /// Drains any v1.1+ [`ControlMessage::AppsEnvelope`] payloads buffered while receiving video
+    /// frames or waiting for `Pong` replies.
+    pub fn drain_apps_envelopes(&mut self) -> Vec<(u16, Vec<TlvField>)> {
+        self.pending_apps_envelopes.drain(..).collect()
+    }
+
+    /// Sends a v1.1+ [`ControlMessage::AppsEnvelope`] carrying `tlvs` over the reliable
+    /// `SessionControl` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any control-stream
+    /// write error.
+    pub async fn send_apps_envelope(&mut self, tlvs: Vec<TlvField>) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "apps_envelope")?;
+        self.send_control_message(&ControlMessage::AppsEnvelope {
+            version: APPS_ENVELOPE_WIRE_VERSION,
+            tlvs,
+        })
+        .await
+    }
+
+    /// Encodes and transmits a v1.1+ channel-4 [`WindowPointerDatagram`] as an unreliable QUIC
+    /// datagram.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or
+    /// [`TransportError::Datagram`] / [`TransportError::SessionEnded`] if sending fails.
+    pub fn send_window_pointer(
+        &self,
+        datagram: &WindowPointerDatagram,
+    ) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "window_pointer")?;
+        let encoded = encode_window_pointer_datagram(datagram);
+        self.connection
+            .send_datagram(encoded.to_vec().into())
+            .map_err(map_send_datagram_error)
+    }
+
+    /// Sends a v1.1+ per-window [`ControlMessage::WindowNack`] to the host over `SessionControl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any control-stream
+    /// write error.
+    pub async fn send_window_nack(
+        &mut self,
+        window_id: u32,
+        frame_seq: u64,
+        missing_fragments: Vec<u16>,
+    ) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "window_nack")?;
+        self.send_control_message(&ControlMessage::WindowNack {
+            window_id,
+            frame_seq,
+            missing_fragments,
+        })
+        .await?;
+        self.nack_requests_sent = self.nack_requests_sent.saturating_add(1);
+        Ok(())
+    }
+
+    /// Sends a v1.1+ per-window [`ControlMessage::WindowKeyframeRequest`] to the host over
+    /// `SessionControl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any control-stream
+    /// write error.
+    pub async fn send_window_keyframe_request(
+        &mut self,
+        window_id: u32,
+        generation: u32,
+        reason: KeyframeRequestReason,
+        last_good_sequence: Option<u64>,
+    ) -> Result<(), TransportError> {
+        require_apps_version(self.negotiated.version, "window_keyframe_request")?;
+        self.send_control_message(&ControlMessage::WindowKeyframeRequest {
+            window_id,
+            generation,
+            reason,
+            last_good_sequence,
+        })
+        .await
+    }
+
+    /// Opens a negotiated v1.1+ prefixed unidirectional QUIC stream with priority derived from
+    /// `preamble`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any QUIC stream
+    /// error.
+    pub async fn open_prefixed_uni_stream(
+        &self,
+        preamble: StreamPreamble,
+    ) -> Result<quinn::SendStream, TransportError> {
+        require_apps_version(self.negotiated.version, "prefixed_uni_stream")?;
+        open_prefixed_uni_stream(&self.connection, preamble).await
+    }
+
+    /// Accepts a negotiated v1.1+ host-initiated prefixed unidirectional QUIC stream and decodes
+    /// its 4-byte [`StreamPreamble`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// `self.negotiated().version` does not support Seamless Apps (`< 1.1`), or any stream/framing
+    /// error.
+    pub async fn accept_prefixed_uni_stream(
+        &self,
+    ) -> Result<(StreamPreamble, quinn::RecvStream), TransportError> {
+        require_apps_version(self.negotiated.version, "prefixed_uni_stream")?;
+        accept_prefixed_uni_stream(&self.connection).await
+    }
+
     /// Returns the connected host's socket address.
     #[must_use]
     pub fn remote_addr(&self) -> SocketAddr {
@@ -1906,7 +2334,11 @@ impl ClientVideoSession {
         .await?;
 
         loop {
-            match self.control_reader.read_message().await? {
+            match self
+                .control_reader
+                .read_message_for_version(self.negotiated.version)
+                .await?
+            {
                 ControlMessage::Pong {
                     probe_id: reply_probe_id,
                     ..
@@ -1915,12 +2347,13 @@ impl ClientVideoSession {
                     probe_id: peer_probe_id,
                     sent_at_us: peer_ts,
                 } => {
-                    write_control_message(
+                    write_control_message_for_version(
                         &mut self.control_send,
                         &ControlMessage::Pong {
                             probe_id: peer_probe_id,
                             echoed_sent_at_us: peer_ts,
                         },
+                        self.negotiated.version,
                     )
                     .await?;
                 }
@@ -1933,6 +2366,9 @@ impl ClientVideoSession {
                 }
                 ControlMessage::PermissionUpdate { permissions_bits } => {
                     self.latest_permissions_bits = Some(permissions_bits);
+                }
+                ControlMessage::AppsEnvelope { version, tlvs } => {
+                    self.pending_apps_envelopes.push_back((version, tlvs));
                 }
                 _ => {}
             }
@@ -2035,14 +2471,20 @@ impl ClientVideoSession {
             }
 
             tokio::select! {
-                biased;
-
                 datagram_res = self.connection.read_datagram() => {
                     match datagram_res {
                         Ok(bytes) => {
                             if matches!(
-                                classify_datagram_channel(&bytes),
-                                Ok(DatagramChannel::PointerPosition)
+                                classify_datagram_channel_for_version(
+                                    &bytes,
+                                    self.negotiated.version,
+                                ),
+                                Ok(
+                                    DatagramChannel::PointerPosition
+                                    | DatagramChannel::WindowPointer
+                                    | DatagramChannel::WindowVideo
+                                    | DatagramChannel::Audio
+                                )
                             ) {
                                 continue;
                             }
@@ -2117,12 +2559,55 @@ impl ClientVideoSession {
                     }
                 }
 
-                ctrl_res = self.control_reader.read_message() => {
+                ctrl_res = self.control_reader.read_message_for_version(self.negotiated.version) => {
                     match ctrl_res {
-                        Ok(
-                            ControlMessage::SessionEnd { reason }
-                            | ControlMessage::SessionCancel { reason },
-                        ) => {
+                        Ok(ControlMessage::SessionEnd { reason }) => {
+                            // Drain any already-buffered video datagrams before concluding the
+                            // session so finite streams deliver queued trailing frames while the
+                            // main select! stays fair against control-stream starvation.
+                            while let Ok(Ok(bytes)) = tokio::time::timeout(
+                                Duration::ZERO,
+                                self.connection.read_datagram(),
+                            )
+                            .await
+                            {
+                                if matches!(
+                                    classify_datagram_channel_for_version(
+                                        &bytes,
+                                        self.negotiated.version,
+                                    ),
+                                    Ok(
+                                        DatagramChannel::PointerPosition
+                                        | DatagramChannel::WindowPointer
+                                        | DatagramChannel::WindowVideo
+                                        | DatagramChannel::Audio
+                                    )
+                                ) {
+                                    continue;
+                                }
+                                datagrams_received += 1;
+                                bytes_received += bytes.len();
+                                let recv_now_us = self.elapsed_us();
+                                if let Ok(output) =
+                                    self.reassembler.push_datagram(&bytes, recv_now_us)
+                                {
+                                    dropped.extend(output.dropped);
+                                    self.ready_frames.extend(output.ready_frames);
+                                }
+                            }
+                            if let Some(frame) = self.ready_frames.pop_front() {
+                                self.pending_end_reason = Some(reason);
+                                return Ok(ClientRecvEvent::Frame {
+                                    frame,
+                                    datagrams_received,
+                                    bytes_received,
+                                    dropped,
+                                    keyframe_requested,
+                                });
+                            }
+                            return Ok(ClientRecvEvent::Ended { reason });
+                        }
+                        Ok(ControlMessage::SessionCancel { reason }) => {
                             if let Some(frame) = self.ready_frames.pop_front() {
                                 self.pending_end_reason = Some(reason);
                                 return Ok(ClientRecvEvent::Frame {
@@ -2141,16 +2626,20 @@ impl ClientVideoSession {
                         Ok(ControlMessage::PermissionUpdate { permissions_bits }) => {
                             self.latest_permissions_bits = Some(permissions_bits);
                         }
+                        Ok(ControlMessage::AppsEnvelope { version, tlvs }) => {
+                            self.pending_apps_envelopes.push_back((version, tlvs));
+                        }
                         Ok(ControlMessage::Ping {
                             probe_id,
                             sent_at_us,
                         }) => {
-                            write_control_message(
+                            write_control_message_for_version(
                                 &mut self.control_send,
                                 &ControlMessage::Pong {
                                     probe_id,
                                     echoed_sent_at_us: sent_at_us,
                                 },
+                                self.negotiated.version,
                             )
                             .await?;
                         }
@@ -2267,8 +2756,109 @@ impl ClientVideoSession {
     }
 }
 
+const fn require_apps_version(
+    negotiated: ProtocolVersion,
+    feature: &'static str,
+) -> Result<(), TransportError> {
+    if negotiated.supports_apps() {
+        Ok(())
+    } else {
+        Err(TransportError::Protocol(
+            ProtocolError::UnsupportedForVersion {
+                feature,
+                negotiated,
+                required: ProtocolVersion::V1_1,
+            },
+        ))
+    }
+}
+
+fn fragments_to_arc_bytes(fragments: Vec<Vec<u8>>) -> Vec<Arc<Bytes>> {
+    fragments
+        .into_iter()
+        .map(|frag| Arc::new(Bytes::from(frag)))
+        .collect()
+}
+
+fn dispatch_nack_retransmit(
+    connection: &quinn::Connection,
+    task_permits: &Arc<Semaphore>,
+    to_resend: Vec<Arc<Bytes>>,
+) -> usize {
+    let mut retransmitted = 0usize;
+    let mut iter = to_resend.into_iter();
+    let mut aborted_by_pressure = false;
+
+    while retransmitted < NACK_RETRANSMIT_BURST_FRAGMENTS {
+        let free_space = connection.datagram_send_buffer_space();
+        let buffer_tight = free_space < SEND_BUFFER_LOW_WATER_BYTES;
+        if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
+            aborted_by_pressure = true;
+            break;
+        }
+        let Some(bytes) = iter.next() else {
+            break;
+        };
+        if free_space < bytes.len() {
+            aborted_by_pressure = true;
+            break;
+        }
+        if connection.send_datagram((*bytes).clone()).is_err() {
+            aborted_by_pressure = true;
+            break;
+        }
+        retransmitted += 1;
+        if buffer_tight && retransmitted >= NACK_RETRANSMIT_CONGESTED_CAP {
+            aborted_by_pressure = true;
+            break;
+        }
+    }
+
+    if !aborted_by_pressure {
+        let remaining: Vec<Arc<Bytes>> = iter.take(MAX_NACK_FRAGMENTS).collect();
+        if !remaining.is_empty() {
+            if let Ok(permit) = Arc::clone(task_permits).try_acquire_owned() {
+                let conn = connection.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let mut sent_in_task = 0usize;
+                    let total = remaining.len();
+                    for (idx, bytes) in remaining.into_iter().enumerate() {
+                        if idx == 0 || idx.is_multiple_of(NACK_RETRANSMIT_BURST_FRAGMENTS) {
+                            tokio::time::sleep(NACK_RETRANSMIT_BURST_INTERVAL).await;
+                        }
+                        let free_space = conn.datagram_send_buffer_space();
+                        if free_space < bytes.len() {
+                            break;
+                        }
+                        let buffer_tight = free_space < SEND_BUFFER_LOW_WATER_BYTES;
+                        if buffer_tight && sent_in_task >= NACK_RETRANSMIT_CONGESTED_CAP {
+                            break;
+                        }
+                        if conn.send_datagram((*bytes).clone()).is_err() {
+                            break;
+                        }
+                        sent_in_task += 1;
+                        if sent_in_task >= total
+                            || (buffer_tight && sent_in_task >= NACK_RETRANSMIT_CONGESTED_CAP)
+                        {
+                            break;
+                        }
+                        if buffer_tight {
+                            tokio::time::sleep(NACK_RETRANSMIT_BURST_INTERVAL).await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    retransmitted
+}
+
 fn is_fec_parity_datagram(bytes: &[u8]) -> bool {
     parse_video_datagram(bytes).is_ok_and(|(header, _)| (header.flags & FLAG_FEC_PARITY) != 0)
+        || parse_window_video_datagram(bytes).is_ok_and(|(header, _)| header.is_fec_parity())
 }
 
 fn extract_peer_fingerprint(connection: &quinn::Connection) -> Option<CertificateFingerprint> {

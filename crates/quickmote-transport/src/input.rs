@@ -469,7 +469,12 @@ fn handle_datagram_result<B: AsRef<[u8]>>(
                         Ok(None)
                     }
                 }
-                Ok(DatagramChannel::VideoMedia)
+                Ok(
+                    DatagramChannel::VideoMedia
+                    | DatagramChannel::WindowVideo
+                    | DatagramChannel::WindowPointer
+                    | DatagramChannel::Audio,
+                )
                 | Err(ProtocolError::InvalidTag {
                     kind: "datagram_channel",
                     ..
@@ -542,7 +547,8 @@ fn map_input_read_error(err: quinn::ReadError) -> TransportError {
 mod tests {
     use quickmote_protocol::{
         encode_pointer_datagram, PointerOrderFilter, PointerPositionDatagram, ProtocolError,
-        POINTER_DATAGRAM_CHANNEL, VIDEO_DATAGRAM_CHANNEL,
+        AUDIO_DATAGRAM_CHANNEL, POINTER_DATAGRAM_CHANNEL, VIDEO_DATAGRAM_CHANNEL,
+        WINDOW_POINTER_DATAGRAM_CHANNEL, WINDOW_VIDEO_DATAGRAM_CHANNEL,
     };
 
     use super::{handle_datagram_result, validate_input_payload_len, HostInputEvent};
@@ -560,6 +566,21 @@ mod tests {
         // Video datagram is ignored cleanly by the host input receiver.
         assert_eq!(
             handle_datagram_result(&mut filter, Ok([VIDEO_DATAGRAM_CHANNEL, 0, 1, 2])).unwrap(),
+            None
+        );
+        // Negotiated v1.1 channels are ignored cleanly by the v1.0 host pointer receiver.
+        assert_eq!(
+            handle_datagram_result(&mut filter, Ok([WINDOW_VIDEO_DATAGRAM_CHANNEL, 0, 1, 2]))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            handle_datagram_result(&mut filter, Ok([WINDOW_POINTER_DATAGRAM_CHANNEL, 0, 1, 2]))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            handle_datagram_result(&mut filter, Ok([AUDIO_DATAGRAM_CHANNEL, 0, 1, 2])).unwrap(),
             None
         );
 

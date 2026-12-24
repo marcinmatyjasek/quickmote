@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod error;
 pub mod impairment;
 pub mod input;
+pub mod multiplex;
 mod pacing;
 pub mod quic;
 pub mod session;
@@ -24,18 +25,25 @@ pub use input::{
     write_input_event, ClientInputSender, ClientPointerSender, HostInputEvent, HostInputReceiver,
     InputStreamReader,
 };
+pub use multiplex::{
+    accept_prefixed_uni_stream, open_prefixed_uni_stream, stream_preamble_priority,
+    AdaptiveBulkSnapshot, AdaptiveBulkThrottle, AdaptiveBulkThrottleConfig, ConcurrencyGate,
+    ConcurrentServerLimits, ConnectionPermit, HandshakePermit,
+    DEFAULT_ADAPTIVE_PRESSURE_YIELD_DELAY, DEFAULT_ADAPTIVE_SEND_BUFFER_LOW_WATER_BYTES,
+    DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_PENDING_HANDSHAKES,
+};
 pub use quic::{
     bind_tuned_udp_socket, build_transport_config, build_transport_config_for_profile,
     build_transport_config_with_timeouts, read_control_message, write_control_message,
-    TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_IDLE_TIMEOUT,
-    TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
+    write_control_message_for_version, TransportTimeouts, DEFAULT_KEEP_ALIVE_INTERVAL,
+    DEFAULT_MAX_IDLE_TIMEOUT, TAILSCALE_SAFE_DATAGRAM_BYTES, TAILSCALE_SAFE_QUIC_MTU,
 };
 pub use session::{
     effective_reassembly_age_us, pair_over_quic, wan_pacing_burst_fragments, ClientConnectConfig,
     ClientRecvEvent, ClientStreamPreferences, ClientVideoSession, HostControlEvent,
     HostControlSession, HostStreamConfig, HostTransportStats, HostVideoSession,
     IncomingPeerConnection, IncomingPeerConnectionWithState, QuicPairApproval, QuicPairResult,
-    QuicVideoServer, VideoStreamParams,
+    QuicVideoServer, RetransmitCache, VideoStreamParams, DEFAULT_RETRANSMIT_CACHE_CAPACITY,
 };
 pub use tailscale::{
     classify_network_path, detect_path_transition, is_tailscale_ip, validate_socket_addr,
