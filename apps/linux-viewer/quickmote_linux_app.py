@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import tempfile
 from typing import Any, Callable, Optional, Sequence, TextIO
@@ -195,6 +196,9 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._devices: list[DeviceEntry] = []
             self._catalog_apps: list[CatalogAppEntry] = []
             self._apps_remote_notices: dict[str, str] = {}
+            self._catalog_refresh_inflight: set[str] = set()
+            self._refresh_in_flight: bool = False
+            self._last_refresh_ts: float = 0.0
             self._active_tab_name: str = "devices"
             self._apps_search_query: str = ""
             self._apps_view_override: Optional[str] = None
@@ -380,13 +384,20 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             detail.append(self._status_bar_label)
             self._apply_language(self._loc.lang)
             window.connect("notify::is-active", lambda win, _:
-                           self._refresh_all() if win.is_active() else None)
+                           self._refresh_on_window_activate() if win.is_active() else None)
             if cli_cfg.share_at_login and installed and login_sharing(autostart) and not settings.portable:
                 self._resume_sharing = True
                 self._set_host_switch_programmatic(True)
                 self._start_host_process()
             else:
                 window.present()
+            self._refresh_all()
+
+        def _refresh_on_window_activate(self) -> None:
+            # Coalesce rapid GNOME Wayland focus bounces (e.g. wl-paste polling during active
+            # host streaming) so the status bar never flickers or floods subprocesses.
+            if self._refresh_in_flight or (time.monotonic() - self._last_refresh_ts) < 10.0:
+                return
             self._refresh_all()
 
         def _on_refresh_clicked(self) -> None:
@@ -718,12 +729,16 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 return
 
             for dev_id, dev_name, allow_lb in targets:
+                if dev_id in self._catalog_refresh_inflight:
+                    continue
+                self._catalog_refresh_inflight.add(dev_id)
                 cmd = self._builder.apps_catalog_cmd(
                     target=dev_id,
                     allow_loopback=allow_lb,
                 )
 
                 def on_ok(out: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    self._catalog_refresh_inflight.discard(host_id)
                     try:
                         incoming = parse_catalog_apps_json(out)
                     except AppCoreError as exc:
@@ -740,6 +755,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     self._render_apps_catalog()
 
                 def on_err(msg: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    self._catalog_refresh_inflight.discard(host_id)
                     self._apps_remote_notices[host_id] = format_catalog_error_notice(
                         host_name, msg, self._settings.lang
                     )
@@ -1066,6 +1082,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             if self._builder is None:
                 self._set_status_bar(self._t("status_bar_binary_missing"))
                 return
+            self._last_refresh_ts = time.monotonic()
+            self._refresh_in_flight = True
             self._set_status_bar(self._t("status_bar_refreshing"))
 
             def update_address(address: Optional[str]) -> None:
@@ -1080,6 +1098,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             portable = self._settings.portable
 
             def on_devices(out: str) -> None:
+                self._refresh_in_flight = False
                 if portable != self._settings.portable:
                     return
                 self._devices = parse_devices_json(out)
@@ -1087,6 +1106,10 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._set_status_bar(self._t("status_bar_ready"))
                 if self._stack.get_visible_child_name() == "apps":
                     self._refresh_apps_catalog(target=self._apps_host_filter_id)
+
+            def on_devices_err(msg: str) -> None:
+                self._refresh_in_flight = False
+                self._set_status_bar(msg)
 
             def on_status(out: str) -> None:
                 if portable != self._settings.portable:
@@ -1105,7 +1128,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             catalog = self._builder
             if self._settings.portable:
                 catalog = CliCommandBuilder(catalog.binary, Path(tempfile.gettempdir()) / uuid.uuid4().hex)
-            self._run_cli_async(catalog.devices_list_cmd(), on_devices)
+            self._run_cli_async(catalog.devices_list_cmd(), on_devices, on_error=on_devices_err)
             self._run_cli_async(
                 self._builder.status_cmd(portable=self._settings.portable), on_status
             )

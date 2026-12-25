@@ -834,11 +834,17 @@ pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
                     sanitize_text(&entry.app_id)
                 ));
             }
-            cmd.stdin(Stdio::null())
+            let mut child = cmd
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|err| format!("failed to launch macOS app: {err}"))?;
+            let _ = std::thread::Builder::new()
+                .name("quickmote-app-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
             Ok(())
         }
         HostOsFamily::LinuxWayland => {
@@ -849,13 +855,18 @@ pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
                     sanitize_text(&entry.app_id)
                 ));
             };
-            Command::new(program)
+            let mut child = Command::new(program)
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|err| format!("failed to launch Linux app `{program}`: {err}"))?;
+            let _ = std::thread::Builder::new()
+                .name("quickmote-app-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
             Ok(())
         }
         HostOsFamily::WindowsPlanned => {
