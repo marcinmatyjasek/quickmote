@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use quickmote_apps::catalog::CatalogQuery;
 use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
-    default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
-    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
-    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
-    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource, PortalCursorMode,
-    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
-    WaylandEncodedConfig, WaylandEncodedH264Source, WaylandPortalCaptureConfig,
-    WaylandPortalFrameSource,
+    default_restore_token_dir, find_macos_app_window, has_persisted_restore_token, CaptureError,
+    CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
+    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource,
+    MacOsAppWindowTarget, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
+    MacOsScreenCaptureSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
+    SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
+    WaylandEncodedH264Source, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
 };
 use quickmote_core::{
     default_config_dir, load_existing_identity, load_or_create_identity, ClipboardSyncEngine,
@@ -27,11 +27,12 @@ use quickmote_core::{
     StorageMode, SystemClipboardBackend,
 };
 use quickmote_input::{
-    evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
-    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode,
-    LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput, MacOsCgEventInjector,
-    MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
-    RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
+    evdev, mac, sample_bgra_region, CgDisplayBounds, ClickLatencyCollector, ClickLatencySummary,
+    FakeInputInjector, InputBackendKind, InputError, InputInjector, InputTranslator,
+    KeyMappingMode, LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput,
+    MacOsCgEventInjector, MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction,
+    RegionColorDetector, RgbColor, WaylandInputBackendPreference, WaylandInputConfig,
+    WaylandRemoteDesktopInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
@@ -672,8 +673,13 @@ fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> MacOsCaptureConfig {
-    let (width, height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let (width, height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
     MacOsCaptureConfig {
         width,
         height,
@@ -681,6 +687,7 @@ fn build_macos_capture_config(
         fps: config.fps,
         pixel_format: preferred_wayland_capture_format(width, height),
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
@@ -703,6 +710,7 @@ pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
 fn build_host_source(
     config: &HostCliConfig,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
     let platform = Platform::current();
     let max_frames = (config.frames > 0).then_some(config.frames);
@@ -739,13 +747,15 @@ fn build_host_source(
                         .to_string(),
                 ));
             }
-            let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+            let capture_cfg =
+                build_macos_capture_config(config, max_frames, client_prefs, app_window);
             let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
             Ok((Box::new(live), warnings))
         }
         HostSourceChoice::Auto => {
             if platform == Platform::MacOs {
-                let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+                let capture_cfg =
+                    build_macos_capture_config(config, max_frames, client_prefs, app_window);
                 match MacOsScreenCaptureSource::connect(capture_cfg) {
                     Ok(live) => Ok((Box::new(live), warnings)),
                     Err(err) => {
@@ -2889,7 +2899,8 @@ fn run_client_consumer_worker(
                 let queue_wait_us =
                     u64::try_from(queued.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 queue_wait_tracker.record_us(queue_wait_us);
-                let packet = queued.packet;
+                let mut packet = queued.packet;
+                packet.codec = ctx.codec;
 
                 match &mut ctx.decode_stage {
                     ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
@@ -3596,6 +3607,7 @@ fn build_host_input_injector(
     resolved_width: u32,
     resolved_height: u32,
     captured_macos_display_id: Option<u32>,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
     let platform = Platform::current();
@@ -3616,6 +3628,11 @@ fn build_host_input_injector(
     let build_macos_input_cfg = || -> MacOsInputConfig {
         let mut cfg = MacOsInputConfig::new();
         cfg.display_id = captured_macos_display_id.or(config.display_id);
+        if let Some(win) = app_window {
+            if let Ok(bounds) = CgDisplayBounds::new(win.x, win.y, win.width, win.height) {
+                cfg.bounds_override = Some(bounds);
+            }
+        }
         cfg
     };
 
@@ -3819,6 +3836,7 @@ fn try_connect_direct_macos_encoded(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Option<Result<MacOsEncodedCaptureSource, CaptureError>> {
     if Platform::current() != Platform::MacOs {
         return None;
@@ -3837,7 +3855,11 @@ fn try_connect_direct_macos_encoded(
     }
 
     let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
-    let (req_width, req_height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let (req_width, req_height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
     let prefer_hevc = std::env::var("QUICKMOTE_PREFER_HEVC").map_or(true, |v| v.trim() != "0");
     let (requested_codec, initial_codec) =
         select_macos_encoded_codec_request(prefer_hevc, req_width, req_height);
@@ -3862,6 +3884,7 @@ fn try_connect_direct_macos_encoded(
         bitrate_kbps: initial_bitrate_kbps,
         gop_size,
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
@@ -4579,6 +4602,15 @@ fn build_host_pipeline_for_session(
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
 ) -> Result<PreparedHostPipeline, M2Error> {
+    build_host_pipeline_for_session_with_window(config, max_frames, client_prefs, None)
+}
+
+fn build_host_pipeline_for_session_with_window(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
+) -> Result<PreparedHostPipeline, M2Error> {
     let mut warnings = Vec::new();
     let direct_attempt = if let Some(res) = try_connect_direct_wayland_encoded(config, max_frames) {
         match res {
@@ -4606,7 +4638,9 @@ fn build_host_pipeline_for_session(
                 wayland_fallback: true,
             },
         }
-    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames, client_prefs) {
+    } else if let Some(res) =
+        try_connect_direct_macos_encoded(config, max_frames, client_prefs, app_window)
+    {
         match res {
             Ok(direct_source) => {
                 let actual_info = direct_source.info();
@@ -4659,7 +4693,7 @@ fn build_host_pipeline_for_session(
                 warnings.push(sanitize_text(&warning));
                 wayland_fallback = is_wayland;
             }
-            let (source, src_warnings) = build_host_source(config, client_prefs)?;
+            let (source, src_warnings) = build_host_source(config, client_prefs, app_window)?;
             warnings.extend(src_warnings);
             let actual_info = source.source_info().clone();
             let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
@@ -4730,6 +4764,7 @@ fn build_host_pipeline_for_session(
         video_params.width,
         video_params.height,
         captured_macos_display_id,
+        app_window,
     )?;
     warnings.extend(input_warnings);
 
@@ -5559,10 +5594,48 @@ async fn handle_live_apps_host_session(
                 }
             }
 
+            let resolved_macos_window =
+                if cfg!(target_os = "macos") && config.source != HostSourceChoice::Synthetic {
+                    let queries: Vec<String> = found_entry
+                        .as_ref()
+                        .map(|entry| {
+                            let mut q = vec![entry.app_id.clone()];
+                            if !entry.name.is_empty() && entry.name != entry.app_id {
+                                q.push(entry.name.clone());
+                            }
+                            q
+                        })
+                        .unwrap_or_else(|| vec![app_id.clone()]);
+                    tokio::task::spawn_blocking(move || {
+                        let deadline = Instant::now() + Duration::from_millis(3500);
+                        loop {
+                            for query in &queries {
+                                if let Some(win) = find_macos_app_window(query, None) {
+                                    return Some(win);
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                return None;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+
             let cfg_clone = config.clone();
             let client_prefs = ctx.client_prefs;
             let prepared = match tokio::task::spawn_blocking(move || {
-                build_host_pipeline_for_session(&cfg_clone, max_frames, client_prefs)
+                build_host_pipeline_for_session_with_window(
+                    &cfg_clone,
+                    max_frames,
+                    client_prefs,
+                    resolved_macos_window,
+                )
             })
             .await
             {

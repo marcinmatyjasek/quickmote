@@ -1614,3 +1614,74 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
     writer.shutdownSession()
     return exitCode
 }
+
+/// Locates the primary on-screen window owned by the application matching `query` (bundle ID or
+/// application name) via ScreenCaptureKit, strictly excluding Quickmote's own windows.
+func runFindWindowJson(query: String) async -> Int32 {
+    let caps = MacOsHostCapabilities.current
+    guard caps.seamlessAppsHostSupported else {
+        writeStdoutLine("{\"found\":false,\"reason\":\"macos_version_below_14_2\"}")
+        return 0
+    }
+
+    let content: SCShareableContent
+    do {
+        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    } catch {
+        writeStdoutLine("{\"found\":false,\"reason\":\"screen_recording_unavailable\"}")
+        return 0
+    }
+
+    let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let queryBase = normalizedQuery.hasSuffix(".app")
+        ? String(normalizedQuery.dropLast(4))
+        : normalizedQuery
+
+    let candidates = content.windows.filter { window in
+        guard window.windowLayer == 0 else { return false }
+        guard window.frame.width >= 50, window.frame.height >= 50 else { return false }
+        let bundleId = window.owningApplication?.bundleIdentifier ?? ""
+        if MacOsHostCapabilities.shouldExcludeWindow(bundleIdentifier: bundleId) {
+            return false
+        }
+        let appName = window.owningApplication?.applicationName ?? ""
+        let bundleLower = bundleId.lowercased()
+        let nameLower = appName.lowercased()
+        if bundleLower == normalizedQuery || nameLower == normalizedQuery || nameLower == queryBase {
+            return true
+        }
+        if !queryBase.isEmpty && (bundleLower.contains(queryBase) || nameLower.contains(queryBase)) {
+            return true
+        }
+        return false
+    }
+
+    guard let best = candidates.max(by: { lhs, rhs in
+        if lhs.isOnScreen != rhs.isOnScreen {
+            return !lhs.isOnScreen && rhs.isOnScreen
+        }
+        let lhsArea = lhs.frame.width * lhs.frame.height
+        let rhsArea = rhs.frame.width * rhs.frame.height
+        return lhsArea < rhsArea
+    }) else {
+        writeStdoutLine("{\"found\":false}")
+        return 0
+    }
+
+    let payload: [String: Any] = [
+        "found": true,
+        "window_id": best.windowID,
+        "x": best.frame.origin.x,
+        "y": best.frame.origin.y,
+        "width": best.frame.size.width,
+        "height": best.frame.size.height,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+       let text = String(data: data, encoding: .utf8)
+    {
+        writeStdoutLine(text)
+    } else {
+        writeStdoutLine("{\"found\":false}")
+    }
+    return 0
+}

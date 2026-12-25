@@ -111,6 +111,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var pixelFormat: MacCapturePixelFormat
     public var displayId: UInt32?
     public var windowId: UInt32?
+    public var findWindow: String?
     public var frames: UInt64
     public var hideCursor: Bool
     public var encode: Bool
@@ -130,6 +131,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         pixelFormat: MacCapturePixelFormat = .nv12,
         displayId: UInt32? = nil,
         windowId: UInt32? = nil,
+        findWindow: String? = nil,
         frames: UInt64 = 0,
         hideCursor: Bool = false,
         encode: Bool = false,
@@ -148,6 +150,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.pixelFormat = pixelFormat
         self.displayId = displayId
         self.windowId = windowId
+        self.findWindow = findWindow
         self.frames = frames
         self.hideCursor = hideCursor
         self.encode = encode
@@ -171,6 +174,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --pixel-format <nv12|bgra8>   Output pixel layout for raw QMMC mode (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
       --window-id <u32>             CGWindowID for single-window Seamless Apps capture (macOS 14.2+)
+      --find-window <query>         Locate an on-screen app window by bundle ID or app name (JSON)
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
       --encode                      Encode directly with VideoToolbox and stream QMEH packets
@@ -261,6 +265,14 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
                 }
                 options.windowId = parsed
+
+            case "--find-window":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.findWindow = trimmed
 
             case "--frames":
                 let raw = try requireValue(flag: flag, inline: inlineValue)

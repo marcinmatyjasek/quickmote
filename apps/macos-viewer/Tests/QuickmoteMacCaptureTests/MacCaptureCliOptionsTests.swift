@@ -143,4 +143,10 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--encode=true"))
         }
     }
+
+    func testParsesFindWindowAndWindowIdOptions() throws {
+        let parsed = try MacCaptureCliOptions.parse(["--find-window", "com.apple.calculator", "--window-id", "42"])
+        XCTAssertEqual(parsed.findWindow, "com.apple.calculator")
+        XCTAssertEqual(parsed.windowId, 42)
+    }
 }

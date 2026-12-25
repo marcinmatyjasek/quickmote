@@ -21,8 +21,9 @@ pub use linux::{
     CaptureCommandPlan, LinuxSessionContext,
 };
 pub use macos::{
-    encode_qmmc_frame, parse_macos_capture_control_line, parse_macos_encoded_ready_line,
-    read_next_qmmc_frame, resolve_macos_capture_binary, MacOsCaptureConfig, MacOsCaptureReady,
+    encode_qmmc_frame, find_macos_app_window, parse_macos_capture_control_line,
+    parse_macos_encoded_ready_line, parse_macos_find_window_json, read_next_qmmc_frame,
+    resolve_macos_capture_binary, MacOsAppWindowTarget, MacOsCaptureConfig, MacOsCaptureReady,
     MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsEncodedReady, MacOsScreenCaptureSource,
     QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
 };

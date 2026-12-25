@@ -601,6 +601,7 @@ fn run_live_macos_capture_encode(
         fps: config.fps,
         pixel_format,
         display_id: None,
+        window_id: None,
         max_frames: Some(config.frames),
         capture_bin: Some(capture_bin.to_path_buf()),
         start_timeout_secs: 10,
