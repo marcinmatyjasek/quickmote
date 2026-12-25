@@ -15,6 +15,7 @@ name = "quickmote-cli"
 path = "src/main.rs"
 
 [dependencies]
+quickmote-apps = { path = "../quickmote-apps" }
 quickmote-capture = { path = "../quickmote-capture" }
 quickmote-core = { path = "../quickmote-core" }
 quickmote-input = { path = "../quickmote-input" }

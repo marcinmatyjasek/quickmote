@@ -39,6 +39,16 @@ Switch between English and Polish in **Settings**.
 - **Trackpad gestures.** On Mac and Linux, **Settings → Remote desktop → Capture trackpad gestures in sessions** is on by default. Change it on the computer with the trackpad and click **Save Settings** on Linux. Turning it off keeps two-finger scrolling available. Quickmote respects your saved choice and still needs the required system permissions.
 - **Connect as a guest.** Enable portable mode on the viewer before pairing (leave **Remember Pairing in Portable Mode** off on Mac; click **Save Settings** on Linux) so no client credentials are written to disk.
 
+## Seamless Apps and platform capabilities
+
+Quickmote integrates **Seamless Apps** alongside ordinary Remote Desktop in the same single installer on macOS and Linux. Users who only use Remote Desktop experience no extra prompts, no background application scanning, and unchanged pairing and wire compatibility with earlier Quickmote releases.
+
+- **Guided access presets.** Grant access using `My Devices`, `Desktop Only`, `Apps Only`, `Selected Apps`, `View Only`, or `Custom` presets stored in a rollback-safe `access-policy.json` sidecar. Apps-only and Selected-Apps peers never receive legacy Desktop view rights.
+- **Catalog, launch policies, and native windows.** Search, pin, and launch authorized applications, manage named workspaces, and use per-window reconnect dimming that clears automatically on the first fresh frame. Pressing `Command+Q` on a focused macOS remote window targets only that remote window without quitting Quickmote or sibling sessions.
+- **Platform capability boundaries.** Quickmote ships as one unprivileged app per OS without weakening SIP, Secure Boot, or TCC:
+  - **macOS:** Remote Desktop remains supported on **macOS 13.0+**. Seamless Apps host features (`includeChildWindows`, `ignoreShadowsSingleWindow`, per-app audio taps) are runtime-gated on **macOS 14.2+**. Because public macOS APIs do not support same-user independent Aqua sessions, macOS hosts expose explicit shared-control Mirror with focus arbitration instead of silent Desktop fallback; third-party notification capture, `loginwindow` unlock, and privileged DriverKit/CMIO/HAL virtual devices are surfaced as OS-limited capabilities.
+  - **Ubuntu (GNOME Wayland):** Independent new application sessions run off the physical display inside a nested Wayland compositor with isolated `XDG_RUNTIME_DIR`, `dbus-run-session`, and single-instance profile flags (`--user-data-dir`). Existing physical desktop windows use portal capture and Mirror without requiring a GNOME Shell extension.
+
 ## Architecture
 
 ![Inside a Quickmote session](docs/media/session.svg)

@@ -85,6 +85,19 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let sectionStream: String
     public let sectionPipeline: String
     public let sectionTransport: String
+    public let reconnectingTitle: String
+    public let reconnectingSubtitle: String
+    public let cancelReconnect: String
+    public let hostLockedTitle: String
+    public let hostLockedSubtitle: String
+    public let accessRevokedTitle: String
+    public let accessRevokedSubtitle: String
+    public let processExitedTitle: String
+    public let processExitedSubtitle: String
+    public let gameModeLabel: String
+    public let gameModeEscapeHint: String
+    public let cornerDwellLabel: String
+    public let closeRemoteWindow: String
 
     public init(
         windowTitle: String,
@@ -158,7 +171,20 @@ public struct LocalizedStrings: Equatable, Sendable {
         recoveryNackOkSentFecLabel: String,
         sectionStream: String,
         sectionPipeline: String,
-        sectionTransport: String
+        sectionTransport: String,
+        reconnectingTitle: String,
+        reconnectingSubtitle: String,
+        cancelReconnect: String,
+        hostLockedTitle: String,
+        hostLockedSubtitle: String,
+        accessRevokedTitle: String,
+        accessRevokedSubtitle: String,
+        processExitedTitle: String,
+        processExitedSubtitle: String,
+        gameModeLabel: String,
+        gameModeEscapeHint: String,
+        cornerDwellLabel: String,
+        closeRemoteWindow: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
@@ -232,6 +258,19 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.sectionStream = sectionStream
         self.sectionPipeline = sectionPipeline
         self.sectionTransport = sectionTransport
+        self.reconnectingTitle = reconnectingTitle
+        self.reconnectingSubtitle = reconnectingSubtitle
+        self.cancelReconnect = cancelReconnect
+        self.hostLockedTitle = hostLockedTitle
+        self.hostLockedSubtitle = hostLockedSubtitle
+        self.accessRevokedTitle = accessRevokedTitle
+        self.accessRevokedSubtitle = accessRevokedSubtitle
+        self.processExitedTitle = processExitedTitle
+        self.processExitedSubtitle = processExitedSubtitle
+        self.gameModeLabel = gameModeLabel
+        self.gameModeEscapeHint = gameModeEscapeHint
+        self.cornerDwellLabel = cornerDwellLabel
+        self.closeRemoteWindow = closeRemoteWindow
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -319,7 +358,20 @@ public struct LocalizedStrings: Equatable, Sendable {
         recoveryNackOkSentFecLabel: "Recovery (NACK ok/sent / FEC)",
         sectionStream: "Stream",
         sectionPipeline: "Pipeline & Latency",
-        sectionTransport: "Transport & Input"
+        sectionTransport: "Transport & Input",
+        reconnectingTitle: "Reconnecting…",
+        reconnectingSubtitle: "Waiting for the next fresh frame from the remote window. Input is paused.",
+        cancelReconnect: "Cancel",
+        hostLockedTitle: "Remote Computer Locked",
+        hostLockedSubtitle: "Unlock the host computer to resume this remote window.",
+        accessRevokedTitle: "Access Revoked",
+        accessRevokedSubtitle: "Permission for this remote session was revoked by the host.",
+        processExitedTitle: "Remote App Closed",
+        processExitedSubtitle: "The remote application process has exited.",
+        gameModeLabel: "Game Mode",
+        gameModeEscapeHint: "Game Mode active — press Ctrl+Option+Esc to release pointer & keyboard",
+        cornerDwellLabel: "1s Corner Dwell Controls",
+        closeRemoteWindow: "Close Remote Window"
     )
 
     public static let polish = LocalizedStrings(
@@ -394,6 +446,19 @@ public struct LocalizedStrings: Equatable, Sendable {
         recoveryNackOkSentFecLabel: "Odzyskiwanie (NACK ok/wysł / FEC)",
         sectionStream: "Strumień",
         sectionPipeline: "Potok i opóźnienia",
-        sectionTransport: "Transport i wejście"
+        sectionTransport: "Transport i wejście",
+        reconnectingTitle: "Ponowne łączenie…",
+        reconnectingSubtitle: "Oczekiwanie na nową klatkę zdalnego okna. Sterowanie jest wstrzymane.",
+        cancelReconnect: "Anuluj",
+        hostLockedTitle: "Zdalny komputer zablokowany",
+        hostLockedSubtitle: "Odblokuj komputer hosta, aby wznowić zdalne okno.",
+        accessRevokedTitle: "Cofnięto dostęp",
+        accessRevokedSubtitle: "Uprawnienia dla tej zdalnej sesji zostały cofnięte przez hosta.",
+        processExitedTitle: "Zdalna aplikacja zamknięta",
+        processExitedSubtitle: "Proces zdalnej aplikacji został zakończony.",
+        gameModeLabel: "Tryb gry",
+        gameModeEscapeHint: "Tryb gry aktywny — naciśnij Ctrl+Option+Esc, aby zwolnić kursor i klawiaturę",
+        cornerDwellLabel: "Sterowanie w rogu (1 s)",
+        closeRemoteWindow: "Zamknij zdalne okno"
     )
 }

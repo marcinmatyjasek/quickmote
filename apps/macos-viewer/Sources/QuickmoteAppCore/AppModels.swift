@@ -554,6 +554,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var qualityProfile: QualityProfileChoice
     public var resolutionScale: ResolutionScaleChoice
     public var maxBitrateKbps: UInt32?
+    public var defaultDeviceAction: DevicePrimaryAction
+    public var startupTab: AppStartupTab
+    public var enableCornerDwell: Bool
+    public var preferredScaleMode: ViewerScaleMode
+    public var gameModeEnabled: Bool
 
     public init(
         language: AppLanguage = .en,
@@ -567,7 +572,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         reconnectWindowSecs: UInt64 = 120,
         qualityProfile: QualityProfileChoice = .auto,
         resolutionScale: ResolutionScaleChoice = .auto,
-        maxBitrateKbps: UInt32? = nil
+        maxBitrateKbps: UInt32? = nil,
+        defaultDeviceAction: DevicePrimaryAction = .desktop,
+        startupTab: AppStartupTab = .devices,
+        enableCornerDwell: Bool = false,
+        preferredScaleMode: ViewerScaleMode = .fit,
+        gameModeEnabled: Bool = false
     ) {
         self.language = language
         self.hostPort = hostPort
@@ -581,6 +591,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.qualityProfile = qualityProfile
         self.resolutionScale = resolutionScale
         self.maxBitrateKbps = maxBitrateKbps
+        self.defaultDeviceAction = defaultDeviceAction
+        self.startupTab = startupTab
+        self.enableCornerDwell = enableCornerDwell
+        self.preferredScaleMode = preferredScaleMode
+        self.gameModeEnabled = gameModeEnabled
     }
 
     enum CodingKeys: String, CodingKey {
@@ -598,6 +613,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case qualityProfile
         case resolutionScale
         case maxBitrateKbps
+        case defaultDeviceAction
+        case startupTab
+        case enableCornerDwell
+        case preferredScaleMode
+        case gameModeEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -616,6 +636,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         qualityProfile = try container.decodeIfPresent(QualityProfileChoice.self, forKey: .qualityProfile) ?? .auto
         resolutionScale = try container.decodeIfPresent(ResolutionScaleChoice.self, forKey: .resolutionScale) ?? .auto
         maxBitrateKbps = try container.decodeIfPresent(UInt32.self, forKey: .maxBitrateKbps)
+        defaultDeviceAction = try container.decodeIfPresent(DevicePrimaryAction.self, forKey: .defaultDeviceAction) ?? .desktop
+        startupTab = try container.decodeIfPresent(AppStartupTab.self, forKey: .startupTab) ?? .devices
+        enableCornerDwell = try container.decodeIfPresent(Bool.self, forKey: .enableCornerDwell) ?? false
+        preferredScaleMode = try container.decodeIfPresent(ViewerScaleMode.self, forKey: .preferredScaleMode) ?? .fit
+        gameModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .gameModeEnabled) ?? false
     }
 
     private static let defaultsKey = "io.quickmote.app.settings.v1"
@@ -775,6 +800,10 @@ public enum AppLaunchMode {
         "--input-mode",
         "--touchpad-passthrough",
         "--show-local-cursor",
+        "--app-window",
+        "--device-badge",
+        "--corner-dwell",
+        "--game-mode",
     ]
 
     /// Returns `true` when `arguments` (excluding `argv[0]`) contain any viewer-specific CLI flag.

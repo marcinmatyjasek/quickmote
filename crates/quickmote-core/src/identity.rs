@@ -534,3 +534,109 @@ pub(crate) fn json_escape(input: &str) -> String {
     out.push('"');
     out
 }
+
+#[cfg(unix)]
+mod advisory_lock {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use crate::error::MvpError;
+    use crate::identity::ensure_dir_secure;
+
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    /// Cross-process advisory lock backed by a `.lock` sidecar file and Unix `flock(2)`.
+    pub(crate) struct FileLockGuard {
+        file: File,
+    }
+
+    impl FileLockGuard {
+        pub(crate) fn acquire_exclusive(target: &Path) -> Result<Self, MvpError> {
+            Self::acquire(target, LOCK_EX)
+        }
+
+        pub(crate) fn acquire_shared(target: &Path) -> Result<Self, MvpError> {
+            Self::acquire(target, LOCK_SH)
+        }
+
+        fn acquire(target: &Path, operation: i32) -> Result<Self, MvpError> {
+            let parent = target.parent().ok_or_else(|| {
+                MvpError::Storage("lock target path has no parent directory".to_string())
+            })?;
+            ensure_dir_secure(parent)?;
+
+            let mut lock_os = target.as_os_str().to_os_string();
+            lock_os.push(".lock");
+            let lock_path = PathBuf::from(lock_os);
+
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|err| MvpError::Storage(format!("failed to open lock file: {err}")))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    MvpError::Storage(format!("failed setting lock file mode 0600: {err}"))
+                })?;
+
+            let fd = file.as_raw_fd();
+            loop {
+                // SAFETY: `fd` is a valid open file descriptor owned by `file` and `operation`
+                // is either `LOCK_SH` or `LOCK_EX`.
+                let rc = unsafe { flock(fd, operation) };
+                if rc == 0 {
+                    return Ok(Self { file });
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(MvpError::Storage(format!(
+                    "failed to acquire advisory file lock: {err}"
+                )));
+            }
+        }
+    }
+
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            let fd = self.file.as_raw_fd();
+            // SAFETY: `fd` is a valid open file descriptor owned by `self.file`.
+            let _ = unsafe { flock(fd, LOCK_UN) };
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod advisory_lock {
+    use std::path::Path;
+
+    use crate::error::MvpError;
+
+    /// Safe no-op advisory lock fallback on non-Unix platforms.
+    pub(crate) struct FileLockGuard;
+
+    impl FileLockGuard {
+        pub(crate) fn acquire_exclusive(_target: &Path) -> Result<Self, MvpError> {
+            Ok(Self)
+        }
+
+        pub(crate) fn acquire_shared(_target: &Path) -> Result<Self, MvpError> {
+            Ok(Self)
+        }
+    }
+}
+
+pub(crate) use advisory_lock::FileLockGuard;

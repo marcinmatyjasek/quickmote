@@ -20,8 +20,12 @@
 //! | 20     | 1    | `payload_tag` (`1..=6`) |
 //! | 21..   | var  | Tag-specific payload fields |
 
+use crate::apps_wire::{
+    AUDIO_DATAGRAM_CHANNEL, WINDOW_POINTER_DATAGRAM_CHANNEL, WINDOW_VIDEO_DATAGRAM_CHANNEL,
+};
 use crate::error::ProtocolError;
 use crate::priority::TrafficClass;
+use crate::version::ProtocolVersion;
 use crate::video_datagram::VIDEO_DATAGRAM_CHANNEL;
 
 /// Datagram channel prefix byte assigned to [`TrafficClass::PointerPosition`].
@@ -55,6 +59,13 @@ pub enum DatagramChannel {
     PointerPosition,
     /// Unreliable fragmented video media packets (`VIDEO_DATAGRAM_CHANNEL = 2`).
     VideoMedia,
+    /// Negotiated v1.1+ per-window fragmented video datagrams (`WINDOW_VIDEO_DATAGRAM_CHANNEL = 3`).
+    WindowVideo,
+    /// Negotiated v1.1+ per-window absolute or relative pointer datagrams
+    /// (`WINDOW_POINTER_DATAGRAM_CHANNEL = 4`).
+    WindowPointer,
+    /// Negotiated v1.1+ low-latency application audio datagrams (`AUDIO_DATAGRAM_CHANNEL = 5`).
+    Audio,
 }
 
 impl DatagramChannel {
@@ -64,6 +75,9 @@ impl DatagramChannel {
         match self {
             Self::PointerPosition => POINTER_DATAGRAM_CHANNEL,
             Self::VideoMedia => VIDEO_DATAGRAM_CHANNEL,
+            Self::WindowVideo => WINDOW_VIDEO_DATAGRAM_CHANNEL,
+            Self::WindowPointer => WINDOW_POINTER_DATAGRAM_CHANNEL,
+            Self::Audio => AUDIO_DATAGRAM_CHANNEL,
         }
     }
 
@@ -71,20 +85,42 @@ impl DatagramChannel {
     #[must_use]
     pub const fn traffic_class(self) -> TrafficClass {
         match self {
-            Self::PointerPosition => TrafficClass::PointerPosition,
-            Self::VideoMedia => TrafficClass::VideoMedia,
+            Self::PointerPosition | Self::WindowPointer => TrafficClass::PointerPosition,
+            Self::VideoMedia | Self::WindowVideo | Self::Audio => TrafficClass::VideoMedia,
         }
     }
 }
 
-/// Classifies an incoming QUIC datagram by inspecting its leading channel prefix byte.
+/// Classifies an incoming QUIC datagram for protocol `1.0` by inspecting its leading channel
+/// prefix byte.
+///
+/// Only v1.0 channels (`1` and `2`) are accepted; v1.1+ channels (`3`, `4`, `5`) require
+/// [`classify_datagram_channel_for_version`] with a negotiated version `>= 1.1`.
 ///
 /// # Errors
 ///
 /// Returns [`ProtocolError::EmptyPayload`] if `bytes` is empty, or
 /// [`ProtocolError::InvalidTag`] with `kind = "datagram_channel"` if the leading byte does not
-/// match a known datagram channel.
+/// match a v1.0 datagram channel.
 pub fn classify_datagram_channel(bytes: &[u8]) -> Result<DatagramChannel, ProtocolError> {
+    classify_datagram_channel_for_version(bytes, ProtocolVersion::V1_0)
+}
+
+/// Classifies an incoming QUIC datagram under the negotiated [`ProtocolVersion`].
+///
+/// On protocol `1.0`, channels `3`, `4`, and `5` are strictly rejected as invalid tags. On
+/// protocol `1.1+` (`version.supports_apps()`), they classify as [`DatagramChannel::WindowVideo`],
+/// [`DatagramChannel::WindowPointer`], and [`DatagramChannel::Audio`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::EmptyPayload`] if `bytes` is empty, or
+/// [`ProtocolError::InvalidTag`] with `kind = "datagram_channel"` if the leading byte is not
+/// valid for `version`.
+pub fn classify_datagram_channel_for_version(
+    bytes: &[u8],
+    version: ProtocolVersion,
+) -> Result<DatagramChannel, ProtocolError> {
     let Some(&channel) = bytes.first() else {
         return Err(ProtocolError::EmptyPayload);
     };
@@ -92,6 +128,13 @@ pub fn classify_datagram_channel(bytes: &[u8]) -> Result<DatagramChannel, Protoc
     match channel {
         POINTER_DATAGRAM_CHANNEL => Ok(DatagramChannel::PointerPosition),
         VIDEO_DATAGRAM_CHANNEL => Ok(DatagramChannel::VideoMedia),
+        WINDOW_VIDEO_DATAGRAM_CHANNEL if version.supports_apps() => {
+            Ok(DatagramChannel::WindowVideo)
+        }
+        WINDOW_POINTER_DATAGRAM_CHANNEL if version.supports_apps() => {
+            Ok(DatagramChannel::WindowPointer)
+        }
+        AUDIO_DATAGRAM_CHANNEL if version.supports_apps() => Ok(DatagramChannel::Audio),
         other => Err(ProtocolError::InvalidTag {
             kind: "datagram_channel",
             value: other,

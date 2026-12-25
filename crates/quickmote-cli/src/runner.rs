@@ -3,31 +3,37 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use quickmote_apps::catalog::CatalogQuery;
+use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
-    default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
-    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
-    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
+    default_restore_token_dir, find_macos_app_window, has_persisted_restore_token, CaptureError,
+    CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
+    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource,
+    IsolatedKioskConfig, IsolatedKioskSession, MacOsAppWindowTarget, MacOsCaptureConfig,
     MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource, PortalCursorMode,
     PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
     WaylandEncodedConfig, WaylandEncodedH264Source, WaylandPortalCaptureConfig,
-    WaylandPortalFrameSource,
+    WaylandPortalFrameSource, X11EncodedCaptureSource,
 };
 use quickmote_core::{
-    default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
-    DisplayLayoutSnapshot, DisplayMode, FileTrustStore, HostLifecycleManager, HostRestoreSettings,
-    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend, TrustStore,
+    default_config_dir, load_existing_identity, load_or_create_identity, ClipboardSyncEngine,
+    DeviceFingerprint, DisplayLayoutSnapshot, DisplayMode, HostLifecycleManager,
+    HostRestoreSettings, HostStateBackend, MvpError, PermissionPreset, PreSessionState,
+    StorageMode, SystemClipboardBackend,
 };
 use quickmote_input::{
-    evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
-    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode,
-    LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput, MacOsCgEventInjector,
-    MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
-    RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
+    evdev, mac, sample_bgra_region, CgDisplayBounds, ClickLatencyCollector, ClickLatencySummary,
+    FakeInputInjector, InputBackendKind, InputError, InputInjector, InputTranslator,
+    KeyMappingMode, LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput,
+    MacOsCgEventInjector, MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction,
+    RegionColorDetector, RgbColor, WaylandInputBackendPreference, WaylandInputConfig,
+    WaylandRemoteDesktopInjector, X11XTestConfig, X11XTestInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
@@ -41,11 +47,12 @@ use quickmote_media::{
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
 use quickmote_probe::model::Platform;
-use quickmote_probe::sanitize::{parse_json, sanitize_text};
+use quickmote_probe::sanitize::{parse_json, sanitize_text, JsonValue};
 use quickmote_protocol::{
     ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
     FrameReassemblerConfig, InputEvent, InputEventPayload, KeyState, KeyframeRequestReason,
     ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram, ProtocolVersion,
+    StreamPreamble, TlvField,
 };
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
@@ -300,12 +307,30 @@ pub fn negotiation_offer_for_codec(
         Codec::Av1 => vec![Codec::Av1, Codec::Hevc, Codec::H264],
     };
     NegotiationOffer {
-        min_version: ProtocolVersion::CURRENT,
+        min_version: ProtocolVersion::V1_0,
         max_version: ProtocolVersion::CURRENT,
         features,
         codecs,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// Builds a protocol negotiation offer for v1.1 Seamless Apps sessions while keeping `v1.0` as
+/// `min_version` so v0.1.5 desktop peers continue negotiating `v1.0` cleanly.
+#[must_use]
+pub fn negotiation_offer_for_apps(
+    enable_input: bool,
+    enable_touchpad_multitouch: bool,
+    preferred_codec: Codec,
+) -> NegotiationOffer {
+    let mut offer =
+        negotiation_offer_for_codec(enable_input, enable_touchpad_multitouch, preferred_codec);
+    offer.max_version = ProtocolVersion::V1_1;
+    offer.features = offer
+        .features
+        .union(FeatureFlags::APPS_SESSION)
+        .union(FeatureFlags::WINDOW_MULTIPLEX);
+    offer
 }
 
 /// Builds the default protocol negotiation offer supporting H.264, keyframe requests,
@@ -649,8 +674,13 @@ fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> MacOsCaptureConfig {
-    let (width, height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let (width, height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
     MacOsCaptureConfig {
         width,
         height,
@@ -658,6 +688,7 @@ fn build_macos_capture_config(
         fps: config.fps,
         pixel_format: preferred_wayland_capture_format(width, height),
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
@@ -680,6 +711,7 @@ pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
 fn build_host_source(
     config: &HostCliConfig,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
     let platform = Platform::current();
     let max_frames = (config.frames > 0).then_some(config.frames);
@@ -716,13 +748,15 @@ fn build_host_source(
                         .to_string(),
                 ));
             }
-            let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+            let capture_cfg =
+                build_macos_capture_config(config, max_frames, client_prefs, app_window);
             let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
             Ok((Box::new(live), warnings))
         }
         HostSourceChoice::Auto => {
             if platform == Platform::MacOs {
-                let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+                let capture_cfg =
+                    build_macos_capture_config(config, max_frames, client_prefs, app_window);
                 match MacOsScreenCaptureSource::connect(capture_cfg) {
                     Ok(live) => Ok((Box::new(live), warnings)),
                     Err(err) => {
@@ -1221,15 +1255,28 @@ fn maybe_apply_keyframe_request(
 ///
 /// Returns [`M2Error`] if capture, encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn FrameSource + Send>,
+    encoder: Box<dyn VideoEncoder + Send>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_stream_with_input_codec(session, source, encoder, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_stream_with_input_codec(
     mut session: HostVideoSession,
     mut source: Box<dyn FrameSource + Send>,
     mut encoder: Box<dyn VideoEncoder + Send>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
-    let initial_abr_kbps =
-        resolve_host_abr_initial_bitrate_kbps(&params, session.negotiated().codec);
+    let active_codec = codec_override.unwrap_or(session.negotiated().codec);
+    let initial_abr_kbps = resolve_host_abr_initial_bitrate_kbps(&params, active_codec);
     let HostStreamRunParams {
         video,
         max_frames,
@@ -1238,7 +1285,7 @@ pub async fn run_host_stream_with_input(
         initial_bitrate_kbps: _,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = active_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -2011,11 +2058,77 @@ impl ClientDecodeStage {
 /// # Errors
 ///
 /// Returns [`M2Error`] if QUIC transport, decoding, or frame sink presentation fails.
+#[cfg(unix)]
+struct StoppableFdReader<R> {
+    inner: R,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> StoppableFdReader<R> {
+    fn new(inner: R, stop: Arc<AtomicBool>) -> Self {
+        Self { inner, stop }
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct PosixPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(all(unix, target_os = "macos"))]
+type PosixNfds = u32;
+#[cfg(all(unix, not(target_os = "macos")))]
+type PosixNfds = usize;
+
+#[cfg(unix)]
+extern "C" {
+    fn poll(fds: *mut PosixPollFd, nfds: PosixNfds, timeout: i32) -> i32;
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> Read for StoppableFdReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const POLLIN: i16 = 0x0001;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let mut pfd = PosixPollFd {
+                fd: self.inner.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `PosixPollFd` for the duration of `poll(2)`.
+            let rc = unsafe { poll(&mut pfd, 1, 25) };
+            if rc > 0 {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                return self.inner.read(buf);
+            }
+            if rc == 0 {
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
 struct ClientInputBridge {
     stop_tx: watch::Sender<bool>,
+    reader_stop: Arc<AtomicBool>,
     events_sent: Arc<AtomicU64>,
     warnings: Arc<Mutex<Vec<String>>>,
     sender_task: tokio::task::JoinHandle<()>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2025,8 +2138,37 @@ enum ClientInputDirection {
 }
 
 impl ClientInputBridge {
-    fn start<R: Read + Send + 'static>(
+    #[cfg(unix)]
+    fn start_fd<R: Read + std::os::fd::AsRawFd + Send + 'static>(
+        input_reader: R,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let wrapped = StoppableFdReader::new(input_reader, Arc::clone(&reader_stop));
+        Self::start_with_stop(wrapped, reader_stop, input_sender, mode, direction)
+    }
+
+    #[cfg(not(unix))]
+    fn start_fd<R: Read + Send + 'static>(
+        input_reader: R,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        Self::start_with_stop(
+            input_reader,
+            Arc::new(AtomicBool::new(false)),
+            input_sender,
+            mode,
+            direction,
+        )
+    }
+
+    fn start_with_stop<R: Read + Send + 'static>(
         mut input_reader: R,
+        reader_stop: Arc<AtomicBool>,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
         direction: ClientInputDirection,
@@ -2039,6 +2181,7 @@ impl ClientInputBridge {
         let sent_counter = Arc::clone(&events_sent);
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let reader_warnings = Arc::clone(&warnings);
+        let thread_stop = Arc::clone(&reader_stop);
 
         let key_mode = match mode {
             InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
@@ -2049,12 +2192,15 @@ impl ClientInputBridge {
             InputModeChoice::Physical => LinuxKeyMappingMode::Physical,
         };
 
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut mac_translator = InputTranslator::new(key_mode);
             let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
-            loop {
+            while !thread_stop.load(Ordering::Acquire) {
                 match read_next_viewer_input(&mut input_reader) {
                     Ok(Some(msg)) => {
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let translated = match direction {
                             ClientInputDirection::MacToLinux => {
                                 translate_viewer_input(msg, &mut mac_translator)
@@ -2078,7 +2224,9 @@ impl ClientInputBridge {
                                 client_ts_us,
                                 payloads,
                             } => {
-                                if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
+                                if thread_stop.load(Ordering::Acquire)
+                                    || event_tx.blocking_send((client_ts_us, payloads)).is_err()
+                                {
                                     break;
                                 }
                             }
@@ -2086,12 +2234,14 @@ impl ClientInputBridge {
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        let mut guard = reader_warnings
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push(sanitize_text(&format!(
-                            "Viewer input pipe reader stopped on protocol error: {err}"
-                        )));
+                        if !thread_stop.load(Ordering::Acquire) {
+                            let mut guard = reader_warnings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push(sanitize_text(&format!(
+                                "Viewer input pipe reader stopped on protocol error: {err}"
+                            )));
+                        }
                         break;
                     }
                 }
@@ -2141,9 +2291,11 @@ impl ClientInputBridge {
 
         Self {
             stop_tx,
+            reader_stop,
             events_sent,
             warnings,
             sender_task,
+            reader_handle: Some(reader_handle),
         }
     }
 
@@ -2151,9 +2303,23 @@ impl ClientInputBridge {
         Arc::clone(&self.events_sent)
     }
 
-    async fn stop(self) -> Vec<String> {
+    fn signal_stop(&self) {
+        self.reader_stop.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
+    }
+
+    async fn stop(mut self) -> Vec<String> {
+        self.signal_stop();
         let _ = tokio::time::timeout(Duration::from_millis(200), self.sender_task).await;
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                }),
+            )
+            .await;
+        }
         self.warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2185,7 +2351,7 @@ fn spawn_macos_window_with_input(
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
@@ -2218,7 +2384,7 @@ fn spawn_stdio_pipe_with_input(
     let sink = PipeViewerSink::new(std::io::stdout());
     let input_bridge = if input_active {
         let sender = session.take_input_sender()?;
-        Some(ClientInputBridge::start(
+        Some(ClientInputBridge::start_fd(
             std::io::stdin(),
             sender,
             config.input_mode,
@@ -2249,7 +2415,7 @@ fn spawn_linux_window_with_input(
     let input_bridge = if input_active {
         if let Some(stdout) = linux_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
@@ -2270,6 +2436,8 @@ struct ClientStreamOptions<'a> {
     warnings: Vec<String>,
     shutdown: Option<watch::Receiver<bool>>,
     input_bridge: Option<ClientInputBridge>,
+    override_codec: Option<Codec>,
+    override_video_params: Option<VideoStreamParams>,
 }
 
 pub async fn run_client_stream(
@@ -2291,6 +2459,8 @@ pub async fn run_client_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -2337,6 +2507,8 @@ pub async fn run_client_passthrough_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -2728,7 +2900,8 @@ fn run_client_consumer_worker(
                 let queue_wait_us =
                     u64::try_from(queued.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 queue_wait_tracker.record_us(queue_wait_us);
-                let packet = queued.packet;
+                let mut packet = queued.packet;
+                packet.codec = ctx.codec;
 
                 match &mut ctx.decode_stage {
                     ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
@@ -2976,10 +3149,12 @@ async fn run_client_stream_inner(
         mut warnings,
         mut shutdown,
         input_bridge,
+        override_codec,
+        override_video_params,
     } = options;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec;
-    let video_params = session.video_params().clone();
+    let codec = override_codec.unwrap_or(session.negotiated().codec);
+    let video_params = override_video_params.unwrap_or_else(|| session.video_params().clone());
     let remote_addr = session.remote_addr();
     let decoder_backend = decode_stage.backend();
     let decoder_hardware_accelerated = decode_stage.is_hardware();
@@ -3221,12 +3396,15 @@ async fn run_client_stream_inner(
     fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
 
     drop(tx);
-    if let Some(bridge) = input_bridge {
-        warnings.extend(bridge.stop().await);
+    if let Some(ref bridge) = input_bridge {
+        bridge.signal_stop();
     }
     let worker_res = worker
         .await
         .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
+    if let Some(bridge) = input_bridge {
+        warnings.extend(bridge.stop().await);
+    }
     session.close();
 
     if let Some(err) = recv_error {
@@ -3430,6 +3608,7 @@ fn build_host_input_injector(
     resolved_width: u32,
     resolved_height: u32,
     captured_macos_display_id: Option<u32>,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
     let platform = Platform::current();
@@ -3450,6 +3629,11 @@ fn build_host_input_injector(
     let build_macos_input_cfg = || -> MacOsInputConfig {
         let mut cfg = MacOsInputConfig::new();
         cfg.display_id = captured_macos_display_id.or(config.display_id);
+        if let Some(win) = app_window {
+            if let Ok(bounds) = CgDisplayBounds::new(win.x, win.y, win.width, win.height) {
+                cfg.bounds_override = Some(bounds);
+            }
+        }
         cfg
     };
 
@@ -3653,6 +3837,7 @@ fn try_connect_direct_macos_encoded(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Option<Result<MacOsEncodedCaptureSource, CaptureError>> {
     if Platform::current() != Platform::MacOs {
         return None;
@@ -3671,7 +3856,11 @@ fn try_connect_direct_macos_encoded(
     }
 
     let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
-    let (req_width, req_height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let (req_width, req_height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
     let prefer_hevc = std::env::var("QUICKMOTE_PREFER_HEVC").map_or(true, |v| v.trim() != "0");
     let (requested_codec, initial_codec) =
         select_macos_encoded_codec_request(prefer_hevc, req_width, req_height);
@@ -3696,6 +3885,7 @@ fn try_connect_direct_macos_encoded(
         bitrate_kbps: initial_bitrate_kbps,
         gop_size,
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
@@ -3924,10 +4114,22 @@ impl LiveHostAbrState {
 ///
 /// Returns [`M2Error`] if capture/encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_encoded_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn EncodedFrameSource>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_encoded_stream_with_input_codec(session, source, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_encoded_stream_with_input_codec(
     mut session: HostVideoSession,
     source: Box<dyn EncodedFrameSource>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let HostStreamRunParams {
@@ -3937,8 +4139,9 @@ pub async fn run_host_encoded_stream_with_input(
         quality_profile: _,
         initial_bitrate_kbps: param_initial_bitrate_kbps,
     } = params;
+    let effective_codec = codec_override.unwrap_or(session.negotiated().codec);
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = effective_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -3979,7 +4182,7 @@ pub async fn run_host_encoded_stream_with_input(
     let direct_stop_trigger = source.stop_trigger();
     let mut source = source;
 
-    let negotiated_codec = session.negotiated().codec;
+    let negotiated_codec = effective_codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
         let mut keyframe_throttle = KeyframeThrottle::new();
@@ -4356,6 +4559,16 @@ struct PreparedHostPipeline {
     warnings: Vec<String>,
 }
 
+struct AppsHostSessionContext {
+    peer_fp: Option<DeviceFingerprint>,
+    client_prefs: ClientStreamPreferences,
+}
+
+enum ResolvedHostSession {
+    Desktop(Box<PreparedHostPipeline>),
+    Apps(AppsHostSessionContext),
+}
+
 fn build_host_offer_for_config(
     config: &HostCliConfig,
     offer_touchpad: bool,
@@ -4390,6 +4603,15 @@ fn build_host_pipeline_for_session(
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
 ) -> Result<PreparedHostPipeline, M2Error> {
+    build_host_pipeline_for_session_with_window(config, max_frames, client_prefs, None)
+}
+
+fn build_host_pipeline_for_session_with_window(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
+) -> Result<PreparedHostPipeline, M2Error> {
     let mut warnings = Vec::new();
     let direct_attempt = if let Some(res) = try_connect_direct_wayland_encoded(config, max_frames) {
         match res {
@@ -4417,7 +4639,9 @@ fn build_host_pipeline_for_session(
                 wayland_fallback: true,
             },
         }
-    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames, client_prefs) {
+    } else if let Some(res) =
+        try_connect_direct_macos_encoded(config, max_frames, client_prefs, app_window)
+    {
         match res {
             Ok(direct_source) => {
                 let actual_info = direct_source.info();
@@ -4470,7 +4694,7 @@ fn build_host_pipeline_for_session(
                 warnings.push(sanitize_text(&warning));
                 wayland_fallback = is_wayland;
             }
-            let (source, src_warnings) = build_host_source(config, client_prefs)?;
+            let (source, src_warnings) = build_host_source(config, client_prefs, app_window)?;
             warnings.extend(src_warnings);
             let actual_info = source.source_info().clone();
             let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
@@ -4541,6 +4765,7 @@ fn build_host_pipeline_for_session(
         video_params.width,
         video_params.height,
         captured_macos_display_id,
+        app_window,
     )?;
     warnings.extend(input_warnings);
 
@@ -4723,7 +4948,10 @@ pub async fn run_host_cli(
 
     let mut last_report: Option<HostRunReport> = None;
 
+    let mut bg_apps_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     loop {
+        bg_apps_tasks.retain(|h| !h.is_finished());
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
@@ -4731,28 +4959,65 @@ pub async fn run_host_cli(
         let prebuilt_for_accept = pending_pipeline.take();
         let cfg_for_accept = config.clone();
         let resolve_stream =
-            move |_peer_fp,
-                  _client_offer: &NegotiationOffer,
-                  client_prefs: ClientStreamPreferences| async move {
-                let prepared = if let Some(prebuilt) = prebuilt_for_accept {
-                    prebuilt
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        build_host_pipeline_for_session(&cfg_for_accept, max_frames, client_prefs)
-                    })
-                    .await
-                    .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
-                    .map_err(|err| sanitize_text(&err.to_string()))?
-                };
-                Ok((
-                    prepared.host_offer.clone(),
-                    prepared.video_params.clone(),
-                    prepared,
-                ))
+            move |peer_fp: Option<quickmote_transport::CertificateFingerprint>,
+                  client_offer: &NegotiationOffer,
+                  client_prefs: ClientStreamPreferences| {
+                let is_apps_session = client_offer.max_version >= ProtocolVersion::V1_1
+                    && client_offer.features.contains(FeatureFlags::APPS_SESSION);
+                let dev_fp =
+                    peer_fp.and_then(|fp| DeviceFingerprint::parse_hex(&fp.to_hex_colon()).ok());
+                async move {
+                    if is_apps_session {
+                        let mut apps_offer =
+                            negotiation_offer_for_apps(offer_input, offer_touchpad, active_codec);
+                        apps_offer.features =
+                            apps_offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
+                        if cfg_for_accept.cursor != CursorModeChoice::Local {
+                            apps_offer.features = FeatureFlags::from_bits(
+                                apps_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+                            );
+                        }
+                        let minimal_video = VideoStreamParams {
+                            width: 64,
+                            height: 64,
+                            fps: 1,
+                            encoder_backend: EncoderBackendKind::Fake,
+                            hardware_accelerated: false,
+                        };
+                        return Ok((
+                            apps_offer,
+                            minimal_video,
+                            ResolvedHostSession::Apps(AppsHostSessionContext {
+                                peer_fp: dev_fp,
+                                client_prefs,
+                            }),
+                        ));
+                    }
+
+                    let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                        prebuilt
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            build_host_pipeline_for_session(
+                                &cfg_for_accept,
+                                max_frames,
+                                client_prefs,
+                            )
+                        })
+                        .await
+                        .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                        .map_err(|err| sanitize_text(&err.to_string()))?
+                    };
+                    Ok((
+                        prepared.host_offer.clone(),
+                        prepared.video_params.clone(),
+                        ResolvedHostSession::Desktop(Box::new(prepared)),
+                    ))
+                }
             };
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
-            let trust_path = cfg_dir.join("trust-store.json");
+            let auth_dir = cfg_dir.clone();
             let pair_dir = cfg_dir.clone();
             tokio::select! {
                 res = server.accept_session_or_pair_with_stream_resolver(
@@ -4760,14 +5025,33 @@ pub async fn run_host_cli(
                         let Some(fp) = peer_fp else {
                             return Err("client did not present a mutual-TLS device certificate".to_string());
                         };
-                        let store = FileTrustStore::open(&trust_path)
-                            .map_err(|err| format!("failed to open host trust store: {err}"))?;
                         let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
                             .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
-                        let authorized = store
-                            .authorize_connection(&dev_fp, offer.features)
-                            .map_err(|err| err.to_string())?;
-                        Ok(authorized.effective_features)
+                        if offer.max_version >= ProtocolVersion::V1_1
+                            && offer.features.contains(FeatureFlags::APPS_SESSION)
+                        {
+                            let (effective_features, _, _) =
+                                crate::apps_cli::authorize_live_apps_peer(
+                                    &auth_dir,
+                                    &dev_fp,
+                                    offer.features,
+                                )?;
+                            Ok(effective_features
+                                .union(FeatureFlags::APPS_SESSION)
+                                .union(FeatureFlags::WINDOW_MULTIPLEX)
+                                .union(FeatureFlags::VIDEO_H264)
+                                .union(FeatureFlags::VIDEO_HEVC)
+                                .union(FeatureFlags::KEYFRAME_REQUEST)
+                                .union(FeatureFlags::DIAGNOSTICS)
+                                .union(FeatureFlags::VIDEO_FEC)
+                                .union(FeatureFlags::CLIENT_CURSOR))
+                        } else {
+                            crate::apps_cli::authorize_live_desktop_peer(
+                                &auth_dir,
+                                &dev_fp,
+                                offer.features,
+                            )
+                        }
                     },
                     move |peer_fp, peer_remote_addr, code, client_name| {
                         let Some(fp) = peer_fp else {
@@ -4804,13 +5088,16 @@ pub async fn run_host_cli(
             if config.serve {
                 break;
             }
+            for handle in bg_apps_tasks {
+                handle.abort();
+            }
             server.close();
             return Err(M2Error::Transport(TransportError::SessionEnded(
                 "host interrupted before a client connected".to_string(),
             )));
         };
 
-        let (session, prepared_pipeline) = match incoming_res {
+        let (session, resolved_session) = match incoming_res {
             Ok(IncomingPeerConnectionWithState::Session { session, state }) => (session, state),
             Ok(IncomingPeerConnectionWithState::Paired { client_name, .. }) => {
                 let clean = sanitize_text(&client_name);
@@ -4823,9 +5110,45 @@ pub async fn run_host_cli(
                 if config.serve {
                     continue;
                 }
+                for handle in bg_apps_tasks {
+                    handle.abort();
+                }
                 server.close();
                 return Err(M2Error::Transport(err));
             }
+        };
+
+        let prepared_pipeline = match resolved_session {
+            ResolvedHostSession::Apps(ctx) => {
+                if config.serve {
+                    let task_cfg = config.clone();
+                    let task_dir = trust_store_dir.clone();
+                    let mut task_shutdown = shutdown.clone();
+                    bg_apps_tasks.push(tokio::spawn(async move {
+                        handle_live_apps_host_session(
+                            session,
+                            ctx,
+                            &task_cfg,
+                            task_dir.as_deref(),
+                            max_frames,
+                            &mut task_shutdown,
+                        )
+                        .await;
+                    }));
+                    continue;
+                }
+                handle_live_apps_host_session(
+                    session,
+                    ctx,
+                    config,
+                    trust_store_dir.as_deref(),
+                    max_frames,
+                    &mut shutdown,
+                )
+                .await;
+                break;
+            }
+            ResolvedHostSession::Desktop(prepared) => *prepared,
         };
 
         eprintln!(
@@ -4863,6 +5186,51 @@ pub async fn run_host_cli(
             None
         };
 
+        let (session_shutdown, revocation_watcher) = if let (Some(ref cfg_dir), Some(peer_fp)) =
+            (&trust_store_dir, session.peer_fingerprint())
+        {
+            let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+            let mut outer_shutdown = shutdown.clone();
+            let watch_dir = cfg_dir.clone();
+            let peer_hex = peer_fp.to_hex_colon();
+            let watcher = tokio::spawn(async move {
+                let Ok(dev_fp) = DeviceFingerprint::parse_hex(&peer_hex) else {
+                    return;
+                };
+                let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                let mut interval = tokio::time::interval(Duration::from_millis(20));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut outer_shutdown) => {
+                            let _ = sess_stop_tx.send(true);
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            let current_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                            if current_gen != last_gen {
+                                last_gen = current_gen;
+                                if crate::apps_cli::authorize_live_desktop_peer(
+                                    &watch_dir,
+                                    &dev_fp,
+                                    FeatureFlags::VIDEO_H264,
+                                )
+                                .is_err()
+                                {
+                                    eprintln!("QUICKMOTE_HOST_EVENT revoked peer={}", sanitize_text(&peer_hex));
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(sess_stop_rx), Some(watcher))
+        } else {
+            (shutdown.clone(), None)
+        };
+
         let run_params = HostStreamRunParams {
             video: active_video_params,
             max_frames: config.frames,
@@ -4880,7 +5248,7 @@ pub async fn run_host_cli(
                     direct_source,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
@@ -4891,12 +5259,15 @@ pub async fn run_host_cli(
                     encoder,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
         };
 
+        if let Some(watcher) = revocation_watcher {
+            watcher.abort();
+        }
         if let Some(task) = clipboard_task {
             task.abort();
         }
@@ -4912,6 +5283,9 @@ pub async fn run_host_cli(
             }
             Err(err) => {
                 if !config.serve {
+                    for handle in bg_apps_tasks {
+                        handle.abort();
+                    }
                     server.close();
                     return Err(err);
                 }
@@ -4919,6 +5293,9 @@ pub async fn run_host_cli(
         }
     }
 
+    for handle in bg_apps_tasks {
+        handle.abort();
+    }
     server.close();
     Ok(last_report.unwrap_or(HostRunReport {
         schema_version: SCHEMA_VERSION,
@@ -4942,6 +5319,653 @@ pub async fn run_host_cli(
     }))
 }
 
+fn resolve_host_identity_for_apps(trust_store_dir: Option<&Path>) -> (String, String) {
+    let os_hostname = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(dir) = trust_store_dir {
+        if let Ok(Some(identity)) = load_existing_identity(dir) {
+            let name = if identity.device_name.eq_ignore_ascii_case("quickmote-host")
+                || identity.device_name.trim().is_empty()
+            {
+                os_hostname.unwrap_or(identity.device_name)
+            } else {
+                identity.device_name
+            };
+            return (identity.device_id, name);
+        }
+    }
+    let host_name = os_hostname.unwrap_or_else(|| "local-host".to_string());
+    ("local".to_string(), host_name)
+}
+
+fn try_build_linux_isolated_app_pipeline(
+    config: &HostCliConfig,
+    entry: &quickmote_apps::catalog::AppEntry,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+) -> Result<PreparedHostPipeline, String> {
+    if !IsolatedKioskSession::is_available() {
+        return Err("Xvfb/weston isolated kiosk binaries are not installed".to_string());
+    }
+    let argv = crate::apps_cli::parse_desktop_exec_argv(&entry.launch_command);
+    let Some((program, args)) = argv.split_first() else {
+        return Err(format!(
+            "application `{}` has an empty Linux Exec entry",
+            sanitize_text(&entry.app_id)
+        ));
+    };
+
+    let raw_w = if client_prefs.preferred_width >= 640 {
+        client_prefs.preferred_width.clamp(640, 2560)
+    } else {
+        1280
+    };
+    let raw_h = if client_prefs.preferred_height >= 480 {
+        client_prefs.preferred_height.clamp(480, 1600)
+    } else {
+        800
+    };
+    let kiosk_w = (raw_w & !1).max(64);
+    let kiosk_h = (raw_h & !1).max(64);
+
+    let mut kiosk = IsolatedKioskSession::start(kiosk_w, kiosk_h).map_err(|e| e.to_string())?;
+    kiosk.spawn_app(program, args).map_err(|e| e.to_string())?;
+
+    let encoder_preference = match config.encoder {
+        EncoderChoice::Auto => DirectEncoderPreference::Auto,
+        EncoderChoice::Nvenc => DirectEncoderPreference::Nvenc,
+        EncoderChoice::VaApi => DirectEncoderPreference::VaApi,
+        EncoderChoice::X264 => DirectEncoderPreference::X264,
+        EncoderChoice::VideoToolbox | EncoderChoice::Fake => DirectEncoderPreference::Auto,
+    };
+    let initial_bitrate_kbps =
+        effective_host_bitrate_kbps(config, kiosk_w, kiosk_h, config.fps, Codec::Hevc);
+    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
+
+    let injector: Box<dyn InputInjector> = match config.input {
+        InputInjectorChoice::None => Box::new(NoopInputInjector::new()),
+        InputInjectorChoice::Fake => Box::new(FakeInputInjector::new()),
+        _ => Box::new(
+            X11XTestInjector::connect(X11XTestConfig::new(
+                kiosk.x11_display().to_string(),
+                kiosk_w,
+                kiosk_h,
+            ))
+            .map_err(|e| e.to_string())?,
+        ),
+    };
+
+    let kiosk_cfg = IsolatedKioskConfig {
+        width: kiosk_w,
+        height: kiosk_h,
+        fps: config.fps,
+        encoder_preference,
+        bitrate_kbps: initial_bitrate_kbps,
+        gop_size,
+        show_cursor: config.cursor == CursorModeChoice::Embedded,
+        max_frames,
+        start_timeout_secs: 15,
+    };
+
+    let source =
+        X11EncodedCaptureSource::connect_with_kiosk(kiosk_cfg, kiosk).map_err(|e| e.to_string())?;
+    let kind = source.encoder_kind();
+    let backend = direct_encoder_backend_kind(kind);
+    let actual_info = source.info();
+    let active_codec = match source.codec() {
+        DirectVideoCodec::H264 => Codec::H264,
+        DirectVideoCodec::Hevc => Codec::Hevc,
+    };
+    let video_params = VideoStreamParams {
+        width: actual_info.width,
+        height: actual_info.height,
+        fps: actual_info.fps.max(1),
+        encoder_backend: backend,
+        hardware_accelerated: kind.is_hardware(),
+    };
+    let host_offer = build_host_offer_for_config(config, false, active_codec);
+    let direct_bitrate = source.initial_bitrate_kbps().or(Some(initial_bitrate_kbps));
+
+    Ok(PreparedHostPipeline {
+        pipeline: HostPipelineChoice::DirectEncoded(Box::new(source)),
+        injector,
+        video_params,
+        host_offer,
+        pipeline_label: format!("isolated-kiosk:{}", kind.as_str()),
+        offer_touchpad: false,
+        active_codec,
+        initial_bitrate_kbps: direct_bitrate,
+        warnings: Vec::new(),
+    })
+}
+
+async fn send_apps_host_error(session: &mut HostVideoSession, msg: &str) {
+    let clean = sanitize_text(msg);
+    let _ = session
+        .send_apps_envelope(vec![TlvField {
+            tag: crate::apps_cli::TLV_APPS_RESP_ERROR,
+            flags: 0,
+            value: clean.as_bytes().to_vec(),
+        }])
+        .await;
+    let _ = session.send_session_end(clean).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed()).await;
+}
+
+async fn handle_live_apps_host_session(
+    mut session: HostVideoSession,
+    ctx: AppsHostSessionContext,
+    config: &HostCliConfig,
+    trust_store_dir: Option<&Path>,
+    max_frames: Option<u64>,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) {
+    let incoming_tlvs = {
+        let mut received = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let event = tokio::select! {
+                res = tokio::time::timeout(remaining, session.handle_control_once()) => res,
+                () = wait_for_shutdown(shutdown) => break,
+            };
+            match event {
+                Ok(Ok(HostControlEvent::PingReplied { .. })) => continue,
+                Ok(Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope { tlvs, .. }))) => {
+                    received = Some(tlvs);
+                    break;
+                }
+                Ok(Ok(HostControlEvent::SessionEnded { .. })) | Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    break
+                }
+            }
+        }
+        received
+    };
+
+    let Some(tlvs) = incoming_tlvs else {
+        return;
+    };
+    let Some(first_tlv) = tlvs.first() else {
+        send_apps_host_error(&mut session, "empty Seamless Apps request envelope").await;
+        return;
+    };
+
+    let (host_device_id, host_name) = resolve_host_identity_for_apps(trust_store_dir);
+    let matrix = crate::apps_cli::detect_host_capability_matrix();
+
+    match first_tlv.tag {
+        crate::apps_cli::TLV_APPS_REQ_CATALOG => {
+            let peer_policy = if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref())
+            {
+                match crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    Ok((_feats, _dev_id, policy)) => policy,
+                    Err(reason) => {
+                        send_apps_host_error(&mut session, &reason).await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog_denied");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let search = std::str::from_utf8(&first_tlv.value)
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let query = CatalogQuery {
+                search,
+                ..CatalogQuery::default()
+            };
+            let mut entries = catalog.query(&query);
+            if let Some(ref policy) = peer_policy {
+                if policy.preset == PermissionPreset::SelectedApps
+                    || !policy.allowed_app_ids.is_empty()
+                {
+                    entries.retain(|entry| {
+                        policy
+                            .allowed_app_ids
+                            .iter()
+                            .any(|allowed| allowed == &entry.app_id)
+                    });
+                }
+            }
+
+            let payload = crate::apps_cli::render_catalog_json(&entries, &host_name, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("catalog delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog");
+        }
+        crate::apps_cli::TLV_APPS_REQ_WINDOWS => {
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) =
+                    crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows_denied");
+                    return;
+                }
+            }
+
+            let payload = crate::apps_cli::render_windows_json(&host_device_id, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("windows delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows");
+        }
+        crate::apps_cli::TLV_APPS_REQ_LAUNCH => {
+            let Ok(req_str) = std::str::from_utf8(&first_tlv.value) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid UTF-8")
+                    .await;
+                return;
+            };
+            let Ok(req_json) = parse_json(req_str) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid JSON")
+                    .await;
+                return;
+            };
+            let Some(app_id) = req_json
+                .get("app_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string)
+            else {
+                send_apps_host_error(&mut session, "launch request is missing `app_id`").await;
+                return;
+            };
+            let project_id = req_json
+                .get("project_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let policy_label = req_json
+                .get("policy")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("reuse-or-launch")
+                .to_string();
+            let stream_requested = req_json
+                .get("stream")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            if let Err(err) =
+                crate::apps_cli::validate_launch_arguments(&app_id, project_id.as_deref())
+            {
+                send_apps_host_error(&mut session, &err.to_string()).await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) = crate::apps_cli::authorize_live_apps_launch_on_host(
+                    dir,
+                    fp,
+                    &app_id,
+                    project_id.as_deref(),
+                    &matrix,
+                ) {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                    return;
+                }
+            }
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let found_entry = catalog
+                .query(&CatalogQuery::default())
+                .into_iter()
+                .find(|entry| entry.app_id == app_id)
+                .cloned();
+            if found_entry.is_none() && config.source != HostSourceChoice::Synthetic {
+                send_apps_host_error(
+                    &mut session,
+                    &format!(
+                        "application `{}` was not found in host catalog",
+                        sanitize_text(&app_id)
+                    ),
+                )
+                .await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if !stream_requested {
+                let ack = crate::apps_cli::render_launch_ack_json(
+                    &app_id,
+                    &host_device_id,
+                    &host_name,
+                    &policy_label,
+                    project_id.as_deref(),
+                    false,
+                    None,
+                );
+                match session
+                    .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                    .await
+                {
+                    Ok(mut send) => {
+                        if send.write_all(ack.as_bytes()).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    }
+                    Err(_) => return,
+                }
+                let _ = session.send_session_end("launch resolved").await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                        .await;
+                eprintln!(
+                    "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=false",
+                    sanitize_text(&app_id)
+                );
+                return;
+            }
+
+            let isolated_linux_prepared = if cfg!(target_os = "linux")
+                && config.source != HostSourceChoice::Synthetic
+            {
+                if let Some(ref entry) = found_entry {
+                    let cfg_iso = config.clone();
+                    let entry_iso = entry.clone();
+                    let prefs_iso = ctx.client_prefs;
+                    match tokio::task::spawn_blocking(move || {
+                        try_build_linux_isolated_app_pipeline(
+                            &cfg_iso, &entry_iso, max_frames, prefs_iso,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(prepared)) => Some(prepared),
+                        Ok(Err(reason)) => {
+                            eprintln!(
+                                "QUICKMOTE_HOST_EVENT apps_isolated_fallback reason={}",
+                                sanitize_text(&reason)
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "QUICKMOTE_HOST_EVENT apps_isolated_fallback reason=task_join_failed_{}",
+                                sanitize_text(&err.to_string())
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let prepared = if let Some(prepared) = isolated_linux_prepared {
+                prepared
+            } else {
+                if config.source != HostSourceChoice::Synthetic {
+                    if let Some(ref entry) = found_entry {
+                        if let Err(err) = crate::apps_cli::spawn_catalog_app_safely(entry) {
+                            send_apps_host_error(&mut session, &err).await;
+                            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                            return;
+                        }
+                    }
+                }
+
+                let resolved_macos_window =
+                    if cfg!(target_os = "macos") && config.source != HostSourceChoice::Synthetic {
+                        let queries: Vec<String> = found_entry
+                            .as_ref()
+                            .map(|entry| {
+                                let mut q = vec![entry.app_id.clone()];
+                                if !entry.name.is_empty() && entry.name != entry.app_id {
+                                    q.push(entry.name.clone());
+                                }
+                                q
+                            })
+                            .unwrap_or_else(|| vec![app_id.clone()]);
+                        tokio::task::spawn_blocking(move || {
+                            let deadline = Instant::now() + Duration::from_millis(3500);
+                            loop {
+                                for query in &queries {
+                                    if let Some(win) = find_macos_app_window(query, None) {
+                                        return Some(win);
+                                    }
+                                }
+                                if Instant::now() >= deadline {
+                                    return None;
+                                }
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                let cfg_clone = config.clone();
+                let client_prefs = ctx.client_prefs;
+                match tokio::task::spawn_blocking(move || {
+                    build_host_pipeline_for_session_with_window(
+                        &cfg_clone,
+                        max_frames,
+                        client_prefs,
+                        resolved_macos_window,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(err)) => {
+                        send_apps_host_error(&mut session, &err.to_string()).await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                        return;
+                    }
+                    Err(err) => {
+                        send_apps_host_error(
+                            &mut session,
+                            &format!("host capture/encoder setup task failed: {err}"),
+                        )
+                        .await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                        return;
+                    }
+                }
+            };
+
+            let ack = crate::apps_cli::render_launch_ack_json(
+                &app_id,
+                &host_device_id,
+                &host_name,
+                &policy_label,
+                project_id.as_deref(),
+                true,
+                Some((
+                    prepared.video_params.width,
+                    prepared.video_params.height,
+                    prepared.video_params.fps,
+                    prepared.active_codec,
+                )),
+            );
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(ack.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            eprintln!(
+                "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=true",
+                sanitize_text(&app_id)
+            );
+
+            let clipboard_task = if let Ok(acceptor) = session.clipboard_acceptor() {
+                let host_origin_id =
+                    u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x484F_5354;
+                Some(tokio::spawn(async move {
+                    if let Ok(channel) = acceptor.accept().await {
+                        run_clipboard_sync_loop(channel, host_origin_id).await;
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let (session_shutdown, revocation_watcher) =
+                if let (Some(cfg_dir), Some(peer_fp)) = (trust_store_dir, ctx.peer_fp) {
+                    let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+                    let mut outer_shutdown = shutdown.clone();
+                    let watch_dir = cfg_dir.to_path_buf();
+                    let watch_app_id = app_id.clone();
+                    let watch_project_id = project_id.clone();
+                    let watch_matrix = matrix.clone();
+                    let peer_hex = peer_fp.to_hex_colon();
+                    let watcher = tokio::spawn(async move {
+                        let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                        let mut interval = tokio::time::interval(Duration::from_millis(20));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                () = wait_for_shutdown(&mut outer_shutdown) => {
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                                _ = interval.tick() => {
+                                    let current_gen =
+                                        crate::apps_cli::read_policy_generation(&watch_dir);
+                                    if current_gen != last_gen {
+                                        last_gen = current_gen;
+                                        if crate::apps_cli::authorize_live_apps_launch_on_host(
+                                            &watch_dir,
+                                            &peer_fp,
+                                            &watch_app_id,
+                                            watch_project_id.as_deref(),
+                                            &watch_matrix,
+                                        )
+                                        .is_err()
+                                        {
+                                            eprintln!(
+                                                "QUICKMOTE_HOST_EVENT revoked peer={}",
+                                                sanitize_text(&peer_hex)
+                                            );
+                                            let _ = sess_stop_tx.send(true);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    (Some(sess_stop_rx), Some(watcher))
+                } else {
+                    (shutdown.clone(), None)
+                };
+
+            let PreparedHostPipeline {
+                pipeline: active_pipeline,
+                injector: active_injector,
+                video_params: active_video_params,
+                active_codec: stream_codec,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+                warnings: active_warnings,
+                ..
+            } = prepared;
+
+            let run_params = HostStreamRunParams {
+                video: active_video_params,
+                max_frames: config.frames,
+                warnings: active_warnings,
+                quality_profile: config.quality_profile,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+            };
+
+            let _ = match active_pipeline {
+                HostPipelineChoice::DirectEncoded(mut direct_source) => {
+                    if config.frames == 0 {
+                        let _ = direct_source.request_keyframe();
+                    }
+                    run_host_encoded_stream_with_input_codec(
+                        session,
+                        direct_source,
+                        run_params,
+                        active_injector,
+                        Some(stream_codec),
+                        session_shutdown,
+                    )
+                    .await
+                }
+                HostPipelineChoice::RawAndEncoder { source, encoder } => {
+                    run_host_stream_with_input_codec(
+                        session,
+                        source,
+                        encoder,
+                        run_params,
+                        active_injector,
+                        Some(stream_codec),
+                        session_shutdown,
+                    )
+                    .await
+                }
+            };
+
+            if let Some(watcher) = revocation_watcher {
+                watcher.abort();
+            }
+            if let Some(task) = clipboard_task {
+                task.abort();
+            }
+            eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+        }
+        other => {
+            send_apps_host_error(
+                &mut session,
+                &format!("unsupported Seamless Apps request TLV tag 0x{other:04x}"),
+            )
+            .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=unsupported");
+        }
+    }
+}
+
 /// Safe, non-destructive [`HostStateBackend`] for live host sessions that snapshots the active
 /// stream dimensions and guarantees open applications and user sign-in are always preserved.
 struct SafeLiveHostStateBackend {
@@ -4958,8 +5982,15 @@ impl SafeLiveHostStateBackend {
 
 impl HostStateBackend for SafeLiveHostStateBackend {
     fn capture_pre_session_state(&self) -> Result<PreSessionState, MvpError> {
+        let lock_state = crate::apps_cli::detect_live_host_lock_state();
+        let was_locked = matches!(
+            lock_state,
+            HostLockState::LockedDesktop
+                | HostLockState::NoSession
+                | HostLockState::PrebootUnavailable
+        );
         Ok(PreSessionState {
-            was_locked: false,
+            was_locked,
             display_layout: DisplayLayoutSnapshot {
                 displays: vec![DisplayMode {
                     display_id: "active-display".to_string(),
@@ -5087,17 +6118,57 @@ pub async fn run_client_cli(
 /// [`ClientInputBridge`] forwarding (pointer datagrams, clicks, scroll, keyboard, and touchpad
 /// gestures). Shared by both `client` and `connect`.
 pub(crate) async fn run_connected_client_session(
-    mut session: ClientVideoSession,
+    session: ClientVideoSession,
     config: &ClientCliConfig,
     window_title: Option<&str>,
     mode: &str,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
+    run_connected_client_session_with_video(
+        session,
+        config,
+        window_title,
+        mode,
+        None,
+        None,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs a connected client session with optional video dimension, FPS, and codec overrides
+/// (used by Seamless Apps launch streams where the host builds its encoder after `Welcome`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_connected_client_session_with_video(
+    mut session: ClientVideoSession,
+    config: &ClientCliConfig,
+    window_title: Option<&str>,
+    mode: &str,
+    override_dimensions: Option<VideoDimensions>,
+    override_fps: Option<u32>,
+    override_codec: Option<Codec>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
 
-    let negotiated_codec = session.negotiated().codec;
+    let effective_codec = override_codec.unwrap_or(session.negotiated().codec);
+    let override_video_params = if override_dimensions.is_some() || override_fps.is_some() {
+        let mut vp = session.video_params().clone();
+        if let Some(dims) = override_dimensions {
+            vp.width = dims.width;
+            vp.height = dims.height;
+        }
+        if let Some(fps) = override_fps.filter(|&f| f > 0) {
+            vp.fps = fps;
+        }
+        Some(vp)
+    } else {
+        None
+    };
+
     let linux_gst_available = cfg!(target_os = "linux")
-        && crate::sink::is_linux_gst_decoder_available_for_codec(negotiated_codec);
+        && crate::sink::is_linux_gst_decoder_available_for_codec(effective_codec);
     if should_use_encoded_passthrough(
         config.render,
         config.decoder,
@@ -5126,7 +6197,7 @@ pub(crate) async fn run_connected_client_session(
                     input_active,
                 )?;
                 let hw_decoders =
-                    crate::sink::probe_linux_gst_hw_decoders_for_codec(negotiated_codec);
+                    crate::sink::probe_linux_gst_hw_decoders_for_codec(effective_codec);
                 let backend = select_linux_passthrough_decoder_backend(&hw_decoders);
                 (Box::new(linux_sink), bridge, backend)
             }
@@ -5140,8 +6211,12 @@ pub(crate) async fn run_connected_client_session(
                 (Box::new(mac_sink), bridge, DecoderBackendKind::VideoToolbox)
             }
         };
-        let dimensions =
-            VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+        let dimensions = match override_dimensions {
+            Some(dims) => dims,
+            None => {
+                VideoDimensions::new(session.video_params().width, session.video_params().height)?
+            }
+        };
         return run_client_stream_inner(
             session,
             ClientDecodeStage::EncodedPassthrough {
@@ -5155,17 +6230,22 @@ pub(crate) async fn run_connected_client_session(
                 warnings: Vec::new(),
                 shutdown,
                 input_bridge,
+                override_codec: Some(effective_codec),
+                override_video_params,
             },
         )
         .await;
     }
 
-    let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+    let dims = match override_dimensions {
+        Some(dims) => dims,
+        None => VideoDimensions::new(session.video_params().width, session.video_params().height)?,
+    };
     let decoder = build_decoder_with_format_and_codec(
         config.decoder,
         dims,
         PixelFormat::Bgra8,
-        session.negotiated().codec,
+        effective_codec,
     )?;
     let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
     {
@@ -5197,6 +6277,8 @@ pub(crate) async fn run_connected_client_session(
             warnings: Vec::new(),
             shutdown,
             input_bridge,
+            override_codec: Some(effective_codec),
+            override_video_params,
         },
     )
     .await
@@ -6882,6 +7964,31 @@ mod tests {
         assert_eq!(
             direct_encoder_backend_kind(DirectEncoderKind::VideoToolbox),
             EncoderBackendKind::VideoToolbox
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stoppable_fd_reader_unblocks_and_joins_when_pipe_remains_open() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader_end, _writer_end) = UnixStream::pair().expect("create unix stream pair");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut reader = StoppableFdReader::new(reader_end, Arc::clone(&stop_flag));
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        let res = handle.join().expect("reader thread must join cleanly");
+        assert_eq!(res.expect("EOF on stop"), 0);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "expected fast stop unblock, got {:?}",
+            start.elapsed()
         );
     }
 }

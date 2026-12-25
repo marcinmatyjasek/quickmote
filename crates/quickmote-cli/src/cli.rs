@@ -3,9 +3,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use quickmote_apps::catalog::LaunchPolicy;
 use quickmote_capture::DEFAULT_PORTAL_PROFILE;
 use quickmote_core::{
-    DeviceFingerprint, DevicePermissions, DEFAULT_PAIRING_TTL_SECS, DEFAULT_RECONNECT_WINDOW,
+    DeviceFingerprint, DevicePermissions, PermissionPreset, RequestedSessionKind, Role,
+    DEFAULT_PAIRING_TTL_SECS, DEFAULT_RECONNECT_WINDOW,
 };
 use quickmote_media::{Codec, QualityProfile};
 use quickmote_transport::{CertificateFingerprint, DEFAULT_MAX_IDLE_TIMEOUT};
@@ -846,6 +848,200 @@ impl Default for VerifyMvpConfig {
     }
 }
 
+/// Launch policy selection for `quickmote-cli apps launch --policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppsLaunchPolicyChoice {
+    /// Reuse a running window if present, otherwise launch a new instance.
+    #[default]
+    ReuseOrLaunch,
+    /// Only attach to existing windows; never spawn a new instance.
+    AttachOnly,
+    /// Always launch a new instance even if windows already exist.
+    AlwaysNew,
+    /// Prompt the user when running instances exist.
+    Ask,
+}
+
+impl AppsLaunchPolicyChoice {
+    /// Returns the canonical lowercase CLI token for this launch policy.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReuseOrLaunch => "reuse-or-launch",
+            Self::AttachOnly => "attach-only",
+            Self::AlwaysNew => "always-new",
+            Self::Ask => "ask",
+        }
+    }
+
+    /// Converts this CLI choice into a [`LaunchPolicy`].
+    #[must_use]
+    pub const fn to_launch_policy(self) -> LaunchPolicy {
+        match self {
+            Self::ReuseOrLaunch => LaunchPolicy::ReuseOrLaunch,
+            Self::AttachOnly => LaunchPolicy::AttachOnly,
+            Self::AlwaysNew => LaunchPolicy::AlwaysNew,
+            Self::Ask => LaunchPolicy::Ask,
+        }
+    }
+}
+
+/// Operation requested under the `apps` Seamless Apps subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppsAction {
+    /// Lazily discover and list applications in the Seamless Apps catalog.
+    Catalog {
+        /// Optional target paired host device ID or name.
+        target: Option<String>,
+        /// Optional case-insensitive search filter.
+        search: Option<String>,
+        /// Whether running application status should be included (default: `true`).
+        include_running: bool,
+        /// Permit explicit loopback target addresses for local testing.
+        allow_loopback: bool,
+    },
+    /// Enumerate live application windows honoring host OS capability limits.
+    Windows {
+        /// Optional target paired host device ID or name.
+        target: Option<String>,
+        /// Permit explicit loopback target addresses for local testing.
+        allow_loopback: bool,
+    },
+    /// Validate policy/arguments and resolve a Seamless App launch plan.
+    Launch {
+        /// Target paired host device ID, name, or address.
+        target: String,
+        /// Target allowlisted application identifier.
+        app_id: String,
+        /// Frame presentation sink choice (default: [`RenderSinkChoice::Headless`]).
+        render: RenderSinkChoice,
+        /// Optional explicit path to the native viewer binary or script.
+        viewer_bin: Option<PathBuf>,
+        /// Viewer UI language (`en` or `pl`; default: [`ViewerLang::En`]).
+        lang: ViewerLang,
+        /// Keyboard mapping mode (default: [`InputModeChoice::AutoTranslate`]).
+        input_mode: InputModeChoice,
+        /// Optional validated project shortcut identifier.
+        project_id: Option<String>,
+        /// Launch policy governing existing window reuse (default: [`AppsLaunchPolicyChoice::ReuseOrLaunch`]).
+        policy: AppsLaunchPolicyChoice,
+        /// Permit explicit loopback target addresses for local testing.
+        allow_loopback: bool,
+        /// Run in portable ephemeral mode without writing local state.
+        portable: bool,
+    },
+    /// Emit the runtime [`quickmote_apps::contracts::HostCapabilityMatrix`] for the current host OS.
+    Capabilities,
+    /// Query the real operating-system session lock state via `HostLockStateMonitor`.
+    LockState,
+    /// List saved portable workspace definitions from `workspaces.json`.
+    Workspaces,
+}
+
+/// Parsed options for the `apps` Seamless Apps subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppsCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Selected Seamless Apps action.
+    pub action: AppsAction,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
+/// Session scope kind evaluated by `quickmote-cli access check --kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessCheckKind {
+    /// Full remote desktop session.
+    Desktop,
+    /// Seamless Apps catalog browsing.
+    AppsCatalog,
+    /// Seamless App window session.
+    AppWindow,
+    /// Selected-Apps allowlisted application session.
+    SelectedApp,
+}
+
+impl AccessCheckKind {
+    /// Returns the canonical lowercase CLI identifier for this access check kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::AppsCatalog => "apps-catalog",
+            Self::AppWindow => "app-window",
+            Self::SelectedApp => "selected-app",
+        }
+    }
+
+    /// Converts this CLI kind into a [`RequestedSessionKind`].
+    #[must_use]
+    pub const fn to_requested_session_kind(self) -> RequestedSessionKind {
+        match self {
+            Self::Desktop => RequestedSessionKind::Desktop,
+            Self::AppsCatalog => RequestedSessionKind::AppsCatalog,
+            Self::AppWindow => RequestedSessionKind::AppWindow,
+            Self::SelectedApp => RequestedSessionKind::SelectedApp,
+        }
+    }
+}
+
+/// Operation requested under the `access` v2 Access Policy subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessAction {
+    /// List persisted v2 access policies (optionally filtered to one device).
+    List {
+        /// Optional device identifier filter.
+        device_id: Option<String>,
+    },
+    /// Update a paired device's v2 preset and rollback-safe legacy trust permissions.
+    SetPreset {
+        /// Target paired device identifier.
+        device_id: String,
+        /// Selected permission preset.
+        preset: PermissionPreset,
+        /// Explicitly allowlisted application identifiers (for `selected-apps`).
+        allowed_app_ids: Vec<String>,
+        /// Optional explicit role override.
+        role: Option<Role>,
+    },
+    /// Evaluate v2 authorization for a device and requested session kind.
+    Check {
+        /// Target paired device identifier.
+        device_id: String,
+        /// Requested session kind to authorize.
+        kind: AccessCheckKind,
+        /// Optional application identifier for `app-window` / `selected-app` checks.
+        app_id: Option<String>,
+    },
+    /// Immediately block a device and bump live policy generation.
+    Block {
+        /// Target device identifier.
+        device_id: String,
+    },
+    /// Unpair a device across both v2 policy and trust stores and bump live policy generation.
+    Unpair {
+        /// Target device identifier.
+        device_id: String,
+    },
+    /// Immediately revoke every device enrolled under a person and bump live policy generation.
+    RevokePerson {
+        /// Target canonical person identifier.
+        person_id: String,
+    },
+}
+
+/// Parsed options for the `access` v2 Access Policy subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessCliConfig {
+    /// Optional explicit Quickmote configuration directory overriding defaults.
+    pub config_dir: Option<PathBuf>,
+    /// Selected v2 access policy action.
+    pub action: AccessAction,
+    /// Output serialization format (default: [`OutputFormat::Text`]).
+    pub output_format: OutputFormat,
+}
+
 /// Parsed top-level CLI action for `quickmote-cli`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliAction {
@@ -883,6 +1079,10 @@ pub enum CliAction {
     Wake(WakeCliConfig),
     /// Run live Milestone M6 end-to-end MVP verification over Quinn QUIC loopback.
     VerifyMvp(VerifyMvpConfig),
+    /// Manage Seamless Apps catalog, windows, launch plans, capabilities, lock state, and workspaces.
+    Apps(AppsCliConfig),
+    /// Manage v2 per-device access presets, authorization checks, blocking, unpairing, and person revocation.
+    Access(AccessCliConfig),
 }
 
 /// Returns formatted CLI help text.
@@ -909,6 +1109,8 @@ SUBCOMMANDS:\n\
     diagnostics          Show sanitized platform, codec, Tailscale, process RSS, and binary size diagnostics\n\
     wake <target>        Check target device and report Wake-on-LAN status (planned post-MVP 0.3)\n\
     verify-mvp           Run live Milestone M6 end-to-end MVP verification over QUIC loopback\n\
+    apps                 Inspect Seamless Apps catalog, windows, capabilities, lock-state, workspaces, or launch plans\n\
+    access               Manage v2 access presets, check authorization, block/unpair devices, or revoke people\n\
 \n\
 HOST OPTIONS:\n\
     --bind <ip:port>                                 Bind address (Tailscale IP, or loopback with --allow-loopback)\n\
@@ -1018,6 +1220,18 @@ MVP CLI OPTIONS (`devices`, `pair`, `connect`, `status`, `disconnect`, `diagnost
     --preferred-height <u32>                         Preferred stream height in pixels for connect (default: 0 = unspecified)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
+SEAMLESS APPS & ACCESS OPTIONS (`apps`, `access`):\n\
+    apps catalog [target] [--search <q>] [--no-running] [--allow-loopback] [--config-dir <dir>] [--json|--text]\n\
+    apps windows [target] [--allow-loopback] [--config-dir <dir>] [--json|--text]\n\
+    apps launch <target> --app <id> [--render <sink>] [--lang <en|pl>] [--input-mode <mode>] [--project <id>] [--policy <p>]\n\
+    apps capabilities [--json|--text]\n\
+    apps lock-state [--json|--text]\n\
+    apps workspaces [--config-dir <dir>] [--json|--text]\n\
+    access list [--device <id>] [--config-dir <dir>] [--json|--text]\n\
+    access set-preset --device <id> --preset <my-devices|desktop-only|apps-only|selected-apps|view-only|custom> [--app <id>...]\n\
+    access check --device <id> --kind <desktop|apps-catalog|app-window|selected-app> [--app <id>]\n\
+    access block --device <id> | access unpair --device <id> | access revoke-person --person <person_id>\n\
+\n\
 GLOBAL OPTIONS:\n\
     -h, --help                                       Print help information and exit\n\
     -V, --version                                    Print version information and exit\n"
@@ -1061,8 +1275,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, M2Error> {
         "diagnostics" => parse_diagnostics_args(&args[1..]),
         "wake" => parse_wake_args(&args[1..]),
         "verify-mvp" => parse_verify_mvp_args(&args[1..]),
+        "apps" => parse_apps_args(&args[1..]),
+        "access" => parse_access_args(&args[1..]),
         unknown => Err(M2Error::Cli(format!(
-            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, `verify-macos`, `devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, or `verify-mvp`; run with `--help`)"
+            "unrecognized subcommand `{unknown}` (expected `host`, `client`, `loopback-bench`, `click-latency-bench`, `m4-matrix-bench`, `compare-rustdesk`, `verify-macos`, `devices`, `pair`, `connect`, `status`, `disconnect`, `diagnostics`, `wake`, `verify-mvp`, `apps`, or `access`; run with `--help`)"
         ))),
     }
 }
@@ -2513,6 +2729,606 @@ fn parse_verify_mvp_args(args: &[String]) -> Result<CliAction, M2Error> {
     Ok(CliAction::VerifyMvp(cfg))
 }
 
+fn parse_apps_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(M2Error::Cli(
+            "`apps` requires a subcommand (`catalog`, `windows`, `launch`, `capabilities`, `lock-state`, or `workspaces`; run with `--help`)"
+                .to_string(),
+        ));
+    };
+
+    match sub {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "catalog" => parse_apps_catalog_args(&args[1..]),
+        "windows" => parse_apps_windows_args(&args[1..]),
+        "launch" => parse_apps_launch_args(&args[1..]),
+        "capabilities" => parse_apps_simple_args(&args[1..], AppsAction::Capabilities, false),
+        "lock-state" => parse_apps_simple_args(&args[1..], AppsAction::LockState, false),
+        "workspaces" => parse_apps_simple_args(&args[1..], AppsAction::Workspaces, true),
+        other => Err(M2Error::Cli(format!(
+            "unrecognized `apps` subcommand `{other}` (expected `catalog`, `windows`, `launch`, `capabilities`, `lock-state`, or `workspaces`)"
+        ))),
+    }
+}
+
+fn parse_apps_simple_args(
+    args: &[String],
+    action: AppsAction,
+    allow_config_dir: bool,
+) -> Result<CliAction, M2Error> {
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--config-dir" if allow_config_dir => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `apps` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Apps(AppsCliConfig {
+        config_dir,
+        action,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_apps_catalog_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut search: Option<String> = None;
+    let mut include_running = true;
+    let mut allow_loopback = false;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--search" => {
+                let val = next_value(args, &mut idx, "--search")?;
+                search = Some(val.to_string());
+            }
+            "--no-running" => include_running = false,
+            "--allow-loopback" => allow_loopback = true,
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            flag if flag.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{flag}` for `apps catalog` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `apps catalog`"
+                    )));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Apps(AppsCliConfig {
+        config_dir,
+        action: AppsAction::Catalog {
+            target,
+            search,
+            include_running,
+            allow_loopback,
+        },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_apps_windows_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut allow_loopback = false;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--allow-loopback" => allow_loopback = true,
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            flag if flag.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{flag}` for `apps windows` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `apps windows`"
+                    )));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Apps(AppsCliConfig {
+        config_dir,
+        action: AppsAction::Windows {
+            target,
+            allow_loopback,
+        },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_apps_launch_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut target: Option<String> = None;
+    let mut app_id: Option<String> = None;
+    let mut render = RenderSinkChoice::Headless;
+    let mut viewer_bin: Option<PathBuf> = None;
+    let mut lang = ViewerLang::En;
+    let mut input_mode = InputModeChoice::AutoTranslate;
+    let mut project_id: Option<String> = None;
+    let mut policy = AppsLaunchPolicyChoice::ReuseOrLaunch;
+    let mut allow_loopback = false;
+    let mut portable = false;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--app" => {
+                let val = next_value(args, &mut idx, "--app")?;
+                app_id = Some(val.to_string());
+            }
+            "--render" => {
+                let val = next_value(args, &mut idx, "--render")?;
+                render = match val {
+                    "headless" => RenderSinkChoice::Headless,
+                    "macos-window" => RenderSinkChoice::MacOsWindow,
+                    "linux-window" => RenderSinkChoice::LinuxWindow,
+                    "stdio-pipe" => RenderSinkChoice::StdioPipe,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--render` value `{other}` (expected headless|macos-window|linux-window|stdio-pipe)"
+                        )));
+                    }
+                };
+            }
+            "--viewer-bin" => {
+                let val = next_value(args, &mut idx, "--viewer-bin")?;
+                viewer_bin = Some(parse_non_empty_path(val, "--viewer-bin")?);
+            }
+            "--lang" => {
+                let val = next_value(args, &mut idx, "--lang")?;
+                lang = match val {
+                    "en" => ViewerLang::En,
+                    "pl" => ViewerLang::Pl,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--lang` value `{other}` (expected en|pl)"
+                        )));
+                    }
+                };
+            }
+            "--input-mode" => {
+                let val = next_value(args, &mut idx, "--input-mode")?;
+                input_mode = match val {
+                    "auto-translate" => InputModeChoice::AutoTranslate,
+                    "physical" => InputModeChoice::Physical,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--input-mode` value `{other}` (expected auto-translate|physical)"
+                        )));
+                    }
+                };
+            }
+            "--project" => {
+                let val = next_value(args, &mut idx, "--project")?;
+                project_id = Some(val.to_string());
+            }
+            "--policy" => {
+                let val = next_value(args, &mut idx, "--policy")?;
+                policy = match val {
+                    "reuse-or-launch" => AppsLaunchPolicyChoice::ReuseOrLaunch,
+                    "attach-only" => AppsLaunchPolicyChoice::AttachOnly,
+                    "always-new" => AppsLaunchPolicyChoice::AlwaysNew,
+                    "ask" => AppsLaunchPolicyChoice::Ask,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--policy` value `{other}` (expected reuse-or-launch|attach-only|always-new|ask)"
+                        )));
+                    }
+                };
+            }
+            "--allow-loopback" => allow_loopback = true,
+            "--portable" => portable = true,
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            flag if flag.starts_with('-') => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{flag}` for `apps launch` (run with `--help`)"
+                )));
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(M2Error::Cli(format!(
+                        "unexpected extra positional target `{positional}` for `apps launch`"
+                    )));
+                }
+                if positional.trim().is_empty() {
+                    return Err(M2Error::Cli(
+                        "`apps launch` target must not be empty".to_string(),
+                    ));
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        M2Error::Cli("`apps launch` requires `<target>` (run with `--help`)".to_string())
+    })?;
+    let app_id = app_id.ok_or_else(|| {
+        M2Error::Cli("`apps launch` requires `--app <app_id>` (run with `--help`)".to_string())
+    })?;
+
+    Ok(CliAction::Apps(AppsCliConfig {
+        config_dir,
+        action: AppsAction::Launch {
+            target,
+            app_id,
+            render,
+            viewer_bin,
+            lang,
+            input_mode,
+            project_id,
+            policy,
+            allow_loopback,
+            portable,
+        },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_access_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Err(M2Error::Cli(
+            "`access` requires a subcommand (`list`, `set-preset`, `check`, `block`, `unpair`, or `revoke-person`; run with `--help`)"
+                .to_string(),
+        ));
+    };
+
+    match first {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "-V" | "--version" => Ok(CliAction::Version),
+        "list" => parse_access_list_args(&args[1..]),
+        "set-preset" => parse_access_set_preset_args(&args[1..]),
+        "check" => parse_access_check_args(&args[1..]),
+        "block" => parse_access_device_action_args(&args[1..], false),
+        "unpair" => parse_access_device_action_args(&args[1..], true),
+        "revoke-person" => parse_access_revoke_person_args(&args[1..]),
+        // macOS CliCommandBuilder shorthand: `quickmote-cli access --device <id> --preset <p> [--allow-app ...]`
+        flag if flag.starts_with("--") => parse_access_set_preset_args(args),
+        other => Err(M2Error::Cli(format!(
+            "unrecognized `access` subcommand `{other}` (expected `list`, `set-preset`, `check`, `block`, `unpair`, or `revoke-person`)"
+        ))),
+    }
+}
+
+fn parse_access_list_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut device_id: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--device" => {
+                let val = next_value(args, &mut idx, "--device")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--device` must not be empty".to_string()));
+                }
+                device_id = Some(val.to_string());
+            }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `access list` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(CliAction::Access(AccessCliConfig {
+        config_dir,
+        action: AccessAction::List { device_id },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_access_set_preset_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut device_id: Option<String> = None;
+    let mut preset: Option<PermissionPreset> = None;
+    let mut allowed_app_ids: Vec<String> = Vec::new();
+    let mut role: Option<Role> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--device" => {
+                let val = next_value(args, &mut idx, "--device")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--device` must not be empty".to_string()));
+                }
+                device_id = Some(val.to_string());
+            }
+            "--preset" => {
+                let val = next_value(args, &mut idx, "--preset")?;
+                preset = Some(
+                    PermissionPreset::parse(val).map_err(|err| M2Error::Cli(err.to_string()))?,
+                );
+            }
+            "--app" | "--allow-app" => {
+                let flag = args[idx].as_str();
+                let val = next_value(args, &mut idx, flag)?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli(format!("`{flag}` must not be empty")));
+                }
+                allowed_app_ids.push(val.to_string());
+            }
+            "--role" => {
+                let val = next_value(args, &mut idx, "--role")?;
+                role = Some(Role::parse(val).map_err(|err| M2Error::Cli(err.to_string()))?);
+            }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `access set-preset` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let device_id = device_id
+        .ok_or_else(|| M2Error::Cli("`access set-preset` requires `--device <id>`".to_string()))?;
+    let preset = preset.ok_or_else(|| {
+        M2Error::Cli(
+            "`access set-preset` requires `--preset <my-devices|desktop-only|apps-only|selected-apps|view-only|custom>`"
+                .to_string(),
+        )
+    })?;
+
+    Ok(CliAction::Access(AccessCliConfig {
+        config_dir,
+        action: AccessAction::SetPreset {
+            device_id,
+            preset,
+            allowed_app_ids,
+            role,
+        },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_access_check_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut device_id: Option<String> = None;
+    let mut kind: Option<AccessCheckKind> = None;
+    let mut app_id: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--device" => {
+                let val = next_value(args, &mut idx, "--device")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--device` must not be empty".to_string()));
+                }
+                device_id = Some(val.to_string());
+            }
+            "--kind" => {
+                let val = next_value(args, &mut idx, "--kind")?;
+                kind = Some(match val {
+                    "desktop" => AccessCheckKind::Desktop,
+                    "apps-catalog" => AccessCheckKind::AppsCatalog,
+                    "app-window" => AccessCheckKind::AppWindow,
+                    "selected-app" => AccessCheckKind::SelectedApp,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--kind` value `{other}` (expected desktop|apps-catalog|app-window|selected-app)"
+                        )));
+                    }
+                });
+            }
+            "--app" => {
+                let val = next_value(args, &mut idx, "--app")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--app` must not be empty".to_string()));
+                }
+                app_id = Some(val.to_string());
+            }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `access check` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let device_id = device_id
+        .ok_or_else(|| M2Error::Cli("`access check` requires `--device <id>`".to_string()))?;
+    let kind = kind.ok_or_else(|| {
+        M2Error::Cli(
+            "`access check` requires `--kind <desktop|apps-catalog|app-window|selected-app>`"
+                .to_string(),
+        )
+    })?;
+
+    Ok(CliAction::Access(AccessCliConfig {
+        config_dir,
+        action: AccessAction::Check {
+            device_id,
+            kind,
+            app_id,
+        },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_access_device_action_args(args: &[String], is_unpair: bool) -> Result<CliAction, M2Error> {
+    let sub_name = if is_unpair { "unpair" } else { "block" };
+    let mut device_id: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--device" => {
+                let val = next_value(args, &mut idx, "--device")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--device` must not be empty".to_string()));
+                }
+                device_id = Some(val.to_string());
+            }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `access {sub_name}` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let device_id = device_id
+        .ok_or_else(|| M2Error::Cli(format!("`access {sub_name}` requires `--device <id>`")))?;
+
+    let action = if is_unpair {
+        AccessAction::Unpair { device_id }
+    } else {
+        AccessAction::Block { device_id }
+    };
+
+    Ok(CliAction::Access(AccessCliConfig {
+        config_dir,
+        action,
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
+fn parse_access_revoke_person_args(args: &[String]) -> Result<CliAction, M2Error> {
+    let mut person_id: Option<String> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut selected_format: Option<OutputFormat> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--person" => {
+                let val = next_value(args, &mut idx, "--person")?;
+                if val.trim().is_empty() {
+                    return Err(M2Error::Cli("`--person` must not be empty".to_string()));
+                }
+                person_id = Some(val.to_string());
+            }
+            "--config-dir" => {
+                let val = next_value(args, &mut idx, "--config-dir")?;
+                config_dir = Some(parse_non_empty_path(val, "--config-dir")?);
+            }
+            "--text" => select_format(&mut selected_format, OutputFormat::Text)?,
+            "--json" => select_format(&mut selected_format, OutputFormat::Json)?,
+            unknown => {
+                return Err(M2Error::Cli(format!(
+                    "unrecognized argument `{unknown}` for `access revoke-person` (run with `--help`)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let person_id = person_id.ok_or_else(|| {
+        M2Error::Cli("`access revoke-person` requires `--person <person_id>`".to_string())
+    })?;
+
+    Ok(CliAction::Access(AccessCliConfig {
+        config_dir,
+        action: AccessAction::RevokePerson { person_id },
+        output_format: selected_format.unwrap_or(OutputFormat::Text),
+    }))
+}
+
 fn parse_non_empty_path(val: &str, flag: &str) -> Result<PathBuf, M2Error> {
     if val.trim().is_empty() {
         return Err(M2Error::Cli(format!("`{flag}` path must not be empty")));
@@ -2641,6 +3457,7 @@ fn default_local_device_name() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "quickmote-host".to_string())

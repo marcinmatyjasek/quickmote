@@ -1046,3 +1046,173 @@ class EvdevTouchpadReader:
         finally:
             with self._lock:
                 self._set_grab(False)
+
+
+class SharedTouchpadBroker:
+    """Coordinates a single ``EvdevTouchpadReader`` across multiple Linux viewer windows.
+
+    Prevents ``/dev/uinput`` proxy duplication and ``EVIOCGRAB`` races when rapidly
+    switching focus across multiple Seamless App windows, routing multi-touch frames
+    strictly to the currently focused window and emitting a contact lift (``[]``) to
+    the previously focused window whenever focus changes.
+    """
+
+    def __init__(
+        self,
+        reader_factory: Optional[
+            Callable[[Callable[[list[tuple[int, int, int]]], None]], Any]
+        ] = None,
+    ) -> None:
+        self._reader_factory = reader_factory or EvdevTouchpadReader
+        self._lock = threading.Lock()
+        self._reader: Optional[Any] = None
+        self._reader_active = False
+        self._windows: dict[str, Callable[[list[tuple[int, int, int]]], None]] = {}
+        self._focused_window_id: Optional[str] = None
+        self._windows_with_active_contacts: set[str] = set()
+        self._status = TouchpadCaptureStatus(mode="gtk-only")
+
+    @property
+    def focused_window_id(self) -> Optional[str]:
+        with self._lock:
+            return self._focused_window_id
+
+    @property
+    def registered_window_ids(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._windows.keys())
+
+    @property
+    def status(self) -> TouchpadCaptureStatus:
+        with self._lock:
+            return self._status
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._reader is not None and bool(getattr(self._reader, "active", False))
+
+    def _dispatch_contacts(self, contacts: list[tuple[int, int, int]]) -> None:
+        callback: Optional[Callable[[list[tuple[int, int, int]]], None]] = None
+        with self._lock:
+            win_id = self._focused_window_id
+            if win_id is None:
+                return
+            callback = self._windows.get(win_id)
+            if callback is None:
+                return
+            if contacts:
+                self._windows_with_active_contacts.add(win_id)
+            else:
+                self._windows_with_active_contacts.discard(win_id)
+        callback(contacts)
+
+    def register_window(
+        self,
+        window_id: str,
+        on_contacts: Callable[[list[tuple[int, int, int]]], None],
+    ) -> TouchpadCaptureStatus:
+        """Registers a window and starts the single shared reader on first registration."""
+        with self._lock:
+            self._windows[window_id] = on_contacts
+            if self._reader is None:
+                reader = self._reader_factory(self._dispatch_contacts)
+                started = reader.start()
+                self._status = getattr(reader, "status", TouchpadCaptureStatus(mode="gtk-only"))
+                if started:
+                    self._reader = reader
+                    self._reader_active = False
+            return self._status
+
+    def set_window_focused(self, window_id: str, focused: bool) -> None:
+        """Routes touchpad frames to the focused window and lifts contacts on focus switch."""
+        lift_callback: Optional[Callable[[list[tuple[int, int, int]]], None]] = None
+        reader_to_update: Optional[Any] = None
+        desired_reader_active: Optional[bool] = None
+
+        with self._lock:
+            if focused:
+                if window_id not in self._windows:
+                    return
+                prev = self._focused_window_id
+                if prev is not None and prev != window_id:
+                    if prev in self._windows_with_active_contacts:
+                        self._windows_with_active_contacts.discard(prev)
+                        lift_callback = self._windows.get(prev)
+                self._focused_window_id = window_id
+                if self._reader is not None and not self._reader_active:
+                    self._reader_active = True
+                    reader_to_update = self._reader
+                    desired_reader_active = True
+            else:
+                if self._focused_window_id == window_id:
+                    if window_id in self._windows_with_active_contacts:
+                        self._windows_with_active_contacts.discard(window_id)
+                        lift_callback = self._windows.get(window_id)
+                    self._focused_window_id = None
+                    if self._reader is not None and self._reader_active:
+                        self._reader_active = False
+                        reader_to_update = self._reader
+                        desired_reader_active = False
+
+        if lift_callback is not None:
+            lift_callback([])
+        if reader_to_update is not None and desired_reader_active is not None:
+            reader_to_update.set_window_active(desired_reader_active)
+
+    def unregister_window(self, window_id: str) -> None:
+        """Unregisters a window, lifting contacts if needed and stopping the reader when empty."""
+        lift_callback: Optional[Callable[[list[tuple[int, int, int]]], None]] = None
+        reader_to_stop: Optional[Any] = None
+        reader_to_deactivate: Optional[Any] = None
+
+        with self._lock:
+            cb = self._windows.pop(window_id, None)
+            if window_id in self._windows_with_active_contacts:
+                self._windows_with_active_contacts.discard(window_id)
+                lift_callback = cb
+            if self._focused_window_id == window_id:
+                self._focused_window_id = None
+                if self._reader is not None and self._reader_active and self._windows:
+                    self._reader_active = False
+                    reader_to_deactivate = self._reader
+            if not self._windows and self._reader is not None:
+                reader_to_stop = self._reader
+                self._reader = None
+                self._reader_active = False
+                self._windows_with_active_contacts.clear()
+
+        if lift_callback is not None:
+            lift_callback([])
+        if reader_to_deactivate is not None:
+            reader_to_deactivate.set_window_active(False)
+        if reader_to_stop is not None:
+            reader_to_stop.stop()
+
+
+_SHARED_BROKER_LOCK = threading.Lock()
+_SHARED_BROKER: Optional[SharedTouchpadBroker] = None
+
+
+def get_shared_touchpad_broker(
+    reader_factory: Optional[
+        Callable[[Callable[[list[tuple[int, int, int]]], None]], Any]
+    ] = None,
+) -> SharedTouchpadBroker:
+    """Returns the process-wide ``SharedTouchpadBroker`` singleton."""
+    global _SHARED_BROKER
+    with _SHARED_BROKER_LOCK:
+        if _SHARED_BROKER is None or reader_factory is not None:
+            _SHARED_BROKER = SharedTouchpadBroker(reader_factory=reader_factory)
+        return _SHARED_BROKER
+
+
+def reset_shared_touchpad_broker() -> None:
+    """Resets the process-wide ``SharedTouchpadBroker`` singleton (for clean teardown/tests)."""
+    global _SHARED_BROKER
+    with _SHARED_BROKER_LOCK:
+        broker = _SHARED_BROKER
+        _SHARED_BROKER = None
+    if broker is not None:
+        for wid in broker.registered_window_ids:
+            broker.unregister_window(wid)

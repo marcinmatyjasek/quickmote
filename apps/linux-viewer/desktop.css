@@ -100,3 +100,24 @@ button.qm-copy:hover { color: @qm_accent; }
 label.badge-err { color: @qm_danger; }
 .qm-dialog { padding: 18px; }
 .qm-search placeholder { opacity: 1; }
+.qm-app-card {
+    background: @qm_surface;
+    border: 1px solid @qm_line;
+    border-radius: 10px;
+    padding: 12px 14px;
+}
+.qm-cap-notice {
+    background: @qm_soft;
+    color: @qm_ink;
+    border: 1px solid @qm_line;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+}
+.qm-chip {
+    background: @qm_hover;
+    color: @qm_muted;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+}

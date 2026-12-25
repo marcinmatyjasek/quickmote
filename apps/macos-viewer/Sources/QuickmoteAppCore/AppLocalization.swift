@@ -7,6 +7,8 @@ public struct AppStrings: Equatable, Sendable {
 
     // Tabs
     public let tabDevices: String
+    public let tabApps: String
+    public let tabWorkspaces: String
     public let tabDiagnostics: String
     public let tabSettings: String
 
@@ -193,8 +195,71 @@ public struct AppStrings: Equatable, Sendable {
     public let menuFavoritesHeader: String
     public let menuPairedHeader: String
     public let menuNoPairedDevices: String
+    public let menuPinnedAppsHeader: String
+    public let menuNoPinnedApps: String
     public let menuLanguage: String
     public let menuQuit: String
+
+    // Seamless Apps, Catalog, Workspaces, Guided Presets & Capability Notices
+    public let desktopAction: String
+    public let appsAction: String
+    public let detailsAction: String
+    public let catalogPinned: String
+    public let catalogRunning: String
+    public let catalogRecent: String
+    public let catalogAll: String
+    public let catalogListLayout: String
+    public let catalogGridLayout: String
+    public let catalogSearchPlaceholder: String
+    public let catalogAllHosts: String
+    public let catalogAllOs: String
+    public let catalogPin: String
+    public let catalogUnpin: String
+    public let catalogHide: String
+    public let catalogLaunch: String
+    public let catalogEmptyTitle: String
+    public let catalogEmptySubtitle: String
+    public let catalogChooseAppPrompt: String
+    public let catalogRunningBadge: String
+    public let catalogLoadingLabel: String
+    public let catalogPermissionDeniedNotice: String
+    public let catalogOlderPeerNotice: String
+    public let catalogUnreachableNotice: String
+    public let workspacesEmptyTitle: String
+    public let workspacesEmptySubtitle: String
+    public let workspaceLaunchAll: String
+    public let workspaceTargetsCount: String
+    public let workspaceIncompleteWarning: String
+    public let presetMyDevicesTitle: String
+    public let presetMyDevicesDesc: String
+    public let presetDesktopOnlyTitle: String
+    public let presetDesktopOnlyDesc: String
+    public let presetAppsOnlyTitle: String
+    public let presetAppsOnlyDesc: String
+    public let presetSelectedAppsTitle: String
+    public let presetSelectedAppsDesc: String
+    public let presetViewOnlyTitle: String
+    public let presetViewOnlyDesc: String
+    public let presetCustomTitle: String
+    public let presetCustomDesc: String
+    public let permissionPresetLabel: String
+    public let missingGrantsHeader: String
+    public let allGrantsSatisfied: String
+    public let noticeOlderPeerTitle: String
+    public let noticeOlderPeerDesc: String
+    public let noticeMissingPermissionTitle: String
+    public let noticeMissingPermissionDesc: String
+    public let noticeMacOs13AppsTitle: String
+    public let noticeMacOs13AppsDesc: String
+    public let noticeOfflineTitle: String
+    public let noticeOfflineDesc: String
+    public let noticeLimitedSessionsTitle: String
+    public let noticeLimitedSessionsDesc: String
+    public let defaultDeviceActionLabel: String
+    public let startupTabLabel: String
+    public let cornerDwellLabel: String
+    public let preferredScaleModeLabel: String
+    public let gameModeLabel: String
 
     public static func forLanguage(_ language: AppLanguage) -> AppStrings {
         switch language {
@@ -207,6 +272,8 @@ public struct AppStrings: Equatable, Sendable {
         appName: "Quickmote",
         subtitle: "Fast peer-to-peer remote desktop over Tailscale",
         tabDevices: "Devices",
+        tabApps: "Apps",
+        tabWorkspaces: "Workspaces",
         tabDiagnostics: "Diagnostics",
         tabSettings: "Settings",
         acceptIncomingConnections: "Accept incoming connections",
@@ -377,14 +444,77 @@ public struct AppStrings: Equatable, Sendable {
         menuFavoritesHeader: "Favorites",
         menuPairedHeader: "Paired Devices",
         menuNoPairedDevices: "No paired devices",
+        menuPinnedAppsHeader: "Pinned Apps",
+        menuNoPinnedApps: "No pinned apps",
         menuLanguage: "Language",
-        menuQuit: "Quit Quickmote"
+        menuQuit: "Quit Quickmote",
+        desktopAction: "Desktop",
+        appsAction: "Apps",
+        detailsAction: "Details",
+        catalogPinned: "Pinned",
+        catalogRunning: "Running",
+        catalogRecent: "Recent",
+        catalogAll: "All",
+        catalogListLayout: "List",
+        catalogGridLayout: "Grid",
+        catalogSearchPlaceholder: "Search remote apps, hosts, or OS",
+        catalogAllHosts: "All hosts",
+        catalogAllOs: "All OS",
+        catalogPin: "Pin",
+        catalogUnpin: "Unpin",
+        catalogHide: "Hide",
+        catalogLaunch: "Open",
+        catalogEmptyTitle: "No remote apps yet",
+        catalogEmptySubtitle: "Connect a paired computer with Seamless Apps enabled, or pick an app to pin here for one-click launch.",
+        catalogChooseAppPrompt: "Browse all apps",
+        catalogRunningBadge: "Running",
+        catalogLoadingLabel: "Loading remote apps…",
+        catalogPermissionDeniedNotice: "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
+        catalogOlderPeerNotice: "This host is running an older Quickmote version that does not support Seamless Apps yet. Remote Desktop still works; update Quickmote on the host to browse apps.",
+        catalogUnreachableNotice: "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
+        workspacesEmptyTitle: "No saved workspaces",
+        workspacesEmptySubtitle: "Group frequently used remote apps across your computers to launch them together.",
+        workspaceLaunchAll: "Open Workspace",
+        workspaceTargetsCount: "targets",
+        workspaceIncompleteWarning: "Some targets in this workspace are currently offline or unavailable.",
+        presetMyDevicesTitle: "My Devices",
+        presetMyDevicesDesc: "Full Desktop, Seamless Apps, input control, and clipboard sync across your own computers.",
+        presetDesktopOnlyTitle: "Desktop Only",
+        presetDesktopOnlyDesc: "Allow full remote desktop control without Seamless Apps window streaming.",
+        presetAppsOnlyTitle: "Apps Only",
+        presetAppsOnlyDesc: "Allow launching and controlling Seamless Apps without full desktop access.",
+        presetSelectedAppsTitle: "Selected Apps",
+        presetSelectedAppsDesc: "Restrict Seamless Apps access to an explicit allow-list of applications.",
+        presetViewOnlyTitle: "View Only",
+        presetViewOnlyDesc: "Allow viewing screen content only without remote keyboard, mouse, or clipboard input.",
+        presetCustomTitle: "Custom",
+        presetCustomDesc: "Configure individual view, control, clipboard, and app grants manually.",
+        permissionPresetLabel: "Access Preset",
+        missingGrantsHeader: "Additional grants required",
+        allGrantsSatisfied: "All required grants are already active",
+        noticeOlderPeerTitle: "Older peer version",
+        noticeOlderPeerDesc: "This computer supports Remote Desktop, but needs an update for Seamless Apps.",
+        noticeMissingPermissionTitle: "Permission required",
+        noticeMissingPermissionDesc: "Grant the missing permissions on the host to open Seamless Apps.",
+        noticeMacOs13AppsTitle: "macOS 14.2+ required for Apps host",
+        noticeMacOs13AppsDesc: "Remote Desktop works on macOS 13.0+, while Seamless Apps hosting requires macOS 14.2 or newer.",
+        noticeOfflineTitle: "Device offline",
+        noticeOfflineDesc: "Bring this computer online on Tailscale to open Desktop or Apps.",
+        noticeLimitedSessionsTitle: "Limited independent sessions",
+        noticeLimitedSessionsDesc: "This host supports Seamless Apps with active-session sharing limits.",
+        defaultDeviceActionLabel: "Default Device Action",
+        startupTabLabel: "Startup Tab",
+        cornerDwellLabel: "1s Corner Dwell Controls",
+        preferredScaleModeLabel: "Preferred Window Scaling",
+        gameModeLabel: "Game Mode Pointer Capture"
     )
 
     public static let polish = AppStrings(
         appName: "Quickmote",
         subtitle: "Szybki pulpit zdalny peer-to-peer przez Tailscale",
         tabDevices: "Urządzenia",
+        tabApps: "Aplikacje",
+        tabWorkspaces: "Przestrzenie",
         tabDiagnostics: "Diagnostyka",
         tabSettings: "Ustawienia",
         acceptIncomingConnections: "Akceptuj połączenia przychodzące",
@@ -555,7 +685,68 @@ public struct AppStrings: Equatable, Sendable {
         menuFavoritesHeader: "Ulubione",
         menuPairedHeader: "Sparowane urządzenia",
         menuNoPairedDevices: "Brak sparowanych urządzeń",
+        menuPinnedAppsHeader: "Przypięte aplikacje",
+        menuNoPinnedApps: "Brak przypiętych aplikacji",
         menuLanguage: "Język",
-        menuQuit: "Zakończ Quickmote"
+        menuQuit: "Zakończ Quickmote",
+        desktopAction: "Pulpit",
+        appsAction: "Aplikacje",
+        detailsAction: "Szczegóły",
+        catalogPinned: "Przypięte",
+        catalogRunning: "Uruchomione",
+        catalogRecent: "Ostatnie",
+        catalogAll: "Wszystkie",
+        catalogListLayout: "Lista",
+        catalogGridLayout: "Siatka",
+        catalogSearchPlaceholder: "Szukaj zdalnych aplikacji, hostów lub systemu",
+        catalogAllHosts: "Wszystkie hosty",
+        catalogAllOs: "Wszystkie systemy",
+        catalogPin: "Przypnij",
+        catalogUnpin: "Odepnij",
+        catalogHide: "Ukryj",
+        catalogLaunch: "Otwórz",
+        catalogEmptyTitle: "Brak zdalnych aplikacji",
+        catalogEmptySubtitle: "Połącz sparowany komputer z włączonymi Zdalnymi Aplikacjami lub przypnij aplikacje do szybkiego uruchamiania.",
+        catalogChooseAppPrompt: "Przeglądaj wszystkie aplikacje",
+        catalogRunningBadge: "Działa",
+        catalogLoadingLabel: "Wczytywanie zdalnych aplikacji…",
+        catalogPermissionDeniedNotice: "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
+        catalogOlderPeerNotice: "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
+        catalogUnreachableNotice: "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
+        workspacesEmptyTitle: "Brak zapisanych przestrzeni",
+        workspacesEmptySubtitle: "Grupuj często używane zdalne aplikacje z różnych komputerów, aby uruchamiać je razem.",
+        workspaceLaunchAll: "Otwórz przestrzeń",
+        workspaceTargetsCount: "elementów",
+        workspaceIncompleteWarning: "Część celów w tej przestrzeni jest obecnie offline lub niedostępna.",
+        presetMyDevicesTitle: "Moje urządzenia",
+        presetMyDevicesDesc: "Pełny pulpit, Zdalne Aplikacje, sterowanie wejściem i synchronizacja schowka na własnych komputerach.",
+        presetDesktopOnlyTitle: "Tylko pulpit",
+        presetDesktopOnlyDesc: "Pełny dostęp do pulpitu zdalnego bez strumieniowania pojedynczych okien aplikacji.",
+        presetAppsOnlyTitle: "Tylko aplikacje",
+        presetAppsOnlyDesc: "Uruchamianie i sterowanie Zdalnymi Aplikacjami bez dostępu do całego pulpitu.",
+        presetSelectedAppsTitle: "Wybrane aplikacje",
+        presetSelectedAppsDesc: "Ogranicz dostęp Zdalnych Aplikacji wyłącznie do wskazanej listy programów.",
+        presetViewOnlyTitle: "Tylko podgląd",
+        presetViewOnlyDesc: "Wyłącznie podgląd ekranu bez sterowania myszą, klawiaturą i schowkiem.",
+        presetCustomTitle: "Własne",
+        presetCustomDesc: "Ręcznie skonfiguruj poszczególne uprawnienia podglądu, sterowania, schowka i aplikacji.",
+        permissionPresetLabel: "Profil dostępu",
+        missingGrantsHeader: "Wymagane dodatkowe uprawnienia",
+        allGrantsSatisfied: "Wszystkie wymagane uprawnienia są już aktywne",
+        noticeOlderPeerTitle: "Starsza wersja hosta",
+        noticeOlderPeerDesc: "Ten komputer obsługuje Pulpit Zdalny, ale wymaga aktualizacji dla Zdalnych Aplikacji.",
+        noticeMissingPermissionTitle: "Wymagane uprawnienia",
+        noticeMissingPermissionDesc: "Nadaj brakujące uprawnienia na hoście, aby otwierać Zdalne Aplikacje.",
+        noticeMacOs13AppsTitle: "Host Aplikacji wymaga macOS 14.2+",
+        noticeMacOs13AppsDesc: "Pulpit Zdalny działa na macOS 13.0+, natomiast udostępnianie Zdalnych Aplikacji wymaga macOS 14.2 lub nowszego.",
+        noticeOfflineTitle: "Urządzenie offline",
+        noticeOfflineDesc: "Połącz ten komputer z siecią Tailscale, aby otworzyć Pulpit lub Aplikacje.",
+        noticeLimitedSessionsTitle: "Ograniczone sesje niezależne",
+        noticeLimitedSessionsDesc: "Ten host obsługuje Zdalne Aplikacje z ograniczeniem niezależnych sesji.",
+        defaultDeviceActionLabel: "Domyślna akcja urządzenia",
+        startupTabLabel: "Karta startowa",
+        cornerDwellLabel: "Sterowanie w rogu (1 s)",
+        preferredScaleModeLabel: "Preferowane skalowanie okien",
+        gameModeLabel: "Tryb gry (przechwytywanie kursora)"
     )
 }

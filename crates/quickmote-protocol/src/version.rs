@@ -14,13 +14,27 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// Current protocol version implemented by this crate (`1.0`).
-    pub const CURRENT: Self = Self { major: 1, minor: 0 };
+    /// Wire protocol version `1.0` (desktop streaming baseline).
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+
+    /// Wire protocol version `1.1` (backward-compatible Seamless Apps extensions).
+    pub const V1_1: Self = Self { major: 1, minor: 1 };
+
+    /// Current default protocol version implemented by this crate (`1.0`).
+    pub const CURRENT: Self = Self::V1_0;
 
     /// Creates a [`ProtocolVersion`] from `major` and `minor` components.
     #[must_use]
     pub const fn new(major: u16, minor: u16) -> Self {
         Self { major, minor }
+    }
+
+    /// Returns `true` when this protocol version supports v1.1 Seamless Apps extensions
+    /// (`self >= ProtocolVersion::V1_1`).
+    #[must_use]
+    pub const fn supports_apps(self) -> bool {
+        self.major > Self::V1_1.major
+            || (self.major == Self::V1_1.major && self.minor >= Self::V1_1.minor)
     }
 }
 
@@ -58,6 +72,23 @@ impl FeatureFlags {
     /// Host hides its cursor from the encoded video stream so the client renders a 0 ms local
     /// hardware cursor without double-cursor ghosting.
     pub const CLIENT_CURSOR: Self = Self(1 << 10);
+    /// Negotiated v1.1+ Seamless Apps session lifecycle and TLV control envelope support.
+    pub const APPS_SESSION: Self = Self(1 << 11);
+    /// Negotiated v1.1+ relative pointer delta datagrams for locked-cursor/3D applications.
+    pub const RELATIVE_POINTER: Self = Self(1 << 12);
+    /// Negotiated v1.1+ low-latency application audio datagram streaming.
+    pub const APP_AUDIO: Self = Self(1 << 13);
+    /// Negotiated v1.1+ multi-MIME rich clipboard synchronization.
+    pub const RICH_CLIPBOARD: Self = Self(1 << 14);
+    /// Negotiated v1.1+ multi-window video and pointer multiplexing.
+    pub const WINDOW_MULTIPLEX: Self = Self(1 << 15);
+
+    /// Bitmask of all feature flags introduced in protocol version `1.1`.
+    const V1_1_ONLY_MASK: u32 = Self::APPS_SESSION.0
+        | Self::RELATIVE_POINTER.0
+        | Self::APP_AUDIO.0
+        | Self::RICH_CLIPBOARD.0
+        | Self::WINDOW_MULTIPLEX.0;
 
     /// Returns an empty feature set with no flags enabled.
     #[must_use]
@@ -243,7 +274,11 @@ pub fn negotiate_session(
     }
 
     let version = client.max_version.min(host.max_version);
-    let active_features = client.features.intersection(host.features);
+    let mut active_features = client.features.intersection(host.features);
+    if !version.supports_apps() {
+        active_features =
+            FeatureFlags::from_bits(active_features.bits() & !FeatureFlags::V1_1_ONLY_MASK);
+    }
     let codec = host
         .codecs
         .iter()

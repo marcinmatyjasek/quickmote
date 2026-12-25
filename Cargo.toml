@@ -9,11 +9,12 @@ members = [
     "crates/quickmote-input",
     "crates/quickmote-transport",
     "crates/quickmote-core",
+    "crates/quickmote-apps",
     "crates/quickmote-cli",
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 publish = false

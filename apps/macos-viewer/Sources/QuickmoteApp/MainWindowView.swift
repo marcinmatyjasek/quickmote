@@ -5,6 +5,8 @@ import SwiftUI
 
 enum AppTab: String, CaseIterable, Identifiable {
     case devices
+    case apps
+    case workspaces
     case diagnostics
     case settings
 
@@ -24,8 +26,18 @@ struct MainWindowView: View {
     @State private var showAddDeviceSheet: Bool = false
     @State private var pairingTargetDevice: DeviceEntry?
     @State private var editingPermissionsDevice: DeviceEntry?
+    @State private var detailsDevice: DeviceEntry?
     @State private var pendingRevokeDevice: DeviceEntry?
     @State private var copiedField: String?
+
+    // Apps catalog state
+    @State private var catalogView: CatalogViewFilter = .pinned
+    @State private var catalogLayout: CatalogLayoutMode = .list
+    @State private var catalogSearch: String = ""
+    @State private var catalogHostFilter: String = ""
+    @State private var catalogOsFilter: String = ""
+    @State private var didPickInitialCatalogView: Bool = false
+    @State private var previousCatalogCount: Int = 0
 
     private var s: AppStrings { store.strings }
 
@@ -38,6 +50,8 @@ struct MainWindowView: View {
                 pageHeader
                 switch selectedTab {
                 case .devices: devicesPane
+                case .apps: appsCatalogPane
+                case .workspaces: workspacesPane
                 case .diagnostics: DiagnosticsView(store: store)
                 case .settings: SettingsView(store: store)
                 }
@@ -48,6 +62,16 @@ struct MainWindowView: View {
         .foregroundStyle(Desktop.ink)
         .tint(Desktop.primary)
         .frame(minWidth: 860, minHeight: 600)
+        .onChange(of: selectedTab) { newTab in
+            if newTab == .apps {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
+        .onChange(of: store.devices.count) { newCount in
+            if selectedTab == .apps && newCount > 0 && store.catalogApps.isEmpty && !store.isLoadingCatalog {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
         .alert(store.setup.share, isPresented: $confirmSharing) {
             Button(s.cancel, role: .cancel) {}
             Button(store.setup.invite) {
@@ -67,6 +91,9 @@ struct MainWindowView: View {
         }
         .sheet(item: $editingPermissionsDevice) { device in
             PermissionsSheetView(store: store, device: device)
+        }
+        .sheet(item: $detailsDevice) { device in
+            deviceDetailsSheet(device)
         }
         .alert(
             s.revokeConfirmTitle,
@@ -227,6 +254,8 @@ struct MainWindowView: View {
             .padding(.bottom, 24)
 
             navigation(.devices, s.tabDevices, "desktopcomputer")
+            navigation(.apps, s.tabApps, "square.grid.2x2")
+            navigation(.workspaces, s.tabWorkspaces, "rectangle.3.group")
             navigation(.diagnostics, s.tabDiagnostics, "waveform.path.ecg")
             navigation(.settings, s.tabSettings, "gearshape")
             Spacer(minLength: 12)
@@ -271,6 +300,13 @@ struct MainWindowView: View {
                     Text("\(store.devices.count)")
                         .font(.system(size: 12, weight: .semibold))
                         .monospacedDigit()
+                } else if tab == .apps {
+                    let count = CatalogFilterEngine.filter(store.catalogApps, query: CatalogQuery(view: .all)).count
+                    if count > 0 {
+                        Text("\(count)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .monospacedDigit()
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -345,21 +381,41 @@ struct MainWindowView: View {
         .help("\(s.copyAction) · \(value)")
     }
 
+    private var pageTitle: String {
+        switch selectedTab {
+        case .devices: return s.tabDevices
+        case .apps: return s.tabApps
+        case .workspaces: return s.tabWorkspaces
+        case .diagnostics: return s.tabDiagnostics
+        case .settings: return s.tabSettings
+        }
+    }
+
     private var pageHeader: some View {
         HStack(spacing: 12) {
-            Text(selectedTab == .devices ? s.tabDevices : selectedTab == .diagnostics ? s.tabDiagnostics : s.tabSettings)
+            Text(pageTitle)
                 .font(.system(size: 26, weight: .bold))
             Spacer()
             if selectedTab != .settings {
-                Button { store.refreshAll() } label: {
-                    if store.isRefreshing {
+                let busy = store.isRefreshing || (selectedTab == .apps && store.isLoadingCatalog)
+                Button {
+                    if selectedTab == .apps {
+                        store.refreshAll(
+                            alsoRefreshCatalog: true,
+                            catalogTargetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter
+                        )
+                    } else {
+                        store.refreshAll()
+                    }
+                } label: {
+                    if busy {
                         ProgressView().controlSize(.small).frame(width: 32)
                     } else {
                         Image(systemName: "arrow.clockwise").font(.system(size: 16)).frame(width: 32)
                     }
                 }
                 .buttonStyle(DesktopButton(.icon))
-                .disabled(store.isRefreshing)
+                .disabled(busy)
                 .keyboardShortcut("r")
                 .accessibilityLabel(s.refreshAction)
                 .help(s.refreshAction)
@@ -467,9 +523,21 @@ struct MainWindowView: View {
                         if device.id != first.id { Desktop.line.frame(height: 1) }
                         DeviceRowView(
                             device: device, isConnected: store.isConnected(deviceId: device.id),
-                            waiting: store.waiting[device.id]?.label(store.setup), networkOnly: store.setup.networkOnly, s: s,
+                            waiting: store.waiting[device.id]?.label(store.setup),
+                            networkOnly: store.setup.networkOnly,
+                            capabilityNotice: store.capabilityNotice(for: device),
+                            s: s,
                             onConnect: { store.connect(to: device) },
                             onDisconnect: { store.disconnect(deviceId: device.id) },
+                            onOpenApps: {
+                                catalogHostFilter = device.deviceId
+                                catalogView = CatalogFilterEngine.recommendedInitialView(
+                                    for: store.catalogApps.filter { $0.hostDeviceId == device.deviceId }
+                                )
+                                selectedTab = .apps
+                                store.refreshCatalog(targetDeviceId: device.deviceId)
+                            },
+                            onShowDetails: { detailsDevice = device },
                             onPair: { pairingTargetDevice = device },
                             onToggleFavorite: { store.toggleFavorite(device: device) },
                             onCopy: { store.copyToPasteboard($0) },
@@ -502,5 +570,431 @@ struct MainWindowView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Apps Catalog Pane
+
+    private var appsCatalogPane: some View {
+        let query = CatalogQuery(
+            view: catalogView,
+            searchText: catalogSearch,
+            hostDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter,
+            osKind: catalogOsFilter.isEmpty ? nil : catalogOsFilter
+        )
+        let filteredApps = CatalogFilterEngine.filter(store.catalogApps, query: query)
+        let uniqueHosts = Array(Set(store.catalogApps.map { "\($0.hostDeviceId)||\($0.hostName)" })).sorted()
+        let uniqueOs = Array(Set(store.catalogApps.map(\.osKind))).sorted()
+        let hostOptions: [(value: String, label: String)] = [(value: "", label: s.catalogAllHosts)] + uniqueHosts.compactMap { compound in
+            let parts = compound.components(separatedBy: "||")
+            guard parts.count == 2 else { return nil }
+            return (value: parts[0], label: parts[1])
+        }
+        let osOptions: [(value: String, label: String)] = [(value: "", label: s.catalogAllOs)] + uniqueOs.map { os in
+            (value: os, label: os.capitalized)
+        }
+        let visibleNotices: [(deviceId: String, deviceName: String, message: String)] = store.catalogNoticesByDeviceId
+            .filter { catalogHostFilter.isEmpty || $0.key == catalogHostFilter }
+            .sorted { $0.key < $1.key }
+            .map { deviceId, message in
+                let name = store.devices.first(where: { $0.deviceId == deviceId })?.name ?? deviceId
+                return (deviceId: deviceId, deviceName: name, message: message)
+            }
+
+        return VStack(spacing: 14) {
+            // Sub-view tabs (Pinned / Running / Recent / All) + List/Grid layout toggle
+            HStack(spacing: 10) {
+                DesktopChoice(
+                    labels: [s.catalogPinned, s.catalogRunning, s.catalogRecent, s.catalogAll],
+                    selection: CatalogViewFilter.allCases.firstIndex(of: catalogView) ?? 0
+                ) { idx in
+                    catalogView = CatalogViewFilter.allCases[idx]
+                }
+                .frame(minWidth: store.settings.language == .pl ? 430 : 350, maxWidth: 450, minHeight: 34, maxHeight: 34)
+
+                Spacer(minLength: 8)
+
+                DesktopChoice(
+                    labels: [s.catalogListLayout, s.catalogGridLayout],
+                    selection: catalogLayout == .list ? 0 : 1
+                ) { idx in
+                    catalogLayout = idx == 0 ? .list : .grid
+                }
+                .frame(width: 128, height: 34)
+            }
+            .padding(.horizontal, 28)
+
+            // Search + Host + OS filter bar
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Desktop.muted)
+                    TextField(s.catalogSearchPlaceholder, text: $catalogSearch)
+                        .textFieldStyle(.plain)
+                    if !catalogSearch.isEmpty {
+                        Button { catalogSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(Desktop.muted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .desktopPanel(radius: 9)
+
+                DesktopDropdown(
+                    title: s.catalogAllHosts,
+                    selection: $catalogHostFilter,
+                    options: hostOptions
+                )
+
+                DesktopDropdown(
+                    title: s.catalogAllOs,
+                    selection: $catalogOsFilter,
+                    options: osOptions
+                )
+            }
+            .padding(.horizontal, 28)
+
+            if store.isLoadingCatalog {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(s.catalogLoadingLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Desktop.muted)
+                    Spacer()
+                }
+                .padding(.horizontal, 28)
+            }
+
+            if !visibleNotices.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(visibleNotices, id: \.deviceId) { item in
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.deviceName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(item.message)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Desktop.muted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if let device = store.devices.first(where: { $0.deviceId == item.deviceId && $0.paired }) {
+                                Button(s.permissions) {
+                                    editingPermissionsDevice = device
+                                }
+                                .buttonStyle(DesktopButton(.secondary))
+                            }
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(Color.orange.opacity(0.3))
+                        )
+                    }
+                }
+                .padding(.horizontal, 28)
+            }
+
+            if filteredApps.isEmpty {
+                VStack(spacing: 12) {
+                    if store.isLoadingCatalog {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 32))
+                            .foregroundStyle(Desktop.muted)
+                        Text(s.catalogEmptyTitle)
+                            .font(.system(size: 18, weight: .bold))
+                        Text(s.catalogEmptySubtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Desktop.muted)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 380)
+                        if catalogView != .all || !catalogSearch.isEmpty || !catalogHostFilter.isEmpty || !catalogOsFilter.isEmpty {
+                            Button(s.catalogChooseAppPrompt) {
+                                catalogView = .all
+                                catalogSearch = ""
+                                catalogHostFilter = ""
+                                catalogOsFilter = ""
+                            }
+                            .buttonStyle(DesktopButton(.secondary))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    if catalogLayout == .list {
+                        LazyVStack(spacing: 0) {
+                            ForEach(filteredApps) { entry in
+                                catalogRow(entry)
+                                if entry.id != filteredApps.last?.id {
+                                    Desktop.line.frame(height: 1)
+                                }
+                            }
+                        }
+                        .desktopPanel()
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 24)
+                    } else {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 220), spacing: 14)],
+                            spacing: 14
+                        ) {
+                            ForEach(filteredApps) { entry in
+                                catalogCard(entry)
+                            }
+                        }
+                        .padding(.horizontal, 28)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            previousCatalogCount = store.catalogApps.count
+            if !didPickInitialCatalogView {
+                didPickInitialCatalogView = true
+                catalogView = CatalogFilterEngine.recommendedInitialView(for: store.catalogApps)
+            }
+            if !store.isLoadingCatalog {
+                store.refreshCatalog(targetDeviceId: catalogHostFilter.isEmpty ? nil : catalogHostFilter)
+            }
+        }
+        .onChange(of: store.catalogApps.count) { newCount in
+            let transitionedFromEmpty = previousCatalogCount == 0 && newCount > 0
+            previousCatalogCount = newCount
+            if transitionedFromEmpty && catalogView == .pinned {
+                let hasPinned = store.catalogApps.contains { $0.isAccessible && !$0.hidden && $0.pinned }
+                if !hasPinned {
+                    catalogView = .all
+                }
+            }
+        }
+    }
+
+    private func catalogRow(_ entry: CatalogAppEntry) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: entry.running ? "app.badge.fill" : "app.fill")
+                .font(.system(size: 20))
+                .foregroundStyle(entry.running ? Desktop.accent : Desktop.muted)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(entry.name)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                    if entry.running {
+                        Text(s.catalogRunningBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Desktop.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Desktop.green.opacity(0.14), in: Capsule())
+                    }
+                }
+                Text("\(entry.hostName)  ·  \(entry.osKind.capitalized)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Desktop.muted)
+            }
+            Spacer()
+
+            Button {
+                store.togglePinCatalogApp(entry)
+            } label: {
+                Image(systemName: entry.pinned ? "pin.fill" : "pin")
+                    .foregroundStyle(entry.pinned ? Desktop.accent : Desktop.muted)
+                    .frame(width: 28)
+            }
+            .buttonStyle(DesktopButton(.icon))
+            .help(entry.pinned ? s.catalogUnpin : s.catalogPin)
+
+            Button {
+                store.launchCatalogApp(entry)
+            } label: {
+                Text(s.catalogLaunch)
+                    .frame(minWidth: 56)
+            }
+            .buttonStyle(DesktopButton(.connect))
+
+            Menu {
+                Button(entry.pinned ? s.catalogUnpin : s.catalogPin) {
+                    store.togglePinCatalogApp(entry)
+                }
+                Button(s.catalogHide) {
+                    store.setHiddenCatalogApp(entry, hidden: true)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(Desktop.muted)
+                    .frame(width: 24, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 60)
+    }
+
+    private func catalogCard(_ entry: CatalogAppEntry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: entry.running ? "app.badge.fill" : "app.fill")
+                    .font(.system(size: 22))
+                    .foregroundStyle(entry.running ? Desktop.accent : Desktop.muted)
+                Spacer()
+                Button {
+                    store.togglePinCatalogApp(entry)
+                } label: {
+                    Image(systemName: entry.pinned ? "pin.fill" : "pin")
+                        .foregroundStyle(entry.pinned ? Desktop.accent : Desktop.muted)
+                }
+                .buttonStyle(.plain)
+                .help(entry.pinned ? s.catalogUnpin : s.catalogPin)
+            }
+            Text(entry.name)
+                .font(.system(size: 14, weight: .semibold))
+                .lineLimit(1)
+            Text("\(entry.hostName) · \(entry.osKind.capitalized)")
+                .font(.system(size: 12))
+                .foregroundStyle(Desktop.muted)
+                .lineLimit(1)
+            HStack {
+                Button {
+                    store.launchCatalogApp(entry)
+                } label: {
+                    Text(s.catalogLaunch)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(DesktopButton(.connect))
+            }
+        }
+        .padding(14)
+        .desktopPanel()
+    }
+
+    // MARK: - Workspaces Pane
+
+    private var workspacesPane: some View {
+        Group {
+            if store.workspaces.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.system(size: 32))
+                        .foregroundStyle(Desktop.muted)
+                    Text(s.workspacesEmptyTitle)
+                        .font(.system(size: 18, weight: .bold))
+                    Text(s.workspacesEmptySubtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Desktop.muted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 380)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(store.workspaces) { workspace in
+                            HStack(spacing: 12) {
+                                Image(systemName: "rectangle.3.group.fill")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(Desktop.accent)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(workspace.name)
+                                        .font(.system(size: 15, weight: .semibold))
+                                    Text("\(workspace.targets.count) \(s.workspaceTargetsCount)")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Desktop.muted)
+                                }
+                                Spacer()
+                                Button {
+                                    store.launchWorkspace(workspace)
+                                } label: {
+                                    Text(s.workspaceLaunchAll)
+                                }
+                                .buttonStyle(DesktopButton(.primary))
+                            }
+                            .padding(14)
+                            .desktopPanel()
+                        }
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+    }
+
+    // MARK: - Device Details Sheet
+
+    private func deviceDetailsSheet(_ device: DeviceEntry) -> some View {
+        let notice = store.capabilityNotice(for: device)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(device.name)
+                        .font(.title3.weight(.semibold))
+                    Text(device.address ?? device.deviceId)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Desktop.muted)
+                }
+                Spacer()
+                Button(s.close) { detailsDevice = nil }
+                    .keyboardShortcut(.cancelAction)
+            }
+            Divider()
+
+            if let notice {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(notice.title(in: s)).font(.callout.weight(.semibold))
+                        Text(notice.detail(in: s)).font(.caption).foregroundStyle(Desktop.muted)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack(spacing: 10) {
+                Button(s.desktopAction) {
+                    detailsDevice = nil
+                    store.connect(to: device)
+                }
+                .buttonStyle(DesktopButton(.primary))
+                .disabled(!device.paired || !device.canConnect || device.address == nil)
+
+                Button(s.appsAction) {
+                    detailsDevice = nil
+                    catalogHostFilter = device.deviceId
+                    selectedTab = .apps
+                    store.refreshCatalog(targetDeviceId: device.deviceId)
+                }
+                .buttonStyle(DesktopButton(.secondary))
+                .disabled(!device.paired || !device.online)
+
+                Spacer()
+                if device.paired {
+                    Button(s.permissions) {
+                        detailsDevice = nil
+                        editingPermissionsDevice = device
+                    }
+                    .buttonStyle(DesktopButton(.secondary))
+                }
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
+        .background(Desktop.canvas)
     }
 }

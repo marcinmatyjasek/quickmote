@@ -3,6 +3,7 @@
 
 pub mod frame;
 pub mod linux;
+pub mod linux_isolated;
 pub mod macos;
 pub mod macos_matrix;
 pub mod matrix;
@@ -20,9 +21,15 @@ pub use linux::{
     build_pipewire_gstreamer_plan, build_x11grab_ffmpeg_plan, select_linux_capture_strategy,
     CaptureCommandPlan, LinuxSessionContext,
 };
+pub use linux_isolated::{
+    build_x11_gst_pipeline_desc, parse_x11_encoded_control_line, IsolatedKioskConfig,
+    IsolatedKioskSession, X11EncodedCaptureSource, X11EncodedReady,
+    DEFAULT_ISOLATED_START_TIMEOUT_SECS, MIN_ISOLATED_KIOSK_DIMENSION, X11_ENCODED_BRIDGE_SCRIPT,
+};
 pub use macos::{
-    encode_qmmc_frame, parse_macos_capture_control_line, parse_macos_encoded_ready_line,
-    read_next_qmmc_frame, resolve_macos_capture_binary, MacOsCaptureConfig, MacOsCaptureReady,
+    encode_qmmc_frame, find_macos_app_window, parse_macos_capture_control_line,
+    parse_macos_encoded_ready_line, parse_macos_find_window_json, read_next_qmmc_frame,
+    resolve_macos_capture_binary, MacOsAppWindowTarget, MacOsCaptureConfig, MacOsCaptureReady,
     MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsEncodedReady, MacOsScreenCaptureSource,
     QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
 };

@@ -10,6 +10,7 @@ pub mod latency;
 pub mod macos_input;
 pub mod uinput_touchpad;
 pub mod wayland_input;
+pub mod x11_xtest;
 
 pub use error::InputError;
 pub use injector::{
@@ -40,4 +41,8 @@ pub use wayland_input::{
     format_bridge_command, normalized_to_pixel, parse_bridge_error_line, parse_bridge_ready_line,
     unicode_text_to_bridge_commands, BridgeCommand, BridgeReadyInfo, WaylandInputBackendPreference,
     WaylandInputConfig, WaylandRemoteDesktopInjector,
+};
+pub use x11_xtest::{
+    evdev_to_x11_keycode, mouse_button_to_x11, normalized_to_x11_pixel, scroll_delta_to_x11_clicks,
+    X11XTestConfig, X11XTestInjector, MAX_X11_SCROLL_CLICKS,
 };

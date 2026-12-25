@@ -183,7 +183,8 @@ func makeStreamConfiguration(
     height: UInt32,
     fps: UInt32,
     pixelFormat: MacCapturePixelFormat,
-    showsCursor: Bool = true
+    showsCursor: Bool = true,
+    singleWindowMode: Bool = false
 ) -> SCStreamConfiguration {
     let config = SCStreamConfiguration()
     config.width = Int(width)
@@ -192,6 +193,12 @@ func makeStreamConfiguration(
     config.queueDepth = 3
     config.showsCursor = showsCursor
     config.scalesToFit = true
+    if singleWindowMode {
+        if #available(macOS 14.2, *) {
+            config.includeChildWindows = true
+            config.ignoreShadowsSingleWindow = true
+        }
+    }
     switch pixelFormat {
     case .nv12:
         // Use VideoRange (`420v`) so ScreenCaptureKit's IOSurface pixel buffers match
@@ -201,6 +208,111 @@ func makeStreamConfiguration(
         config.pixelFormat = kCVPixelFormatType_32BGRA
     }
     return config
+}
+
+private struct ResolvedCaptureTarget {
+    let filter: SCContentFilter
+    let width: UInt32
+    let height: UInt32
+    let displayId: UInt32
+    let displayCount: Int
+    let scale: Double
+    let isSingleWindow: Bool
+}
+
+private struct CaptureTargetError: Error {
+    let code: QmmcErrorCode
+    let detail: String
+    let exitCode: Int32
+}
+
+/// Resolves an `SCContentFilter` and output dimensions for either a single window (`--window-id`,
+/// gated on macOS 14.2+ and excluding Quickmote's own bundle ID) or a display.
+private func resolveCaptureTarget(
+    content: SCShareableContent,
+    options: MacCaptureCliOptions,
+    pixelFormat: MacCapturePixelFormat
+) -> Result<ResolvedCaptureTarget, CaptureTargetError> {
+    let mainId = CGMainDisplayID()
+    let descriptors = content.displays.map { makeDisplayDescriptor(from: $0, mainDisplayId: mainId) }
+
+    if let requestedWindowId = options.windowId {
+        let caps = MacOsHostCapabilities.current
+        guard caps.seamlessAppsHostSupported else {
+            return .failure(CaptureTargetError(
+                code: .backendUnavailable,
+                detail: "Single-window Seamless Apps host capture requires macOS 14.2+ (detected \(caps.osVersion.formattedString)); Remote Desktop remains available on macOS 13.0+",
+                exitCode: 1
+            ))
+        }
+        let shareableWindows = content.windows.filter { window in
+            !MacOsHostCapabilities.shouldExcludeWindow(
+                bundleIdentifier: window.owningApplication?.bundleIdentifier
+            )
+        }
+        guard let targetWindow = shareableWindows.first(where: { $0.windowID == requestedWindowId }) else {
+            return .failure(CaptureTargetError(
+                code: .noDisplay,
+                detail: "requested window_id \(requestedWindowId) was not found or is excluded",
+                exitCode: 1
+            ))
+        }
+        let scale = descriptors.first(where: { $0.isPrimary })?.scaleFactor ?? 2.0
+        let rawW = options.width > 0 ? Int(options.width) : max(2, Int((targetWindow.frame.width * scale).rounded()))
+        let rawH = options.height > 0 ? Int(options.height) : max(2, Int((targetWindow.frame.height * scale).rounded()))
+        let evenW = pixelFormat == .nv12 ? max(2, rawW & ~1) : max(1, rawW)
+        let evenH = pixelFormat == .nv12 ? max(2, rawH & ~1) : max(1, rawH)
+        let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
+        return .success(ResolvedCaptureTarget(
+            filter: filter,
+            width: UInt32(evenW),
+            height: UInt32(evenH),
+            displayId: requestedWindowId,
+            displayCount: max(1, content.displays.count),
+            scale: scale,
+            isSingleWindow: true
+        ))
+    }
+
+    let plan: SelectedDisplayPlan
+    do {
+        plan = try DisplaySelection.select(
+            displays: descriptors,
+            requestedDisplayId: options.displayId,
+            requestedWidth: options.width,
+            requestedHeight: options.height,
+            pixelFormat: pixelFormat,
+            scalePercent: options.scalePercent
+        )
+    } catch let error as DisplaySelectionError {
+        switch error {
+        case .noDisplay, .displayNotFound:
+            return .failure(CaptureTargetError(code: .noDisplay, detail: error.description, exitCode: 1))
+        case .invalidDimensions:
+            return .failure(CaptureTargetError(code: .invalidConfig, detail: error.description, exitCode: 2))
+        }
+    } catch {
+        return .failure(CaptureTargetError(code: .backendUnavailable, detail: "\(error)", exitCode: 1))
+    }
+
+    guard let targetScDisplay = content.displays.first(where: { $0.displayID == plan.display.displayId }) else {
+        return .failure(CaptureTargetError(
+            code: .noDisplay,
+            detail: "selected display \(plan.display.displayId) disappeared before stream start",
+            exitCode: 1
+        ))
+    }
+
+    let filter = SCContentFilter(display: targetScDisplay, excludingWindows: [])
+    return .success(ResolvedCaptureTarget(
+        filter: filter,
+        width: plan.outputWidth,
+        height: plan.outputHeight,
+        displayId: plan.display.displayId,
+        displayCount: plan.displayCount,
+        scale: plan.display.scaleFactor,
+        isSingleWindow: false
+    ))
 }
 
 /// `SCStreamOutput` & `SCStreamDelegate` implementation for bounded probe capture.
@@ -427,12 +539,15 @@ func runProbeJson(probeFrames: UInt32) async -> Int32 {
         captureError = "Screen Recording permission is not granted"
     }
 
+    let hostCaps = MacOsHostCapabilities.current
     var jsonObject: [String: Any] = [
         "screen_recording_granted": screenRecordingGranted,
         "accessibility_trusted": accessibilityTrusted,
         "screen_locked": screenLocked ?? NSNull(),
         "filevault_enabled": fileVaultEnabled ?? NSNull(),
         "wake_on_network": wakeOnNetwork ?? NSNull(),
+        "macos_os_version": hostCaps.osVersion.formattedString,
+        "macos_apps_host_supported": hostCaps.seamlessAppsHostSupported,
         "displays": displayDicts,
         "live_capture_ok": liveCaptureOk,
         "frames_captured": framesCaptured,
@@ -594,58 +709,25 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
         return 1
     }
 
-    let mainId = CGMainDisplayID()
-    let descriptors = content.displays.map { makeDisplayDescriptor(from: $0, mainDisplayId: mainId) }
-
-    let plan: SelectedDisplayPlan
-    do {
-        plan = try DisplaySelection.select(
-            displays: descriptors,
-            requestedDisplayId: options.displayId,
-            requestedWidth: options.width,
-            requestedHeight: options.height,
-            pixelFormat: options.pixelFormat,
-            scalePercent: options.scalePercent
-        )
-    } catch let error as DisplaySelectionError {
-        switch error {
-        case .noDisplay, .displayNotFound:
-            writeStderrLine(
-                QmmcFrameCodec.formatErrorLine(code: .noDisplay, detail: error.description)
-            )
-            return 1
-        case .invalidDimensions:
-            writeStderrLine(
-                QmmcFrameCodec.formatErrorLine(code: .invalidConfig, detail: error.description)
-            )
-            return 2
-        }
-    } catch {
-        writeStderrLine(
-            QmmcFrameCodec.formatErrorLine(code: .backendUnavailable, detail: "\(error)")
-        )
-        return 1
+    let resolved: ResolvedCaptureTarget
+    switch resolveCaptureTarget(content: content, options: options, pixelFormat: options.pixelFormat) {
+    case .success(let target):
+        resolved = target
+    case .failure(let err):
+        writeStderrLine(QmmcFrameCodec.formatErrorLine(code: err.code, detail: err.detail))
+        return err.exitCode
     }
 
-    guard let targetScDisplay = content.displays.first(where: { $0.displayID == plan.display.displayId }) else {
-        writeStderrLine(
-            QmmcFrameCodec.formatErrorLine(
-                code: .noDisplay,
-                detail: "selected display \(plan.display.displayId) disappeared before stream start"
-            )
-        )
-        return 1
-    }
-
-    let filter = SCContentFilter(display: targetScDisplay, excludingWindows: [])
+    let filter = resolved.filter
     let config = makeStreamConfiguration(
-        width: plan.outputWidth,
-        height: plan.outputHeight,
+        width: resolved.width,
+        height: resolved.height,
         fps: options.fps,
-        pixelFormat: plan.pixelFormat,
-        showsCursor: !options.hideCursor
+        pixelFormat: options.pixelFormat,
+        showsCursor: !options.hideCursor,
+        singleWindowMode: resolved.isSingleWindow
     )
-    let writer = LiveQmmcStreamWriter(pixelFormat: plan.pixelFormat, maxFrames: options.frames)
+    let writer = LiveQmmcStreamWriter(pixelFormat: options.pixelFormat, maxFrames: options.frames)
     let queue = DispatchQueue(label: "quickmote.maccapture.stream", qos: .userInteractive)
     let stream = SCStream(filter: filter, configuration: config, delegate: writer)
 
@@ -690,13 +772,13 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
 
     // Emit READY handshake on stderr now that ScreenCaptureKit is active.
     let readyLine = QmmcFrameCodec.formatReadyLine(
-        width: plan.outputWidth,
-        height: plan.outputHeight,
+        width: resolved.width,
+        height: resolved.height,
         fps: options.fps,
-        pixelFormat: plan.pixelFormat,
-        displayId: plan.display.displayId,
-        displays: plan.displayCount,
-        scale: plan.display.scaleFactor
+        pixelFormat: options.pixelFormat,
+        displayId: resolved.displayId,
+        displays: resolved.displayCount,
+        scale: resolved.scale
     )
     writeStderrLine(readyLine)
 
@@ -1370,55 +1452,21 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
         return 1
     }
 
-    let mainId = CGMainDisplayID()
-    let descriptors = content.displays.map { makeDisplayDescriptor(from: $0, mainDisplayId: mainId) }
-
     // Always use NV12 geometry rules (even width/height >= 2) for 4:2:0 VideoToolbox encoding.
-    let plan: SelectedDisplayPlan
-    do {
-        plan = try DisplaySelection.select(
-            displays: descriptors,
-            requestedDisplayId: options.displayId,
-            requestedWidth: options.width,
-            requestedHeight: options.height,
-            pixelFormat: .nv12,
-            scalePercent: options.scalePercent
-        )
-    } catch let error as DisplaySelectionError {
-        switch error {
-        case .noDisplay, .displayNotFound:
-            writeStderrLine(
-                QmmcFrameCodec.formatErrorLine(code: .noDisplay, detail: error.description)
-            )
-            return 1
-        case .invalidDimensions:
-            writeStderrLine(
-                QmmcFrameCodec.formatErrorLine(code: .invalidConfig, detail: error.description)
-            )
-            return 2
-        }
-    } catch {
-        writeStderrLine(
-            QmmcFrameCodec.formatErrorLine(code: .backendUnavailable, detail: "\(error)")
-        )
-        return 1
-    }
-
-    guard let targetScDisplay = content.displays.first(where: { $0.displayID == plan.display.displayId }) else {
-        writeStderrLine(
-            QmmcFrameCodec.formatErrorLine(
-                code: .noDisplay,
-                detail: "selected display \(plan.display.displayId) disappeared before stream start"
-            )
-        )
-        return 1
+    let resolved: ResolvedCaptureTarget
+    switch resolveCaptureTarget(content: content, options: options, pixelFormat: .nv12) {
+    case .success(let target):
+        resolved = target
+    case .failure(let err):
+        writeStderrLine(QmmcFrameCodec.formatErrorLine(code: err.code, detail: err.detail))
+        return err.exitCode
     }
 
     let writer: LiveQmehEncodedWriter
     do {
         writer = try LiveQmehEncodedWriter(
-            width: plan.outputWidth,
-            height: plan.outputHeight,
+            width: resolved.width,
+            height: resolved.height,
             fps: options.fps,
             requestedCodec: options.codec,
             bitrateKbps: options.bitrateKbps,
@@ -1426,11 +1474,11 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
             maxFrames: options.frames
         )
     } catch {
-        if options.codec == .auto && plan.outputWidth <= 4096 && plan.outputHeight <= 4096 {
+        if options.codec == .auto && resolved.width <= 4096 && resolved.height <= 4096 {
             do {
                 writer = try LiveQmehEncodedWriter(
-                    width: plan.outputWidth,
-                    height: plan.outputHeight,
+                    width: resolved.width,
+                    height: resolved.height,
                     fps: options.fps,
                     requestedCodec: .h264,
                     bitrateKbps: options.bitrateKbps,
@@ -1457,13 +1505,14 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
         }
     }
 
-    let filter = SCContentFilter(display: targetScDisplay, excludingWindows: [])
+    let filter = resolved.filter
     let config = makeStreamConfiguration(
-        width: plan.outputWidth,
-        height: plan.outputHeight,
+        width: resolved.width,
+        height: resolved.height,
         fps: options.fps,
         pixelFormat: .nv12,
-        showsCursor: !options.hideCursor
+        showsCursor: !options.hideCursor,
+        singleWindowMode: resolved.isSingleWindow
     )
     let queue = DispatchQueue(label: "quickmote.maccapture.encoded", qos: .userInteractive)
     let stream = SCStream(filter: filter, configuration: config, delegate: writer)
@@ -1535,13 +1584,13 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
 
     // Emit READY_ENCODED handshake on stderr now that ScreenCaptureKit + VideoToolbox are active.
     let readyLine = QmehFrameCodec.formatReadyEncodedLine(
-        width: plan.outputWidth,
-        height: plan.outputHeight,
+        width: resolved.width,
+        height: resolved.height,
         fps: options.fps,
         codec: writer.codecName,
-        displayId: plan.display.displayId,
-        displays: plan.displayCount,
-        scale: plan.display.scaleFactor,
+        displayId: resolved.displayId,
+        displays: resolved.displayCount,
+        scale: resolved.scale,
         hardwareAccelerated: writer.hardwareAccelerated
     )
     writeStderrLine(readyLine)
@@ -1564,4 +1613,75 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
 
     writer.shutdownSession()
     return exitCode
+}
+
+/// Locates the primary on-screen window owned by the application matching `query` (bundle ID or
+/// application name) via ScreenCaptureKit, strictly excluding Quickmote's own windows.
+func runFindWindowJson(query: String) async -> Int32 {
+    let caps = MacOsHostCapabilities.current
+    guard caps.seamlessAppsHostSupported else {
+        writeStdoutLine("{\"found\":false,\"reason\":\"macos_version_below_14_2\"}")
+        return 0
+    }
+
+    let content: SCShareableContent
+    do {
+        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+    } catch {
+        writeStdoutLine("{\"found\":false,\"reason\":\"screen_recording_unavailable\"}")
+        return 0
+    }
+
+    let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let queryBase = normalizedQuery.hasSuffix(".app")
+        ? String(normalizedQuery.dropLast(4))
+        : normalizedQuery
+
+    let candidates = content.windows.filter { window in
+        guard window.windowLayer == 0 else { return false }
+        guard window.frame.width >= 50, window.frame.height >= 50 else { return false }
+        let bundleId = window.owningApplication?.bundleIdentifier ?? ""
+        if MacOsHostCapabilities.shouldExcludeWindow(bundleIdentifier: bundleId) {
+            return false
+        }
+        let appName = window.owningApplication?.applicationName ?? ""
+        let bundleLower = bundleId.lowercased()
+        let nameLower = appName.lowercased()
+        if bundleLower == normalizedQuery || nameLower == normalizedQuery || nameLower == queryBase {
+            return true
+        }
+        if !queryBase.isEmpty && (bundleLower.contains(queryBase) || nameLower.contains(queryBase)) {
+            return true
+        }
+        return false
+    }
+
+    guard let best = candidates.max(by: { lhs, rhs in
+        if lhs.isOnScreen != rhs.isOnScreen {
+            return !lhs.isOnScreen && rhs.isOnScreen
+        }
+        let lhsArea = lhs.frame.width * lhs.frame.height
+        let rhsArea = rhs.frame.width * rhs.frame.height
+        return lhsArea < rhsArea
+    }) else {
+        writeStdoutLine("{\"found\":false}")
+        return 0
+    }
+
+    let payload: [String: Any] = [
+        "found": true,
+        "window_id": best.windowID,
+        "x": best.frame.origin.x,
+        "y": best.frame.origin.y,
+        "width": best.frame.size.width,
+        "height": best.frame.size.height,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+       let text = String(data: data, encoding: .utf8)
+    {
+        writeStdoutLine(text)
+    } else {
+        writeStdoutLine("{\"found\":false}")
+    }
+    return 0
 }

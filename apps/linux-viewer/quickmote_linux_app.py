@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 import tempfile
 from typing import Any, Callable, Optional, Sequence, TextIO
@@ -33,17 +34,39 @@ from app_core import (  # noqa: E402
     AppCoreError,
     AppLocalization,
     AppSettings,
+    CatalogAppEntry,
     CliCommandBuilder,
+    DesktopLauncherEntry,
     DeviceEntry,
     DiagnosticsSnapshot,
+    HostCapabilitySummary,
     HostEvent,
+    PERMISSION_PRESET_IDS,
     PairAcceptResult,
     PairChallengeView,
     StatusSnapshot,
+    VALID_DEFAULT_DEVICE_ACTIONS,
+    VALID_LAUNCHER_INDEXING,
     VALID_QUALITY_PROFILES,
     VALID_RESOLUTION_SCALES,
+    VALID_STARTUP_TABS,
+    WorkspaceSummary,
+    build_host_capability_summary,
+    cleanup_host_desktop_launchers,
+    default_catalog_view,
     default_host_name,
     connect_tailscale,
+    filter_catalog_entries,
+    format_catalog_error_notice,
+    get_permission_preset,
+    is_loopback_address,
+    list_permission_presets,
+    merge_remote_catalog_entries,
+    parse_catalog_apps_json,
+    preset_description,
+    preset_label,
+    set_catalog_entry_pinned,
+    sync_desktop_launchers,
     tailscale_download,
     detect_local_tailscale_ipv4,
     format_app_touchpad_status,
@@ -171,6 +194,18 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
 
             self._devices: list[DeviceEntry] = []
+            self._catalog_apps: list[CatalogAppEntry] = []
+            self._apps_remote_notices: dict[str, str] = {}
+            self._catalog_refresh_inflight: set[str] = set()
+            self._refresh_in_flight: bool = False
+            self._last_refresh_ts: float = 0.0
+            self._active_tab_name: str = "devices"
+            self._apps_search_query: str = ""
+            self._apps_view_override: Optional[str] = None
+            self._apps_host_filter_id: Optional[str] = None
+            self._apps_os_filter_val: Optional[str] = None
+            self._apps_layout_mode: str = "list"
+            self._updating_apps_filters: bool = False
             self._status: Optional[StatusSnapshot] = None
             self._diagnostics: Optional[DiagnosticsSnapshot] = None
             self._search_query: str = ""
@@ -325,7 +360,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 width_request=32,
                 css_classes=["qm-action", "qm-icon"],
             )
-            self._refresh_btn.connect("clicked", lambda _: self._refresh_all())
+            self._refresh_btn.connect("clicked", lambda _: self._on_refresh_clicked())
             header.append(self._refresh_btn)
             self._add_device_btn = Gtk.Button(css_classes=["qm-action", "qm-primary"])
             self._add_label = self._button_content(self._add_device_btn, "list-add-symbolic")
@@ -334,8 +369,10 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             detail.append(header)
 
             self._stack.add_named(self._build_devices_page(), "devices")
+            self._stack.add_named(self._build_apps_page(), "apps")
             self._stack.add_named(self._build_info_page("diagnostics"), "diagnostics")
             self._stack.add_named(self._build_info_page("settings"), "settings")
+            self._stack.set_visible_child_name("devices")
             self._stack.connect("notify::visible-child-name", self._update_header)
             detail.append(self._stack)
             self._status_bar_label = Gtk.Label(
@@ -347,7 +384,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             detail.append(self._status_bar_label)
             self._apply_language(self._loc.lang)
             window.connect("notify::is-active", lambda win, _:
-                           self._refresh_all() if win.is_active() else None)
+                           self._refresh_on_window_activate() if win.is_active() else None)
             if cli_cfg.share_at_login and installed and login_sharing(autostart) and not settings.portable:
                 self._resume_sharing = True
                 self._set_host_switch_programmatic(True)
@@ -356,12 +393,28 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 window.present()
             self._refresh_all()
 
+        def _refresh_on_window_activate(self) -> None:
+            # Coalesce rapid GNOME Wayland focus bounces (e.g. wl-paste polling during active
+            # host streaming) so the status bar never flickers or floods subprocesses.
+            if self._refresh_in_flight or (time.monotonic() - self._last_refresh_ts) < 10.0:
+                return
+            self._refresh_all()
+
+        def _on_refresh_clicked(self) -> None:
+            self._refresh_all()
+            if self._stack.get_visible_child_name() == "apps":
+                self._refresh_apps_catalog(target=self._apps_host_filter_id)
+
         def _update_header(self, *_args: Any) -> None:
             tab = self._stack.get_visible_child_name()
+            prev_tab = self._active_tab_name
+            self._active_tab_name = tab
             self._heading.set_label(self._t("tab_" + tab))
             self._nav[tab][0].set_active(True)
             self._add_device_btn.set_visible(tab == "devices")
             self._refresh_btn.set_visible(tab != "settings")
+            if tab == "apps" and prev_tab != "apps":
+                self._refresh_apps_catalog(target=self._apps_host_filter_id)
 
         def _button_content(self, button: Any, icon: str) -> Any:
             content = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
@@ -409,6 +462,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._nav = {}
             for name, icon in (
                 ("devices", "video-display-symbolic"),
+                ("apps", "view-app-grid-symbolic"),
                 ("diagnostics", "power-profile-performance-symbolic"),
                 ("settings", "emblem-system-symbolic"),
             ):
@@ -529,6 +583,388 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             page.append(scrolled)
             return page
 
+        def _build_apps_page(self) -> Any:
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+            top_bar = Gtk.Box(spacing=10, margin_start=28, margin_end=28)
+            self._apps_search_entry = Gtk.SearchEntry(hexpand=True, css_classes=["qm-search"])
+            self._apps_search_entry.connect("search-changed", self._on_apps_search_changed)
+            top_bar.append(self._apps_search_entry)
+
+            self._apps_layout_box, self._apps_list_btn, self._apps_grid_btn = self._choice(
+                ("", ""), 120, 36
+            )
+            self._apps_list_btn.connect(
+                "toggled", lambda btn: self._set_apps_layout("list") if btn.get_active() else None
+            )
+            self._apps_grid_btn.connect(
+                "toggled", lambda btn: self._set_apps_layout("grid") if btn.get_active() else None
+            )
+            top_bar.append(self._apps_layout_box)
+            page.append(top_bar)
+
+            filter_bar = Gtk.Box(spacing=10, margin_start=28, margin_end=28)
+            views_box = Gtk.Box(spacing=4, css_classes=["qm-choice"])
+            self._apps_view_buttons: dict[str, Any] = {}
+            first_btn = None
+            for view_name in ("pinned", "running", "recent", "all"):
+                btn = Gtk.ToggleButton(label="")
+                if first_btn is None:
+                    first_btn = btn
+                else:
+                    btn.set_group(first_btn)
+                btn.connect(
+                    "toggled",
+                    lambda b, v=view_name: self._on_apps_view_toggled(v) if b.get_active() else None,
+                )
+                views_box.append(btn)
+                self._apps_view_buttons[view_name] = btn
+            filter_bar.append(views_box)
+            filter_bar.append(Gtk.Box(hexpand=True))
+
+            self._apps_host_dropdown = Gtk.DropDown.new_from_strings([self._t("apps_filter_all_hosts")])
+            self._apps_host_ids: list[Optional[str]] = [None]
+            self._apps_host_dropdown.connect("notify::selected", self._on_apps_host_filter_changed)
+            filter_bar.append(self._apps_host_dropdown)
+
+            self._apps_os_dropdown = Gtk.DropDown.new_from_strings(
+                [self._t("apps_filter_all_os"), "Linux", "macOS", "Windows"]
+            )
+            self._apps_os_values: list[Optional[str]] = [None, "linux", "macos", "windows"]
+            self._apps_os_dropdown.connect("notify::selected", self._on_apps_os_filter_changed)
+            filter_bar.append(self._apps_os_dropdown)
+            page.append(filter_bar)
+
+            self._apps_cap_notice = Gtk.Label(
+                xalign=0,
+                wrap=True,
+                visible=False,
+                margin_start=28,
+                margin_end=28,
+                css_classes=["qm-cap-notice"],
+            )
+            page.append(self._apps_cap_notice)
+
+            scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self._apps_content = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=12,
+                margin_top=6,
+                margin_bottom=24,
+                margin_start=28,
+                margin_end=28,
+            )
+            scrolled.set_child(self._apps_content)
+            page.append(scrolled)
+            return page
+
+        def _on_apps_search_changed(self, entry: Any) -> None:
+            self._apps_search_query = entry.get_text() or ""
+            self._render_apps_catalog()
+
+        def _on_apps_view_toggled(self, view_name: str) -> None:
+            if self._updating_apps_filters:
+                return
+            self._apps_view_override = view_name
+            self._render_apps_catalog()
+
+        def _set_apps_layout(self, mode: str) -> None:
+            if self._apps_layout_mode == mode:
+                return
+            self._apps_layout_mode = mode
+            self._render_apps_catalog()
+
+        def _on_apps_host_filter_changed(self, *_args: Any) -> None:
+            if self._updating_apps_filters:
+                return
+            idx = int(self._apps_host_dropdown.get_selected())
+            self._apps_host_filter_id = (
+                self._apps_host_ids[idx] if 0 <= idx < len(self._apps_host_ids) else None
+            )
+            self._render_apps_catalog()
+
+        def _on_apps_os_filter_changed(self, *_args: Any) -> None:
+            if self._updating_apps_filters:
+                return
+            idx = int(self._apps_os_dropdown.get_selected())
+            self._apps_os_filter_val = (
+                self._apps_os_values[idx] if 0 <= idx < len(self._apps_os_values) else None
+            )
+            self._render_apps_catalog()
+
+        def _open_apps_for_device(self, device: DeviceEntry) -> None:
+            self._apps_host_filter_id = device.device_id
+            self._apps_view_override = None
+            was_apps = self._stack.get_visible_child_name() == "apps"
+            self._stack.set_visible_child_name("apps")
+            self._sync_apps_host_filter_dropdown()
+            self._render_apps_catalog()
+            if was_apps:
+                self._refresh_apps_catalog(target=device.device_id)
+
+        def _refresh_apps_catalog(self, target: Optional[str] = None) -> None:
+            if self._builder is None or self._settings.portable:
+                return
+
+            targets: list[tuple[str, str, bool]] = []
+            if target is not None:
+                matched = next((d for d in self._devices if d.device_id == target), None)
+                if matched is not None:
+                    allow_lb = self._settings.allow_loopback or (
+                        bool(matched.address) and is_loopback_address(matched.address)
+                    )
+                    targets.append((matched.device_id, matched.name, allow_lb))
+                else:
+                    targets.append((target, target, self._settings.allow_loopback))
+            else:
+                for dev in self._devices:
+                    if dev.paired and dev.online:
+                        allow_lb = self._settings.allow_loopback or (
+                            bool(dev.address) and is_loopback_address(dev.address)
+                        )
+                        targets.append((dev.device_id, dev.name, allow_lb))
+
+            if not targets:
+                return
+
+            for dev_id, dev_name, allow_lb in targets:
+                if dev_id in self._catalog_refresh_inflight:
+                    continue
+                self._catalog_refresh_inflight.add(dev_id)
+                cmd = self._builder.apps_catalog_cmd(
+                    target=dev_id,
+                    allow_loopback=allow_lb,
+                )
+
+                def on_ok(out: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    self._catalog_refresh_inflight.discard(host_id)
+                    try:
+                        incoming = parse_catalog_apps_json(out)
+                    except AppCoreError as exc:
+                        self._apps_remote_notices[host_id] = format_catalog_error_notice(
+                            host_name, str(exc), self._settings.lang
+                        )
+                        self._render_apps_catalog()
+                        return
+                    self._catalog_apps = merge_remote_catalog_entries(
+                        self._catalog_apps, incoming, host_id, host_name=host_name
+                    )
+                    self._apps_remote_notices.pop(host_id, None)
+                    self._sync_apps_host_filter_dropdown()
+                    self._render_apps_catalog()
+
+                def on_err(msg: str, host_id: str = dev_id, host_name: str = dev_name) -> None:
+                    self._catalog_refresh_inflight.discard(host_id)
+                    self._apps_remote_notices[host_id] = format_catalog_error_notice(
+                        host_name, msg, self._settings.lang
+                    )
+                    self._render_apps_catalog()
+
+                self._run_cli_async(cmd, on_ok, on_error=on_err)
+
+        def _sync_apps_host_filter_dropdown(self) -> None:
+            self._updating_apps_filters = True
+            try:
+                hosts: dict[str, str] = {}
+                for dev in self._devices:
+                    if dev.paired:
+                        hosts[dev.device_id] = dev.name
+                for app in self._catalog_apps:
+                    hosts.setdefault(app.host_device_id, app.host_name)
+                labels = [self._t("apps_filter_all_hosts")] + [
+                    hosts[hid] for hid in sorted(hosts, key=lambda k: hosts[k].lower())
+                ]
+                self._apps_host_ids = [None] + sorted(hosts, key=lambda k: hosts[k].lower())
+                self._apps_host_dropdown.set_model(Gtk.StringList.new(labels))
+                selected_idx = (
+                    self._apps_host_ids.index(self._apps_host_filter_id)
+                    if self._apps_host_filter_id in self._apps_host_ids
+                    else 0
+                )
+                self._apps_host_dropdown.set_selected(selected_idx)
+            finally:
+                self._updating_apps_filters = False
+
+        def _toggle_catalog_pin(self, entry: CatalogAppEntry) -> None:
+            self._catalog_apps = set_catalog_entry_pinned(
+                self._catalog_apps, entry.app_id, entry.host_device_id, not entry.pinned
+            )
+            self._render_apps_catalog()
+
+        def _launch_catalog_app(self, entry: CatalogAppEntry) -> None:
+            if self._builder is None:
+                return
+            dev = next((d for d in self._devices if d.device_id == entry.host_device_id), None)
+            allow_lb = self._settings.allow_loopback or (
+                bool(dev and dev.address) and is_loopback_address(dev.address)
+            )
+            cmd = self._builder.apps_launch_cmd(
+                target=entry.host_device_id,
+                app_id=entry.app_id,
+                lang=self._settings.lang,
+                input_mode=self._settings.input_mode,
+                allow_loopback=allow_lb,
+                portable=self._settings.portable,
+            )
+            self._set_status_bar(
+                self._t("apps_launching", name=entry.name, host=entry.host_name)
+            )
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=self._viewer_environment(),
+                )
+            except OSError as exc:
+                self._show_banner(str(exc), is_error=True)
+
+        def _render_apps_catalog(self) -> None:
+            if not hasattr(self, "_apps_content"):
+                return
+            _clear_box(self._apps_content)
+
+            active_view = self._apps_view_override or default_catalog_view(self._catalog_apps)
+            self._updating_apps_filters = True
+            try:
+                for view_name, btn in self._apps_view_buttons.items():
+                    btn.set_label(self._t("apps_view_" + view_name))
+                    if view_name == active_view and not btn.get_active():
+                        btn.set_active(True)
+                self._apps_list_btn.set_label(self._t("apps_layout_list"))
+                self._apps_grid_btn.set_label(self._t("apps_layout_grid"))
+                self._apps_search_entry.set_property(
+                    "placeholder-text", self._t("apps_search_placeholder")
+                )
+            finally:
+                self._updating_apps_filters = False
+
+            # Surface platform capability notices accurately when relevant
+            desktop_env = os.environ.get("XDG_CURRENT_DESKTOP", "")
+            session_type = os.environ.get("XDG_SESSION_TYPE", "")
+            cap_de = f"{desktop_env}-{session_type}".lower() if desktop_env else session_type.lower()
+            local_cap = build_host_capability_summary(
+                host_device_id="local",
+                host_name=default_host_name(),
+                os_kind="linux" if sys.platform.startswith("linux") else "macos",
+                desktop_environment=cap_de or None,
+            )
+            notices = list(local_cap.localized_notices(self._settings.lang))
+            for host_id, notice_text in sorted(self._apps_remote_notices.items()):
+                if self._apps_host_filter_id is None or host_id == self._apps_host_filter_id:
+                    notices.append(notice_text)
+            if notices:
+                self._apps_cap_notice.set_label("\n".join(notices))
+                self._apps_cap_notice.set_visible(True)
+            else:
+                self._apps_cap_notice.set_visible(False)
+
+            filtered = filter_catalog_entries(
+                self._catalog_apps,
+                view=active_view,
+                query=self._apps_search_query,
+                host_device_id=self._apps_host_filter_id,
+                os_kind=self._apps_os_filter_val,
+            )
+
+            if not filtered:
+                empty = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL,
+                    spacing=10,
+                    vexpand=True,
+                    valign=Gtk.Align.CENTER,
+                    halign=Gtk.Align.CENTER,
+                    margin_top=36,
+                )
+                empty.append(Gtk.Image(icon_name="view-app-grid-symbolic", pixel_size=36))
+                empty.append(
+                    Gtk.Label(label=self._t("apps_empty_title"), css_classes=["qm-empty-title"])
+                )
+                empty.append(
+                    Gtk.Label(
+                        label=self._t("apps_empty_subtitle"),
+                        wrap=True,
+                        max_width_chars=44,
+                        justify=Gtk.Justification.CENTER,
+                        css_classes=["qm-message"],
+                    )
+                )
+                self._apps_content.append(empty)
+                return
+
+            if self._apps_layout_mode == "grid":
+                flow = Gtk.FlowBox()
+                flow.set_selection_mode(Gtk.SelectionMode.NONE)
+                flow.set_column_spacing(12)
+                flow.set_row_spacing(12)
+                flow.set_max_children_per_line(3)
+                flow.set_homogeneous(True)
+                for entry in filtered:
+                    flow.append(self._make_catalog_app_card(entry, compact=True))
+                self._apps_content.append(flow)
+            else:
+                panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["qm-panel"])
+                for entry in filtered:
+                    panel.append(self._make_catalog_app_card(entry, compact=False))
+                self._apps_content.append(panel)
+
+        def _make_catalog_app_card(self, entry: CatalogAppEntry, compact: bool) -> Any:
+            if compact:
+                card = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["qm-app-card"]
+                )
+            else:
+                card = Gtk.Box(spacing=12, css_classes=["qm-row"])
+
+            info = Gtk.Box(
+                orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, valign=Gtk.Align.CENTER
+            )
+            info.append(
+                Gtk.Label(
+                    label=entry.name,
+                    xalign=0,
+                    ellipsize=Pango.EllipsizeMode.END,
+                    css_classes=["qm-title"],
+                )
+            )
+            meta = f"{entry.host_name}  ·  {entry.os_kind.upper()}"
+            if entry.running:
+                meta += f"  ·  {self._t('apps_view_running')}"
+            info.append(
+                Gtk.Label(
+                    label=meta,
+                    xalign=0,
+                    ellipsize=Pango.EllipsizeMode.END,
+                    css_classes=["qm-dim"],
+                )
+            )
+            card.append(info)
+
+            actions = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+            pin_btn = Gtk.Button(
+                icon_name="starred-symbolic" if entry.pinned else "non-starred-symbolic",
+                tooltip_text=self._t("btn_unpin_app" if entry.pinned else "btn_pin_app"),
+                width_request=30,
+                css_classes=["qm-action", "qm-icon"],
+            )
+            if entry.pinned:
+                pin_btn.add_css_class("qm-star")
+            pin_btn.connect("clicked", lambda _, e=entry: self._toggle_catalog_pin(e))
+            actions.append(pin_btn)
+
+            launch_btn = Gtk.Button(
+                label=self._t("btn_launch_app"),
+                width_request=96,
+                sensitive=self._builder is not None,
+                css_classes=["qm-action", "qm-connect"],
+            )
+            launch_btn.connect("clicked", lambda _, e=entry: self._launch_catalog_app(e))
+            actions.append(launch_btn)
+            card.append(actions)
+            return card
+
         def _build_info_page(self, name: str) -> Any:
             scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
             scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -575,6 +1011,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._online.set_label(self._t("status_online"))
             self._banner_dismiss_btn.set_label(self._t("banner_dismiss"))
             self._render_device_lists()
+            self._sync_apps_host_filter_dropdown()
+            self._render_apps_catalog()
             self._render_diagnostics_view()
             self._render_settings_view()
             self._render_identity_bar()
@@ -644,6 +1082,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             if self._builder is None:
                 self._set_status_bar(self._t("status_bar_binary_missing"))
                 return
+            self._last_refresh_ts = time.monotonic()
+            self._refresh_in_flight = True
             self._set_status_bar(self._t("status_bar_refreshing"))
 
             def update_address(address: Optional[str]) -> None:
@@ -658,11 +1098,18 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             portable = self._settings.portable
 
             def on_devices(out: str) -> None:
+                self._refresh_in_flight = False
                 if portable != self._settings.portable:
                     return
                 self._devices = parse_devices_json(out)
                 self._render_device_lists()
                 self._set_status_bar(self._t("status_bar_ready"))
+                if self._stack.get_visible_child_name() == "apps":
+                    self._refresh_apps_catalog(target=self._apps_host_filter_id)
+
+            def on_devices_err(msg: str) -> None:
+                self._refresh_in_flight = False
+                self._set_status_bar(msg)
 
             def on_status(out: str) -> None:
                 if portable != self._settings.portable:
@@ -681,7 +1128,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             catalog = self._builder
             if self._settings.portable:
                 catalog = CliCommandBuilder(catalog.binary, Path(tempfile.gettempdir()) / uuid.uuid4().hex)
-            self._run_cli_async(catalog.devices_list_cmd(), on_devices)
+            self._run_cli_async(catalog.devices_list_cmd(), on_devices, on_error=on_devices_err)
             self._run_cli_async(
                 self._builder.status_cmd(portable=self._settings.portable), on_status
             )
@@ -994,6 +1441,18 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             else:
                 row.append(Gtk.Box(width_request=30))
 
+            if device.paired:
+                apps_btn = Gtk.Button(
+                    label=self._t("btn_apps"),
+                    tooltip_text=self._t("tab_apps"),
+                    width_request=84,
+                    valign=Gtk.Align.CENTER,
+                    sensitive=self._builder is not None and bool(device.online or active),
+                    css_classes=["qm-action", "qm-secondary"],
+                )
+                apps_btn.connect("clicked", lambda _, dev=device: self._open_apps_for_device(dev))
+                row.append(apps_btn)
+
             if active:
                 title, style, action = "btn_cancel" if waiting else "btn_disconnect", "qm-disconnect", self._disconnect_device
             elif device.paired:
@@ -1006,6 +1465,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 )
             button = Gtk.Button(
                 label=self._t(title),
+                tooltip_text=self._t("btn_desktop") if device.paired else None,
                 width_request=104,
                 valign=Gtk.Align.CENTER,
                 css_classes=["qm-action", style],
@@ -1640,6 +2100,57 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             loop_sw.set_halign(Gtk.Align.START)
             field(client, "settings_allow_loopback", loop_sw)
 
+            # Seamless Apps & Experience settings
+            seamless = group("settings_seamless")
+            action_keys = (
+                "settings_action_desktop",
+                "settings_action_apps",
+                "settings_action_details",
+                "settings_action_remembered",
+            )
+            default_action_dd = Gtk.DropDown.new_from_strings([self._t(k) for k in action_keys])
+            default_action_idx = (
+                VALID_DEFAULT_DEVICE_ACTIONS.index(self._settings.default_device_action)
+                if self._settings.default_device_action in VALID_DEFAULT_DEVICE_ACTIONS
+                else 0
+            )
+            default_action_dd.set_selected(default_action_idx)
+            field(seamless, "settings_default_device_action", default_action_dd)
+
+            startup_keys = ("tab_devices", "tab_apps", "tab_workspaces")
+            startup_dd = Gtk.DropDown.new_from_strings([self._t(k) for k in startup_keys])
+            startup_idx = (
+                VALID_STARTUP_TABS.index(self._settings.startup_tab)
+                if self._settings.startup_tab in VALID_STARTUP_TABS
+                else 0
+            )
+            startup_dd.set_selected(startup_idx)
+            field(seamless, "settings_startup_tab", startup_dd)
+
+            indexing_keys = (
+                "settings_indexing_favorites",
+                "settings_indexing_all",
+                "settings_indexing_manual",
+            )
+            indexing_dd = Gtk.DropDown.new_from_strings([self._t(k) for k in indexing_keys])
+            indexing_idx = (
+                VALID_LAUNCHER_INDEXING.index(self._settings.launcher_indexing)
+                if self._settings.launcher_indexing in VALID_LAUNCHER_INDEXING
+                else 0
+            )
+            indexing_dd.set_selected(indexing_idx)
+            field(seamless, "settings_launcher_indexing", indexing_dd)
+
+            corner_dwell_sw = Gtk.Switch(
+                active=self._settings.enable_corner_dwell, valign=Gtk.Align.CENTER
+            )
+            field(seamless, "settings_enable_corner_dwell", corner_dwell_sw)
+
+            game_mode_sw = Gtk.Switch(
+                active=self._settings.game_mode_enabled, valign=Gtk.Align.CENTER
+            )
+            field(seamless, "settings_game_mode_enabled", game_mode_sw)
+
             self._settings_feedback_label = Gtk.Label(xalign=0, wrap=True, css_classes=["qm-dim"])
 
             btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1688,6 +2199,26 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     self._status = None
                 self._settings.portable = bool(portable_sw.get_active())
                 self._settings.allow_loopback = bool(loop_sw.get_active())
+                a_sel = int(default_action_dd.get_selected())
+                self._settings.default_device_action = (
+                    VALID_DEFAULT_DEVICE_ACTIONS[a_sel]
+                    if 0 <= a_sel < len(VALID_DEFAULT_DEVICE_ACTIONS)
+                    else "desktop"
+                )
+                st_sel = int(startup_dd.get_selected())
+                self._settings.startup_tab = (
+                    VALID_STARTUP_TABS[st_sel]
+                    if 0 <= st_sel < len(VALID_STARTUP_TABS)
+                    else "devices"
+                )
+                ix_sel = int(indexing_dd.get_selected())
+                self._settings.launcher_indexing = (
+                    VALID_LAUNCHER_INDEXING[ix_sel]
+                    if 0 <= ix_sel < len(VALID_LAUNCHER_INDEXING)
+                    else "favorites"
+                )
+                self._settings.enable_corner_dwell = bool(corner_dwell_sw.get_active())
+                self._settings.game_mode_enabled = bool(game_mode_sw.get_active())
                 self._apply_language(chosen_lang, persist=False)
 
                 try:
@@ -2174,11 +2705,38 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             advanced.set_child(extra)
             fields.append(advanced)
             permissions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            presets = list_permission_presets()
+            preset_dd = Gtk.DropDown.new_from_strings(
+                [preset_label(p.preset_id, self._settings.lang) for p in presets]
+            )
+            preset_desc_lbl = Gtk.Label(
+                label=preset_description(presets[0].preset_id, self._settings.lang),
+                xalign=0,
+                wrap=True,
+                css_classes=["qm-dim"],
+            )
+            permissions.append(
+                Gtk.Label(label=self._t("preset_title"), xalign=0, css_classes=["qm-dim"])
+            )
+            permissions.append(preset_dd)
+            permissions.append(preset_desc_lbl)
             grants = {}
             for key in ("view", "control", "clipboard"):
                 check = Gtk.CheckButton(label=self._t("perm_" + key), active=True)
                 permissions.append(check)
                 grants[key] = check
+
+            def on_add_preset_changed(*_args: Any) -> None:
+                idx = int(preset_dd.get_selected())
+                if not (0 <= idx < len(presets)):
+                    return
+                chosen = presets[idx]
+                preset_desc_lbl.set_label(preset_description(chosen.preset_id, self._settings.lang))
+                if chosen.preset_id != "custom":
+                    for g_key, chk in grants.items():
+                        chk.set_active(g_key in chosen.cli_permissions)
+
+            preset_dd.connect("notify::selected", on_add_preset_changed)
             fields.append(permissions)
             favorite = Gtk.CheckButton(
                 label=self._t("dialog_add_favorite"), active=bool(device and device.favorite)
@@ -2357,6 +2915,20 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             box.append(sub)
 
             current = device.permission_set()
+            presets = list_permission_presets()
+            preset_dd = Gtk.DropDown.new_from_strings(
+                [preset_label(p.preset_id, self._settings.lang) for p in presets]
+            )
+            preset_desc_lbl = Gtk.Label(
+                label=preset_description(presets[0].preset_id, self._settings.lang),
+                xalign=0,
+                wrap=True,
+                css_classes=["qm-dim"],
+            )
+            box.append(Gtk.Label(label=self._t("preset_title"), xalign=0, css_classes=["qm-dim"]))
+            box.append(preset_dd)
+            box.append(preset_desc_lbl)
+
             chk_view = Gtk.CheckButton(label=self._t("perm_view"))
             chk_view.set_active("view" in current)
             chk_ctrl = Gtk.CheckButton(label=self._t("perm_control"))
@@ -2367,6 +2939,19 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             box.append(chk_ctrl)
             box.append(chk_clip)
 
+            def on_perm_preset_changed(*_args: Any) -> None:
+                idx = int(preset_dd.get_selected())
+                if not (0 <= idx < len(presets)):
+                    return
+                chosen = presets[idx]
+                preset_desc_lbl.set_label(preset_description(chosen.preset_id, self._settings.lang))
+                if chosen.preset_id != "custom":
+                    chk_view.set_active("view" in chosen.cli_permissions)
+                    chk_ctrl.set_active("control" in chosen.cli_permissions)
+                    chk_clip.set_active("clipboard" in chosen.cli_permissions)
+
+            preset_dd.connect("notify::selected", on_perm_preset_changed)
+
             footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             footer.set_halign(Gtk.Align.END)
             cancel_btn = Gtk.Button(label=self._t("btn_cancel"), width_request=90, css_classes=["qm-action","qm-secondary"])
@@ -2375,19 +2960,24 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             save_btn.set_css_classes(["qm-action", "qm-primary"])
 
             def on_save(_btn: Any) -> None:
-                perms = [
-                    p
-                    for p, chk in (
-                        ("view", chk_view),
-                        ("control", chk_ctrl),
-                        ("clipboard", chk_clip),
-                    )
-                    if chk.get_active()
-                ]
                 assert self._builder is not None
-                cmd = self._builder.devices_set_permissions_cmd(
-                    device.device_id, perms or ["view"]
-                )
+                idx = int(preset_dd.get_selected())
+                chosen = presets[idx] if 0 <= idx < len(presets) else None
+                if chosen is not None and chosen.preset_id != "custom":
+                    cmd = self._builder.access_set_preset_cmd(device.device_id, chosen.preset_id)
+                else:
+                    perms = [
+                        p
+                        for p, chk in (
+                            ("view", chk_view),
+                            ("control", chk_ctrl),
+                            ("clipboard", chk_clip),
+                        )
+                        if chk.get_active()
+                    ]
+                    cmd = self._builder.devices_set_permissions_cmd(
+                        device.device_id, perms or ["view"]
+                    )
                 self._run_cli_async(
                     cmd,
                     lambda _out: (dialog.close(), self._refresh_all()),
@@ -2432,10 +3022,18 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             def on_confirm(_btn: Any) -> None:
                 assert self._builder is not None
                 cmd = self._builder.devices_revoke_cmd(device.device_id)
-                self._run_cli_async(
-                    cmd,
-                    lambda _out: (dialog.close(), self._refresh_all()),
-                )
+
+                def on_revoked(_out: str) -> None:
+                    if not self._settings.portable:
+                        xdg_apps = (
+                            Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+                            / "applications"
+                        )
+                        cleanup_host_desktop_launchers(xdg_apps, device.device_id)
+                    dialog.close()
+                    self._refresh_all()
+
+                self._run_cli_async(cmd, on_revoked)
 
             revoke_btn.connect("clicked", on_confirm)
             footer.append(cancel_btn)

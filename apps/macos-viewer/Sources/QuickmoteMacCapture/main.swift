@@ -44,7 +44,9 @@ let semaphore = DispatchSemaphore(value: 0)
 var finalExitCode: Int32 = 1
 
 Task {
-    if options.probeJson {
+    if let query = options.findWindow {
+        finalExitCode = await runFindWindowJson(query: query)
+    } else if options.probeJson {
         finalExitCode = await runProbeJson(probeFrames: options.probeFrames)
     } else if options.encode {
         finalExitCode = await runLiveEncodedStreaming(options: options)

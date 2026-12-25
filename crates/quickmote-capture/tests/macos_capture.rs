@@ -660,3 +660,15 @@ fn macos_encoded_connect_validates_config_or_platform() {
     #[cfg(not(target_os = "macos"))]
     assert!(matches!(result, Err(CaptureError::UnsupportedPlatform(_))));
 }
+
+#[test]
+fn parse_macos_find_window_json_parses_bounds_and_rejects_not_found() {
+    let raw = r#"{"found":true,"height":1352,"width":2194,"window_id":81292,"x":2920,"y":74}"#;
+    let parsed = quickmote_capture::parse_macos_find_window_json(raw).expect("valid window JSON");
+    assert_eq!(parsed.window_id, 81292);
+    assert_eq!(parsed.x, 2920.0);
+    assert_eq!(parsed.y, 74.0);
+    assert_eq!(parsed.width, 2194.0);
+    assert_eq!(parsed.height, 1352.0);
+    assert!(quickmote_capture::parse_macos_find_window_json(r#"{"found":false}"#).is_none());
+}

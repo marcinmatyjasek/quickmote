@@ -74,6 +74,92 @@ pub struct MacOsCaptureReady {
     pub scale_factor: f64,
 }
 
+/// Discovered macOS application window target returned by `QuickmoteMacCapture --find-window`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MacOsAppWindowTarget {
+    /// CoreGraphics `CGWindowID` for `QuickmoteMacCapture --window-id`.
+    pub window_id: u32,
+    /// Window origin X coordinate in CoreGraphics display points.
+    pub x: f64,
+    /// Window origin Y coordinate in CoreGraphics display points.
+    pub y: f64,
+    /// Window width in CoreGraphics display points.
+    pub width: f64,
+    /// Window height in CoreGraphics display points.
+    pub height: f64,
+}
+
+/// Parses the JSON line emitted by `QuickmoteMacCapture --find-window <query>`.
+#[must_use]
+pub fn parse_macos_find_window_json(raw: &str) -> Option<MacOsAppWindowTarget> {
+    let trimmed = raw.trim();
+    if !trimmed.contains("\"found\":true") && !trimmed.contains("\"found\": true") {
+        return None;
+    }
+    let extract_num = |key: &str| -> Option<f64> {
+        let needle = format!("\"{key}\":");
+        let idx = trimmed.find(&needle)?;
+        let rest = trimmed[idx + needle.len()..].trim_start();
+        let end = rest
+            .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E'))
+            .unwrap_or(rest.len());
+        rest[..end].parse::<f64>().ok()
+    };
+    let window_id = extract_num("window_id").and_then(|v| {
+        if v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX) {
+            Some(v as u32)
+        } else {
+            None
+        }
+    })?;
+    let x = extract_num("x")?;
+    let y = extract_num("y")?;
+    let width = extract_num("width")?;
+    let height = extract_num("height")?;
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(MacOsAppWindowTarget {
+        window_id,
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Queries `QuickmoteMacCapture --find-window <query>` on macOS to locate an application's main
+/// on-screen window for single-window Seamless Apps capture and window-relative input mapping.
+#[must_use]
+pub fn find_macos_app_window(
+    query: &str,
+    capture_bin: Option<&Path>,
+) -> Option<MacOsAppWindowTarget> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (query, capture_bin);
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bin_path = resolve_macos_capture_binary(capture_bin).ok()?;
+        let output = Command::new(bin_path)
+            .args(["--find-window", query])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_macos_find_window_json(&text)
+    }
+}
+
 /// Configuration for connecting a [`MacOsScreenCaptureSource`] to `QuickmoteMacCapture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsCaptureConfig {
@@ -89,6 +175,8 @@ pub struct MacOsCaptureConfig {
     pub pixel_format: CapturePixelFormat,
     /// Optional explicit `CGDirectDisplayID` to capture (`None` selects primary display).
     pub display_id: Option<u32>,
+    /// Optional explicit `CGWindowID` for single-window Seamless Apps capture (macOS 14.2+).
+    pub window_id: Option<u32>,
     /// Optional hard limit on total frames emitted before returning [`CaptureError::EndOfStream`].
     pub max_frames: Option<u64>,
     /// Optional explicit path to the `QuickmoteMacCapture` executable.
@@ -109,6 +197,7 @@ impl Default for MacOsCaptureConfig {
             fps: 60,
             pixel_format: CapturePixelFormat::Nv12,
             display_id: None,
+            window_id: None,
             max_frames: None,
             capture_bin: None,
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
@@ -433,6 +522,8 @@ pub struct MacOsEncodedConfig {
     pub gop_size: u32,
     /// Optional explicit `CGDirectDisplayID` to capture (`None` selects primary display).
     pub display_id: Option<u32>,
+    /// Optional explicit `CGWindowID` for single-window Seamless Apps capture (macOS 14.2+).
+    pub window_id: Option<u32>,
     /// Optional hard limit on total frames emitted before returning [`CaptureError::EndOfStream`].
     pub max_frames: Option<u64>,
     /// Optional explicit path to the `QuickmoteMacCapture` executable.
@@ -455,6 +546,7 @@ impl Default for MacOsEncodedConfig {
             bitrate_kbps: 15_000,
             gop_size: 120,
             display_id: None,
+            window_id: None,
             max_frames: None,
             capture_bin: None,
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
@@ -662,6 +754,9 @@ impl MacOsScreenCaptureSource {
             ]);
             if let Some(display_id) = config.display_id {
                 cmd.args(["--display-id", &display_id.to_string()]);
+            }
+            if let Some(window_id) = config.window_id {
+                cmd.args(["--window-id", &window_id.to_string()]);
             }
             let effective_scale_percent = if config.scale_percent == 0 {
                 100
@@ -991,6 +1086,9 @@ impl MacOsEncodedCaptureSource {
             ]);
             if let Some(display_id) = config.display_id {
                 cmd.args(["--display-id", &display_id.to_string()]);
+            }
+            if let Some(window_id) = config.window_id {
+                cmd.args(["--window-id", &window_id.to_string()]);
             }
             let effective_scale_percent = if config.scale_percent == 0 {
                 100

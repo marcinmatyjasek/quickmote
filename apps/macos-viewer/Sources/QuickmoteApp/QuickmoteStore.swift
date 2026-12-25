@@ -55,6 +55,11 @@ final class QuickmoteStore: ObservableObject {
         }
     }
     @Published var devices: [DeviceEntry] = []
+    @Published var catalogApps: [CatalogAppEntry] = []
+    @Published var isLoadingCatalog: Bool = false
+    @Published var catalogNoticesByDeviceId: [String: String] = [:]
+    @Published var workspaces: [WorkspaceSummary] = []
+    @Published var hostCapabilitiesByDeviceId: [String: HostCapabilitiesSummary] = [:]
     @Published var status: StatusResponse?
     @Published var diagnostics: DiagnosticsResponse?
     @Published var localTailscaleIp: String?
@@ -208,6 +213,214 @@ final class QuickmoteStore: ObservableObject {
         devices.filter { $0.paired }
     }
 
+    var pinnedCatalogApps: [CatalogAppEntry] {
+        CatalogFilterEngine.filter(catalogApps, query: CatalogQuery(view: .pinned))
+    }
+
+    func capabilityNotice(for device: DeviceEntry) -> HostCapabilityNotice? {
+        HostCapabilityNotice.evaluate(
+            device: device,
+            capabilities: hostCapabilitiesByDeviceId[device.deviceId]
+        )
+    }
+
+    func togglePinCatalogApp(_ entry: CatalogAppEntry) {
+        CatalogFilterEngine.togglePin(
+            appId: entry.appId,
+            hostDeviceId: entry.hostDeviceId,
+            in: &catalogApps
+        )
+    }
+
+    func setHiddenCatalogApp(_ entry: CatalogAppEntry, hidden: Bool) {
+        CatalogFilterEngine.setHidden(
+            hidden,
+            appId: entry.appId,
+            hostDeviceId: entry.hostDeviceId,
+            in: &catalogApps
+        )
+    }
+
+    func refreshCatalog(targetDeviceId: String? = nil) {
+        guard !guest else { return }
+        guard let cliPath = resolver.resolveQuickmoteCli() else {
+            errorMessage = strings.binaryMissingWarning
+            return
+        }
+        cliBinaryPath = cliPath
+
+        let targets: [DeviceEntry]
+        if let targetDeviceId, !targetDeviceId.isEmpty {
+            if let matched = devices.first(where: { $0.deviceId == targetDeviceId && $0.paired }) {
+                targets = [matched]
+            } else {
+                targets = []
+            }
+        } else {
+            targets = devices.filter { $0.paired && $0.online }
+        }
+
+        guard !targets.isEmpty else {
+            isLoadingCatalog = false
+            return
+        }
+
+        isLoadingCatalog = true
+        let allowLoopbackSetting = settings.allowLoopback
+        let language = settings.language
+
+        Task {
+            defer {
+                self.isLoadingCatalog = false
+            }
+
+            enum FetchOutcome: Sendable {
+                case success(DeviceEntry, ParsedCatalogResult)
+                case failure(DeviceEntry, String)
+            }
+
+            let outcomes: [FetchOutcome] = await withTaskGroup(of: FetchOutcome.self) { group in
+                for device in targets {
+                    let isLoopback = device.address?.hasPrefix("127.0.0.1:") == true
+                        || device.address?.hasPrefix("[::1]:") == true
+                    let args = CliCommandBuilder.appsCatalog(
+                        target: device.deviceId,
+                        allowLoopback: allowLoopbackSetting || isLoopback
+                    )
+                    group.addTask {
+                        do {
+                            let output = try await Self.executeProcess(executable: cliPath, arguments: args)
+                            if output.exitCode != 0 {
+                                let errText = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let fallback = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let message = errText.isEmpty ? fallback : errText
+                                return .failure(
+                                    device,
+                                    message.isEmpty ? "Command failed with exit code \(output.exitCode)." : message
+                                )
+                            }
+                            let parsed = try CatalogResponseParser.parse(
+                                data: Data(output.stdout.utf8),
+                                fallbackHostId: device.deviceId,
+                                fallbackHostName: device.name
+                            )
+                            return .success(device, parsed)
+                        } catch {
+                            return .failure(device, error.localizedDescription)
+                        }
+                    }
+                }
+
+                var collected: [FetchOutcome] = []
+                for await outcome in group {
+                    collected.append(outcome)
+                }
+                return collected
+            }
+
+            for outcome in outcomes {
+                switch outcome {
+                case .success(let device, let parsed):
+                    self.catalogApps = CatalogFilterEngine.mergeRemoteCatalog(
+                        existing: self.catalogApps,
+                        incoming: parsed.apps,
+                        forHostId: device.deviceId
+                    )
+                    if let caps = parsed.capabilities {
+                        self.hostCapabilitiesByDeviceId[device.deviceId] = caps
+                    }
+                    self.catalogNoticesByDeviceId.removeValue(forKey: device.deviceId)
+                case .failure(let device, let rawError):
+                    self.catalogNoticesByDeviceId[device.deviceId] = CatalogNoticeFormatter.format(
+                        errorMessage: rawError,
+                        language: language
+                    )
+                }
+            }
+        }
+    }
+
+    func launchCatalogApp(_ entry: CatalogAppEntry) {
+        guard entry.isAccessible else { return }
+        guard let cliPath = resolver.resolveQuickmoteCli() else {
+            errorMessage = strings.binaryMissingWarning
+            return
+        }
+        let device = devices.first(where: { $0.deviceId == entry.hostDeviceId })
+        let target = device?.deviceId ?? entry.hostDeviceId
+        let deviceIsLoopback = device?.address?.hasPrefix("127.0.0.1:") == true
+            || device?.address?.hasPrefix("[::1]:") == true
+
+        let args = CliCommandBuilder.appsLaunch(
+            target: target,
+            appId: entry.appId,
+            render: "stdio-pipe",
+            lang: settings.language,
+            inputMode: settings.inputMode,
+            allowLoopback: settings.allowLoopback || deviceIsLoopback
+        )
+
+        let sessionKey = "app::\(entry.hostDeviceId)::\(entry.appId)::\(UUID().uuidString)"
+        let viewerLanguage: ViewerLanguage = (settings.language == .pl) ? .pl : .en
+        let viewerOptions = ViewerCliOptions(
+            language: viewerLanguage,
+            windowTitle: "\(entry.name) — \(entry.hostName)",
+            hudVisible: false,
+            enableInput: true,
+            inputModeLabel: settings.inputMode.rawValue,
+            touchpadPassthrough: true,
+            showLocalCursor: settings.cursorMode == .local,
+            isAppWindow: true,
+            deviceBadge: entry.hostName,
+            enableCornerDwell: settings.enableCornerDwell,
+            gameModeEnabled: settings.gameModeEnabled
+        )
+
+        startViewerSession(
+            sessionKey: sessionKey,
+            cliPath: cliPath,
+            args: args,
+            viewerOptions: viewerOptions,
+            invitation: nil,
+            isAppSession: true
+        )
+    }
+
+    func launchWorkspace(_ workspace: WorkspaceSummary) {
+        for target in workspace.targets {
+            if let entry = catalogApps.first(where: {
+                $0.hostDeviceId == target.hostDeviceId && $0.appId == target.appId && $0.isAccessible
+            }) {
+                launchCatalogApp(entry)
+            }
+        }
+    }
+
+    /// Returns `true` if `window` is a remote Seamless Apps or Desktop viewer window managed by Quickmote.
+    func isRemoteViewerWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if activeViewers.values.contains(where: { $0.ownsWindow(window) }) {
+            return true
+        }
+        return window.identifier?.rawValue.hasPrefix(ViewerSessionWindowController.remoteWindowIdentifierPrefix) == true
+    }
+
+    /// Closes ONLY the focused remote viewer window without terminating Quickmote, the host server,
+    /// or any sibling remote windows.
+    @discardableResult
+    func closeFocusedRemoteViewerWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        if let match = activeViewers.first(where: { $0.value.ownsWindow(window) }) {
+            disconnect(deviceId: match.key)
+            return true
+        }
+        if window.identifier?.rawValue.hasPrefix(ViewerSessionWindowController.remoteWindowIdentifierPrefix) == true {
+            window.close()
+            return true
+        }
+        return false
+    }
+
     func startAutoRefresh(atLogin: Bool) {
         pendingLoginStart = atLogin && settings.shareAtLogin
         refreshAll()
@@ -219,7 +432,11 @@ final class QuickmoteStore: ObservableObject {
         }
     }
 
-    func refreshAll(silent: Bool = false) {
+    func refreshAll(
+        silent: Bool = false,
+        alsoRefreshCatalog: Bool = false,
+        catalogTargetDeviceId: String? = nil
+    ) {
         cliBinaryPath = resolver.resolveQuickmoteCli()
         viewerBinaryPath = resolveEffectiveViewerBinary()
         refreshPermissions()
@@ -268,6 +485,9 @@ final class QuickmoteStore: ObservableObject {
                 self.diagnostics = diag
                 if !silent {
                     self.errorMessage = nil
+                }
+                if alsoRefreshCatalog {
+                    self.refreshCatalog(targetDeviceId: catalogTargetDeviceId)
                 }
             } catch {
                 if !silent {
@@ -488,6 +708,39 @@ final class QuickmoteStore: ObservableObject {
             preferredHeight: preferredDisplaySize?.height
         )
 
+        let viewerLanguage: ViewerLanguage = (settings.language == .pl) ? .pl : .en
+        let viewerOptions = ViewerCliOptions(
+            language: viewerLanguage,
+            windowTitle: device.name,
+            hudVisible: false,
+            enableInput: true,
+            inputModeLabel: settings.inputMode.rawValue,
+            touchpadPassthrough: true,
+            showLocalCursor: settings.cursorMode == .local,
+            isAppWindow: false,
+            deviceBadge: device.name,
+            enableCornerDwell: settings.enableCornerDwell,
+            gameModeEnabled: settings.gameModeEnabled
+        )
+
+        startViewerSession(
+            sessionKey: device.deviceId,
+            cliPath: cliPath,
+            args: args,
+            viewerOptions: viewerOptions,
+            invitation: invitation,
+            isAppSession: false
+        )
+    }
+
+    private func startViewerSession(
+        sessionKey: String,
+        cliPath: String,
+        args: [String],
+        viewerOptions: ViewerCliOptions,
+        invitation: String?,
+        isAppSession: Bool
+    ) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cliPath)
         process.arguments = args
@@ -499,17 +752,6 @@ final class QuickmoteStore: ObservableObject {
         process.standardInput = inputPipe
         process.standardError = stderrPipe
 
-        let deviceId = device.deviceId
-        let viewerLanguage: ViewerLanguage = (settings.language == .pl) ? .pl : .en
-        let viewerOptions = ViewerCliOptions(
-            language: viewerLanguage,
-            windowTitle: device.name,
-            hudVisible: false,
-            enableInput: true,
-            inputModeLabel: settings.inputMode.rawValue,
-            touchpadPassthrough: true,
-            showLocalCursor: settings.cursorMode == .local
-        )
         let viewerController = ViewerSessionWindowController(
             options: viewerOptions,
             videoReadHandle: videoPipe.fileHandleForReading,
@@ -520,7 +762,7 @@ final class QuickmoteStore: ObservableObject {
             self?.updateGesturePermission()
         }
         viewerController.onWindowClosed = { [weak self] in
-            self?.disconnect(deviceId: deviceId)
+            self?.disconnect(deviceId: sessionKey)
         }
 
         let lineAccumulator = HostLineBuffer()
@@ -535,19 +777,22 @@ final class QuickmoteStore: ObservableObject {
             for line in lines {
                 if let seconds = ClientEventParser.retryRemaining(line: line) {
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeConnections[deviceId] === process else { return }
-                        self.waitForFrame(deviceId, state: .retry(seconds))
+                        guard let self, self.activeConnections[sessionKey] === process else { return }
+                        self.waitForFrame(sessionKey, state: .retry(seconds))
+                        self.activeViewers[sessionKey]?.beginReconnecting(
+                            reason: WaitingState.retry(seconds).label(self.setup)
+                        )
                     }
                 } else if let negotiated = ClientEventParser.parse(line: line) {
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeConnections[deviceId] === process else { return }
-                        if self.waiting[deviceId] != nil {
-                            self.waiting[deviceId] = .ready
+                        guard let self, self.activeConnections[sessionKey] === process else { return }
+                        if self.waiting[sessionKey] != nil {
+                            self.waiting[sessionKey] = .ready
                         }
                         if !negotiated.inputEnabled {
                             self.hostNotice = .message(self.setup.negotiated(input: false))
                         }
-                        self.activeViewers[deviceId]?.applyNegotiatedFeatures(
+                        self.activeViewers[sessionKey]?.applyNegotiatedFeatures(
                             inputEnabled: negotiated.inputEnabled,
                             touchpadPassthrough: negotiated.touchpadPassthrough,
                             showLocalCursor: negotiated.clientCursorEnabled
@@ -570,26 +815,33 @@ final class QuickmoteStore: ObservableObject {
             let errText = stderrCollector.snapshot()
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard self.activeConnections[deviceId] === proc else { return }
-                self.waiting[deviceId] = nil
-                let wasIntentional = self.intentionallyDisconnectedIds.remove(deviceId) != nil
-                self.activeConnections.removeValue(forKey: deviceId)
-                self.activeSessionIds.remove(deviceId)
-                if let viewer = self.activeViewers.removeValue(forKey: deviceId) {
+                guard self.activeConnections[sessionKey] === proc else { return }
+                self.waiting[sessionKey] = nil
+                let wasIntentional = self.intentionallyDisconnectedIds.remove(sessionKey) != nil
+                self.activeConnections.removeValue(forKey: sessionKey)
+                self.activeSessionIds.remove(sessionKey)
+                if let viewer = self.activeViewers.removeValue(forKey: sessionKey) {
                     viewer.onWindowClosed = nil
                     viewer.close()
                 }
                 if !wasIntentional && reason == .exit && exitCode != 0 && exitCode != 130 {
                     let trimmed = errText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    self.errorMessage = invitation != nil && trimmed.contains("pair") ? self.setup.failed :
-                        self.setup.hostHelp
+                    if isAppSession {
+                        self.errorMessage = trimmed.isEmpty
+                            ? self.setup.hostHelp
+                            : CatalogNoticeFormatter.format(errorMessage: trimmed, language: self.settings.language)
+                    } else {
+                        self.errorMessage = invitation != nil && trimmed.contains("pair")
+                            ? self.setup.failed
+                            : self.setup.hostHelp
+                    }
                 }
                 self.refreshAll(silent: true)
             }
         }
 
         do {
-            intentionallyDisconnectedIds.remove(deviceId)
+            intentionallyDisconnectedIds.remove(sessionKey)
             if let invitation {
                 try inputPipe.fileHandleForWriting.write(contentsOf: Data((invitation + "\n").utf8))
             }
@@ -597,10 +849,10 @@ final class QuickmoteStore: ObservableObject {
             // Close the child-owned pipe ends in the parent so EOF propagates cleanly on exit.
             try? videoPipe.fileHandleForWriting.close()
             try? inputPipe.fileHandleForReading.close()
-            activeConnections[deviceId] = process
-            activeViewers[deviceId] = viewerController
-            activeSessionIds.insert(deviceId)
-            waitForFrame(deviceId, state: .connecting)
+            activeConnections[sessionKey] = process
+            activeViewers[sessionKey] = viewerController
+            activeSessionIds.insert(sessionKey)
+            waitForFrame(sessionKey, state: .connecting)
             errorMessage = nil
             viewerController.show()
         } catch {
@@ -665,6 +917,21 @@ final class QuickmoteStore: ObservableObject {
         refreshAll(silent: true)
     }
 
+    func applyAccessPreset(
+        deviceId: String,
+        preset: PermissionPresetChoice,
+        allowedAppIds: [String] = []
+    ) async throws {
+        _ = try await runCliRaw(
+            CliCommandBuilder.accessSetPreset(
+                deviceId: deviceId,
+                preset: preset,
+                allowedAppIds: allowedAppIds
+            )
+        )
+        refreshAll(silent: true)
+    }
+
     func toggleFavorite(device: DeviceEntry) {
         Task {
             do {
@@ -685,6 +952,12 @@ final class QuickmoteStore: ObservableObject {
         if activeSessionIds.contains(deviceId) {
             disconnect(deviceId: deviceId)
         }
+        let appPrefix = "app::\(deviceId)::"
+        for sessionKey in Array(activeSessionIds) where sessionKey.hasPrefix(appPrefix) {
+            disconnect(deviceId: sessionKey)
+        }
+        catalogApps.removeAll { $0.hostDeviceId == deviceId }
+        catalogNoticesByDeviceId.removeValue(forKey: deviceId)
         Task {
             do {
                 _ = try await runCliRaw(CliCommandBuilder.devicesRevoke(deviceId: deviceId))

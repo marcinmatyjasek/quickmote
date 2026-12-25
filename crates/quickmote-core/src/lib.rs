@@ -3,6 +3,7 @@
 //! discovery, client auto-reconnection, host state snapshot/restoration, bidirectional
 //! text clipboard synchronization, and performance/resource evaluation.
 
+pub mod access_policy;
 pub mod clipboard;
 pub mod discovery;
 pub mod error;
@@ -13,6 +14,12 @@ pub mod reconnect;
 pub mod resources;
 pub mod trust;
 
+pub use access_policy::{
+    AccessCapabilities, AccessCapability, AuthorizedSessionV2, DeviceCollectionKind, DeviceGroup,
+    DisconnectOutcome, FileAccessPolicyStore, GrantDuration, InMemoryAccessPolicyStore,
+    PeerAccessPolicy, PermissionPreset, PersonRecord, RequestedSessionKind, Role,
+    SharedFolderGrant, ACCESS_POLICY_SCHEMA_VERSION,
+};
 pub use clipboard::{
     ClipboardBackend, ClipboardSyncEngine, FakeClipboardBackend, OutboundClipboardUpdate,
     SystemClipboardBackend, MAX_CLIPBOARD_SYNC_BYTES,
@@ -20,8 +27,9 @@ pub use clipboard::{
 pub use discovery::{parse_tailscale_status_json, CatalogEntry, DeviceCatalog, TailscalePeer};
 pub use error::MvpError;
 pub use host_state::{
-    DisplayLayoutSnapshot, DisplayMode, FakeHostStateBackend, HostLifecycleManager,
-    HostRestoreSettings, HostStateBackend, PreSessionState, RestoreOutcome, RestoreTrigger,
+    DisplayLayoutSnapshot, DisplayMode, FakeHostLockMonitor, FakeHostStateBackend,
+    HostLifecycleManager, HostLockMonitor, HostRestoreSettings, HostSessionLockState,
+    HostStateBackend, PreSessionState, RestoreOutcome, RestoreTrigger, SafeRelockGuard,
     DEFAULT_RESTORE_GRACE_WINDOW,
 };
 pub use identity::{

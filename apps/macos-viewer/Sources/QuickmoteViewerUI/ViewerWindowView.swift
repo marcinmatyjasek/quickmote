@@ -13,12 +13,14 @@ struct ViewerWindowView: View {
 
             // Live video canvas
             VideoSurfaceView(
-                inputEnabled: state.inputEnabled && state.inputCaptureActive,
+                inputEnabled: state.inputEnabled && state.inputCaptureActive && !state.reconnectState.blocksInput,
                 hideLocalCursor: !state.showLocalCursor
                     && state.inputEnabled
                     && state.inputCaptureActive
+                    && !state.reconnectState.blocksInput
                     && state.hasActiveFrame,
                 videoResolution: state.currentResolution,
+                touchIdentityMapper: state.touchIdentityMapper,
                 onAttachView: { view in
                     state.attachVideoView(view)
                 },
@@ -43,11 +45,28 @@ struct ViewerWindowView: View {
             .ignoresSafeArea()
 
             // Empty / waiting / error placeholder when no video frame is displayed yet
-            if !state.hasActiveFrame {
+            if !state.hasActiveFrame && !state.reconnectState.isDimmed {
                 placeholderView(strings: strings)
+            }
+
+            // Reconnect dimming & terminal overlay (clears immediately on first fresh frame)
+            if state.reconnectState.isDimmed {
+                reconnectOverlay(strings: strings)
             }
         }
         .frame(minWidth: 640, minHeight: 360)
+        .overlay(alignment: .bottom) {
+            if state.gameModeEnabled && state.inputEnabled && state.inputCaptureActive && !state.reconnectState.isDimmed {
+                Text(strings.gameModeEscapeHint)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white.opacity(0.92))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.68), in: Capsule())
+                    .padding(.bottom, 14)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .topLeading) {
             if state.hudVisible {
                 DiagnosticsHudCard(
@@ -105,6 +124,94 @@ struct ViewerWindowView: View {
                 .foregroundColor(.white.opacity(0.55))
         }
         .padding(24)
+    }
+
+    @ViewBuilder
+    private func reconnectOverlay(strings: LocalizedStrings) -> some View {
+        ZStack {
+            Color.black
+                .opacity(state.overlayDimmingOpacity)
+                .ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.2), value: state.overlayDimmingOpacity)
+
+            VStack(spacing: 12) {
+                switch state.reconnectState {
+                case .active:
+                    EmptyView()
+                case .dimmedReconnecting(let reason):
+                    ProgressView()
+                        .controlSize(.regular)
+                        .tint(.white)
+                    Text(strings.reconnectingTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(reason.isEmpty ? strings.reconnectingSubtitle : reason)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button(strings.cancelReconnect) {
+                        state.cancelReconnect()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                case .hostLocked:
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(.orange)
+                    Text(strings.hostLockedTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(strings.hostLockedSubtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button(strings.close) {
+                        state.requestClose()
+                    }
+                    .buttonStyle(.bordered)
+                case .revoked:
+                    Image(systemName: "hand.raised.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(.red)
+                    Text(strings.accessRevokedTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(strings.accessRevokedSubtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button(strings.close) {
+                        state.requestClose()
+                    }
+                    .buttonStyle(.bordered)
+                case .processExited:
+                    Image(systemName: "xmark.app")
+                        .font(.system(size: 28))
+                        .foregroundColor(.secondary)
+                    Text(strings.processExitedTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(strings.processExitedSubtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                    Button(strings.close) {
+                        state.requestClose()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(24)
+            .background(Color.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 1)
+            )
+        }
     }
 }
 

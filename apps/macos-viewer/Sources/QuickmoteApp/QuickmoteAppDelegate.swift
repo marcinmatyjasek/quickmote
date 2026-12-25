@@ -117,6 +117,13 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
             .store(in: &cancellables)
 
+        store.$catalogApps
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.rebuildStatusBarMenu()
+            }
+            .store(in: &cancellables)
+
         store.$activeSessionIds.combineLatest(store.$waiting)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
@@ -221,6 +228,26 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
             }
         }
 
+        // Pinned Seamless Apps quick-launch items (launch directly in background without flashing manager window)
+        let pinnedApps = store.pinnedCatalogApps
+        if !pinnedApps.isEmpty {
+            menu.addItem(.separator())
+            let header = NSMenuItem(title: s.menuPinnedAppsHeader, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for app in pinnedApps {
+                let title = app.running ? "● \(app.name) (\(app.hostName))" : "\(app.name) (\(app.hostName))"
+                let item = NSMenuItem(
+                    title: title,
+                    action: #selector(launchPinnedAppMenuItem(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = app.id
+                menu.addItem(item)
+            }
+        }
+
         menu.addItem(.separator())
 
         // Open main window
@@ -259,11 +286,11 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
 
         menu.addItem(.separator())
 
-        // Quit
+        // Quit (Menu Bar explicit full quit)
         let quitItem = NSMenuItem(
             title: s.menuQuit,
-            action: #selector(quitAction),
-            keyEquivalent: "q"
+            action: #selector(quitFromMenuBarAction),
+            keyEquivalent: ""
         )
         quitItem.target = self
         menu.addItem(quitItem)
@@ -300,6 +327,16 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         }
     }
 
+    @objc private func launchPinnedAppMenuItem(_ sender: NSMenuItem) {
+        guard let entryId = sender.representedObject as? String,
+              let entry = store.pinnedCatalogApps.first(where: { $0.id == entryId })
+        else {
+            return
+        }
+        // Launches directly without calling showMainWindow(), keeping manager out of the way.
+        store.launchCatalogApp(entry)
+    }
+
     @objc private func selectEnglishAction() {
         store.settings.language = .en
     }
@@ -308,7 +345,27 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
         store.settings.language = .pl
     }
 
+    /// Routed from the Application Menu `Command+Q` shortcut: when a remote Seamless Apps or
+    /// viewer window is key (even with input capture off or view-only), closes/detaches ONLY that
+    /// remote window and NEVER terminates Quickmote, the host server, or sibling windows.
     @objc private func quitAction() {
+        let keyWindow = NSApp.keyWindow
+        let isRemote = store.isRemoteViewerWindow(keyWindow)
+        let decision = CommandQPolicy.decide(
+            isKeyWindowRemoteViewer: isRemote,
+            inputCaptureActive: false,
+            viewOnly: false
+        )
+        switch decision {
+        case .closeFocusedRemoteWindow:
+            store.closeFocusedRemoteViewerWindow(keyWindow)
+        case .terminateApplication:
+            quitFromMenuBarAction()
+        }
+    }
+
+    /// Explicit full quit invoked from the Menu Bar or manager window.
+    @objc private func quitFromMenuBarAction() {
         store.shutdownAllProcesses()
         NSApp.terminate(nil)
     }

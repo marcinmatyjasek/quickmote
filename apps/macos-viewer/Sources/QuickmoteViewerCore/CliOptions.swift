@@ -38,6 +38,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
     public var inputModeLabel: String
     public var touchpadPassthrough: Bool
     public var showLocalCursor: Bool
+    public var isAppWindow: Bool
+    public var deviceBadge: String?
+    public var enableCornerDwell: Bool
+    public var gameModeEnabled: Bool
     public var selfTest: Bool
     public var showHelp: Bool
     public var showVersion: Bool
@@ -50,6 +54,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
         inputModeLabel: String = "auto-translate",
         touchpadPassthrough: Bool = false,
         showLocalCursor: Bool = false,
+        isAppWindow: Bool = false,
+        deviceBadge: String? = nil,
+        enableCornerDwell: Bool = false,
+        gameModeEnabled: Bool = false,
         selfTest: Bool = false,
         showHelp: Bool = false,
         showVersion: Bool = false
@@ -61,6 +69,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
         self.inputModeLabel = inputModeLabel
         self.touchpadPassthrough = touchpadPassthrough
         self.showLocalCursor = showLocalCursor
+        self.isAppWindow = isAppWindow
+        self.deviceBadge = deviceBadge
+        self.enableCornerDwell = enableCornerDwell
+        self.gameModeEnabled = gameModeEnabled
         self.selfTest = selfTest
         self.showHelp = showHelp
         self.showVersion = showVersion
@@ -81,6 +93,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
                                             Input mapping mode label (default: auto-translate)
       --touchpad-passthrough                Enable native multitouch trackpad passthrough over stdout (QM3T)
       --show-local-cursor                   Keep native macOS local cursor visible (0ms mode when host hides cursor)
+      --app-window                          Treat this window as a Seamless Apps remote window (disables auto-centering)
+      --device-badge <string>               Compact host device badge shown in the titlebar
+      --corner-dwell                        Enable optional 1-second corner dwell controls (auto-disabled in Game Mode)
+      --game-mode                           Enable Game Mode relative pointer capture with visible escape hint
       --self-test                           Run headless binary protocol, CGImage, localization, and latency self-test
       -h, --help                            Show this help message and exit
       -V, --version                         Show version information and exit
@@ -164,6 +180,27 @@ public struct ViewerCliOptions: Equatable, Sendable {
                     throw CliParseError.unknownOption(arg)
                 }
                 options.showLocalCursor = true
+
+            case "--app-window":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.isAppWindow = true
+
+            case "--device-badge":
+                options.deviceBadge = try nextValue()
+
+            case "--corner-dwell":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.enableCornerDwell = true
+
+            case "--game-mode":
+                if inlineValue != nil {
+                    throw CliParseError.unknownOption(arg)
+                }
+                options.gameModeEnabled = true
 
             case "--self-test":
                 if inlineValue != nil {

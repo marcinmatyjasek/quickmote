@@ -29,11 +29,18 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
-from evdev_touchpad import EvdevTouchpadReader, TouchpadCaptureStatus  # noqa: E402
+from evdev_touchpad import (  # noqa: E402
+    EvdevTouchpadReader,
+    SharedTouchpadBroker,
+    TouchpadCaptureStatus,
+    get_shared_touchpad_broker,
+)
 from viewer_core import (  # noqa: E402
     DecodedNv12Frame,
+    DmabufPresentationPolicy,
     EncodedVideoFrame,
     EndOfStream,
+    GameModeState,
     GstDecoderSpec,
     InputPipeEncoder,
     InputPipeError,
@@ -43,6 +50,8 @@ from viewer_core import (  # noqa: E402
     Localization,
     PipeProtocolDecoder,
     PipeProtocolError,
+    PresentationClockTracker,
+    ReconnectOverlayState,
     RenderableFrame,
     TelemetrySnapshot,
     TouchpadGestureSynthesizer,
@@ -51,6 +60,7 @@ from viewer_core import (  # noqa: E402
     VideoFrame,
     ViewerConfig,
     ViewportState,
+    WindowSurfaceIdentity,
     bgra_viewport_slice_bounds,
     format_diagnostics_overlay,
     format_touchpad_gesture_status,
@@ -60,6 +70,7 @@ from viewer_core import (  # noqa: E402
     nv12_viewport_crop,
     parse_cli_args,
     parse_gst_colorimetry,
+    probe_dmabuf_capabilities,
     run_self_test,
     scroll_deltas_to_120,
     select_gst_decoder_spec,
@@ -1062,6 +1073,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._window: Any = None
             self._picture: Any = None
             self._status_label: Any = None
+            self._reconnect_box: Any = None
+            self._reconnect_label: Any = None
+            self._reconnect_cancel_btn: Any = None
+            self._game_mode_hint_label: Any = None
+            self._game_mode_btn: Any = None
+            self._device_badge_label: Any = None
             self._touchpad_notice_box: Any = None
             self._stream_status: Any = None
             self._hud_revealer: Any = None
@@ -1071,6 +1088,29 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._zone_box: Any = None
             self._hud_btn: Any = None
             self._capture_btn: Any = None
+
+            self._identity = WindowSurfaceIdentity(
+                session_id=f"session-{os.getpid()}",
+                window_id=config.window_id or f"win-{os.getpid()}",
+                generation=1,
+                geometry_epoch=0,
+                is_app_window=config.app_window,
+                device_badge=config.device_badge,
+            )
+            self._reconnect = ReconnectOverlayState(identity=self._identity)
+            self._game_mode = GameModeState(active=config.game_mode)
+            self._presentation_clock = PresentationClockTracker()
+            has_dmabuf_builder, has_gtk4paintablesink = probe_dmabuf_capabilities(Gdk)
+            self._presentation_policy = DmabufPresentationPolicy.prefer_dmabuf_when_available(
+                has_dmabuf_builder=has_dmabuf_builder,
+                has_gtk4paintablesink=has_gtk4paintablesink,
+                has_dmabuf_caps=has_dmabuf_builder,
+                supports_memory_nv12=nv12_supported,
+            )
+            self._touchpad_broker = get_shared_touchpad_broker(
+                reader_factory=lambda on_contacts: EvdevTouchpadReader(on_contacts=on_contacts)
+            )
+            self._touchpad_registered = False
 
             self._video_width = 0
             self._video_height = 0
@@ -1116,6 +1156,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             try:
                 return int(self._app.run([]))
             finally:
+                if self._touchpad_registered:
+                    self._touchpad_broker.unregister_window(self._identity.window_id)
+                    self._touchpad_registered = False
                 if self._evdev_touchpad is not None:
                     self._evdev_touchpad.stop()
                     self._evdev_touchpad = None
@@ -1169,6 +1212,30 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 margin: 12px;
                 font-size: 12px;
             }
+            .quickmote-reconnect-banner {
+                color: #f1f5fb;
+                background-color: rgba(14, 18, 26, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.16);
+                border-radius: 10px;
+                padding: 12px 18px;
+                font-size: 14px;
+            }
+            .quickmote-device-badge {
+                color: #dbe3f0;
+                background-color: rgba(255, 255, 255, 0.10);
+                border-radius: 6px;
+                padding: 2px 8px;
+                font-size: 11px;
+                margin-right: 6px;
+            }
+            .quickmote-gamemode-hint {
+                color: #e9eef7;
+                background-color: rgba(14, 18, 26, 0.85);
+                border-radius: 8px;
+                padding: 6px 12px;
+                margin: 10px;
+                font-size: 12px;
+            }
             """
             provider = Gtk.CssProvider()
             if hasattr(provider, "load_from_string"):
@@ -1215,6 +1282,34 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             overlay.add_overlay(status_label)
             self._status_label = status_label
 
+            # Cancellable dimmed reconnect banner (hidden while streaming)
+            reconnect_box = Gtk.Box(spacing=12)
+            reconnect_box.set_halign(Gtk.Align.CENTER)
+            reconnect_box.set_valign(Gtk.Align.CENTER)
+            reconnect_box.add_css_class("quickmote-reconnect-banner")
+            reconnect_box.set_visible(False)
+            reconnect_label = Gtk.Label(label=loc.reconnecting_banner)
+            reconnect_box.append(reconnect_label)
+            reconnect_cancel_btn = Gtk.Button(
+                label=loc.cancel_reconnect, css_classes=["destructive-action"]
+            )
+            reconnect_cancel_btn.connect("clicked", lambda _: self._cancel_reconnect())
+            reconnect_box.append(reconnect_cancel_btn)
+            overlay.add_overlay(reconnect_box)
+            self._reconnect_box = reconnect_box
+            self._reconnect_label = reconnect_label
+            self._reconnect_cancel_btn = reconnect_cancel_btn
+
+            # Unobtrusive Game Mode escape hint (hidden unless Game Mode active)
+            gm_hint = Gtk.Label(label=loc.game_mode_escape_hint)
+            gm_hint.set_halign(Gtk.Align.CENTER)
+            gm_hint.set_valign(Gtk.Align.START)
+            gm_hint.add_css_class("quickmote-gamemode-hint")
+            gm_hint.set_can_target(False)
+            gm_hint.set_visible(self._game_mode.active)
+            overlay.add_overlay(gm_hint)
+            self._game_mode_hint_label = gm_hint
+
             # Toggleable Diagnostics HUD panel
             hud_label = Gtk.Label(label="")
             hud_label.set_xalign(0.0)
@@ -1252,6 +1347,14 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         def _session_header(self) -> Any:
             """Keep local controls outside the remote picture, including its top edge."""
             header = Gtk.HeaderBar()
+            if config.app_window:
+                header.add_css_class("compact-app-header")
+            if config.device_badge:
+                badge = Gtk.Label(
+                    label=config.device_badge, css_classes=["quickmote-device-badge"]
+                )
+                header.pack_start(badge)
+                self._device_badge_label = badge
             controls = Gtk.Box(spacing=4)
             self._stream_dot = Gtk.Box(valign=Gtk.Align.CENTER, css_classes=["session-dot"])
             controls.append(self._stream_dot)
@@ -1278,7 +1381,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             controls.append(self._hud_btn)
 
             menu = Gtk.MenuButton(
-                icon_name="view-more-horizontal-symbolic", tooltip_text=loc.session_controls
+                icon_name="view-more-horizontal-symbolic",
+                tooltip_text=(
+                    loc.compact_controls_tooltip if config.app_window else loc.session_controls
+                ),
             )
             menu.add_css_class("flat")
             popover = Gtk.Popover()
@@ -1301,6 +1407,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
             self._fullscreen_btn = menu_action(loc.fullscreen, self._toggle_fullscreen)
             self._view_mode_btn = menu_action(loc.fit_height, self._toggle_view_mode)
+            self._game_mode_btn = menu_action(loc.game_mode_label, self._toggle_game_mode)
             self._zone_box = Gtk.Box(spacing=4, visible=False)
             for zone, label in (
                 ("left", loc.zone_left),
@@ -1376,6 +1483,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._capture_gestures = enabled
             overlay = self._picture.get_parent()
             if not enabled:
+                if self._touchpad_registered:
+                    self._touchpad_broker.unregister_window(self._identity.window_id)
+                    self._touchpad_registered = False
                 if self._evdev_touchpad is not None:
                     self._evdev_touchpad.stop()
                     self._evdev_touchpad = None
@@ -1410,11 +1520,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._picture.add_controller(legacy)
                 self._gesture_controllers = [zoom, legacy]
 
-                evdev_reader = EvdevTouchpadReader(on_contacts=self._emit_touchpad_contacts)
-                started = evdev_reader.start()
-                self._touchpad_status = evdev_reader.status
-                if started:
-                    self._evdev_touchpad = evdev_reader
+                status = self._touchpad_broker.register_window(
+                    self._identity.window_id, self._emit_touchpad_contacts
+                )
+                self._touchpad_registered = True
+                self._touchpad_status = status
+                if self._touchpad_broker.active:
                     self._sync_evdev_touchpad()
                 elif (
                     self._touchpad_status is not None
@@ -1493,6 +1604,24 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
         def _present(self, texture: Any) -> None:
             self._picture.set_paintable(texture)
+            frame_clock = self._picture.get_frame_clock() if hasattr(self._picture, "get_frame_clock") else None
+            ts_us = monotonic_us()
+            refresh_us: Optional[int] = None
+            if frame_clock is not None:
+                try:
+                    get_ft = getattr(frame_clock, "get_frame_time", None)
+                    if callable(get_ft):
+                        ft = int(get_ft())
+                        if ft > 0:
+                            ts_us = ft
+                    get_refresh = getattr(frame_clock, "get_refresh_info", None)
+                    if callable(get_refresh):
+                        info = get_refresh(ts_us)
+                        if isinstance(info, tuple) and info and int(info[0]) > 0:
+                            refresh_us = int(info[0])
+                except Exception:
+                    pass
+            self._presentation_clock.record_presentation(ts_us, refresh_interval_us=refresh_us)
             if not self._presented:
                 self._presented = True
                 print("QUICKMOTE_CLIENT_EVENT presented", file=sys.stderr, flush=True)
@@ -1592,6 +1721,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                             self._sync_view_mode_toolbar()
 
                 self._render_current_frame()
+                self._on_fresh_frame_received()
                 self._update_local_cursor()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
@@ -1600,27 +1730,109 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
             if telemetry is not None:
                 self._latest_telemetry = telemetry
+                status_lower = telemetry.status_text.strip().lower()
+                if status_lower in ("host_locked", "revoked", "process_exited"):
+                    self._handle_terminal_state(status_lower)
+                    if self._hud_visible:
+                        self._refresh_hud()
+                    return False
+                if "reconnect" in status_lower:
+                    self._enter_dimmed_reconnect(reason=telemetry.status_text)
+                    if self._hud_visible:
+                        self._refresh_hud()
+                    return False
 
             if self._hud_visible:
                 self._refresh_hud()
 
             if error is not None:
-                if self._status_label is not None:
-                    self._status_label.set_label(f"{loc.stream_error}: {error}")
-                    self._status_label.set_visible(True)
-                self._emit_release_all()
+                if config.app_window:
+                    self._enter_dimmed_reconnect(reason=f"{loc.stream_error}: {error}")
+                    return False
                 self._app.quit()
                 return False
 
             if ended:
-                if self._status_label is not None:
-                    self._status_label.set_label(loc.stream_ended)
-                    self._status_label.set_visible(True)
-                self._emit_release_all()
+                # Clean QM2E / stdin EOF closes the pipe permanently; exit cleanly so
+                # LinuxWindowSink::finish() never deadlocks waiting for the viewer process.
                 self._app.quit()
                 return False
 
             return False
+
+        def _on_fresh_frame_received(self) -> None:
+            tr = self._reconnect.on_frame_received(
+                window_id=self._identity.window_id,
+                generation=self._reconnect.identity.generation,
+            )
+            if tr.cleared_dimming:
+                if self._picture is not None:
+                    self._picture.set_opacity(tr.brightness)
+                if self._reconnect_box is not None:
+                    self._reconnect_box.set_visible(False)
+                if self._stream_status is not None:
+                    self._stream_status.set_label(loc.connected)
+                if self._stream_dot is not None:
+                    self._stream_dot.add_css_class("streaming")
+
+        def _enter_dimmed_reconnect(self, reason: Optional[str] = None) -> None:
+            tr = self._reconnect.on_disconnect(reason=reason)
+            if tr.emit_release_all:
+                self._emit_release_all()
+            if kind in ("host_locked", "revoked"):
+                # Redact stale screen contents immediately on host lock or access revocation.
+                self._last_frame = None
+                self._last_frame_gbytes = None
+                if self._picture is not None:
+                    self._picture.set_paintable(None)
+            if self._picture is not None:
+                self._picture.set_opacity(tr.brightness)
+            if self._status_label is not None:
+                self._status_label.set_visible(False)
+            if self._reconnect_label is not None:
+                self._reconnect_label.set_label(reason or loc.reconnecting_banner)
+            if self._reconnect_cancel_btn is not None:
+                self._reconnect_cancel_btn.set_visible(self._reconnect.retry_allowed)
+            if self._reconnect_box is not None:
+                self._reconnect_box.set_visible(True)
+            if self._stream_status is not None:
+                self._stream_status.set_label(loc.reconnecting_banner)
+            if self._stream_dot is not None:
+                self._stream_dot.remove_css_class("streaming")
+
+        def _handle_terminal_state(self, kind: str) -> None:
+            if kind == "host_locked":
+                tr = self._reconnect.on_host_locked()
+                msg = loc.host_locked_notice
+            elif kind == "revoked":
+                tr = self._reconnect.on_revoked()
+                msg = loc.access_revoked_notice
+            elif kind == "process_exited":
+                tr = self._reconnect.on_process_exited()
+                msg = loc.process_exited_notice
+            else:
+                tr = self._reconnect.cancel()
+                msg = loc.reconnect_cancelled_notice
+            if tr.emit_release_all:
+                self._emit_release_all()
+            if kind in ("host_locked", "revoked"):
+                # Redact stale screen contents immediately on host lock or access revocation.
+                self._last_frame = None
+                self._last_frame_gbytes = None
+                if self._picture is not None:
+                    self._picture.set_paintable(None)
+            if self._picture is not None:
+                self._picture.set_opacity(tr.brightness)
+            if self._reconnect_label is not None:
+                self._reconnect_label.set_label(msg)
+            if self._reconnect_cancel_btn is not None:
+                self._reconnect_cancel_btn.set_visible(False)
+            if self._reconnect_box is not None:
+                self._reconnect_box.set_visible(True)
+
+        def _cancel_reconnect(self) -> None:
+            self._handle_terminal_state("cancelled")
+            self._app.quit()
 
         def _refresh_hud(self) -> None:
             if self._hud_label is None:
@@ -1790,18 +2002,25 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             )
 
         def _sync_evdev_touchpad(self) -> None:
-            if self._evdev_touchpad is None:
+            if not self._touchpad_registered and self._evdev_touchpad is None:
                 return
             window_active = bool(self._window is not None and self._window.is_active())
             pointer_inside = self._pointer_widget_pos is not None
-            self._evdev_touchpad.set_window_active(
-                should_activate_evdev_touchpad(
+            should_capture = (
+                self._reconnect.can_accept_input()
+                and should_activate_evdev_touchpad(
                     window_active=window_active,
                     keyboard_captured=self._keyboard_captured,
                     is_fullscreen=self._is_fullscreen,
                     pointer_inside=pointer_inside,
                 )
             )
+            if self._touchpad_registered:
+                self._touchpad_broker.set_window_focused(
+                    self._identity.window_id, should_capture
+                )
+            elif self._evdev_touchpad is not None:
+                self._evdev_touchpad.set_window_active(should_capture)
 
         def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
             self._pointer_widget_pos = (float(x), float(y))
@@ -1815,7 +2034,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             if was_outside:
                 self._sync_evdev_touchpad()
 
-            if self._picture is not None:
+            if self._picture is not None and self._game_mode.allows_hover_controls():
                 view_w = float(self._picture.get_width())
                 view_h = float(self._picture.get_height())
                 if self._viewport.can_pan_horizontal(
@@ -1827,7 +2046,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     else:
                         self._stop_edge_pan_timer()
 
-            if input_writer is None:
+            if input_writer is None or not self._reconnect.can_accept_input():
                 return
             mapped = self._map_picture_coords(x, y)
             if mapped is None:
@@ -1843,7 +2062,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         def _emit_mouse_button(
             self, gesture: Any, state: str, x: float, y: float
         ) -> None:
-            if input_writer is None:
+            if input_writer is None or not self._reconnect.can_accept_input():
                 return
             if self._pointer_widget_pos is None:
                 self._pointer_widget_pos = (float(x), float(y))
@@ -1881,7 +2100,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._emit_mouse_button(gesture, "released", x, y)
 
         def _on_scroll(self, ctrl: Any, dx: float, dy: float) -> bool:
-            if input_writer is None:
+            if input_writer is None or not self._reconnect.can_accept_input():
                 return False
             unit = "wheel"
             get_unit = getattr(ctrl, "get_unit", None)
@@ -1903,7 +2122,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         def _emit_touchpad_contacts(
             self, contacts: Optional[list[tuple[int, int, int]]]
         ) -> bool:
-            if not self._capture_gestures or input_writer is None or contacts is None:
+            if (
+                not self._capture_gestures
+                or input_writer is None
+                or contacts is None
+                or (contacts and not self._reconnect.can_accept_input())
+            ):
                 return False
             if len(contacts) >= 3:
                 self._last_multi_gesture_ts = time.monotonic()
@@ -2008,6 +2232,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._toggle_diagnostics()
             elif action == "toggle_keyboard_capture":
                 self._toggle_keyboard_capture()
+            elif action == "toggle_game_mode":
+                self._toggle_game_mode()
+            elif action == "release_game_mode":
+                self._release_game_mode()
             elif action == "toggle_view_mode":
                 self._toggle_view_mode()
             elif action == "pan_zone_left":
@@ -2017,6 +2245,22 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             elif action == "pan_zone_right":
                 self._set_pan_zone("right")
 
+        def _toggle_game_mode(self) -> None:
+            active = self._game_mode.toggle()
+            if not active:
+                self._emit_release_all()
+            if self._game_mode_hint_label is not None:
+                self._game_mode_hint_label.set_visible(active)
+            self._update_local_cursor()
+
+        def _release_game_mode(self) -> None:
+            if self._game_mode.active:
+                self._game_mode.disable()
+                self._emit_release_all()
+                if self._game_mode_hint_label is not None:
+                    self._game_mode_hint_label.set_visible(False)
+                self._update_local_cursor()
+
         def _on_key_pressed(
             self, _ctrl: Any, keyval: int, keycode: int, state: Any
         ) -> bool:
@@ -2025,12 +2269,23 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 return False
 
             modifiers = self._gdk_modifiers(state)
+            if self._game_mode.check_emergency_release(modifiers, evdev_code):
+                self._emit_release_all()
+                if self._game_mode_hint_label is not None:
+                    self._game_mode_hint_label.set_visible(False)
+                self._update_local_cursor()
+                return True
+
             local_action = shortcuts.match(modifiers, evdev_code)
             if local_action is not None:
                 self._handle_local_action(local_action)
                 return True
 
-            if input_writer is None or not self._keyboard_captured:
+            if (
+                input_writer is None
+                or not self._keyboard_captured
+                or not self._reconnect.can_accept_input()
+            ):
                 return False
 
             key_state = "repeat" if evdev_code in self._pressed_evdev_keys else "pressed"
@@ -2109,6 +2364,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
         def _on_close_request(self, _window: Any) -> bool:
             self._gesture_group = None
+            if self._touchpad_registered:
+                self._touchpad_broker.unregister_window(self._identity.window_id)
+                self._touchpad_registered = False
             if self._evdev_touchpad is not None:
                 self._evdev_touchpad.stop()
                 self._evdev_touchpad = None
