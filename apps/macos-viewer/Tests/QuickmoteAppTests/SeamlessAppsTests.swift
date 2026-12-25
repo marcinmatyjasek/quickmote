@@ -470,6 +470,56 @@ final class SeamlessAppsTests: XCTestCase {
         XCTAssertFalse(caps.existingWindowEnumerateSupported)
     }
 
+    func testCatalogResponseParserReplacesDefaultQuickmoteHostNameWithFallback() throws {
+        let json = """
+        {
+          "schema_version": 1,
+          "apps": [
+            {
+              "app_id": "com.anthropic.claude",
+              "name": "Claude",
+              "host_device_id": "qm-linux-1",
+              "host_name": "quickmote-host",
+              "os_kind": "linux"
+            },
+            {
+              "app_id": "org.mozilla.firefox",
+              "name": "Firefox",
+              "host_device_id": "qm-linux-1",
+              "host_name": "Quickmote-Host",
+              "os_kind": "linux"
+            },
+            {
+              "app_id": "org.gnome.Terminal",
+              "name": "Terminal",
+              "host_device_id": "qm-linux-1",
+              "host_name": "Custom Linux Name",
+              "os_kind": "linux"
+            }
+          ]
+        }
+        """
+
+        let parsed = try CatalogResponseParser.parse(
+            data: Data(json.utf8),
+            fallbackHostId: "qm-linux-1",
+            fallbackHostName: "my-linux-host"
+        )
+
+        XCTAssertEqual(parsed.apps.count, 3)
+        XCTAssertEqual(parsed.apps[0].hostName, "my-linux-host")
+        XCTAssertEqual(parsed.apps[1].hostName, "my-linux-host")
+        XCTAssertEqual(parsed.apps[2].hostName, "Custom Linux Name")
+
+        // When fallbackHostName is blank, preserve the incoming placeholder rather than clearing it
+        let parsedNoFallback = try CatalogResponseParser.parse(
+            data: Data(json.utf8),
+            fallbackHostId: "qm-linux-1",
+            fallbackHostName: "   "
+        )
+        XCTAssertEqual(parsedNoFallback.apps[0].hostName, "quickmote-host")
+    }
+
     func testMergeRemoteCatalogPreservesLocalPinnedPinOrderAndHiddenState() {
         let existing = [
             CatalogAppEntry(

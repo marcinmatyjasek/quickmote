@@ -748,7 +748,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                         self._render_apps_catalog()
                         return
                     self._catalog_apps = merge_remote_catalog_entries(
-                        self._catalog_apps, incoming, host_id
+                        self._catalog_apps, incoming, host_id, host_name=host_name
                     )
                     self._apps_remote_notices.pop(host_id, None)
                     self._sync_apps_host_filter_dropdown()

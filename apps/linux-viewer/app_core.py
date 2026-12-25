@@ -444,6 +444,7 @@ def merge_remote_catalog_entries(
     existing: Sequence[CatalogAppEntry],
     incoming: Sequence[CatalogAppEntry],
     host_device_id: str,
+    host_name: Optional[str] = None,
 ) -> list[CatalogAppEntry]:
     """Replaces entries for ``host_device_id`` while preserving local pin and hidden state."""
     prior_by_key: dict[tuple[str, str], CatalogAppEntry] = {}
@@ -454,6 +455,7 @@ def merge_remote_catalog_entries(
         else:
             retained.append(entry)
 
+    fallback_host_name = host_name.strip() if isinstance(host_name, str) else ""
     merged_incoming: list[CatalogAppEntry] = []
     for item in incoming:
         effective_host_id = (
@@ -461,11 +463,21 @@ def merge_remote_catalog_entries(
             if (not item.host_device_id or item.host_device_id == "local")
             else item.host_device_id
         )
-        normalized = (
-            item
-            if effective_host_id == item.host_device_id
-            else replace(item, host_device_id=effective_host_id)
+        raw_host_name = item.host_name.strip()
+        effective_host_name = (
+            fallback_host_name
+            if fallback_host_name
+            and (not raw_host_name or raw_host_name.lower() == "quickmote-host")
+            else item.host_name
         )
+        if effective_host_id != item.host_device_id or effective_host_name != item.host_name:
+            normalized = replace(
+                item,
+                host_device_id=effective_host_id,
+                host_name=effective_host_name,
+            )
+        else:
+            normalized = item
         prior = prior_by_key.get((normalized.host_device_id, normalized.app_id))
         if prior is not None:
             merged_incoming.append(

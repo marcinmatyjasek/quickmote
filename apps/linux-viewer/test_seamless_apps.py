@@ -548,6 +548,52 @@ class TestAppSettingsSeamlessExtensionsAndCliBuilder(unittest.TestCase):
         # New app added
         self.assertIn(("host-a", "com.visualstudio.code"), by_key)
 
+    def test_merge_remote_catalog_entries_normalizes_default_quickmote_host_name(self) -> None:
+        incoming = [
+            app_core.CatalogAppEntry(
+                app_id="com.anthropic.claude",
+                name="Claude",
+                host_device_id="host-a",
+                host_name="quickmote-host",
+                os_kind="linux",
+            ),
+            app_core.CatalogAppEntry(
+                app_id="org.mozilla.firefox",
+                name="Firefox",
+                host_device_id="host-a",
+                host_name="Quickmote-Host",
+                os_kind="linux",
+            ),
+            app_core.CatalogAppEntry(
+                app_id="org.gnome.Calculator",
+                name="Calculator",
+                host_device_id="host-a",
+                host_name="",
+                os_kind="linux",
+            ),
+            app_core.CatalogAppEntry(
+                app_id="org.gnome.Terminal",
+                name="Terminal",
+                host_device_id="host-a",
+                host_name="Custom Linux Name",
+                os_kind="linux",
+            ),
+        ]
+
+        merged = app_core.merge_remote_catalog_entries(
+            [], incoming, "host-a", host_name="my-linux-host"
+        )
+        by_id = {e.app_id: e for e in merged}
+        self.assertEqual(by_id["com.anthropic.claude"].host_name, "my-linux-host")
+        self.assertEqual(by_id["org.mozilla.firefox"].host_name, "my-linux-host")
+        self.assertEqual(by_id["org.gnome.Calculator"].host_name, "my-linux-host")
+        self.assertEqual(by_id["org.gnome.Terminal"].host_name, "Custom Linux Name")
+
+        # Existing callers omitting host_name retain original host_name unchanged
+        merged_without_name = app_core.merge_remote_catalog_entries([], incoming, "host-a")
+        by_id_no_name = {e.app_id: e for e in merged_without_name}
+        self.assertEqual(by_id_no_name["com.anthropic.claude"].host_name, "quickmote-host")
+
     def test_format_catalog_error_notice_en_and_pl(self) -> None:
         en_perm = app_core.format_catalog_error_notice(
             "Mac Studio", "unauthorized: missing apps capability", "en"

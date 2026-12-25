@@ -262,7 +262,13 @@ public enum CatalogResponseParser {
                 ? fallbackHostId
                 : rawHostId
             let rawHostName = entry.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedHostName = rawHostName.isEmpty ? fallbackHostName : rawHostName
+            let trimmedFallbackHostName = fallbackHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let useFallbackHostName = (rawHostName.isEmpty
+                || rawHostName.caseInsensitiveCompare("quickmote-host") == .orderedSame)
+                && !trimmedFallbackHostName.isEmpty
+            let resolvedHostName = useFallbackHostName
+                ? trimmedFallbackHostName
+                : (rawHostName.isEmpty ? fallbackHostName : rawHostName)
             let rawOs = entry.osKind.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedOs = rawOs.isEmpty ? fallbackOs : rawOs
 

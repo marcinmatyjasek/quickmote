@@ -3,6 +3,7 @@
 
 pub mod frame;
 pub mod linux;
+pub mod linux_isolated;
 pub mod macos;
 pub mod macos_matrix;
 pub mod matrix;
@@ -19,6 +20,11 @@ pub use frame::{
 pub use linux::{
     build_pipewire_gstreamer_plan, build_x11grab_ffmpeg_plan, select_linux_capture_strategy,
     CaptureCommandPlan, LinuxSessionContext,
+};
+pub use linux_isolated::{
+    build_x11_gst_pipeline_desc, parse_x11_encoded_control_line, IsolatedKioskConfig,
+    IsolatedKioskSession, X11EncodedCaptureSource, X11EncodedReady,
+    DEFAULT_ISOLATED_START_TIMEOUT_SECS, MIN_ISOLATED_KIOSK_DIMENSION, X11_ENCODED_BRIDGE_SCRIPT,
 };
 pub use macos::{
     encode_qmmc_frame, find_macos_app_window, parse_macos_capture_control_line,

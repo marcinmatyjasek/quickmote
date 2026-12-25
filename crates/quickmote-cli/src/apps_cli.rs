@@ -875,7 +875,7 @@ pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
     }
 }
 
-fn parse_desktop_exec_argv(exec: &str) -> Vec<String> {
+pub(crate) fn parse_desktop_exec_argv(exec: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;

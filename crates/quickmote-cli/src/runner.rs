@@ -15,10 +15,11 @@ use quickmote_capture::{
     default_restore_token_dir, find_macos_app_window, has_persisted_restore_token, CaptureError,
     CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
     DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource,
-    MacOsAppWindowTarget, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
-    MacOsScreenCaptureSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
-    SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
-    WaylandEncodedH264Source, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+    IsolatedKioskConfig, IsolatedKioskSession, MacOsAppWindowTarget, MacOsCaptureConfig,
+    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource, PortalCursorMode,
+    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
+    WaylandEncodedConfig, WaylandEncodedH264Source, WaylandPortalCaptureConfig,
+    WaylandPortalFrameSource, X11EncodedCaptureSource,
 };
 use quickmote_core::{
     default_config_dir, load_existing_identity, load_or_create_identity, ClipboardSyncEngine,
@@ -32,7 +33,7 @@ use quickmote_input::{
     KeyMappingMode, LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput,
     MacOsCgEventInjector, MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction,
     RegionColorDetector, RgbColor, WaylandInputBackendPreference, WaylandInputConfig,
-    WaylandRemoteDesktopInjector,
+    WaylandRemoteDesktopInjector, X11XTestConfig, X11XTestInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
@@ -5319,18 +5320,128 @@ pub async fn run_host_cli(
 }
 
 fn resolve_host_identity_for_apps(trust_store_dir: Option<&Path>) -> (String, String) {
-    if let Some(dir) = trust_store_dir {
-        if let Ok(Some(identity)) = load_existing_identity(dir) {
-            return (identity.device_id, identity.device_name);
-        }
-    }
-    let host_name = std::env::var("HOSTNAME")
+    let os_hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local-host".to_string());
+        .filter(|s| !s.is_empty());
+
+    if let Some(dir) = trust_store_dir {
+        if let Ok(Some(identity)) = load_existing_identity(dir) {
+            let name = if identity.device_name.eq_ignore_ascii_case("quickmote-host")
+                || identity.device_name.trim().is_empty()
+            {
+                os_hostname.unwrap_or(identity.device_name)
+            } else {
+                identity.device_name
+            };
+            return (identity.device_id, name);
+        }
+    }
+    let host_name = os_hostname.unwrap_or_else(|| "local-host".to_string());
     ("local".to_string(), host_name)
+}
+
+fn try_build_linux_isolated_app_pipeline(
+    config: &HostCliConfig,
+    entry: &quickmote_apps::catalog::AppEntry,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+) -> Result<PreparedHostPipeline, String> {
+    if !IsolatedKioskSession::is_available() {
+        return Err("Xvfb/weston isolated kiosk binaries are not installed".to_string());
+    }
+    let argv = crate::apps_cli::parse_desktop_exec_argv(&entry.launch_command);
+    let Some((program, args)) = argv.split_first() else {
+        return Err(format!(
+            "application `{}` has an empty Linux Exec entry",
+            sanitize_text(&entry.app_id)
+        ));
+    };
+
+    let raw_w = if client_prefs.preferred_width >= 640 {
+        client_prefs.preferred_width.clamp(640, 2560)
+    } else {
+        1280
+    };
+    let raw_h = if client_prefs.preferred_height >= 480 {
+        client_prefs.preferred_height.clamp(480, 1600)
+    } else {
+        800
+    };
+    let kiosk_w = (raw_w & !1).max(64);
+    let kiosk_h = (raw_h & !1).max(64);
+
+    let mut kiosk = IsolatedKioskSession::start(kiosk_w, kiosk_h).map_err(|e| e.to_string())?;
+    kiosk.spawn_app(program, args).map_err(|e| e.to_string())?;
+
+    let encoder_preference = match config.encoder {
+        EncoderChoice::Auto => DirectEncoderPreference::Auto,
+        EncoderChoice::Nvenc => DirectEncoderPreference::Nvenc,
+        EncoderChoice::VaApi => DirectEncoderPreference::VaApi,
+        EncoderChoice::X264 => DirectEncoderPreference::X264,
+        EncoderChoice::VideoToolbox | EncoderChoice::Fake => DirectEncoderPreference::Auto,
+    };
+    let initial_bitrate_kbps =
+        effective_host_bitrate_kbps(config, kiosk_w, kiosk_h, config.fps, Codec::Hevc);
+    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
+
+    let injector: Box<dyn InputInjector> = match config.input {
+        InputInjectorChoice::None => Box::new(NoopInputInjector::new()),
+        InputInjectorChoice::Fake => Box::new(FakeInputInjector::new()),
+        _ => Box::new(
+            X11XTestInjector::connect(X11XTestConfig::new(
+                kiosk.x11_display().to_string(),
+                kiosk_w,
+                kiosk_h,
+            ))
+            .map_err(|e| e.to_string())?,
+        ),
+    };
+
+    let kiosk_cfg = IsolatedKioskConfig {
+        width: kiosk_w,
+        height: kiosk_h,
+        fps: config.fps,
+        encoder_preference,
+        bitrate_kbps: initial_bitrate_kbps,
+        gop_size,
+        show_cursor: config.cursor == CursorModeChoice::Embedded,
+        max_frames,
+        start_timeout_secs: 15,
+    };
+
+    let source =
+        X11EncodedCaptureSource::connect_with_kiosk(kiosk_cfg, kiosk).map_err(|e| e.to_string())?;
+    let kind = source.encoder_kind();
+    let backend = direct_encoder_backend_kind(kind);
+    let actual_info = source.info();
+    let active_codec = match source.codec() {
+        DirectVideoCodec::H264 => Codec::H264,
+        DirectVideoCodec::Hevc => Codec::Hevc,
+    };
+    let video_params = VideoStreamParams {
+        width: actual_info.width,
+        height: actual_info.height,
+        fps: actual_info.fps.max(1),
+        encoder_backend: backend,
+        hardware_accelerated: kind.is_hardware(),
+    };
+    let host_offer = build_host_offer_for_config(config, false, active_codec);
+    let direct_bitrate = source.initial_bitrate_kbps().or(Some(initial_bitrate_kbps));
+
+    Ok(PreparedHostPipeline {
+        pipeline: HostPipelineChoice::DirectEncoded(Box::new(source)),
+        injector,
+        video_params,
+        host_offer,
+        pipeline_label: format!("isolated-kiosk:{}", kind.as_str()),
+        offer_touchpad: false,
+        active_codec,
+        initial_bitrate_kbps: direct_bitrate,
+        warnings: Vec::new(),
+    })
 }
 
 async fn send_apps_host_error(session: &mut HostVideoSession, msg: &str) {
@@ -5584,75 +5695,116 @@ async fn handle_live_apps_host_session(
                 return;
             }
 
-            if config.source != HostSourceChoice::Synthetic {
+            let isolated_linux_prepared = if cfg!(target_os = "linux")
+                && config.source != HostSourceChoice::Synthetic
+            {
                 if let Some(ref entry) = found_entry {
-                    if let Err(err) = crate::apps_cli::spawn_catalog_app_safely(entry) {
-                        send_apps_host_error(&mut session, &err).await;
+                    let cfg_iso = config.clone();
+                    let entry_iso = entry.clone();
+                    let prefs_iso = ctx.client_prefs;
+                    match tokio::task::spawn_blocking(move || {
+                        try_build_linux_isolated_app_pipeline(
+                            &cfg_iso, &entry_iso, max_frames, prefs_iso,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(prepared)) => Some(prepared),
+                        Ok(Err(reason)) => {
+                            eprintln!(
+                                "QUICKMOTE_HOST_EVENT apps_isolated_fallback reason={}",
+                                sanitize_text(&reason)
+                            );
+                            None
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "QUICKMOTE_HOST_EVENT apps_isolated_fallback reason=task_join_failed_{}",
+                                sanitize_text(&err.to_string())
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let prepared = if let Some(prepared) = isolated_linux_prepared {
+                prepared
+            } else {
+                if config.source != HostSourceChoice::Synthetic {
+                    if let Some(ref entry) = found_entry {
+                        if let Err(err) = crate::apps_cli::spawn_catalog_app_safely(entry) {
+                            send_apps_host_error(&mut session, &err).await;
+                            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                            return;
+                        }
+                    }
+                }
+
+                let resolved_macos_window =
+                    if cfg!(target_os = "macos") && config.source != HostSourceChoice::Synthetic {
+                        let queries: Vec<String> = found_entry
+                            .as_ref()
+                            .map(|entry| {
+                                let mut q = vec![entry.app_id.clone()];
+                                if !entry.name.is_empty() && entry.name != entry.app_id {
+                                    q.push(entry.name.clone());
+                                }
+                                q
+                            })
+                            .unwrap_or_else(|| vec![app_id.clone()]);
+                        tokio::task::spawn_blocking(move || {
+                            let deadline = Instant::now() + Duration::from_millis(3500);
+                            loop {
+                                for query in &queries {
+                                    if let Some(win) = find_macos_app_window(query, None) {
+                                        return Some(win);
+                                    }
+                                }
+                                if Instant::now() >= deadline {
+                                    return None;
+                                }
+                                std::thread::sleep(Duration::from_millis(150));
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                let cfg_clone = config.clone();
+                let client_prefs = ctx.client_prefs;
+                match tokio::task::spawn_blocking(move || {
+                    build_host_pipeline_for_session_with_window(
+                        &cfg_clone,
+                        max_frames,
+                        client_prefs,
+                        resolved_macos_window,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(err)) => {
+                        send_apps_host_error(&mut session, &err.to_string()).await;
                         eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
                         return;
                     }
-                }
-            }
-
-            let resolved_macos_window =
-                if cfg!(target_os = "macos") && config.source != HostSourceChoice::Synthetic {
-                    let queries: Vec<String> = found_entry
-                        .as_ref()
-                        .map(|entry| {
-                            let mut q = vec![entry.app_id.clone()];
-                            if !entry.name.is_empty() && entry.name != entry.app_id {
-                                q.push(entry.name.clone());
-                            }
-                            q
-                        })
-                        .unwrap_or_else(|| vec![app_id.clone()]);
-                    tokio::task::spawn_blocking(move || {
-                        let deadline = Instant::now() + Duration::from_millis(3500);
-                        loop {
-                            for query in &queries {
-                                if let Some(win) = find_macos_app_window(query, None) {
-                                    return Some(win);
-                                }
-                            }
-                            if Instant::now() >= deadline {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(150));
-                        }
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                } else {
-                    None
-                };
-
-            let cfg_clone = config.clone();
-            let client_prefs = ctx.client_prefs;
-            let prepared = match tokio::task::spawn_blocking(move || {
-                build_host_pipeline_for_session_with_window(
-                    &cfg_clone,
-                    max_frames,
-                    client_prefs,
-                    resolved_macos_window,
-                )
-            })
-            .await
-            {
-                Ok(Ok(prepared)) => prepared,
-                Ok(Err(err)) => {
-                    send_apps_host_error(&mut session, &err.to_string()).await;
-                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
-                    return;
-                }
-                Err(err) => {
-                    send_apps_host_error(
-                        &mut session,
-                        &format!("host capture/encoder setup task failed: {err}"),
-                    )
-                    .await;
-                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
-                    return;
+                    Err(err) => {
+                        send_apps_host_error(
+                            &mut session,
+                            &format!("host capture/encoder setup task failed: {err}"),
+                        )
+                        .await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                        return;
+                    }
                 }
             };
 
