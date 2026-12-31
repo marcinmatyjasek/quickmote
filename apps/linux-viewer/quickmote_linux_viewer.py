@@ -2,12 +2,13 @@
 """Native Linux GTK4 viewer for Quickmote (Milestone M5 / Phase 1).
 
 Reads decoded BGRA8 video frames (``QM2F``), compressed Annex-B H.264/HEVC
-Access Units (``QM2H``), telemetry snapshots (``QM2M``), and end-of-stream
-markers (``QM2E``) from ``stdin``, decodes ``QM2H`` in-process via GStreamer
-hardware decoders into NV12, renders frames via GTK4 ``Gdk.MemoryTextureBuilder``
-/ ``Gdk.MemoryTexture`` + ``Gtk.Picture``, and optionally captures pointer,
-scroll, touchpad, and keyboard events to ``stdout`` using async ``QM3P``/``QM3I``/``QM3T``
-framing with latest-wins pointer coalescing.
+Access Units (``QM2H``), compressed Opus audio packets (``QM2A``), telemetry
+snapshots (``QM2M``), and end-of-stream markers (``QM2E``) from ``stdin``,
+decodes ``QM2H`` in-process via GStreamer hardware decoders into NV12, plays
+``QM2A`` Opus audio via GStreamer, renders frames via GTK4
+``Gdk.MemoryTextureBuilder`` / ``Gdk.MemoryTexture`` + ``Gtk.Picture``, and
+optionally captures pointer, scroll, touchpad, and keyboard events to ``stdout``
+using async ``QM3P``/``QM3I``/``QM3T`` framing with latest-wins pointer coalescing.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Callable, Optional, Sequence, TextIO
+from typing import Any, BinaryIO, Callable, Optional, Sequence, TextIO, Union
 
 # Ensure sibling viewer_core.py is importable regardless of working directory.
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -36,6 +37,7 @@ from evdev_touchpad import (  # noqa: E402
     get_shared_touchpad_broker,
 )
 from viewer_core import (  # noqa: E402
+    AudioPacket,
     DecodedNv12Frame,
     DmabufPresentationPolicy,
     EncodedVideoFrame,
@@ -48,6 +50,7 @@ from viewer_core import (  # noqa: E402
     LatestFrameMailbox,
     LocalShortcutMatcher,
     Localization,
+    PIPE_AUDIO_CODEC_OPUS,
     PipeProtocolDecoder,
     PipeProtocolError,
     PresentationClockTracker,
@@ -62,6 +65,7 @@ from viewer_core import (  # noqa: E402
     ViewportState,
     WindowSurfaceIdentity,
     bgra_viewport_slice_bounds,
+    build_audio_playback_caps,
     format_diagnostics_overlay,
     format_touchpad_gesture_status,
     gdk_button_to_mouse_button,
@@ -1025,6 +1029,397 @@ class GstHardwareDecoder:
         return None
 
 
+_GST_QUEUE_LEAK_DOWNSTREAM = 2
+_GST_AUDIO_MAX_QUEUE_BUFFERS = 8
+_GST_AUDIO_MAX_QUEUE_TIME_NS = 120_000_000  # ~120 ms bounded playout buffer
+_GST_AUDIO_DEFAULT_SINKS: tuple[str, ...] = (
+    "autoaudiosink",
+    "pulsesink",
+    "pipewiresink",
+)
+
+
+def _set_gst_property_if_supported(
+    element: Any, prop_name: str, value: Any
+) -> bool:
+    """Sets a GStreamer element property when supported without raising."""
+    find_prop = getattr(element, "find_property", None)
+    if callable(find_prop) and find_prop(prop_name) is None:
+        return False
+    try:
+        element.set_property(prop_name, value)
+        return True
+    except Exception:
+        return False
+
+
+class GstAudioPlayer:
+    """Thread-safe in-process GStreamer Opus audio player for ``QM2A`` packets.
+
+    Lazily initializes its GStreamer pipeline on the first valid Opus ``AudioPacket``
+    so sessions without audio allocate zero audio resources. Safe to call ``push()``
+    from the stdin reader thread and ``set_muted()`` / ``stop()`` from the GTK main
+    thread. Gracefully degrades to a silent no-op (logging once to stderr) if
+    GStreamer, ``opusdec``, or audio output plugins are unavailable.
+    """
+
+    def __init__(
+        self,
+        *,
+        gst_module: Any = None,
+        sink_factory: Optional[Union[str, Callable[..., Any]]] = None,
+        err_stream: Optional[TextIO] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._gst = gst_module
+        self._gst_initialized = False
+        self._sink_factory = sink_factory
+        self._err_stream = err_stream
+        self._pipeline: Any = None
+        self._appsrc: Any = None
+        self._volume: Any = None
+        self._sink: Any = None
+        self._bus: Any = None
+        self._active_format: Optional[tuple[int, int]] = None
+        self._muted: bool = False
+        self._stopped: bool = False
+        self._disabled: bool = False
+        self._logged_failure: bool = False
+
+    @property
+    def is_muted(self) -> bool:
+        with self._lock:
+            return self._muted
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return (
+                self._pipeline is not None
+                and not self._stopped
+                and not self._disabled
+            )
+
+    @property
+    def active_format(self) -> Optional[tuple[int, int]]:
+        with self._lock:
+            return self._active_format
+
+    @property
+    def pipeline(self) -> Any:
+        with self._lock:
+            return self._pipeline
+
+    @property
+    def sink(self) -> Any:
+        with self._lock:
+            return self._sink
+
+    def set_muted(self, muted: bool) -> bool:
+        """Mutes or unmutes playback immediately, persisting across pipeline rebuilds."""
+        muted_bool = bool(muted)
+        with self._lock:
+            self._muted = muted_bool
+            if self._volume is not None:
+                _set_gst_property_if_supported(self._volume, "mute", muted_bool)
+            return self._muted
+
+    def _log_once_locked(self, message: str) -> None:
+        if self._logged_failure:
+            return
+        self._logged_failure = True
+        stream = sys.stderr if self._err_stream is None else self._err_stream
+        try:
+            stream.write(f"Quickmote audio disabled: {message}\n")
+            stream.flush()
+        except Exception:
+            pass
+
+    def _ensure_gst_locked(self) -> Any:
+        if self._gst is None:
+            import gi  # type: ignore[import-not-found]
+
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst  # type: ignore[import-not-found]
+
+            try:
+                gi.require_version("GstApp", "1.0")
+                from gi.repository import GstApp  # noqa: F401  # type: ignore[import-not-found]
+            except Exception:
+                pass
+
+            self._gst = Gst
+        if not self._gst_initialized:
+            self._gst.init(None)
+            self._gst_initialized = True
+        return self._gst
+
+    def _teardown_pipeline_locked(self, *, send_eos: bool) -> None:
+        appsrc = self._appsrc
+        pipeline = self._pipeline
+        self._pipeline = None
+        self._appsrc = None
+        self._volume = None
+        self._sink = None
+        self._bus = None
+        self._active_format = None
+        if send_eos and appsrc is not None:
+            try:
+                appsrc.emit("end-of-stream")
+            except Exception:
+                pass
+        if pipeline is not None and self._gst is not None:
+            try:
+                pipeline.set_state(self._gst.State.NULL)
+            except Exception:
+                pass
+
+    def _disable_locked(self, reason: str) -> None:
+        self._teardown_pipeline_locked(send_eos=False)
+        self._disabled = True
+        self._log_once_locked(reason)
+
+    def _poll_bus_error_locked(self) -> Optional[str]:
+        if self._bus is None or self._gst is None:
+            return None
+        try:
+            msg = self._bus.pop_filtered(self._gst.MessageType.ERROR)
+        except Exception:
+            return None
+        if msg is None:
+            return None
+        parse_error = getattr(msg, "parse_error", None)
+        if callable(parse_error):
+            try:
+                err, debug = parse_error()
+                return f"{err} ({debug})" if debug else str(err)
+            except Exception:
+                pass
+        return "GStreamer audio bus error"
+
+    def _make_custom_sink_locked(self, gst: Any) -> Any:
+        factory = self._sink_factory
+        if isinstance(factory, str):
+            return gst.ElementFactory.make(factory, "audiosink")
+        if callable(factory):
+            try:
+                return factory(gst)
+            except TypeError:
+                return factory()
+        return None
+
+    def _configure_sink_sync(self, sink: Any) -> None:
+        if _set_gst_property_if_supported(sink, "sync", False):
+            return
+        # autoaudiosink is a GstBin whose child sink is created dynamically.
+        connect = getattr(sink, "connect", None)
+        if callable(connect):
+            try:
+                connect(
+                    "element-added",
+                    lambda _bin, child: _set_gst_property_if_supported(
+                        child, "sync", False
+                    ),
+                )
+            except Exception:
+                pass
+
+    def _build_and_play_locked(
+        self,
+        gst: Any,
+        caps_str: str,
+        sink: Any,
+    ) -> bool:
+        pipeline = gst.Pipeline.new("quickmote-audio")
+        if pipeline is None:
+            return False
+
+        try:
+            appsrc = gst.ElementFactory.make("appsrc", "audiosrc")
+            queue = gst.ElementFactory.make("queue", "audioqueue")
+            opusdec = gst.ElementFactory.make("opusdec", "opusdec")
+            audioconvert = gst.ElementFactory.make("audioconvert", "audioconvert")
+            audioresample = gst.ElementFactory.make("audioresample", "audioresample")
+            volume = gst.ElementFactory.make("volume", "audiovol")
+            if not all(
+                (appsrc, queue, opusdec, audioconvert, audioresample, volume, sink)
+            ):
+                return False
+
+            caps = gst.Caps.from_string(caps_str)
+            appsrc.set_property("is-live", True)
+            appsrc.set_property("format", gst.Format.TIME)
+            appsrc.set_property("do-timestamp", True)
+            appsrc.set_property("caps", caps)
+
+            _set_gst_property_if_supported(
+                queue, "max-size-buffers", _GST_AUDIO_MAX_QUEUE_BUFFERS
+            )
+            _set_gst_property_if_supported(queue, "max-size-bytes", 0)
+            _set_gst_property_if_supported(
+                queue, "max-size-time", _GST_AUDIO_MAX_QUEUE_TIME_NS
+            )
+            _set_gst_property_if_supported(
+                queue, "leaky", _GST_QUEUE_LEAK_DOWNSTREAM
+            )
+
+            _set_gst_property_if_supported(opusdec, "plc", True)
+            _set_gst_property_if_supported(opusdec, "use-inband-fec", True)
+
+            _set_gst_property_if_supported(volume, "mute", self._muted)
+            self._configure_sink_sync(sink)
+
+            chain = [
+                appsrc,
+                queue,
+                opusdec,
+                audioconvert,
+                audioresample,
+                volume,
+                sink,
+            ]
+            for el in chain:
+                pipeline.add(el)
+            for prev_el, next_el in zip(chain, chain[1:]):
+                if not prev_el.link(next_el):
+                    pipeline.set_state(gst.State.NULL)
+                    return False
+
+            state_ret = pipeline.set_state(gst.State.PLAYING)
+            if state_ret == gst.StateChangeReturn.FAILURE:
+                pipeline.set_state(gst.State.NULL)
+                return False
+
+            bus = pipeline.get_bus()
+            if bus is not None:
+                try:
+                    err_msg = bus.pop_filtered(gst.MessageType.ERROR)
+                except Exception:
+                    err_msg = None
+                if err_msg is not None:
+                    pipeline.set_state(gst.State.NULL)
+                    return False
+
+            self._pipeline = pipeline
+            self._appsrc = appsrc
+            self._volume = volume
+            self._sink = sink
+            self._bus = bus
+            return True
+        except Exception:
+            try:
+                pipeline.set_state(gst.State.NULL)
+            except Exception:
+                pass
+            return False
+
+    def _start_pipeline_locked(
+        self, caps_str: str, fmt: tuple[int, int]
+    ) -> bool:
+        try:
+            gst = self._ensure_gst_locked()
+        except Exception as exc:
+            self._disable_locked(f"GStreamer unavailable ({exc})")
+            return False
+
+        required = (
+            "appsrc",
+            "queue",
+            "opusdec",
+            "audioconvert",
+            "audioresample",
+            "volume",
+        )
+        for name in required:
+            if gst.ElementFactory.find(name) is None:
+                self._disable_locked(f"missing required GStreamer plugin '{name}'")
+                return False
+
+        if self._sink_factory is not None:
+            try:
+                custom_sink = self._make_custom_sink_locked(gst)
+            except Exception as exc:
+                self._disable_locked(f"custom audio sink creation failed ({exc})")
+                return False
+            if custom_sink is not None and self._build_and_play_locked(
+                gst, caps_str, custom_sink
+            ):
+                self._active_format = fmt
+                return True
+            self._disable_locked("failed to start custom GStreamer audio sink")
+            return False
+
+        for sink_name in _GST_AUDIO_DEFAULT_SINKS:
+            if gst.ElementFactory.find(sink_name) is None:
+                continue
+            sink = gst.ElementFactory.make(sink_name, "audiosink")
+            if sink is None:
+                continue
+            if self._build_and_play_locked(gst, caps_str, sink):
+                self._active_format = fmt
+                return True
+
+        self._disable_locked(
+            "no working GStreamer audio sink available "
+            f"(tried {', '.join(_GST_AUDIO_DEFAULT_SINKS)})"
+        )
+        return False
+
+    def push(self, packet: AudioPacket) -> bool:
+        """Pushes one ``QM2A`` Opus audio packet to the GStreamer pipeline."""
+        if not isinstance(packet, AudioPacket):
+            return False
+        if packet.codec != PIPE_AUDIO_CODEC_OPUS or not packet.payload:
+            return False
+        try:
+            caps_str = build_audio_playback_caps(
+                packet.sample_rate_hz, packet.channels
+            )
+        except ValueError:
+            return False
+
+        fmt = (packet.sample_rate_hz, packet.channels)
+        with self._lock:
+            if self._stopped or self._disabled:
+                return False
+            if self._pipeline is None or self._active_format != fmt:
+                self._teardown_pipeline_locked(send_eos=False)
+                if not self._start_pipeline_locked(caps_str, fmt):
+                    return False
+
+            if self._appsrc is None or self._gst is None:
+                return False
+
+            bus_err = self._poll_bus_error_locked()
+            if bus_err is not None:
+                self._disable_locked(bus_err)
+                return False
+
+            try:
+                buf = self._gst.Buffer.new_wrapped(packet.payload)
+                flow = self._appsrc.emit("push-buffer", buf)
+            except Exception as exc:
+                self._disable_locked(f"failed to push audio buffer ({exc})")
+                return False
+
+            if flow != self._gst.FlowReturn.OK:
+                self._disable_locked(f"audio appsrc push-buffer failed ({flow})")
+                return False
+
+            bus_err = self._poll_bus_error_locked()
+            if bus_err is not None:
+                self._disable_locked(bus_err)
+                return False
+
+            return True
+
+    def stop(self) -> None:
+        """Idempotently tears down the audio pipeline and releases resources."""
+        with self._lock:
+            self._stopped = True
+            self._teardown_pipeline_locked(send_eos=True)
+
+
 def load_gtk_or_report(
     importer: Callable[[str], Any] = importlib.import_module,
     err_stream: TextIO = sys.stderr,
@@ -1087,6 +1482,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._view_mode_btn: Any = None
             self._zone_box: Any = None
             self._hud_btn: Any = None
+            self._mute_btn: Any = None
             self._capture_btn: Any = None
 
             self._identity = WindowSurfaceIdentity(
@@ -1119,10 +1515,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._nv12_color_states: dict[tuple[int, int, int, bool], Any] = {}
             self._gst_decoder: Optional[GstHardwareDecoder] = None
             self._gst_decoder_lock = threading.Lock()
+            self._audio_player = GstAudioPlayer()
             self._shutdown_requested = False
             self._viewport = ViewportState(mode=VIEW_MODE_FIT, pan_x=0.5)
             self._user_chose_view_mode = False
-            self._auto_view_mode_evaluated = False
+            # A wide app should open in full, without desktop edge panning.
+            self._auto_view_mode_evaluated = config.app_window
             self._pointer_widget_pos: Optional[tuple[float, float]] = None
             self._edge_pan_source_id: Optional[int] = None
             self._edge_pan_last_ts = 0.0
@@ -1136,6 +1534,13 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._last_pointer_ts_us = 0
             self._pending_pointer_norm: Optional[tuple[int, int]] = None
             self._pointer_flush_source_id: Optional[int] = None
+            self._app_resize_enabled = bool(
+                config.app_window and config.app_resize and config.enable_input
+            )
+            self._fitting_first_frame = False
+            self._last_observed_picture_size: Optional[tuple[int, int]] = None
+            self._last_app_resize_sent: Optional[tuple[int, int]] = None
+            self._app_resize_source_id: Optional[int] = None
             self._local_cursor_hidden = False
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
@@ -1165,6 +1570,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 with self._gst_decoder_lock:
                     self._shutdown_requested = True
                     decoder = self._gst_decoder
+                self._audio_player.stop()
                 if decoder is not None:
                     decoder.close()
                 if input_writer is not None:
@@ -1258,6 +1664,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             window.add_css_class("quickmote-window")
             window.connect("notify::is-active", self._on_window_active_changed)
             window.connect("notify::fullscreened", self._on_window_fullscreened_changed)
+            window.connect("notify::default-width", self._on_window_geometry_changed)
+            window.connect("notify::default-height", self._on_window_geometry_changed)
+            window.connect("notify::maximized", self._on_window_geometry_changed)
+            window.connect("map", self._on_window_mapped)
             window.connect("close-request", self._on_close_request)
             self._window = window
 
@@ -1344,6 +1754,92 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 )
                 reader.start()
 
+        def _fit_app_window(self, picture: Any, _clock: Any) -> bool:
+            window = self._window
+            if window is None or window.is_maximized() or window.is_fullscreen():
+                return False
+            width, height = picture.get_width(), picture.get_height()
+            if min(width, height, self._video_width, self._video_height) <= 0:
+                return True
+            # GTK's default size includes client-side decorations. Use the actual
+            # allocation so this works with different title bars, themes and scales.
+            outer_w, outer_h = window.get_default_size()
+            chrome_w, chrome_h = max(0, outer_w - width), max(0, outer_h - height)
+            monitor = window.get_display().get_monitor_at_surface(window.get_surface())
+            if monitor is not None:
+                geometry = monitor.get_geometry()
+                width = min(width, int(geometry.width * 0.95) - chrome_w)
+                # Portrait windows can be narrower than the header controls. Grow
+                # vertically where possible instead of leaving bars on both sides.
+                minimum = window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum - chrome_w
+                needed = round(minimum * self._video_height / self._video_width)
+                height = min(max(height, needed), int(geometry.height * 0.9) - chrome_h)
+            scale = min(max(1, width) / self._video_width, max(1, height) / self._video_height)
+            self._fitting_first_frame = True
+            try:
+                window.set_default_size(
+                    max(1, round(self._video_width * scale)) + chrome_w,
+                    max(1, round(self._video_height * scale)) + chrome_h,
+                )
+            finally:
+                self._fitting_first_frame = False
+            return False
+
+        def _on_window_mapped(self, window: Any) -> None:
+            if not self._app_resize_enabled:
+                return
+            surface = window.get_surface()
+            if surface is not None:
+                surface.connect("layout", self._on_surface_layout)
+
+        def _on_surface_layout(self, _surface: Any, _width: int, _height: int) -> None:
+            self._schedule_app_resize()
+
+        def _on_window_geometry_changed(self, *_args: Any) -> None:
+            self._schedule_app_resize()
+
+        def _stop_app_resize_timer(self) -> None:
+            if self._app_resize_source_id is not None:
+                GLib.source_remove(self._app_resize_source_id)
+                self._app_resize_source_id = None
+
+        def _schedule_app_resize(self) -> None:
+            if (
+                not self._app_resize_enabled
+                or self._fitting_first_frame
+                or self._rendered_frames <= 0
+                or self._picture is None
+            ):
+                return
+            w = int(self._picture.get_width())
+            h = int(self._picture.get_height())
+            if w < 64 or h < 64:
+                return
+            if self._last_observed_picture_size == (w, h):
+                return
+            self._last_observed_picture_size = (w, h)
+            self._stop_app_resize_timer()
+            self._app_resize_source_id = GLib.timeout_add(160, self._flush_app_resize)
+
+        def _flush_app_resize(self) -> bool:
+            self._app_resize_source_id = None
+            if (
+                not self._app_resize_enabled
+                or input_writer is None
+                or self._picture is None
+                or not self._reconnect.can_accept_input()
+            ):
+                return False
+            w = min(65535, max(64, int(self._picture.get_width())))
+            h = min(65535, max(64, int(self._picture.get_height())))
+            if self._last_app_resize_sent == (w, h):
+                return False
+            self._last_app_resize_sent = (w, h)
+            input_writer.write_packet(
+                InputPipeEncoder.encode_app_resize(w, h, monotonic_us())
+            )
+            return False
+
         def _session_header(self) -> Any:
             """Keep local controls outside the remote picture, including its top edge."""
             header = Gtk.HeaderBar()
@@ -1361,6 +1857,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._stream_status = Gtk.Label(
                 label=loc.waiting_for_video_stream, css_classes=["session-status"]
             )
+            if config.app_window:
+                from gi.repository import Pango
+                self._stream_status.set_ellipsize(Pango.EllipsizeMode.END)
             controls.append(self._stream_status)
             if config.enable_input:
                 self._capture_btn = Gtk.Button(
@@ -1371,6 +1870,14 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 )
                 self._capture_btn.connect("clicked", lambda _: self._toggle_keyboard_capture())
                 controls.append(self._capture_btn)
+            self._mute_btn = Gtk.Button(
+                icon_name="audio-volume-high-symbolic",
+                focusable=False,
+                tooltip_text=loc.mute_audio,
+                css_classes=["flat"],
+            )
+            self._mute_btn.connect("clicked", lambda _: self._toggle_audio_mute())
+            controls.append(self._mute_btn)
             self._hud_btn = Gtk.Button(
                 icon_name="power-profile-performance-symbolic",
                 focusable=False,
@@ -1571,6 +2078,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 while True:
                     packet = PipeProtocolDecoder.read_next_packet(stream)
                     if packet is None or isinstance(packet, EndOfStream):
+                        self._audio_player.stop()
                         mailbox.mark_ended()
                         self._schedule_drain()
                         return
@@ -1590,13 +2098,17 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                         decoded = gst_decoder.decode(packet)
                         if decoded is not None:
                             self._enqueue_decoded_frame(decoded)
+                    elif isinstance(packet, AudioPacket):
+                        self._audio_player.push(packet)
                     elif isinstance(packet, TelemetrySnapshot):
                         mailbox.put_telemetry(packet)
                         self._schedule_drain()
             except (PipeProtocolError, OSError) as exc:
+                self._audio_player.stop()
                 mailbox.mark_error(str(exc))
                 self._schedule_drain()
             finally:
+                self._audio_player.stop()
                 if gst_decoder is not None:
                     gst_decoder.close()
 
@@ -1707,6 +2219,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._last_frame = frame
                 self._last_frame_gbytes = resolve_frame_glib_bytes(frame, GLib)
                 self._rendered_frames += 1
+                if config.app_window and self._rendered_frames == 1:
+                    # The first frame can precede allocation of the header and borders.
+                    self._picture.add_tick_callback(self._fit_app_window)
 
                 if not self._auto_view_mode_evaluated and not self._user_chose_view_mode:
                     view_w = float(self._picture.get_width())
@@ -1779,12 +2294,6 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             tr = self._reconnect.on_disconnect(reason=reason)
             if tr.emit_release_all:
                 self._emit_release_all()
-            if kind in ("host_locked", "revoked"):
-                # Redact stale screen contents immediately on host lock or access revocation.
-                self._last_frame = None
-                self._last_frame_gbytes = None
-                if self._picture is not None:
-                    self._picture.set_paintable(None)
             if self._picture is not None:
                 self._picture.set_opacity(tr.brightness)
             if self._status_label is not None:
@@ -1815,6 +2324,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 msg = loc.reconnect_cancelled_notice
             if tr.emit_release_all:
                 self._emit_release_all()
+            self._audio_player.stop()
             if kind in ("host_locked", "revoked"):
                 # Redact stale screen contents immediately on host lock or access revocation.
                 self._last_frame = None
@@ -1894,13 +2404,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._render_current_frame()
             if input_writer is not None:
                 mapped = self._map_picture_coords(px, py)
-                if mapped is not None and mapped != self._last_pointer_norm:
-                    now_us = monotonic_us()
-                    self._last_pointer_norm = mapped
-                    self._last_pointer_ts_us = now_us
-                    input_writer.write_packet(
-                        InputPipeEncoder.encode_pointer(mapped[0], mapped[1], now_us)
-                    )
+                if mapped is not None:
+                    self._send_pointer_norm(mapped)
             return True
 
         def _get_blank_cursor(self) -> Any:
@@ -1985,6 +2490,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
         def _send_pointer_norm(self, mapped: tuple[int, int]) -> None:
             if input_writer is None or mapped == self._last_pointer_norm:
+                # A -> B -> A within the rate limit must not flush B later.
+                self._pending_pointer_norm = None
                 return
             now_us = monotonic_us()
             if (now_us - self._last_pointer_ts_us) < POINTER_MIN_INTERVAL_US:
@@ -2055,6 +2562,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
         def _on_pointer_leave(self, _ctrl: Any) -> None:
             self._pointer_widget_pos = None
+            self._stop_pointer_flush_timer()
+            self._last_pointer_norm = None
             self._stop_edge_pan_timer()
             self._update_local_cursor()
             self._sync_evdev_touchpad()
@@ -2080,6 +2589,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             mapped = self._map_picture_coords(x, y)
             if mapped is None:
                 return
+            self._stop_pointer_flush_timer()
             now_us = monotonic_us()
             self._last_pointer_norm = mapped
             self._last_pointer_ts_us = now_us
@@ -2361,9 +2871,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                         loc.exit_fullscreen if is_fs else loc.fullscreen
                     )
             self._sync_evdev_touchpad()
+            self._schedule_app_resize()
 
         def _on_close_request(self, _window: Any) -> bool:
+            self._stop_app_resize_timer()
             self._gesture_group = None
+            self._audio_player.stop()
             if self._touchpad_registered:
                 self._touchpad_broker.unregister_window(self._identity.window_id)
                 self._touchpad_registered = False
@@ -2402,6 +2915,21 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     self._fullscreen_btn.set_label(loc.exit_fullscreen)
             self._sync_evdev_touchpad()
 
+        def _toggle_audio_mute(self) -> None:
+            muted = self._audio_player.set_muted(not self._audio_player.is_muted)
+            if self._mute_btn is not None:
+                self._mute_btn.set_icon_name(
+                    "audio-volume-muted-symbolic"
+                    if muted
+                    else "audio-volume-high-symbolic"
+                )
+                self._mute_btn.set_css_classes(
+                    ["flat", "active"] if muted else ["flat"]
+                )
+                self._mute_btn.set_tooltip_text(
+                    loc.unmute_audio if muted else loc.mute_audio
+                )
+
         def _toggle_diagnostics(self) -> None:
             self._hud_visible = not self._hud_visible
             if self._hud_revealer is not None:
@@ -2434,6 +2962,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._refresh_hud()
 
         def _disconnect(self) -> None:
+            self._audio_player.stop()
             self._emit_release_all()
             self._app.quit()
 

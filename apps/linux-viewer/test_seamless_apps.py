@@ -255,7 +255,8 @@ class TestPermissionPresetsAndCapabilities(unittest.TestCase):
             os_kind="linux",
             desktop_environment="gnome-wayland",
         )
-        self.assertFalse(gnome_cap.supports_virtual_app_windows)
+        self.assertTrue(gnome_cap.supports_virtual_app_windows)
+        self.assertTrue(gnome_cap.supports_window_isolation)
         self.assertIn("gnome_wayland_physical_windows", gnome_cap.limitation_codes)
         gnome_en = " ".join(gnome_cap.localized_notices("en"))
         gnome_pl = " ".join(gnome_cap.localized_notices("pl"))
@@ -595,6 +596,28 @@ class TestAppSettingsSeamlessExtensionsAndCliBuilder(unittest.TestCase):
         self.assertEqual(by_id_no_name["com.anthropic.claude"].host_name, "quickmote-host")
 
     def test_format_catalog_error_notice_en_and_pl(self) -> None:
+        for error in (
+            "Could not start the isolated Linux app session.",
+            "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            "The Linux app executable could not be found on the host. The desktop was not shared.",
+            "Could not locate the macOS app window.",
+        ):
+            self.assertIn("desktop was not shared", app_core.format_catalog_error_notice("Host", error, "en"))
+            self.assertIn("Pulpit nie został udostępniony", app_core.format_catalog_error_notice("Host", error, "pl"))
+        exited_en = app_core.format_catalog_error_notice(
+            "Host",
+            "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            "en",
+        )
+        exited_pl = app_core.format_catalog_error_notice(
+            "Host",
+            "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            "pl",
+        )
+        self.assertNotIn("Xvfb", exited_en)
+        self.assertNotIn("Xvfb", exited_pl)
+        self.assertIn("closed before opening a window", exited_en)
+        self.assertIn("zamknęła się przed otwarciem okna", exited_pl)
         en_perm = app_core.format_catalog_error_notice(
             "Mac Studio", "unauthorized: missing apps capability", "en"
         )
@@ -764,6 +787,7 @@ class TestReconnectOverlayGameModeAndPresentation(unittest.TestCase):
                 "pl",
                 "--enable-input",
                 "--app-window",
+                "--app-resize",
                 "--window-id",
                 "win-7",
                 "--device-badge",
@@ -772,9 +796,19 @@ class TestReconnectOverlayGameModeAndPresentation(unittest.TestCase):
             ]
         )
         self.assertTrue(cfg.app_window)
+        self.assertTrue(cfg.app_resize)
         self.assertEqual(cfg.window_id, "win-7")
         self.assertEqual(cfg.device_badge, "Mac Studio")
         self.assertTrue(cfg.game_mode)
+
+        pkt = viewer_core.InputPipeEncoder.encode_app_resize(1440, 900, 123456)
+        self.assertTrue(pkt.startswith(b"QM3I"))
+        payload_len = int.from_bytes(pkt[4:8], "big")
+        parsed_resize = json.loads(pkt[8 : 8 + payload_len].decode("utf-8"))
+        self.assertEqual(
+            parsed_resize,
+            {"kind": "app_resize", "width": 1440, "height": 900, "client_ts_us": 123456},
+        )
 
         en = viewer_core.Localization.for_language("en")
         pl = viewer_core.Localization.for_language("pl")
@@ -790,6 +824,8 @@ class TestReconnectOverlayGameModeAndPresentation(unittest.TestCase):
             "compact_controls_tooltip",
             "capability_gnome_wayland_notice",
             "capability_macos_notice",
+            "mute_audio",
+            "unmute_audio",
         ):
             en_val = getattr(en, attr)
             pl_val = getattr(pl, attr)
@@ -919,6 +955,436 @@ class TestZeroGtkImportsPreserved(unittest.TestCase):
         self.assertIn("if config.app_window:", drain_body)
         self.assertIn('"reconnect" in status_lower', drain_body)
         self.assertIn("self._app.quit()", drain_body)
+
+
+class TestPipeProtocolAudioFraming(unittest.TestCase):
+    """Verify QM2A audio packets parse cleanly without desyncing video/telemetry/EOS streams."""
+
+    @staticmethod
+    def _make_qm2a(
+        sequence: int,
+        sample_rate_hz: int,
+        channels: int,
+        codec: int,
+        payload: bytes,
+    ) -> bytes:
+        import struct
+
+        return (
+            viewer_core.PIPE_MAGIC_AUDIO
+            + struct.pack("!IQIBBH", len(payload), sequence, sample_rate_hz, channels, codec, 0)
+            + payload
+        )
+
+    @staticmethod
+    def _make_qm2h(sequence: int, width: int, height: int, au: bytes) -> bytes:
+        import struct
+
+        payload_len = viewer_core.PIPE_H264_SUBHEADER_BYTES + len(au)
+        return (
+            viewer_core.PIPE_MAGIC_H264
+            + struct.pack("!IQIIIQQ", payload_len, sequence, width, height, 1, 100, 200)
+            + au
+        )
+
+    def test_qm2a_parses_incrementally_and_in_stream_without_desync(self) -> None:
+        import io
+        import struct
+
+        opus_a = b"\xfc\x01\x02\x03\x04\x05"
+        opus_b = b"\xfc\xaa\xbb\xcc"
+        au = b"\x00\x00\x00\x01\x65\x88"
+
+        wire = (
+            self._make_qm2a(1, 48_000, 2, viewer_core.PIPE_AUDIO_CODEC_OPUS, opus_a)
+            + self._make_qm2h(10, 1280, 720, au)
+            + self._make_qm2a(2, 48_000, 2, viewer_core.PIPE_AUDIO_CODEC_OPUS, opus_b)
+            + viewer_core.PIPE_MAGIC_END_OF_STREAM
+            + struct.pack("!I", 0)
+        )
+
+        # 1. Incremental byte-by-byte decoding via push()
+        dec = viewer_core.PipeProtocolDecoder()
+        packets = []
+        for idx in range(len(wire)):
+            packets.extend(dec.push(wire[idx : idx + 1]))
+        self.assertFalse(dec.has_pending_bytes())
+        self.assertEqual(len(packets), 4)
+        self.assertEqual(
+            packets[0],
+            viewer_core.AudioPacket(
+                sequence=1,
+                sample_rate_hz=48_000,
+                channels=2,
+                codec=viewer_core.PIPE_AUDIO_CODEC_OPUS,
+                payload=opus_a,
+            ),
+        )
+        self.assertEqual(packets[0].kind, "audio")
+        self.assertIsInstance(packets[1], viewer_core.EncodedVideoFrame)
+        self.assertEqual(packets[1].sequence, 10)
+        self.assertEqual(packets[1].payload, au)
+        self.assertEqual(
+            packets[2],
+            viewer_core.AudioPacket(
+                sequence=2,
+                sample_rate_hz=48_000,
+                channels=2,
+                codec=viewer_core.PIPE_AUDIO_CODEC_OPUS,
+                payload=opus_b,
+            ),
+        )
+        self.assertIsInstance(packets[3], viewer_core.EndOfStream)
+
+        # 2. Stream decoding via read_next_packet()
+        stream = io.BytesIO(wire)
+        stream_packets = []
+        while True:
+            pkt = viewer_core.PipeProtocolDecoder.read_next_packet(stream)
+            if pkt is None:
+                break
+            stream_packets.append(pkt)
+        self.assertEqual(stream_packets, packets)
+
+    def test_qm2a_rejects_empty_oversized_invalid_header_and_truncated(self) -> None:
+        import io
+        import struct
+
+        with self.assertRaises(viewer_core.PipeProtocolError):
+            viewer_core.PipeProtocolDecoder().push(
+                viewer_core.PIPE_MAGIC_AUDIO + struct.pack("!I", 0)
+            )
+        with self.assertRaises(viewer_core.PipeProtocolError):
+            viewer_core.PipeProtocolDecoder().push(
+                viewer_core.PIPE_MAGIC_AUDIO
+                + struct.pack("!I", viewer_core.PIPE_MAX_AUDIO_PAYLOAD_BYTES + 1)
+            )
+        with self.assertRaises(viewer_core.PipeProtocolError):
+            viewer_core.PipeProtocolDecoder().push(
+                self._make_qm2a(1, 0, 2, 1, b"\xfc\x01")
+            )
+        with self.assertRaises(viewer_core.PipeProtocolError):
+            viewer_core.PipeProtocolDecoder().push(
+                self._make_qm2a(1, 48_000, 0, 1, b"\xfc\x01")
+            )
+        truncated = self._make_qm2a(1, 48_000, 2, 1, b"\xfc\x01\x02\x03")[:-2]
+        with self.assertRaises(viewer_core.PipeProtocolError):
+            viewer_core.PipeProtocolDecoder.read_next_packet(io.BytesIO(truncated))
+
+    def test_viewer_wires_audio_player_and_header_mute_toggle(self) -> None:
+        base = Path(__file__).resolve().parent
+        viewer_src = (base / "quickmote_linux_viewer.py").read_text(encoding="utf-8")
+
+        # GstAudioPlayer class and reader loop integration
+        self.assertIn("class GstAudioPlayer:", viewer_src)
+        reader_start = viewer_src.index("def _stdin_reader_loop")
+        reader_end = viewer_src.index("def _present", reader_start)
+        reader_body = viewer_src[reader_start:reader_end]
+        self.assertIn("isinstance(packet, AudioPacket)", reader_body)
+        self.assertIn("self._audio_player.push(packet)", reader_body)
+        self.assertIn("self._audio_player.stop()", reader_body)
+
+        # Session header Mute/Unmute toggle button with symbolic icons, localized tooltip, and active CSS class
+        header_start = viewer_src.index("def _session_header")
+        header_end = viewer_src.index("def _attach_controllers", header_start)
+        header_body = viewer_src[header_start:header_end]
+        self.assertIn("self._mute_btn", header_body)
+        self.assertIn("audio-volume-high-symbolic", header_body)
+        self.assertIn("loc.mute_audio", header_body)
+        self.assertIn("_toggle_audio_mute", header_body)
+
+        toggle_start = viewer_src.index("def _toggle_audio_mute")
+        toggle_end = viewer_src.index("def _toggle_diagnostics", toggle_start)
+        toggle_body = viewer_src[toggle_start:toggle_end]
+        self.assertIn("audio-volume-muted-symbolic", toggle_body)
+        self.assertIn("audio-volume-high-symbolic", toggle_body)
+        self.assertIn("loc.unmute_audio", toggle_body)
+        self.assertIn("loc.mute_audio", toggle_body)
+        self.assertIn('"active"', toggle_body)
+
+        # Window close teardown stops audio player cleanly
+        close_start = viewer_src.index("def _on_close_request")
+        close_end = viewer_src.index("def _toggle_view_mode", close_start)
+        self.assertIn("self._audio_player.stop()", viewer_src[close_start:close_end])
+
+
+class TestSavedWorkspacesAndAppBadges(unittest.TestCase):
+    """SavedWorkspace persistence, CRUD helpers, target partitioning, app badges, and EN/PL l10n."""
+
+    def test_saved_workspace_persistence_round_trip_and_backward_compatibility(self) -> None:
+        # 1. Legacy settings.json without "workspaces" loads cleanly with empty tuple
+        legacy = app_core.AppSettings.from_dict(
+            {"lang": "pl", "host_port": 4433, "pinned_apps": ["h1::code"]}
+        )
+        self.assertEqual(legacy.workspaces, ())
+
+        # 2. Malformed "workspaces" field or invalid entries degrade gracefully without crashing
+        corrupt_ws = app_core.AppSettings.from_dict(
+            {
+                "workspaces": [
+                    {"workspace_id": "ws-ok", "name": "Coding", "targets": [
+                        {
+                            "host_device_id": "h1",
+                            "app_id": "com.visualstudio.code",
+                            "app_name": "VS Code",
+                            "host_name": "Ubuntu",
+                            "os_kind": "linux",
+                        },
+                        # Duplicate target key must be deduplicated
+                        {
+                            "host_device_id": "h1",
+                            "app_id": "com.visualstudio.code",
+                            "app_name": "VS Code",
+                            "host_name": "Ubuntu",
+                            "os_kind": "linux",
+                        },
+                    ]},
+                    {"workspace_id": "", "name": "Broken"},
+                    "not-an-object",
+                ]
+            }
+        )
+        self.assertEqual(len(corrupt_ws.workspaces), 1)
+        self.assertEqual(corrupt_ws.workspaces[0].workspace_id, "ws-ok")
+        self.assertEqual(len(corrupt_ws.workspaces[0].targets), 1)
+
+        # 3. Also accepts legacy/macOS display_name fallback in WorkspaceTarget.from_dict
+        legacy_target = app_core.WorkspaceTarget.from_dict(
+            {
+                "host_device_id": "h-mac",
+                "app_id": "com.apple.Terminal",
+                "display_name": "Terminal",
+                "host_name": "Mac Studio",
+                "os_kind": "MACOS",
+            }
+        )
+        self.assertEqual(legacy_target.app_name, "Terminal")
+        self.assertEqual(legacy_target.os_kind, "macos")
+
+        # 4. Full AppSettings JSON save/load round-trip with 0600 permissions & portable no-write
+        t_code = app_core.WorkspaceTarget(
+            host_device_id="h-linux",
+            app_id="com.visualstudio.code",
+            app_name="VS Code",
+            host_name="Ubuntu Box",
+            os_kind="linux",
+        )
+        t_safari = app_core.WorkspaceTarget(
+            host_device_id="h-mac",
+            app_id="com.apple.Safari",
+            app_name="Safari",
+            host_name="Mac Studio",
+            os_kind="macos",
+        )
+        ws_dev = app_core.SavedWorkspace(
+            workspace_id="ws-dev",
+            name="Daily Dev",
+            targets=(t_code, t_safari),
+        )
+        self.assertEqual(app_core.SavedWorkspace.from_dict(ws_dev.to_dict()), ws_dev)
+        self.assertEqual(ws_dev.host_device_ids(), ("h-linux", "h-mac"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = app_core.AppSettings(lang="pl", workspaces=(ws_dev,))
+            saved = app_core.save_settings(cfg, config_dir=tmp)
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(stat.S_IMODE(os.stat(saved).st_mode), 0o600)
+            reloaded = app_core.load_settings(config_dir=tmp)
+            self.assertEqual(reloaded.workspaces, (ws_dev,))
+
+    def test_workspace_crud_helpers_upsert_delete_toggle_and_partition(self) -> None:
+        t1 = app_core.WorkspaceTarget("h1", "org.mozilla.firefox", "Firefox", "Ubuntu", "linux")
+        t2 = app_core.WorkspaceTarget("h1", "org.gnome.Terminal", "Terminal", "Ubuntu", "linux")
+        t3 = app_core.WorkspaceTarget("h2", "com.apple.Safari", "Safari", "Mac Studio", "macos")
+
+        ws1 = app_core.SavedWorkspace("ws-1", "Web", (t1,))
+        ws2 = app_core.SavedWorkspace("ws-2", "Ops", (t2,))
+
+        # Upsert insert
+        items = app_core.upsert_workspace((), ws1)
+        items = app_core.upsert_workspace(items, ws2)
+        self.assertEqual([w.workspace_id for w in items], ["ws-1", "ws-2"])
+
+        # Upsert update preserves position and trims whitespace
+        ws1_updated = app_core.SavedWorkspace("ws-1", "  Web & Research  ", (t1, t3, t1))
+        items = app_core.upsert_workspace(items, ws1_updated)
+        self.assertEqual([w.workspace_id for w in items], ["ws-1", "ws-2"])
+        self.assertEqual(items[0].name, "Web & Research")
+        self.assertEqual(items[0].targets, (t1, t3))
+
+        # Reject empty workspace name
+        with self.assertRaises(app_core.AppCoreError):
+            app_core.upsert_workspace(items, app_core.SavedWorkspace("ws-bad", "   ", (t1,)))
+
+        # workspaces_for_app lookup
+        self.assertEqual(
+            [w.workspace_id for w in app_core.workspaces_for_app(items, "h1", "org.mozilla.firefox")],
+            ["ws-1"],
+        )
+
+        # Toggle adds target when absent and removes when present without touching siblings
+        items = app_core.toggle_app_in_workspace(items, "ws-2", t1)
+        self.assertTrue(items[1].contains_app("h1", "org.mozilla.firefox"))
+        self.assertEqual(
+            [w.workspace_id for w in app_core.workspaces_for_app(items, "h1", "org.mozilla.firefox")],
+            ["ws-1", "ws-2"],
+        )
+        items = app_core.toggle_app_in_workspace(items, "ws-2", t1)
+        self.assertFalse(items[1].contains_app("h1", "org.mozilla.firefox"))
+        self.assertEqual(items[0].targets, (t1, t3))
+
+        # Partition launchable vs unavailable targets (online host vs offline host vs unauthorized)
+        devices = [
+            app_core.DeviceEntry("h1", "Ubuntu", "100.64.0.1:4433", True, True, True, "direct", "view,control", True, False),
+            app_core.DeviceEntry("h2", "Mac Studio", "100.64.0.2:4433", True, False, False, "offline", "view,control", False, False),
+        ]
+        catalog = [
+            app_core.CatalogAppEntry("org.mozilla.firefox", "Firefox", "h1", "Ubuntu", "linux", running=True),
+            app_core.CatalogAppEntry("org.gnome.Terminal", "Terminal", "h1", "Ubuntu", "linux", launch_policy="denied"),
+        ]
+        ws_mixed = app_core.SavedWorkspace("ws-mix", "Mixed", (t1, t2, t3))
+        launchable, unavailable = app_core.partition_workspace_targets(ws_mixed, devices, catalog)
+        self.assertEqual([e.app_id for e in launchable], ["org.mozilla.firefox"])
+        self.assertEqual([t.app_id for t in unavailable], ["org.gnome.Terminal", "com.apple.Safari"])
+
+        # Delete removes matching workspace cleanly
+        remaining = app_core.delete_workspace(items, "ws-1")
+        self.assertEqual([w.workspace_id for w in remaining], ["ws-2"])
+        self.assertEqual(app_core.delete_workspace(remaining, "non-existent"), remaining)
+
+    def test_app_badge_label_and_icon_categories_and_monogram_fallback(self) -> None:
+        cases = (
+            ("Firefox", "org.mozilla.firefox", "FI", "web-browser-symbolic", "qm-badge-browser"),
+            ("Google Chrome", "com.google.Chrome", "GC", "web-browser-symbolic", "qm-badge-browser"),
+            ("Terminal", "org.gnome.Terminal", "TE", "utilities-terminal-symbolic", "qm-badge-terminal"),
+            ("VS Code", "com.visualstudio.code", "VC", "accessories-text-editor-symbolic", "qm-badge-editor"),
+            ("App Center", "snap-store_ubuntu-software", "AC", "system-software-install-symbolic", "qm-badge-store"),
+            ("Files", "org.gnome.Nautilus", "FI", "system-file-manager-symbolic", "qm-badge-files"),
+            ("Calculator", "org.gnome.Calculator", "CA", "accessories-calculator-symbolic", "qm-badge-calc"),
+            ("LibreOffice Calc", "libreoffice-calc", "LC", "x-office-document-symbolic", "qm-badge-docs"),
+            ("Slack", "com.slack.Slack", "SL", "mail-unread-symbolic", "qm-badge-comms"),
+            ("GIMP", "org.gimp.GIMP", "GI", "applications-graphics-symbolic", "qm-badge-graphics"),
+            ("VLC Media Player", "org.videolan.VLC", "VM", "applications-multimedia-symbolic", "qm-badge-media"),
+            ("Settings", "org.gnome.Settings", "SE", "preferences-system-symbolic", "qm-badge-system"),
+            ("Steam", "com.valvesoftware.Steam", "ST", "applications-games-symbolic", "qm-badge-games"),
+            ("Acme Studio", "com.acme.tool", "AS", "application-x-executable-symbolic", "qm-badge-neutral"),
+            ("", "com.example.zeta", "ZE", "application-x-executable-symbolic", "qm-badge-neutral"),
+            ("X", "", "X", "application-x-executable-symbolic", "qm-badge-neutral"),
+        )
+        for name, app_id, exp_label, exp_icon, exp_accent in cases:
+            with self.subTest(name=name, app_id=app_id):
+                spec = app_core.app_badge_label_and_icon(name, app_id)
+                label, icon_name, accent_class = spec
+                self.assertEqual(label, exp_label)
+                self.assertEqual(icon_name, exp_icon)
+                self.assertEqual(accent_class, exp_accent)
+                self.assertTrue(icon_name.endswith("-symbolic"))
+
+    def test_workspace_localization_en_and_pl_keys_complete(self) -> None:
+        en = app_core.AppLocalization.for_language("en")
+        pl = app_core.AppLocalization.for_language("pl")
+        self.assertEqual(set(en.strings.keys()), set(pl.strings.keys()))
+
+        required_distinct = (
+            "tab_workspaces",
+            "workspace_new",
+            "workspace_edit",
+            "workspace_delete",
+            "workspace_open",
+            "workspace_empty_title",
+            "workspace_empty_subtitle",
+            "workspace_name_label",
+            "workspace_name_placeholder",
+            "workspace_select_apps",
+            "workspace_search_apps_placeholder",
+            "workspace_add_to",
+            "workspace_new_with_app",
+            "workspace_incomplete_warning",
+            "workspace_save",
+            "workspace_cancel",
+            "workspace_dialog_new_title",
+            "workspace_dialog_edit_title",
+            "workspace_offline_targets_header",
+            "workspace_no_apps_available",
+            "workspace_err_name_required",
+            "workspace_err_no_apps",
+            "workspace_confirm_delete_title",
+            "workspace_confirm_delete_body",
+            "workspace_opening",
+            "workspace_nothing_launchable",
+            "workspace_app_count_one",
+            "workspace_app_count_many",
+            "workspace_saved_status",
+            "apps_more_actions",
+            "apps_clear_filters",
+        )
+        for key in required_distinct:
+            en_val = en.strings[key]
+            pl_val = pl.strings[key]
+            self.assertTrue(en_val.strip(), f"Empty EN workspace key {key}")
+            self.assertTrue(pl_val.strip(), f"Empty PL workspace key {key}")
+            self.assertNotEqual(en_val, pl_val, f"Expected localized PL copy for {key}")
+
+    def test_gtk_app_wires_workspaces_and_no_duplicate_pin_in_secondary_menu(self) -> None:
+        base = Path(__file__).resolve().parent
+        app_src = (base / "quickmote_linux_app.py").read_text(encoding="utf-8")
+        # Verify Workspaces tab & editor dialog are wired
+        self.assertIn('self._stack.add_named(self._build_workspaces_page(), "workspaces")', app_src)
+        self.assertIn('("workspaces", "view-dual-symbolic")', app_src)
+        self.assertIn("def _open_workspace_editor_dialog(", app_src)
+
+        # Verify secondary menu contains Add to Workspace + New Workspace + Hide/Unhide, NOT Pin
+        menu_start = app_src.index("def _make_app_secondary_menu(")
+        menu_end = app_src.index("def _make_catalog_app_card(", menu_start)
+        menu_body = app_src[menu_start:menu_end]
+        self.assertIn("workspace_add_to", menu_body)
+        self.assertIn("workspace_new_with_app", menu_body)
+        self.assertIn("_toggle_catalog_hidden", menu_body)
+        self.assertNotIn("_toggle_catalog_pin", menu_body)
+        self.assertNotIn("btn_pin_app", menu_body)
+        self.assertNotIn("btn_unpin_app", menu_body)
+
+    def test_gtk_app_wires_process_supervision_and_shutdown_cleanup(self) -> None:
+        base = Path(__file__).resolve().parent
+        app_src = (base / "quickmote_linux_app.py").read_text(encoding="utf-8")
+
+        # Short CLI calls use ManagedProcessTracker.run_with_timeout + build_child_env
+        run_cli_start = app_src.index("def _run_cli_async(")
+        run_cli_end = app_src.index("def _handle_async_success(", run_cli_start)
+        run_cli_body = app_src[run_cli_start:run_cli_end]
+        self.assertIn("self._process_tracker.run_with_timeout(", run_cli_body)
+        self.assertIn("env=build_child_env()", run_cli_body)
+        self.assertNotIn("subprocess.run(", run_cli_body)
+
+        # Viewer env & host spawn inject QUICKMOTE_PARENT_PID via build_child_env
+        viewer_env_start = app_src.index("def _viewer_environment(")
+        viewer_env_end = app_src.index("def _detect_preferred_display_size(", viewer_env_start)
+        self.assertIn("build_child_env(", app_src[viewer_env_start:viewer_env_end])
+
+        host_start = app_src.index("def _start_host_process(")
+        host_end = app_src.index("def _on_host_start_failed(", host_start)
+        self.assertIn("env=build_child_env()", app_src[host_start:host_end])
+
+        # Seamless app launches are tracked for clean teardown on shutdown
+        launch_start = app_src.index("def _launch_catalog_app(")
+        launch_end = app_src.index("def _render_apps_catalog(", launch_start)
+        self.assertIn("self._active_app_sessions.add(proc)", app_src[launch_start:launch_end])
+        self.assertIn("self._active_app_sessions.discard(proc)", app_src[launch_start:launch_end])
+
+        # Stop host, disconnect, shutdown, atexit, and SIGINT/SIGTERM use graceful termination
+        self.assertIn("atexit.register(", app_src)
+        self.assertIn("signal.SIGINT", app_src)
+        self.assertIn("signal.SIGTERM", app_src)
+
+        shutdown_start = app_src.index("def _shutdown_all_processes(")
+        shutdown_end = app_src.index("def _on_shutdown(", shutdown_start)
+        shutdown_body = app_src[shutdown_start:shutdown_end]
+        self.assertIn("self._process_tracker.terminate_all(", shutdown_body)
+        self.assertIn("terminate_process_gracefully", shutdown_body)
+        self.assertIn("self._active_app_sessions", shutdown_body)
+        self.assertIn("self._active_sessions", shutdown_body)
+        self.assertIn("self._host_proc", shutdown_body)
 
 
 if __name__ == "__main__":

@@ -19,10 +19,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import urllib.request
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 from urllib.parse import unquote
@@ -499,7 +501,15 @@ def format_catalog_error_notice(host_name: str, error_message: str, lang: str = 
     loc = AppLocalization.for_language(lang)
     trimmed = (error_message or "").strip()
     lower = trimmed.lower()
-    if any(
+    if "linux app exited during startup" in lower:
+        detail = loc.t("apps_notice_app_exited")
+    elif "linux app executable could not be found" in lower:
+        detail = loc.t("apps_notice_app_missing")
+    elif "isolated linux app session" in lower:
+        detail = loc.t("apps_notice_isolation_failed")
+    elif "locate the macos app window" in lower:
+        detail = loc.t("apps_notice_window_missing")
+    elif any(
         tok in lower
         for tok in (
             "unauthorized",
@@ -701,6 +711,587 @@ def parse_workspaces_json(raw: Union[str, Mapping[str, Any]]) -> list[WorkspaceS
     return [WorkspaceSummary.from_dict(item) for item in raw_list]
 
 
+# ---------------------------------------------------------------------------
+# Saved Workspaces (user-persisted multi-app launch groups) & App Badges
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkspaceTarget:
+    """Single remote application target stored inside a ``SavedWorkspace``."""
+
+    host_device_id: str
+    app_id: str
+    app_name: str
+    host_name: str = ""
+    os_kind: str = ""
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.host_device_id, self.app_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_device_id": self.host_device_id,
+            "app_id": self.app_id,
+            "app_name": self.app_name,
+            "host_name": self.host_name,
+            "os_kind": self.os_kind,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkspaceTarget:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Workspace target must be a JSON object")
+        host_device_id = _req_str(data, "host_device_id", "workspace_target").strip()
+        app_id = _req_str(data, "app_id", "workspace_target").strip()
+        if not host_device_id or not app_id:
+            raise AppCoreError("workspace_target requires non-empty host_device_id and app_id")
+        raw_name = data.get("app_name")
+        if raw_name is None:
+            raw_name = data.get("display_name")
+        app_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else app_id
+        )
+        raw_host = data.get("host_name", "")
+        host_name = raw_host.strip() if isinstance(raw_host, str) else ""
+        raw_os = data.get("os_kind", "")
+        os_kind = raw_os.strip().lower() if isinstance(raw_os, str) else ""
+        return cls(
+            host_device_id=host_device_id,
+            app_id=app_id,
+            app_name=app_name,
+            host_name=host_name,
+            os_kind=os_kind,
+        )
+
+    @classmethod
+    def from_catalog_entry(cls, entry: CatalogAppEntry) -> WorkspaceTarget:
+        return cls(
+            host_device_id=entry.host_device_id,
+            app_id=entry.app_id,
+            app_name=entry.name,
+            host_name=entry.host_name,
+            os_kind=entry.os_kind,
+        )
+
+
+@dataclass(frozen=True)
+class SavedWorkspace:
+    """User-defined multi-app workspace persisted inside ``AppSettings``."""
+
+    workspace_id: str
+    name: str
+    targets: tuple[WorkspaceTarget, ...] = ()
+
+    def contains_app(self, host_device_id: str, app_id: str) -> bool:
+        return any(
+            t.host_device_id == host_device_id and t.app_id == app_id
+            for t in self.targets
+        )
+
+    def host_device_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for target in self.targets:
+            if target.host_device_id not in seen:
+                seen.append(target.host_device_id)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "name": self.name,
+            "targets": [t.to_dict() for t in self.targets],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SavedWorkspace:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Saved workspace must be a JSON object")
+        workspace_id = _req_str(data, "workspace_id", "saved_workspace").strip()
+        name = _req_str(data, "name", "saved_workspace").strip()
+        if not workspace_id or not name:
+            raise AppCoreError("saved_workspace requires non-empty workspace_id and name")
+        raw_targets = data.get("targets", [])
+        if not isinstance(raw_targets, list):
+            raise AppCoreError("saved_workspace field 'targets' must be a list")
+        targets: list[WorkspaceTarget] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for item in raw_targets:
+            target = WorkspaceTarget.from_dict(item)
+            if target.key not in seen_keys:
+                seen_keys.add(target.key)
+                targets.append(target)
+        return cls(
+            workspace_id=workspace_id,
+            name=name,
+            targets=tuple(targets),
+        )
+
+
+def _dedupe_workspace_targets(targets: Sequence[WorkspaceTarget]) -> tuple[WorkspaceTarget, ...]:
+    deduped: list[WorkspaceTarget] = []
+    seen: set[tuple[str, str]] = set()
+    for target in targets:
+        if target.key not in seen:
+            seen.add(target.key)
+            deduped.append(target)
+    return tuple(deduped)
+
+
+def upsert_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace: SavedWorkspace,
+) -> tuple[SavedWorkspace, ...]:
+    """Inserts a new ``SavedWorkspace`` or replaces an existing one by ``workspace_id``."""
+    ws_id = workspace.workspace_id.strip()
+    ws_name = workspace.name.strip()
+    if not ws_id or not ws_name:
+        raise AppCoreError("Workspace must have non-empty workspace_id and name")
+    normalized = SavedWorkspace(
+        workspace_id=ws_id,
+        name=ws_name,
+        targets=_dedupe_workspace_targets(workspace.targets),
+    )
+    updated: list[SavedWorkspace] = []
+    replaced = False
+    for existing in workspaces:
+        if existing.workspace_id == normalized.workspace_id:
+            updated.append(normalized)
+            replaced = True
+        else:
+            updated.append(existing)
+    if not replaced:
+        updated.append(normalized)
+    return tuple(updated)
+
+
+def delete_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace_id: str,
+) -> tuple[SavedWorkspace, ...]:
+    """Removes the workspace matching ``workspace_id`` if present."""
+    return tuple(ws for ws in workspaces if ws.workspace_id != workspace_id)
+
+
+def toggle_app_in_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace_id: str,
+    target: WorkspaceTarget,
+) -> tuple[SavedWorkspace, ...]:
+    """Adds ``target`` to ``workspace_id`` if absent, or removes it if already present."""
+    updated: list[SavedWorkspace] = []
+    for ws in workspaces:
+        if ws.workspace_id != workspace_id:
+            updated.append(ws)
+            continue
+        if ws.contains_app(target.host_device_id, target.app_id):
+            new_targets = tuple(
+                t for t in ws.targets if t.key != target.key
+            )
+        else:
+            new_targets = ws.targets + (target,)
+        updated.append(replace(ws, targets=new_targets))
+    return tuple(updated)
+
+
+def workspaces_for_app(
+    workspaces: Sequence[SavedWorkspace],
+    host_device_id: str,
+    app_id: str,
+) -> tuple[SavedWorkspace, ...]:
+    """Returns all saved workspaces that include ``(host_device_id, app_id)``."""
+    return tuple(
+        ws for ws in workspaces if ws.contains_app(host_device_id, app_id)
+    )
+
+
+def partition_workspace_targets(
+    workspace: SavedWorkspace,
+    devices: Sequence[DeviceEntry],
+    catalog_apps: Sequence[CatalogAppEntry],
+) -> tuple[list[CatalogAppEntry], list[WorkspaceTarget]]:
+    """Splits a workspace's targets into ``(launchable_entries, unavailable_targets)``."""
+    device_by_id = {d.device_id: d for d in devices}
+    catalog_by_key = {(e.host_device_id, e.app_id): e for e in catalog_apps}
+    hosts_with_catalog = {e.host_device_id for e in catalog_apps}
+
+    launchable: list[CatalogAppEntry] = []
+    unavailable: list[WorkspaceTarget] = []
+
+    for target in workspace.targets:
+        dev = device_by_id.get(target.host_device_id)
+        if dev is None or not dev.paired or not dev.online:
+            unavailable.append(target)
+            continue
+
+        entry = catalog_by_key.get(target.key)
+        if entry is not None:
+            if is_catalog_entry_authorized(entry) and not is_quickmote_self_entry(entry):
+                launchable.append(entry)
+            else:
+                unavailable.append(target)
+        elif target.host_device_id in hosts_with_catalog:
+            # Catalog loaded for this host, but app is missing or no longer permitted.
+            unavailable.append(target)
+        else:
+            # Host is online & paired, catalog not yet fetched; synthesize entry for immediate launch.
+            launchable.append(
+                CatalogAppEntry(
+                    app_id=target.app_id,
+                    name=target.app_name,
+                    host_device_id=target.host_device_id,
+                    host_name=dev.name or target.host_name or target.host_device_id,
+                    os_kind=target.os_kind or "linux",
+                )
+            )
+
+    return (launchable, unavailable)
+
+
+class AppBadgeSpec(NamedTuple):
+    """Visual badge spec for an app row/card: uppercase monogram, symbolic icon, and CSS accent class."""
+
+    label: str
+    icon_name: str
+    accent_class: str
+
+
+_BADGE_CATEGORY_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "web-browser-symbolic",
+        "qm-badge-browser",
+        (
+            "firefox",
+            "chrome",
+            "chromium",
+            "brave",
+            "safari",
+            "msedge",
+            "edge",
+            "vivaldi",
+            "opera",
+            "epiphany",
+            "falkon",
+            "librewolf",
+            "waterfox",
+            "qutebrowser",
+            "midori",
+            "browser",
+            "arc",
+        ),
+    ),
+    (
+        "utilities-terminal-symbolic",
+        "qm-badge-terminal",
+        (
+            "terminal",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "ghostty",
+            "konsole",
+            "tilix",
+            "terminator",
+            "kgx",
+            "iterm",
+            "warp",
+            "foot",
+            "xterm",
+            "urxvt",
+            "console",
+            "shell",
+            "tmux",
+        ),
+    ),
+    (
+        "accessories-text-editor-symbolic",
+        "qm-badge-editor",
+        (
+            "vscode",
+            "visualstudio",
+            "visual studio",
+            "code",
+            "cursor",
+            "zed",
+            "neovim",
+            "nvim",
+            "gvim",
+            "vim",
+            "emacs",
+            "sublime",
+            "jetbrains",
+            "intellij",
+            "pycharm",
+            "webstorm",
+            "clion",
+            "goland",
+            "rustrover",
+            "rider",
+            "phpstorm",
+            "datagrip",
+            "xcode",
+            "android studio",
+            "android-studio",
+            "kate",
+            "gedit",
+            "text-editor",
+            "text editor",
+            "textedit",
+            "notepad",
+            "geany",
+            "kdevelop",
+            "eclipse",
+            "netbeans",
+            "windsurf",
+            "antigravity",
+            "helix",
+            "lapce",
+            "postman",
+            "insomnia",
+            "dbeaver",
+        ),
+    ),
+    (
+        "system-software-install-symbolic",
+        "qm-badge-store",
+        (
+            "snap-store",
+            "snap store",
+            "app-center",
+            "app center",
+            "appcenter",
+            "gnome-software",
+            "app store",
+            "appstore",
+            "software",
+            "discover",
+            "synaptic",
+            "pamac",
+            "flatpak",
+            "bazaar",
+            "store",
+        ),
+    ),
+    (
+        "system-file-manager-symbolic",
+        "qm-badge-files",
+        (
+            "nautilus",
+            "dolphin",
+            "thunar",
+            "nemo",
+            "pcmanfm",
+            "caja",
+            "finder",
+            "file-manager",
+            "file manager",
+            "file-roller",
+            "files",
+            "pliki",
+            "krusader",
+        ),
+    ),
+    (
+        "x-office-document-symbolic",
+        "qm-badge-docs",
+        (
+            "libreoffice",
+            "writer",
+            "impress",
+            "evince",
+            "okular",
+            "zathura",
+            "obsidian",
+            "notion",
+            "logseq",
+            "joplin",
+            "notes",
+            "pages",
+            "keynote",
+            "numbers",
+            "excel",
+            "powerpoint",
+            "word",
+            "pdf",
+            "document",
+            "calibre",
+            "anki",
+            "typora",
+        ),
+    ),
+    (
+        "accessories-calculator-symbolic",
+        "qm-badge-calc",
+        (
+            "calculator",
+            "kalkulator",
+            "kcalc",
+            "qalculate",
+            "galculator",
+            "speedcrunch",
+            "calc",
+        ),
+    ),
+    (
+        "mail-unread-symbolic",
+        "qm-badge-comms",
+        (
+            "thunderbird",
+            "geary",
+            "evolution",
+            "mailspring",
+            "mail",
+            "poczta",
+            "slack",
+            "discord",
+            "telegram",
+            "signal",
+            "whatsapp",
+            "teams",
+            "zoom",
+            "element",
+            "matrix",
+            "messages",
+            "claude",
+            "chatgpt",
+            "mattermost",
+            "webex",
+        ),
+    ),
+    (
+        "applications-graphics-symbolic",
+        "qm-badge-graphics",
+        (
+            "gimp",
+            "inkscape",
+            "krita",
+            "blender",
+            "figma",
+            "photoshop",
+            "illustrator",
+            "darktable",
+            "rawtherapee",
+            "digikam",
+            "shotwell",
+            "loupe",
+            "eog",
+            "gwenview",
+            "preview",
+            "photos",
+            "image-viewer",
+            "image viewer",
+            "aseprite",
+            "pinta",
+        ),
+    ),
+    (
+        "applications-multimedia-symbolic",
+        "qm-badge-media",
+        (
+            "vlc",
+            "mpv",
+            "spotify",
+            "rhythmbox",
+            "audacious",
+            "audacity",
+            "obs",
+            "kdenlive",
+            "handbrake",
+            "totem",
+            "celluloid",
+            "elisa",
+            "strawberry",
+            "music",
+            "videos",
+            "video",
+            "player",
+            "plex",
+            "kodi",
+            "cheese",
+            "amberol",
+            "davinci",
+        ),
+    ),
+    (
+        "preferences-system-symbolic",
+        "qm-badge-system",
+        (
+            "settings",
+            "ustawienia",
+            "control-center",
+            "control center",
+            "preferences",
+            "systemsettings",
+            "tweaks",
+            "gparted",
+            "disks",
+            "system-monitor",
+            "system monitor",
+            "activity monitor",
+            "htop",
+            "btop",
+            "dconf",
+            "seahorse",
+            "1password",
+            "bitwarden",
+            "keepass",
+        ),
+    ),
+    (
+        "applications-games-symbolic",
+        "qm-badge-games",
+        (
+            "steam",
+            "lutris",
+            "heroic",
+            "minecraft",
+            "retroarch",
+            "bottles",
+            "games",
+        ),
+    ),
+)
+
+
+def _derive_app_monogram(name: str, app_id: str) -> str:
+    source = (name or "").strip()
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", source) if w]
+    if not words:
+        tail = (app_id or "").strip().rsplit(".", 1)[-1]
+        words = [w for w in re.findall(r"[A-Za-z0-9]+", tail) if w]
+    if not words:
+        return "A"
+    if len(words) >= 2:
+        return (words[0][0] + words[1][0]).upper()
+    word = words[0]
+    return word[:2].upper() if len(word) >= 2 else word[0].upper()
+
+
+def app_badge_label_and_icon(name: str, app_id: str = "") -> AppBadgeSpec:
+    """Maps an app's display name and ID to ``(monogram, symbolic_icon_name, accent_class)``.
+
+    Categorizes common desktop apps (browsers, terminals, editors, stores, files,
+    calculators, docs, comms, graphics, media, settings, games) to crisp Freedesktop
+    symbolic icons and accent classes so catalog rows never show blank squares.
+    """
+    monogram = _derive_app_monogram(name, app_id)
+    haystack = f"{name or ''} {app_id or ''}".lower()
+    tokens = set(re.findall(r"[a-z0-9]+", haystack))
+
+    for icon_name, accent_class, keywords in _BADGE_CATEGORY_RULES:
+        for kw in keywords:
+            if " " in kw or "-" in kw:
+                if kw in haystack:
+                    return AppBadgeSpec(monogram, icon_name, accent_class)
+            elif kw in tokens:
+                return AppBadgeSpec(monogram, icon_name, accent_class)
+
+    return AppBadgeSpec(monogram, "application-x-executable-symbolic", "qm-badge-neutral")
+
+
 @dataclass(frozen=True)
 class HostCapabilitySummary:
     """Describes Seamless Apps host capabilities and platform-accurate limitations."""
@@ -779,8 +1370,6 @@ def build_host_capability_summary(
     supports_isolation = True
 
     if os_norm == "linux" and "gnome" in de_norm and "wayland" in de_norm:
-        supports_virtual = False
-        supports_isolation = False
         limitations.append("gnome_wayland_physical_windows")
     elif os_norm == "macos":
         ver = _parse_version_tuple(os_version)
@@ -1420,6 +2009,9 @@ class AppSettings:
     enable_corner_dwell: bool = False
     game_mode_enabled: bool = False
     launcher_indexing: str = "favorites"
+    pinned_apps: tuple[str, ...] = ()
+    hidden_apps: tuple[str, ...] = ()
+    workspaces: tuple[SavedWorkspace, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1440,6 +2032,9 @@ class AppSettings:
             "enable_corner_dwell": self.enable_corner_dwell,
             "game_mode_enabled": self.game_mode_enabled,
             "launcher_indexing": self.launcher_indexing,
+            "pinned_apps": list(self.pinned_apps),
+            "hidden_apps": list(self.hidden_apps),
+            "workspaces": [ws.to_dict() for ws in self.workspaces],
         }
 
     @classmethod
@@ -1517,6 +2112,33 @@ class AppSettings:
         if launcher_indexing not in VALID_LAUNCHER_INDEXING:
             launcher_indexing = "favorites"
 
+        raw_pinned = data.get("pinned_apps", ())
+        pinned_apps = tuple(
+            sorted({str(k) for k in raw_pinned if isinstance(k, str) and k.strip()})
+            if isinstance(raw_pinned, list)
+            else ()
+        )
+        raw_hidden = data.get("hidden_apps", ())
+        hidden_apps = tuple(
+            sorted({str(k) for k in raw_hidden if isinstance(k, str) and k.strip()})
+            if isinstance(raw_hidden, list)
+            else ()
+        )
+
+        raw_workspaces = data.get("workspaces", ())
+        parsed_workspaces: list[SavedWorkspace] = []
+        if isinstance(raw_workspaces, list):
+            seen_ws_ids: set[str] = set()
+            for item in raw_workspaces:
+                try:
+                    ws = SavedWorkspace.from_dict(item)
+                except AppCoreError:
+                    continue
+                if ws.workspace_id not in seen_ws_ids:
+                    seen_ws_ids.add(ws.workspace_id)
+                    parsed_workspaces.append(ws)
+        workspaces = tuple(parsed_workspaces)
+
         return cls(
             lang=lang,
             host_port=host_port,
@@ -1535,6 +2157,9 @@ class AppSettings:
             enable_corner_dwell=enable_corner_dwell,
             game_mode_enabled=game_mode_enabled,
             launcher_indexing=launcher_indexing,
+            pinned_apps=pinned_apps,
+            hidden_apps=hidden_apps,
+            workspaces=workspaces,
         )
 
 
@@ -1830,6 +2455,10 @@ _EN_STRINGS: dict[str, str] = {
     "btn_launch_app": "Launch",
     "btn_pin_app": "Pin",
     "btn_unpin_app": "Unpin",
+    "btn_hide_app": "Hide",
+    "btn_unhide_app": "Show again",
+    "apps_show_hidden": "Show hidden ({count})",
+    "apps_hidden_badge": "Hidden",
     "apps_view_pinned": "Pinned",
     "apps_view_running": "Running",
     "apps_view_recent": "Recent",
@@ -1842,6 +2471,10 @@ _EN_STRINGS: dict[str, str] = {
     "apps_empty_title": "No remote apps available",
     "apps_empty_subtitle": "Connect or pair with a host that permits remote applications to browse and launch apps here.",
     "apps_launching": "Launching {name} on {host}…",
+    "apps_notice_isolation_failed": "Could not start a separate app session. Check Xvfb, Weston and D-Bus on the Linux host. The desktop was not shared.",
+    "apps_notice_app_exited": "The application closed before opening a window in the separate session. Some Snap, single-instance, or system apps cannot run isolated. The desktop was not shared.",
+    "apps_notice_app_missing": "The application executable was not found on the Linux host. Refresh the app list or reinstall the app. The desktop was not shared.",
+    "apps_notice_window_missing": "Could not find the app window on the Mac. Check Screen Recording permission. The desktop was not shared.",
     "apps_notice_permission_denied": "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
     "apps_notice_older_peer": "This host is running an older Quickmote version without Seamless Apps support. Remote Desktop still works; update Quickmote on the host to browse apps.",
     "apps_notice_unreachable": "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
@@ -1858,7 +2491,7 @@ _EN_STRINGS: dict[str, str] = {
     "preset_view_only_desc": "Screen observation only without remote mouse, keyboard, or clipboard input.",
     "preset_custom_label": "Custom",
     "preset_custom_desc": "Choose individual capabilities manually.",
-    "cap_notice_gnome_wayland_physical_windows": "GNOME Wayland shares physical application windows via portal capture; isolated virtual offscreen app windows are not supported on this compositor.",
+    "cap_notice_gnome_wayland_physical_windows": "On GNOME Wayland, Seamless Apps opens a separate window with its own mouse and keyboard. It requires Xvfb, Weston and D-Bus on the host.",
     "cap_notice_macos_13_capture_limits": "macOS 13 requires Screen Recording and Accessibility permissions and uses legacy window capture limits without the macOS 14.2+ content sharing picker.",
     "cap_notice_macos_14_2_picker_grants": "macOS 14.2+ supports per-window ScreenCaptureKit sharing via the system picker; Screen Recording and Accessibility permissions are still required.",
     "settings_seamless": "Seamless Apps & Experience",
@@ -1874,6 +2507,37 @@ _EN_STRINGS: dict[str, str] = {
     "settings_indexing_favorites": "Favorites (Pinned Apps)",
     "settings_indexing_all": "All Allowed Apps",
     "settings_indexing_manual": "Manual Only",
+    "apps_more_actions": "App actions",
+    "apps_clear_filters": "Browse all apps",
+    "workspace_new": "New Workspace",
+    "workspace_edit": "Edit",
+    "workspace_delete": "Delete",
+    "workspace_open": "Open Workspace",
+    "workspace_empty_title": "No saved workspaces",
+    "workspace_empty_subtitle": "Group remote apps across your computers to launch them together in one click.",
+    "workspace_name_label": "Workspace Name",
+    "workspace_name_placeholder": "e.g. Coding, Design, Daily Ops",
+    "workspace_select_apps": "Applications in Workspace",
+    "workspace_search_apps_placeholder": "Filter apps by name or host",
+    "workspace_add_to": "Add to Workspace",
+    "workspace_new_with_app": "New Workspace with this app…",
+    "workspace_incomplete_warning": "Some apps in this workspace are currently offline or unavailable.",
+    "workspace_save": "Save Workspace",
+    "workspace_cancel": "Cancel",
+    "workspace_dialog_new_title": "New Workspace",
+    "workspace_dialog_edit_title": "Edit Workspace",
+    "workspace_offline_targets_header": "Saved apps from offline hosts (preserved)",
+    "workspace_no_apps_available": "No remote apps loaded yet. Connect an online host in Apps to add applications.",
+    "workspace_err_name_required": "Please enter a workspace name.",
+    "workspace_err_no_apps": "Select at least one application for this workspace.",
+    "workspace_confirm_delete_title": "Delete Workspace",
+    "workspace_confirm_delete_body": "Delete workspace '{name}'? Your remote apps will not be affected.",
+    "workspace_opening": "Opening workspace {name} ({count})…",
+    "workspace_nothing_launchable": "No apps in '{name}' are currently reachable. Bring their hosts online first.",
+    "workspace_app_count_one": "1 app",
+    "workspace_app_count_many": "{count} apps",
+    "workspace_offline_badge": "Offline",
+    "workspace_saved_status": "Saved workspace {name}",
 }
 
 _PL_STRINGS: dict[str, str] = {
@@ -2076,6 +2740,10 @@ _PL_STRINGS: dict[str, str] = {
     "btn_launch_app": "Uruchom",
     "btn_pin_app": "Przypnij",
     "btn_unpin_app": "Odepnij",
+    "btn_hide_app": "Ukryj",
+    "btn_unhide_app": "Pokaż ponownie",
+    "apps_show_hidden": "Pokaż ukryte ({count})",
+    "apps_hidden_badge": "Ukryta",
     "apps_view_pinned": "Przypięte",
     "apps_view_running": "Uruchomione",
     "apps_view_recent": "Ostatnie",
@@ -2088,6 +2756,10 @@ _PL_STRINGS: dict[str, str] = {
     "apps_empty_title": "Brak dostępnych zdalnych aplikacji",
     "apps_empty_subtitle": "Połącz się lub sparuj z hostem zezwalającym na zdalne aplikacje, aby przeglądać je i uruchamiać tutaj.",
     "apps_launching": "Uruchamianie {name} na {host}…",
+    "apps_notice_isolation_failed": "Nie udało się uruchomić osobnej sesji aplikacji. Sprawdź Xvfb, Weston i D-Bus na komputerze z Linuksem. Pulpit nie został udostępniony.",
+    "apps_notice_app_exited": "Aplikacja zamknęła się przed otwarciem okna w osobnej sesji. Część aplikacji systemowych, Snap lub jednokopiowych nie obsługuje izolacji. Pulpit nie został udostępniony.",
+    "apps_notice_app_missing": "Nie znaleziono pliku wykonywalnego aplikacji na komputerze z Linuksem. Odśwież listę aplikacji lub zainstaluj aplikację ponownie. Pulpit nie został udostępniony.",
+    "apps_notice_window_missing": "Nie znaleziono okna aplikacji na Macu. Sprawdź uprawnienia do nagrywania ekranu. Pulpit nie został udostępniony.",
     "apps_notice_permission_denied": "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
     "apps_notice_older_peer": "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
     "apps_notice_unreachable": "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
@@ -2104,7 +2776,7 @@ _PL_STRINGS: dict[str, str] = {
     "preset_view_only_desc": "Wyłącznie podgląd ekranu bez sterowania myszą, klawiaturą ani schowkiem.",
     "preset_custom_label": "Własne",
     "preset_custom_desc": "Ręczny wybór poszczególnych uprawnień.",
-    "cap_notice_gnome_wayland_physical_windows": "GNOME Wayland udostępnia fizyczne okna aplikacji przez portal; izolowane wirtualne okna poza ekranem nie są obsługiwane przez ten kompozytor.",
+    "cap_notice_gnome_wayland_physical_windows": "W GNOME Wayland aplikacja zdalna otwiera się w osobnym oknie z niezależną myszą i klawiaturą. Na hoście są wymagane Xvfb, Weston i D-Bus.",
     "cap_notice_macos_13_capture_limits": "macOS 13 wymaga uprawnień Nagrywania ekranu i Dostępności oraz ma starsze ograniczenia przechwytywania okien bez selektora z macOS 14.2+.",
     "cap_notice_macos_14_2_picker_grants": "macOS 14.2+ obsługuje udostępnianie pojedynczych okien przez systemowy selektor ScreenCaptureKit; nadal wymagane są uprawnienia Nagrywania ekranu i Dostępności.",
     "settings_seamless": "Zdalne aplikacje i zachowanie",
@@ -2120,6 +2792,37 @@ _PL_STRINGS: dict[str, str] = {
     "settings_indexing_favorites": "Ulubione (przypięte aplikacje)",
     "settings_indexing_all": "Wszystkie dozwolone aplikacje",
     "settings_indexing_manual": "Tylko ręcznie",
+    "apps_more_actions": "Opcje aplikacji",
+    "apps_clear_filters": "Przeglądaj wszystkie aplikacje",
+    "workspace_new": "Nowa przestrzeń",
+    "workspace_edit": "Edytuj",
+    "workspace_delete": "Usuń",
+    "workspace_open": "Otwórz przestrzeń",
+    "workspace_empty_title": "Brak zapisanych przestrzeni",
+    "workspace_empty_subtitle": "Grupuj zdalne aplikacje z różnych komputerów, aby uruchamiać je razem jednym kliknięciem.",
+    "workspace_name_label": "Nazwa przestrzeni",
+    "workspace_name_placeholder": "np. Programowanie, Projektowanie, Praca",
+    "workspace_select_apps": "Aplikacje w przestrzeni",
+    "workspace_search_apps_placeholder": "Filtruj aplikacje po nazwie lub hoście",
+    "workspace_add_to": "Dodaj do przestrzeni",
+    "workspace_new_with_app": "Nowa przestrzeń z tą aplikacją…",
+    "workspace_incomplete_warning": "Część aplikacji w tej przestrzeni jest obecnie offline lub niedostępna.",
+    "workspace_save": "Zapisz przestrzeń",
+    "workspace_cancel": "Anuluj",
+    "workspace_dialog_new_title": "Nowa przestrzeń",
+    "workspace_dialog_edit_title": "Edytuj przestrzeń",
+    "workspace_offline_targets_header": "Zapisane aplikacje z hostów offline (zachowane)",
+    "workspace_no_apps_available": "Nie wczytano jeszcze zdalnych aplikacji. Połącz hosta online w zakładce Aplikacje, aby dodać programy.",
+    "workspace_err_name_required": "Wpisz nazwę przestrzeni.",
+    "workspace_err_no_apps": "Wybierz co najmniej jedną aplikację do tej przestrzeni.",
+    "workspace_confirm_delete_title": "Usuń przestrzeń",
+    "workspace_confirm_delete_body": "Usunąć przestrzeń „{name}”? Nie wpłynie to na aplikacje na Twoich hostach.",
+    "workspace_opening": "Otwieranie przestrzeni {name} ({count})…",
+    "workspace_nothing_launchable": "Żadna aplikacja w przestrzeni „{name}” nie jest teraz osiągalna. Najpierw uruchom ich hosty.",
+    "workspace_app_count_one": "1 aplikacja",
+    "workspace_app_count_many": "Aplikacje: {count}",
+    "workspace_offline_badge": "Offline",
+    "workspace_saved_status": "Zapisano przestrzeń {name}",
 }
 
 
@@ -2314,6 +3017,189 @@ def default_host_name() -> str:
     """Returns a sanitized local hostname suitable for pairing display."""
     name = socket.gethostname().strip()
     return name if name else "quickmote-host"
+
+
+# ---------------------------------------------------------------------------
+# Subprocess supervision helpers (orphan prevention & graceful teardown)
+# ---------------------------------------------------------------------------
+
+
+def build_child_env(
+    base_env: Optional[Mapping[str, str]] = None,
+    extra: Optional[Mapping[str, Optional[str]]] = None,
+    parent_pid: Optional[int] = None,
+) -> dict[str, str]:
+    """Builds a child environment injecting ``QUICKMOTE_PARENT_PID`` for orphan prevention."""
+    env = dict(os.environ if base_env is None else base_env)
+    if extra:
+        for key, value in extra.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    pid = parent_pid if (parent_pid is not None and parent_pid > 0) else os.getpid()
+    env["QUICKMOTE_PARENT_PID"] = str(pid)
+    return env
+
+
+def terminate_process_gracefully(
+    proc: Optional[subprocess.Popen[Any]],
+    initial_signal: int = signal.SIGINT,
+    grace_seconds: float = 1.5,
+) -> None:
+    """Gracefully terminates a subprocess, escalating SIGINT -> SIGTERM -> SIGKILL and reaping."""
+    if proc is None or proc.poll() is not None:
+        return
+
+    grace = max(0.0, float(grace_seconds))
+
+    def _signal_and_wait(sig: int, wait_secs: float) -> bool:
+        if proc.poll() is not None:
+            return True
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            proc.wait(timeout=wait_secs)
+            return True
+        except subprocess.TimeoutExpired:
+            return proc.poll() is not None
+        except OSError:
+            return proc.poll() is not None
+
+    if _signal_and_wait(initial_signal, grace):
+        return
+
+    if initial_signal not in (signal.SIGTERM, signal.SIGKILL):
+        if _signal_and_wait(signal.SIGTERM, 0.3):
+            return
+
+    if initial_signal != signal.SIGKILL:
+        if _signal_and_wait(signal.SIGKILL, 1.0):
+            return
+    else:
+        try:
+            proc.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+class ManagedProcessTracker:
+    """Thread-safe tracker of in-flight short CLI ``Popen`` calls with timeout & shutdown cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[Any]] = set()
+
+    @property
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._procs)
+
+    def run_with_timeout(
+        self,
+        argv: Sequence[str],
+        timeout_seconds: float = 15.0,
+        input_text: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Runs a short CLI subprocess, killing and reaping it on timeout or shutdown."""
+        if env is None:
+            child_env = build_child_env()
+        else:
+            child_env = dict(env)
+            if "QUICKMOTE_PARENT_PID" not in child_env:
+                child_env = build_child_env(base_env=child_env)
+
+        cmd = list(argv)
+        with self._lock:
+            proc: subprocess.Popen[str] = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=child_env,
+            )
+            self._procs.add(proc)
+
+        try:
+            try:
+                stdout, stderr = proc.communicate(
+                    input=input_text, timeout=timeout_seconds
+                )
+            except subprocess.TimeoutExpired:
+                terminate_process_gracefully(
+                    proc,
+                    initial_signal=signal.SIGINT,
+                    grace_seconds=0.3,
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                raise subprocess.TimeoutExpired(
+                    cmd=cmd,
+                    timeout=timeout_seconds,
+                    output=stdout,
+                    stderr=stderr,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=proc.returncode if proc.returncode is not None else 0,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        finally:
+            if proc.poll() is None:
+                terminate_process_gracefully(
+                    proc,
+                    initial_signal=signal.SIGINT,
+                    grace_seconds=0.3,
+                )
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with self._lock:
+                self._procs.discard(proc)
+
+    def terminate_all(self, grace_seconds: float = 0.5) -> None:
+        """Gracefully terminates and reaps all tracked in-flight subprocesses."""
+        with self._lock:
+            procs = list(self._procs)
+        if not procs:
+            return
+
+        if len(procs) == 1:
+            terminate_process_gracefully(
+                procs[0],
+                initial_signal=signal.SIGINT,
+                grace_seconds=grace_seconds,
+            )
+        else:
+            threads = [
+                threading.Thread(
+                    target=terminate_process_gracefully,
+                    args=(proc, signal.SIGINT, grace_seconds),
+                    daemon=True,
+                )
+                for proc in procs
+            ]
+            for thread in threads:
+                thread.start()
+            join_timeout = max(0.0, float(grace_seconds)) + 2.0
+            for thread in threads:
+                thread.join(timeout=join_timeout)
+
+        with self._lock:
+            for proc in procs:
+                if proc.poll() is not None:
+                    self._procs.discard(proc)
 
 
 def _format_permissions(permissions: Union[str, Sequence[str]]) -> str:
@@ -2971,8 +3857,25 @@ def run_self_test() -> str:
     assert cap.localized_notices("en") and cap.localized_notices("pl")
     desktop_entry = DesktopLauncherEntry("org.gnome.Terminal", "Terminal", "qm-linux", "Linux")
     assert "StartupWMClass=quickmote-app-" in desktop_entry.render_desktop_file()
+    ws_target = WorkspaceTarget("qm-linux", "org.gnome.Terminal", "Terminal", "Linux", "linux")
+    ws = SavedWorkspace("ws-1", "Dev", (ws_target,))
+    ws_list = upsert_workspace((), ws)
+    assert len(ws_list) == 1 and ws_list[0].contains_app("qm-linux", "org.gnome.Terminal")
+    ws_list = toggle_app_in_workspace(ws_list, "ws-1", ws_target)
+    assert len(ws_list[0].targets) == 0
+    assert delete_workspace(ws_list, "ws-1") == ()
+    badge = app_badge_label_and_icon("Firefox", "org.mozilla.firefox")
+    assert badge.icon_name == "web-browser-symbolic"
+
+    # 11. Process supervision helpers
+    child_env = build_child_env(base_env={"PATH": "/usr/bin"}, extra={"FOO": "bar"}, parent_pid=4242)
+    assert child_env["QUICKMOTE_PARENT_PID"] == "4242" and child_env["FOO"] == "bar"
+    terminate_process_gracefully(None)
+    tracker = ManagedProcessTracker()
+    assert tracker.active_count == 0
+    tracker.terminate_all()
 
     return (
-        "SELF_TEST_OK: 10/10 checks passed "
-        "(devices, status, pair, diagnostics, qr-uri, host-events, settings, en/pl l10n, cli-builder, seamless-apps)"
+        "SELF_TEST_OK: 11/11 checks passed "
+        "(devices, status, pair, diagnostics, qr-uri, host-events, settings, en/pl l10n, cli-builder, seamless-apps, process-supervision)"
     )

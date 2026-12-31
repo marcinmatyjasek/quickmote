@@ -121,3 +121,126 @@ label.badge-err { color: @qm_danger; }
     padding: 2px 8px;
     font-size: 11px;
 }
+.qm-app-row {
+    padding: 10px 16px;
+    min-height: 62px;
+}
+.qm-app-row + .qm-app-row {
+    border-top: 1px solid @qm_line;
+}
+.qm-app-badge {
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 9px;
+}
+.qm-app-badge-sm {
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 6px;
+}
+.qm-app-badge-text {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+}
+.qm-app-badge-sm .qm-app-badge-text {
+    font-size: 10px;
+}
+.qm-app-badge-running {
+    box-shadow: inset 0 0 0 1.5px alpha(@qm_dot, 0.75);
+}
+.qm-badge-browser { background: alpha(#3B82F6, 0.16); color: #3B82F6; }
+.qm-badge-terminal { background: alpha(#10B981, 0.16); color: @qm_green; }
+.qm-badge-editor { background: alpha(#8B5CF6, 0.16); color: #8B5CF6; }
+.qm-badge-store { background: alpha(#F59E0B, 0.18); color: @qm_star; }
+.qm-badge-files { background: alpha(#0EA5E9, 0.16); color: #0EA5E9; }
+.qm-badge-calc { background: alpha(#14B8A6, 0.16); color: #14B8A6; }
+.qm-badge-comms { background: alpha(#EC4899, 0.16); color: #EC4899; }
+.qm-badge-graphics { background: alpha(#F97316, 0.16); color: #F97316; }
+.qm-badge-media { background: alpha(#EF4444, 0.15); color: @qm_danger; }
+.qm-badge-docs { background: alpha(#6366F1, 0.16); color: #6366F1; }
+.qm-badge-system { background: alpha(@qm_muted, 0.16); color: @qm_ink; }
+.qm-badge-games { background: alpha(#A855F7, 0.16); color: #A855F7; }
+.qm-badge-neutral { background: @qm_soft; color: @qm_accent; }
+.qm-pill {
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.qm-pill-running {
+    background: alpha(@qm_dot, 0.16);
+    color: @qm_green;
+}
+.qm-pill-hidden {
+    background: @qm_hover;
+    color: @qm_muted;
+}
+.qm-ws-pill {
+    background: @qm_soft;
+    color: @qm_accent;
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.qm-ws-pill-overflow {
+    background: @qm_hover;
+    color: @qm_muted;
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+.qm-menu-box {
+    padding: 4px;
+    min-width: 220px;
+}
+.qm-menu-header {
+    color: @qm_muted;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px 2px;
+}
+.qm-ws-card {
+    padding: 16px;
+}
+.qm-ws-badge {
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 9px;
+    background: @qm_soft;
+    color: @qm_accent;
+}
+.qm-ws-warning {
+    background: alpha(@qm_star, 0.14);
+    color: @qm_ink;
+    border: 1px solid alpha(@qm_star, 0.35);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-size: 12px;
+}
+.qm-ws-app-chip {
+    background: @qm_hover;
+    color: @qm_ink;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+}
+.qm-ws-app-chip-offline {
+    opacity: 0.72;
+    border: 1px dashed @qm_line;
+}
+.qm-checklist {
+    padding: 8px;
+}
+.qm-checklist-row {
+    padding: 6px 8px;
+    border-radius: 8px;
+}
+.qm-checklist-row:hover {
+    background: @qm_hover;
+}
+button.qm-btn-pad {
+    padding: 0 12px;
+}

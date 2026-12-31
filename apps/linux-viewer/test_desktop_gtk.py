@@ -316,6 +316,43 @@ exec sleep 30
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
             self.assertTrue(session._on_scroll(None, 0, 1))
 
+    def test_seamless_fits_video_once_and_discards_superseded_pointer_positions(self):
+        with patch.object(viewer, "InputPipeWriter") as writer, \
+                patch.dict(os.environ, {"QUICKMOTE_CAPTURE_GESTURES": "0"}):
+            ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl", app_window=True, enable_input=True))
+            ui._reader_started = True
+            ui._app.set_application_id("dev.quickmote.SeamlessTest")
+            ui._app.register()
+            ui._app.activate()
+            self.addCleanup(ui._window.destroy)
+            self.layout()
+            frame = viewer.VideoFrame(1, 960, 600, 0, bytes(960 * 600 * 4))
+            ui._enqueue_decoded_frame(frame)
+            self.layout()
+            picture = ui._picture
+            self.assertAlmostEqual(picture.get_width(), picture.get_height() * 1.6, delta=1)
+            self.assertEqual(ui._viewport.mode, viewer.VIEW_MODE_FIT)
+            ui._window.set_default_size(850, 520)
+            self.layout()
+            manual_size = ui._window.get_default_size()
+            ui._enqueue_decoded_frame(frame)
+            self.layout()
+            self.assertEqual(ui._window.get_default_size(), manual_size)
+            with patch.object(viewer, "monotonic_us", return_value=viewer.monotonic_us() + 100000):
+                ui._send_pointer_norm((1, 1))
+                ui._send_pointer_norm((2, 2))
+                ui._send_pointer_norm((1, 1))
+                self.assertIsNone(ui._pending_pointer_norm)
+                ui._send_pointer_norm((3, 3))
+                gesture = self.Gtk.GestureClick()
+                with patch.object(viewer, "gdk_button_to_mouse_button", return_value="left"):
+                    ui._emit_mouse_button(gesture, "pressed", 50, 50)
+                self.assertIsNone(ui._pending_pointer_norm)
+                self.assertIsNone(ui._pointer_flush_source_id)
+                self.assertEqual(writer.return_value.write_packet.call_args.args[0][:4], b"QM3I")
+            ui._enter_dimmed_reconnect("test")
+            self.assertTrue(ui._reconnect_box.get_visible())
+
     def test_session_titlebar_leaves_picture_clickable(self):
         ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl"))
         ui._reader_started = True  # Never read from the test process's stdin.

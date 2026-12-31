@@ -29,16 +29,55 @@ from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
 PIPE_HEADER_BYTES = 8
 PIPE_MAGIC_FRAME = b"QM2F"
 PIPE_MAGIC_H264 = b"QM2H"
+PIPE_MAGIC_AUDIO = b"QM2A"
 PIPE_MAGIC_TELEMETRY = b"QM2M"
 PIPE_MAGIC_END_OF_STREAM = b"QM2E"
 
 PIPE_FRAME_SUBHEADER_BYTES = 24
 PIPE_H264_SUBHEADER_BYTES = 36
+PIPE_AUDIO_SUBHEADER_BYTES = 16
+PIPE_AUDIO_CODEC_OPUS = 1
 PIPE_H264_FLAG_KEYFRAME = 0x01
 PIPE_H264_FLAG_HEVC = 0x02
 PIPE_MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 67_108_864 (64 MiB)
 PIPE_MAX_H264_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16_777_216 (16 MiB)
+PIPE_MAX_AUDIO_PAYLOAD_BYTES = 4096  # matches quickmote_protocol::MAX_AUDIO_PAYLOAD_BYTES & PipeProtocol.swift
 PIPE_MAX_JSON_PAYLOAD_BYTES = 1 * 1024 * 1024  # 1_048_576 (1 MiB)
+
+AUDIO_MIN_SAMPLE_RATE_HZ = 8_000
+AUDIO_MAX_SAMPLE_RATE_HZ = 192_000
+AUDIO_MIN_CHANNELS = 1
+AUDIO_MAX_CHANNELS = 8
+
+
+def build_audio_playback_caps(sample_rate_hz: int, channels: int) -> str:
+    """Builds a GStreamer ``audio/x-opus`` caps string for raw Opus playback."""
+    if isinstance(sample_rate_hz, bool) or not isinstance(sample_rate_hz, int):
+        raise ValueError(
+            f"Audio sample rate must be an integer, got {sample_rate_hz!r}"
+        )
+    if (
+        sample_rate_hz < AUDIO_MIN_SAMPLE_RATE_HZ
+        or sample_rate_hz > AUDIO_MAX_SAMPLE_RATE_HZ
+    ):
+        raise ValueError(
+            f"Audio sample rate ({sample_rate_hz} Hz) is outside supported range "
+            f"{AUDIO_MIN_SAMPLE_RATE_HZ}..={AUDIO_MAX_SAMPLE_RATE_HZ}"
+        )
+    if isinstance(channels, bool) or not isinstance(channels, int):
+        raise ValueError(
+            f"Audio channel count must be an integer, got {channels!r}"
+        )
+    if channels < AUDIO_MIN_CHANNELS or channels > AUDIO_MAX_CHANNELS:
+        raise ValueError(
+            f"Audio channel count ({channels}) is outside supported range "
+            f"{AUDIO_MIN_CHANNELS}..={AUDIO_MAX_CHANNELS}"
+        )
+    channel_mapping_family = 0 if channels <= 2 else 1
+    return (
+        f"audio/x-opus,rate={sample_rate_hz},channels={channels},"
+        f"channel-mapping-family={channel_mapping_family}"
+    )
 
 
 class PipeProtocolError(ValueError):
@@ -266,6 +305,21 @@ class TelemetrySnapshot:
 
 
 @dataclass(frozen=True)
+class AudioPacket:
+    """Compressed application audio packet received over ``QM2A``."""
+
+    sequence: int
+    sample_rate_hz: int
+    channels: int
+    codec: int
+    payload: bytes
+
+    @property
+    def kind(self) -> str:
+        return "audio"
+
+
+@dataclass(frozen=True)
 class EndOfStream:
     """Zero-length end-of-stream marker received over ``QM2E``."""
 
@@ -274,7 +328,15 @@ class EndOfStream:
         return "end_of_stream"
 
 
-PipePacket = Union[VideoFrame, EncodedVideoFrame, TelemetrySnapshot, EndOfStream]
+PipePacket = Union[
+    VideoFrame, EncodedVideoFrame, AudioPacket, TelemetrySnapshot, EndOfStream
+]
+
+
+def _pipe_body_byte_len(magic: bytes, payload_len: int) -> int:
+    if magic == PIPE_MAGIC_AUDIO:
+        return PIPE_AUDIO_SUBHEADER_BYTES + payload_len
+    return payload_len
 
 
 def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
@@ -299,6 +361,14 @@ def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
             raise PipeProtocolError(
                 f"QM2H payload length ({payload_len}) exceeds limit "
                 f"({PIPE_MAX_H264_PAYLOAD_BYTES} bytes)"
+            )
+    elif magic == PIPE_MAGIC_AUDIO:
+        if payload_len == 0:
+            raise PipeProtocolError("QM2A audio payload must not be empty")
+        if payload_len > PIPE_MAX_AUDIO_PAYLOAD_BYTES:
+            raise PipeProtocolError(
+                f"QM2A audio payload length ({payload_len}) exceeds limit "
+                f"({PIPE_MAX_AUDIO_PAYLOAD_BYTES} bytes)"
             )
     elif magic == PIPE_MAGIC_TELEMETRY:
         if payload_len == 0:
@@ -365,6 +435,24 @@ def _decode_pipe_payload(magic: bytes, payload: bytes) -> PipePacket:
             payload=au_payload,
         )
 
+    if magic == PIPE_MAGIC_AUDIO:
+        if len(payload) <= PIPE_AUDIO_SUBHEADER_BYTES:
+            raise PipeProtocolError("Truncated or empty QM2A audio payload")
+        sequence, sample_rate_hz, channels, codec, _reserved = struct.unpack_from(
+            "!QIBBH", payload, 0
+        )
+        if sample_rate_hz == 0 or channels == 0:
+            raise PipeProtocolError(
+                f"QM2A audio header has invalid sample_rate={sample_rate_hz}, channels={channels}"
+            )
+        return AudioPacket(
+            sequence=sequence,
+            sample_rate_hz=sample_rate_hz,
+            channels=channels,
+            codec=codec,
+            payload=bytes(payload[PIPE_AUDIO_SUBHEADER_BYTES:]),
+        )
+
     if magic == PIPE_MAGIC_TELEMETRY:
         try:
             text = payload.decode("utf-8")
@@ -428,7 +516,7 @@ class PipeProtocolDecoder:
                 (payload_len,) = struct.unpack("!I", header[4:8])
                 _validate_pipe_header(magic, payload_len)
                 self._pending_magic = magic
-                self._pending_len = payload_len
+                self._pending_len = _pipe_body_byte_len(magic, payload_len)
 
             assert self._pending_len is not None
             if len(self._buffer) < self._pending_len:
@@ -453,13 +541,14 @@ class PipeProtocolDecoder:
         (payload_len,) = struct.unpack("!I", header[4:8])
         _validate_pipe_header(magic, payload_len)
 
-        if payload_len == 0:
+        body_len = _pipe_body_byte_len(magic, payload_len)
+        if body_len == 0:
             payload = b""
         else:
-            payload = _read_exact(stream, payload_len)
-            if len(payload) != payload_len:
+            payload = _read_exact(stream, body_len)
+            if len(payload) != body_len:
                 raise PipeProtocolError(
-                    f"Truncated payload for {magic!r}: expected {payload_len} bytes, "
+                    f"Truncated payload for {magic!r}: expected {body_len} bytes, "
                     f"got {len(payload)}"
                 )
 
@@ -617,6 +706,21 @@ class InputPipeEncoder:
             {
                 "kind": "unicode_text",
                 "text": text,
+                "client_ts_us": ts,
+            }
+        )
+
+    @staticmethod
+    def encode_app_resize(width: int, height: int, client_ts_us: int) -> bytes:
+        """Encodes a ``QM3I`` ``app_resize`` viewport resize packet."""
+        w = _validate_int_range(width, "width", 1, _U16_MAX)
+        h = _validate_int_range(height, "height", 1, _U16_MAX)
+        ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
+        return _frame_qm3i_json(
+            {
+                "kind": "app_resize",
+                "width": w,
+                "height": h,
                 "client_ts_us": ts,
             }
         )
@@ -1498,6 +1602,8 @@ class Localization:
     click_to_display_latency: str
     capture_keyboard: str
     release_keyboard: str
+    mute_audio: str
+    unmute_audio: str
     fit_screen: str
     fit_height: str
     zone_left: str
@@ -1585,6 +1691,8 @@ _LOCALIZATION_EN = Localization(
     click_to_display_latency="Click-to-display (p50)",
     capture_keyboard="Capture Keyboard",
     release_keyboard="Release Keyboard",
+    mute_audio="Mute Audio",
+    unmute_audio="Unmute Audio",
     fit_screen="Fit Screen",
     fit_height="Fit Height",
     zone_left="Left",
@@ -1660,6 +1768,8 @@ _LOCALIZATION_PL = Localization(
     click_to_display_latency="Opóźnienie klik→obraz (p50)",
     capture_keyboard="Przechwyć klawiaturę",
     release_keyboard="Zwolnij klawiaturę",
+    mute_audio="Wycisz dźwięk",
+    unmute_audio="Włącz dźwięk",
     fit_screen="Dopasuj ekran",
     fit_height="Pełna wysokość",
     zone_left="Lewa",
@@ -2303,6 +2413,7 @@ class ViewerConfig:
     hide_local_cursor: bool = False
     self_test: bool = False
     app_window: bool = False
+    app_resize: bool = False
     window_id: Optional[str] = None
     device_badge: Optional[str] = None
     game_mode: bool = False
@@ -2356,6 +2467,12 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         help="Render as a compact Seamless App window.",
     )
     parser.add_argument(
+        "--app-resize",
+        action="store_true",
+        default=False,
+        help="Send debounced viewport resize requests for Seamless App windows.",
+    )
+    parser.add_argument(
         "--window-id",
         default=None,
         help="Remote window identity associated with this viewer surface.",
@@ -2386,6 +2503,7 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         hide_local_cursor=bool(args.hide_local_cursor),
         self_test=bool(args.self_test),
         app_window=bool(args.app_window),
+        app_resize=bool(args.app_resize),
         window_id=args.window_id,
         device_badge=args.device_badge,
         game_mode=bool(args.game_mode),
@@ -2558,6 +2676,14 @@ def run_self_test() -> dict[str, Any]:
     assert parse_gst_colorimetry(None) == (1, 1, 1, False)
     assert parse_gst_colorimetry("bt601") == (6, 6, 6, False)
     assert parse_gst_colorimetry("1:3:5:1") == (1, 1, 1, True)
+    assert (
+        build_audio_playback_caps(48_000, 2)
+        == "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0"
+    )
+    assert (
+        build_audio_playback_caps(48_000, 6)
+        == "audio/x-opus,rate=48000,channels=6,channel-mapping-family=1"
+    )
     checks.append("pipe_protocol_qm2h_and_gst_selector")
 
     # 2. Input pipe encoding (QM3P + QM3I with Polish diacritics)
@@ -2606,6 +2732,8 @@ def run_self_test() -> dict[str, Any]:
     pl = Localization.for_language("pl")
     assert en.window_title == "Quickmote Viewer"
     assert pl.window_title == "Podgląd Quickmote"
+    assert en.mute_audio == "Mute Audio" and en.unmute_audio == "Unmute Audio"
+    assert pl.mute_audio == "Wycisz dźwięk" and pl.unmute_audio == "Włącz dźwięk"
     checks.append("localization_en_pl")
 
     # 6. Local shortcuts & latest-frame mailbox
