@@ -499,8 +499,9 @@ fn snap_invocations_and_env_wrappers_are_detected_and_configured_safely() {
         vec![snap_ff_args[0].as_str(), "/snap/bin/firefox", "--no-remote"]
     );
 
-    // Flatpak Zed gets --die-with-parent and --foreground after dev.zed.Zed so dbus-run-session stays alive.
-    let (_, zed_args, _) = IsolatedKioskSession::build_isolated_app_command(
+    // Flatpak Zed gets --die-with-parent, --env=ZED_ALLOW_EMULATED_GPU=1, and --foreground
+    // after dev.zed.Zed so dbus-run-session stays alive and GPUI runs cleanly on Pixman wl_shm.
+    let (_, zed_args, zed_env) = IsolatedKioskSession::build_isolated_app_command(
         "/usr/bin/flatpak",
         &[
             "run".into(),
@@ -513,20 +514,34 @@ fn snap_invocations_and_env_wrappers_are_detected_and_configured_safely() {
         xdg,
     );
     assert!(zed_args.contains(&"--die-with-parent".to_string()));
+    assert!(zed_args.contains(&"--env=ZED_ALLOW_EMULATED_GPU=1".to_string()));
+    assert!(zed_env.contains(&("ZED_ALLOW_EMULATED_GPU".to_string(), "1".to_string())));
     assert_eq!(zed_args.last().map(String::as_str), Some("--foreground"));
     assert_eq!(zed_args[zed_args.len() - 2].as_str(), "dev.zed.Zed");
 
-    // Native Zed also gets --foreground without duplication.
-    let (_, native_zed, _) = IsolatedKioskSession::build_isolated_app_command(
+    // Re-running command builder with flags already present does not duplicate ZED_ALLOW_EMULATED_GPU.
+    let (_, zed_dedup_args, _) =
+        IsolatedKioskSession::build_isolated_app_command("/usr/bin/flatpak", &zed_args, "wayland-109", xdg);
+    assert_eq!(
+        zed_dedup_args
+            .iter()
+            .filter(|a| a.starts_with("--env=ZED_ALLOW_EMULATED_GPU="))
+            .count(),
+        1
+    );
+
+    // Native Zed also gets --foreground and ZED_ALLOW_EMULATED_GPU=1 without duplication.
+    let (_, native_zed, native_zed_env) = IsolatedKioskSession::build_isolated_app_command(
         "/usr/bin/zed",
         &["project".into()],
         "wayland-110",
         xdg,
     );
     assert_eq!(native_zed, vec!["--foreground", "project"]);
+    assert!(native_zed_env.contains(&("ZED_ALLOW_EMULATED_GPU".to_string(), "1".to_string())));
 
-    // Env-wrapped ptyxis injects --standalone after the wrapped binary, not before VAR=VAL.
-    let (_, ptyxis_args, _) = IsolatedKioskSession::build_isolated_app_command(
+    // Non-Zed apps do not receive ZED_ALLOW_EMULATED_GPU.
+    let (_, ptyxis_args, ptyxis_env) = IsolatedKioskSession::build_isolated_app_command(
         "env",
         &["GTK_THEME=Adwaita".into(), "/usr/bin/ptyxis".into()],
         "wayland-108",
@@ -536,6 +551,7 @@ fn snap_invocations_and_env_wrappers_are_detected_and_configured_safely() {
         ptyxis_args,
         vec!["GTK_THEME=Adwaita", "/usr/bin/ptyxis", "--standalone"]
     );
+    assert!(!ptyxis_env.iter().any(|(k, _)| k == "ZED_ALLOW_EMULATED_GPU"));
 }
 
 #[test]

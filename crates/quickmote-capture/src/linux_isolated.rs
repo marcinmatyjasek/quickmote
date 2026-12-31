@@ -1298,8 +1298,6 @@ pub struct IsolatedKioskSession {
     #[cfg(target_os = "linux")]
     weston: Option<Child>,
     #[cfg(target_os = "linux")]
-    used_pixman: bool,
-    #[cfg(target_os = "linux")]
     spawned_apps: Vec<SpawnedApp>,
     #[cfg(target_os = "linux")]
     systemd_scopes: Vec<String>,
@@ -1530,7 +1528,6 @@ impl IsolatedKioskSession {
             session_seq: seq,
             next_app_idx: 0,
             weston: None,
-            used_pixman: false,
             spawned_apps: Vec::new(),
             systemd_scopes: Vec::new(),
             extra_cleanup_dirs: Vec::new(),
@@ -1548,97 +1545,58 @@ impl IsolatedKioskSession {
             .clone()
             .unwrap_or_else(|| xdg_runtime_dir.join(&wayland_socket));
 
-        // Prefer Weston's default GL renderer so Wayland clients receive
-        // `zwp_linux_dmabuf_v1` and can use hardware Vulkan/OpenGL GPUs (e.g. Zed).
-        // Automatically fall back to `--use-pixman` on hosts without EGL/GL support.
-        let mut last_err = None;
-        let mut started_weston = None;
-        for use_pixman in [false, true] {
-            if use_pixman {
-                let _ = std::fs::remove_file(&wayland_socket_path);
-                let mut lock_os = wayland_socket_path.as_os_str().to_os_string();
-                lock_os.push(".lock");
-                let _ = std::fs::remove_file(PathBuf::from(lock_os));
-            }
-            let mut command = Command::new("weston");
-            if let Some(module) = cursor_mod {
-                command.arg(format!("--modules={}", module.display()));
-            }
-            command.args([
-                "--no-config",
-                "--debug",
-                "--backend=x11-backend.so",
-                "--shell=kiosk-shell.so",
-                "--idle-time=0",
-            ]);
-            if use_pixman {
-                command.arg("--use-pixman");
-            }
-            let mut weston = command
-                .args([
-                    "--xwayland",
-                    &format!("--socket={weston_socket_arg}"),
-                    &format!("--width={width}"),
-                    &format!("--height={height}"),
-                ])
-                .env("DISPLAY", &x11_display)
-                .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
-                .env_remove("WAYLAND_DISPLAY")
-                .env_remove("WAYLAND_SOCKET")
-                .env_remove("DBUS_SESSION_BUS_ADDRESS")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|err| {
-                    CaptureError::BackendUnavailable(format!("failed to spawn weston kiosk: {err}"))
-                })?;
+        // Always use Weston's Pixman (`wl_shm`) renderer on `Xvfb`.
+        // `Xvfb` has no DRI3/DRM device, so Weston's `gl-renderer.so` falls back to
+        // software `llvmpipe` while still advertising `zwp_linux_dmabuf_v1` without a
+        // DRM rendering device. Hardware Vulkan/EGL clients (such as Zed's `gpui_wgpu`)
+        // then submit hardware GPU DMA-BUFs that `llvmpipe` reads via CPU `mmap`
+        // without GPU fence synchronization, causing severe diagonal tearing, partial
+        // frames, and black-screen flickering on every repaint.
+        let weston_args = build_weston_kiosk_args(width, height, &weston_socket_arg, cursor_mod);
+        let mut weston = Command::new("weston")
+            .args(&weston_args)
+            .env("DISPLAY", &x11_display)
+            .env("XDG_RUNTIME_DIR", &xdg_runtime_dir)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| {
+                CaptureError::BackendUnavailable(format!("failed to spawn weston kiosk: {err}"))
+            })?;
 
-            let weston_deadline = Instant::now() + WESTON_STARTUP_TIMEOUT;
-            let mut ready = false;
-            loop {
-                if std::os::unix::net::UnixStream::connect(&wayland_socket_path).is_ok() {
-                    ready = true;
-                    break;
-                }
-                match weston.try_wait() {
-                    Ok(Some(status)) => {
-                        last_err = Some(CaptureError::BackendUnavailable(format!(
-                            "weston kiosk exited prematurely ({status})"
-                        )));
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        terminate_and_reap(&mut weston, Duration::from_millis(200));
-                        return Err(CaptureError::Io(format!(
-                            "failed polling weston kiosk status: {err}"
-                        )));
-                    }
-                }
-                if Instant::now() >= weston_deadline {
-                    terminate_and_reap(&mut weston, Duration::from_millis(300));
-                    last_err = Some(CaptureError::BackendUnavailable(format!(
-                        "timed out waiting {}s for weston Wayland socket {}",
-                        WESTON_STARTUP_TIMEOUT.as_secs(),
-                        wayland_socket_path.display()
-                    )));
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-
-            if ready {
-                session.used_pixman = use_pixman;
-                started_weston = Some(weston);
+        let weston_deadline = Instant::now() + WESTON_STARTUP_TIMEOUT;
+        loop {
+            if std::os::unix::net::UnixStream::connect(&wayland_socket_path).is_ok() {
                 break;
             }
+            match weston.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(CaptureError::BackendUnavailable(format!(
+                        "weston kiosk exited prematurely ({status})"
+                    )));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    terminate_and_reap(&mut weston, Duration::from_millis(200));
+                    return Err(CaptureError::Io(format!(
+                        "failed polling weston kiosk status: {err}"
+                    )));
+                }
+            }
+            if Instant::now() >= weston_deadline {
+                terminate_and_reap(&mut weston, Duration::from_millis(300));
+                return Err(CaptureError::BackendUnavailable(format!(
+                    "timed out waiting {}s for weston Wayland socket {}",
+                    WESTON_STARTUP_TIMEOUT.as_secs(),
+                    wayland_socket_path.display()
+                )));
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        let mut weston = started_weston.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
-                CaptureError::BackendUnavailable("failed to start weston kiosk".into())
-            })
-        })?;
 
         if let Some(ref host_sock) = host_wayland_socket {
             std::os::unix::fs::symlink(host_sock, xdg_runtime_dir.join(&wayland_socket)).map_err(
@@ -1805,6 +1763,7 @@ impl IsolatedKioskSession {
             unwrap_env_command(program, args);
         let is_flatpak = effective_program == "flatpak" || effective_program.ends_with("/flatpak");
         let is_snap = is_snap_invocation(program, args);
+        let is_zed = looks_like_zed(effective_program, effective_args, is_flatpak, is_snap);
 
         // Confined Snaps expect `/run/user/<uid>` as `XDG_RUNTIME_DIR` (avoiding document-portal
         // FUSE mounts in our private dir) while staying isolated on our private `WAYLAND_DISPLAY`
@@ -1830,6 +1789,13 @@ impl IsolatedKioskSession {
             ),
             ("NIXOS_OZONE_WL".to_string(), "1".to_string()),
         ];
+
+        if is_zed {
+            // Isolated Weston runs with `--use-pixman` (`wl_shm`), so GPUI selects
+            // Mesa's software Vulkan (`llvmpipe`) adapter instead of racing hardware
+            // DMA-BUFs against CPU compositing. Allow emulated GPU so Zed starts cleanly.
+            env.push(("ZED_ALLOW_EMULATED_GPU".to_string(), "1".to_string()));
+        }
 
         if let Some(sink_name) = audio_sink.filter(|s| !s.is_empty()) {
             if !is_snap {
@@ -1870,6 +1836,13 @@ impl IsolatedKioskSession {
                     "--env=ELECTRON_OZONE_PLATFORM_HINT=wayland".to_string(),
                 ),
             ];
+
+            if is_zed {
+                flatpak_overrides.push((
+                    "--env=ZED_ALLOW_EMULATED_GPU=",
+                    "--env=ZED_ALLOW_EMULATED_GPU=1".to_string(),
+                ));
+            }
 
             if let Some(sink_name) = audio_sink.filter(|s| !s.is_empty()) {
                 flatpak_overrides.push(("--socket=pulseaudio", "--socket=pulseaudio".to_string()));
@@ -1975,7 +1948,7 @@ impl IsolatedKioskSession {
                     out_args.extend(["--profile".into(), profile]);
                 }
             }
-        } else if looks_like_zed(effective_program, effective_args, is_flatpak, is_snap) {
+        } else if is_zed {
             // Zed's CLI wrapper detaches immediately and exits 0, which causes dbus-run-session
             // to tear down the private bus while zed-editor is starting. Keep it attached.
             if !out_args[effective_arg_offset..]
@@ -2051,36 +2024,14 @@ impl IsolatedKioskSession {
             }
 
             let audio_sink_name = self.audio_sink_name().map(ToString::to_string);
-            let (cmd_program, mut cmd_args, mut cmd_env) =
-                Self::build_isolated_app_command_with_audio_sink(
-                    program,
-                    args,
-                    &self.wayland_socket,
-                    &self.xdg_runtime_dir,
-                    self.host_runtime_dir.as_deref(),
-                    audio_sink_name.as_deref(),
-                );
-            if self.used_pixman {
-                let (eff_prog, eff_args, eff_offset) = unwrap_env_command(program, args);
-                let is_flatpak = eff_prog == "flatpak" || eff_prog.ends_with("/flatpak");
-                if looks_like_zed(
-                    eff_prog,
-                    eff_args,
-                    is_flatpak,
-                    is_snap_invocation(program, args),
-                ) {
-                    cmd_env.push(("ZED_ALLOW_EMULATED_GPU".to_string(), "1".to_string()));
-                    if is_flatpak && eff_args.first().map(String::as_str) == Some("run") {
-                        let flag = "--env=ZED_ALLOW_EMULATED_GPU=1".to_string();
-                        if !cmd_args
-                            .iter()
-                            .any(|arg| arg.starts_with("--env=ZED_ALLOW_EMULATED_GPU="))
-                        {
-                            cmd_args.insert((eff_offset + 1).min(cmd_args.len()), flag);
-                        }
-                    }
-                }
-            }
+            let (cmd_program, cmd_args, cmd_env) = Self::build_isolated_app_command_with_audio_sink(
+                program,
+                args,
+                &self.wayland_socket,
+                &self.xdg_runtime_dir,
+                self.host_runtime_dir.as_deref(),
+                audio_sink_name.as_deref(),
+            );
 
             if let Some(pos) = cmd_args.iter().position(|arg| arg == "--profile") {
                 if let Some(profile_str) = cmd_args.get(pos + 1) {
@@ -2387,6 +2338,32 @@ fn snap_scope_tag(program: &str, args: &[String]) -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn build_weston_kiosk_args(
+    width: u32,
+    height: u32,
+    weston_socket_arg: &str,
+    cursor_mod: Option<&Path>,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(11);
+    if let Some(module) = cursor_mod {
+        args.push(format!("--modules={}", module.display()));
+    }
+    args.extend([
+        "--no-config".to_string(),
+        "--debug".to_string(),
+        "--backend=x11-backend.so".to_string(),
+        "--shell=kiosk-shell.so".to_string(),
+        "--idle-time=0".to_string(),
+        "--use-pixman".to_string(),
+        "--xwayland".to_string(),
+        format!("--socket={weston_socket_arg}"),
+        format!("--width={width}"),
+        format!("--height={height}"),
+    ]);
+    args
+}
+
 fn looks_like_zed(
     effective_program: &str,
     effective_args: &[String],
@@ -2397,12 +2374,18 @@ fn looks_like_zed(
         .rsplit('/')
         .next()
         .unwrap_or(effective_program);
-    if matches!(basename, "zed" | "zed-editor" | "zed-wrapper") {
+    if matches!(
+        basename,
+        "zed" | "zed-editor" | "zed-wrapper" | "zed-preview" | "zed-nightly"
+    ) {
         return true;
     }
     if is_flatpak
         && effective_args.iter().any(|arg| {
-            arg == "dev.zed.Zed" || arg == "--command=zed-wrapper" || arg == "--command=zed"
+            arg == "dev.zed.Zed"
+                || arg.starts_with("dev.zed.Zed-")
+                || arg == "--command=zed-wrapper"
+                || arg == "--command=zed"
         })
     {
         return true;
@@ -3694,6 +3677,30 @@ impl Drop for X11EncodedCaptureSource {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_runtime_tests {
     use super::*;
+
+    #[test]
+    fn build_weston_kiosk_args_always_enables_pixman_for_xvfb_sync() {
+        let args = build_weston_kiosk_args(1280, 800, "/run/user/1000/wayland-100", None);
+        assert!(args.contains(&"--use-pixman".to_string()));
+        assert!(args.contains(&"--backend=x11-backend.so".to_string()));
+        assert!(args.contains(&"--shell=kiosk-shell.so".to_string()));
+        assert!(args.contains(&"--socket=/run/user/1000/wayland-100".to_string()));
+        assert!(args.contains(&"--width=1280".to_string()));
+        assert!(args.contains(&"--height=800".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("--modules=")));
+
+        let with_cursor = build_weston_kiosk_args(
+            1440,
+            900,
+            "wayland-101",
+            Some(Path::new("/usr/lib/quickmote/local-cursor-14.so")),
+        );
+        assert_eq!(
+            with_cursor.first().map(String::as_str),
+            Some("--modules=/usr/lib/quickmote/local-cursor-14.so")
+        );
+        assert!(with_cursor.contains(&"--use-pixman".to_string()));
+    }
 
     #[test]
     fn link_user_systemd_runtime_exposes_systemd_only_and_cleanup_preserves_host_dir() {
