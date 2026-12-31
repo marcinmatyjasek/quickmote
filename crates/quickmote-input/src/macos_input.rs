@@ -825,6 +825,7 @@ impl MacOsInputConfig {
 #[cfg(target_os = "macos")]
 mod ffi {
     use std::ffi::c_void;
+    use std::ptr;
 
     pub type CGEventRef = *mut c_void;
     pub type CGEventSourceRef = *mut c_void;
