@@ -54,6 +54,9 @@ EV_MSC = 0x04
 SYN_REPORT = 0x00
 SYN_DROPPED = 0x03
 
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_MIDDLE = 0x112
 BTN_TOUCH = 0x14A
 BTN_TOOL_FINGER = 0x145
 BTN_TOOL_DOUBLETAP = 0x14D
@@ -275,12 +278,14 @@ class EvdevTouchpadTracker:
         self._slots: dict[int, tuple[int, int, int]] = {}  # slot -> (tracking_id, x, y)
         self._pending_coords: dict[int, tuple[Optional[int], Optional[int]]] = {}
         self._proxy_slots: set[int] = set()
+        self._proxy_pressed_keys: set[int] = set()
         self._packet_events: list[tuple[int, int, int]] = []
         self._held_multi_tool_keys: set[int] = set()
 
         self._active = False
         self._grabbed = False
         self._pending_grab = False
+        self._pending_ungrab = False
         self._swallowing = False
         self._emitted_gesture = False
 
@@ -301,44 +306,90 @@ class EvdevTouchpadTracker:
         """Rolls back grabbed state when ``EVIOCGRAB(1)`` fails so proxy never duplicates input."""
         self._grabbed = False
         self._pending_grab = False
+        self._pending_ungrab = False
         self._packet_events.clear()
 
     def _build_proxy_lift_events(self) -> list[tuple[int, int, int]]:
-        if not self._proxy_slots:
+        if not self._proxy_slots and not self._proxy_pressed_keys:
             return []
         events: list[tuple[int, int, int]] = []
         ordered = sorted(self._proxy_slots)
         last_slot = self._proxy_last_slot
-        # First mark active touches as MT_TOOL_PALM and sync so libinput immediately
-        # cancels any in-progress 1- or 2-finger tap-to-click (preventing spurious
-        # right-click context menus when a 3rd finger lands 5-15ms after fingers 1 & 2).
-        for slot in ordered:
-            events.append((EV_ABS, ABS_MT_SLOT, slot))
-            events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
-            last_slot = slot
+        if ordered:
+            # First mark active touches as MT_TOOL_PALM and sync so libinput immediately
+            # cancels any in-progress 1- or 2-finger tap-to-click (preventing spurious
+            # right-click context menus when a 3rd finger lands 5-15ms after fingers 1 & 2).
+            for slot in ordered:
+                events.append((EV_ABS, ABS_MT_SLOT, slot))
+                events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM))
+                last_slot = slot
+            events.append((EV_SYN, SYN_REPORT, 0))
+            # Now cleanly lift the palm-cancelled slots.
+            for slot in ordered:
+                events.append((EV_ABS, ABS_MT_SLOT, slot))
+                events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER))
+                events.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
+                last_slot = slot
+            self._proxy_slots.clear()
+            self._proxy_last_slot = last_slot
+        # Release every physical button/key forwarded to the proxy (e.g. BTN_LEFT on a
+        # clickpad) so focus loss or shutdown can never leave a button stuck down in GNOME.
+        release_keys = list(sorted(self._proxy_pressed_keys))
+        for default_key in (
+            BTN_TOUCH,
+            BTN_TOOL_FINGER,
+            BTN_TOOL_DOUBLETAP,
+            BTN_TOOL_TRIPLETAP,
+            BTN_TOOL_QUADTAP,
+        ):
+            if default_key not in self._proxy_pressed_keys:
+                release_keys.append(default_key)
+        self._proxy_pressed_keys.clear()
+        for key_code in release_keys:
+            events.append((EV_KEY, key_code, 0))
         events.append((EV_SYN, SYN_REPORT, 0))
-        # Now cleanly lift the palm-cancelled slots.
-        for slot in ordered:
-            events.append((EV_ABS, ABS_MT_SLOT, slot))
-            events.append((EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER))
-            events.append((EV_ABS, ABS_MT_TRACKING_ID, -1))
-            last_slot = slot
-        self._proxy_slots.clear()
-        self._proxy_last_slot = last_slot
-        events.extend(
-            [
-                (EV_KEY, BTN_TOUCH, 0),
-                (EV_KEY, BTN_TOOL_FINGER, 0),
-                (EV_KEY, BTN_TOOL_DOUBLETAP, 0),
-                (EV_KEY, BTN_TOOL_TRIPLETAP, 0),
-                (EV_KEY, BTN_TOOL_QUADTAP, 0),
-                (EV_SYN, SYN_REPORT, 0),
-            ]
-        )
         return events
 
+    def _build_proxy_forward_packet(
+        self, packet: list[tuple[int, int, int]]
+    ) -> list[tuple[int, int, int]]:
+        out_events: list[tuple[int, int, int]] = []
+        # Ensure proxy slot matches physical slot before any MT axis update
+        first_mt = next(
+            (
+                (t, c)
+                for t, c, _ in packet
+                if t == EV_ABS and _ABS_MT_FIRST <= c <= _ABS_MT_LAST
+            ),
+            None,
+        )
+        if (
+            first_mt is not None
+            and first_mt != (EV_ABS, ABS_MT_SLOT)
+            and self._packet_start_slot != self._proxy_last_slot
+        ):
+            out_events.append((EV_ABS, ABS_MT_SLOT, self._packet_start_slot))
+            self._proxy_last_slot = self._packet_start_slot
+
+        for t, c, v in packet:
+            if t == EV_KEY and c in _MULTI_FINGER_TOOL_KEYS:
+                continue
+            if t == EV_MSC:
+                continue
+            if t == EV_KEY:
+                if v != 0:
+                    self._proxy_pressed_keys.add(c)
+                else:
+                    self._proxy_pressed_keys.discard(c)
+            elif t == EV_ABS and c == ABS_MT_SLOT:
+                self._proxy_last_slot = v
+            out_events.append((t, c, v))
+        out_events.append((EV_SYN, SYN_REPORT, 0))
+        self._proxy_slots = set(self._slots.keys())
+        return out_events
+
     def set_active(
-        self, active: bool
+        self, active: bool, *, force: bool = False
     ) -> tuple[Optional[bool], list[tuple[int, int, int]], Optional[list[tuple[int, int, int]]]]:
         """Updates viewer focus state.
 
@@ -347,6 +398,20 @@ class EvdevTouchpadTracker:
         self._active = active
         if not active:
             self._pending_grab = False
+            if (
+                self._proxy_mode
+                and self._grabbed
+                and not force
+                and (self._slots or self._proxy_slots or self._proxy_pressed_keys)
+            ):
+                # Defer EVIOCGRAB(0) until fingers and clickpad buttons finish lifting on
+                # the proxy so libinput on the physical device never receives orphaned
+                # half-touches or leaves BTN_LEFT stuck down on the proxy.
+                self._pending_ungrab = True
+                lift = [] if (self._swallowing or self._emitted_gesture) else None
+                self._emitted_gesture = False
+                return (None, [], lift)
+            self._pending_ungrab = False
             grab_change = False if self._grabbed else None
             self._grabbed = False
             proxy_events = self._build_proxy_lift_events() if self._proxy_mode else []
@@ -357,8 +422,9 @@ class EvdevTouchpadTracker:
             self._held_multi_tool_keys.clear()
             return (grab_change, proxy_events, lift)
 
+        self._pending_ungrab = False
         if self._proxy_mode and not self._grabbed:
-            if not self._slots:
+            if not self._slots and not self._proxy_pressed_keys:
                 self._grabbed = True
                 self._pending_grab = False
                 return (True, [], None)
@@ -381,8 +447,12 @@ class EvdevTouchpadTracker:
                     self._current_slot = value
             elif ev_code == ABS_MT_TRACKING_ID:
                 if value < 0:
-                    self._slots.pop(self._current_slot, None)
+                    had_slot = self._slots.pop(self._current_slot, None) is not None
                     self._pending_coords.pop(self._current_slot, None)
+                    if not had_slot:
+                        # Suppress duplicate tracking ID -1 firmware bugs (e.g. ASUF1205)
+                        # before forwarding to the uinput proxy.
+                        return (None, [], None)
                 else:
                     prev = self._slots.get(self._current_slot)
                     pending = self._pending_coords.pop(self._current_slot, (None, None))
@@ -449,9 +519,26 @@ class EvdevTouchpadTracker:
         effective_fingers = max(count, self._held_multi_tool_finger_count())
 
         if not self._active:
+            if self._proxy_mode and self._grabbed and self._pending_ungrab:
+                if self._swallowing:
+                    if count == 0 and not self._proxy_pressed_keys:
+                        self._swallowing = False
+                        self._emitted_gesture = False
+                        self._grabbed = False
+                        self._pending_ungrab = False
+                        proxy_events = self._build_proxy_lift_events()
+                        return (False, proxy_events, None)
+                    return (None, [], None)
+                out_events = self._build_proxy_forward_packet(packet)
+                if count == 0 and not self._proxy_pressed_keys:
+                    self._grabbed = False
+                    self._pending_ungrab = False
+                    return (False, out_events, None)
+                return (None, out_events, None)
             grab_change = False if self._grabbed else None
             self._grabbed = False
             self._pending_grab = False
+            self._pending_ungrab = False
             proxy_events = self._build_proxy_lift_events() if self._proxy_mode else []
             lift = [] if (self._swallowing or self._emitted_gesture) else None
             self._swallowing = False
@@ -497,32 +584,7 @@ class EvdevTouchpadTracker:
                 return (None, [], lift)
 
             # 0, 1, or 2 fingers: forward verbatim to uinput proxy
-            out_events: list[tuple[int, int, int]] = []
-            # Ensure proxy slot matches physical slot before any MT axis update
-            first_mt = next(
-                (
-                    (t, c)
-                    for t, c, _ in packet
-                    if t == EV_ABS and _ABS_MT_FIRST <= c <= _ABS_MT_LAST
-                ),
-                None,
-            )
-            if (
-                first_mt is not None
-                and first_mt != (EV_ABS, ABS_MT_SLOT)
-                and self._packet_start_slot != self._proxy_last_slot
-            ):
-                out_events.append((EV_ABS, ABS_MT_SLOT, self._packet_start_slot))
-                self._proxy_last_slot = self._packet_start_slot
-
-            for t, c, v in packet:
-                if t == EV_KEY and c in _MULTI_FINGER_TOOL_KEYS:
-                    continue
-                if t == EV_ABS and c == ABS_MT_SLOT:
-                    self._proxy_last_slot = v
-                out_events.append((t, c, v))
-            out_events.append((EV_SYN, SYN_REPORT, 0))
-            self._proxy_slots = set(self._slots.keys())
+            out_events = self._build_proxy_forward_packet(packet)
             return (None, out_events, None)
 
         # Fallback non-proxy mode (when /dev/uinput is unavailable)
@@ -615,7 +677,10 @@ class UinputTouchpadProxy:
 
             ev_bits = bytearray(8)
             fcntl.ioctl(phys_fd, _eviocgbit(0, len(ev_bits)), ev_bits)
-            for ev in (EV_SYN, EV_KEY, EV_ABS, EV_MSC):
+            # Omit EV_MSC (MSC_TIMESTAMP): uinput uses monotonic kernel timestamps cleanly,
+            # whereas forwarding discontinuous hardware MSC_TIMESTAMP across swallowed or
+            # synthesized lift frames triggers libinput touch-jump discards.
+            for ev in (EV_SYN, EV_KEY, EV_ABS):
                 if ev == EV_SYN or _bit_is_set(ev_bits, ev):
                     fcntl.ioctl(uinput_fd, UI_SET_EVBIT, ev)
 
@@ -630,12 +695,6 @@ class UinputTouchpadProxy:
                 if key in _MULTI_FINGER_TOOL_KEYS:
                     continue
                 fcntl.ioctl(uinput_fd, UI_SET_KEYBIT, key)
-
-            if _bit_is_set(ev_bits, EV_MSC):
-                msc_bits = bytearray(4)
-                fcntl.ioctl(phys_fd, _eviocgbit(EV_MSC, len(msc_bits)), msc_bits)
-                for msc in _iter_set_bits(msc_bits, len(msc_bits) * 8):
-                    fcntl.ioctl(uinput_fd, UI_SET_MSCBIT, msc)
 
             abs_bits = bytearray(16)
             fcntl.ioctl(phys_fd, _eviocgbit(EV_ABS, len(abs_bits)), abs_bits)
@@ -692,10 +751,31 @@ class UinputTouchpadProxy:
         buf = bytearray()
         for ev_type, ev_code, value in events:
             buf.extend(struct.pack(_INPUT_EVENT_FMT, 0, 0, ev_type, ev_code, value))
-        try:
-            os.write(fd, buf)
-        except OSError:
-            pass
+        view = memoryview(buf)
+        offset = 0
+        total = len(buf)
+        deadline = time.monotonic() + 0.05
+        while offset < total:
+            try:
+                written = os.write(fd, view[offset:])
+                if written <= 0:
+                    break
+                offset += written
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    try:
+                        _, writable, _ = select.select([], [fd], [], min(0.01, rem))
+                    except OSError:
+                        break
+                    if not writable:
+                        break
+                    continue
+                break
 
     def close(self) -> None:
         fd = self._fd
@@ -982,7 +1062,7 @@ class EvdevTouchpadReader:
         self._stop_event.set()
         with self._lock:
             if self._tracker is not None:
-                _, proxy_events, _ = self._tracker.set_active(False)
+                _, proxy_events, _ = self._tracker.set_active(False, force=True)
                 if self._proxy is not None and proxy_events:
                     self._proxy.write_events(proxy_events)
             self._set_grab(False)

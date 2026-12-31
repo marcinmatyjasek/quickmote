@@ -2543,6 +2543,70 @@ class TestLinuxToMacTrackpadGestures(unittest.TestCase):
         self.assertTrue(
             viewer_core.detect_nvidia_gpu(path_exists=lambda p: p == "/dev/nvidia0")
         )
+
+    def test_evdev_tracker_defers_ungrab_during_clickpad_press_and_releases_btn_left_on_force_stop(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+
+        tracker = ev.EvdevTouchpadTracker(
+            min_x=0, max_x=1000, min_y=0, max_y=1000, proxy_mode=True
+        )
+        grab, _, _ = tracker.set_active(True)
+        self.assertIs(grab, True)
+
+        # Finger down + physical clickpad BTN_LEFT press + EV_MSC timestamp
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 7)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 400)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_TOUCH, 1)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 1)
+        tracker.feed_event(ev.EV_MSC, 5, 123456)
+        _, proxy_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 1), proxy_ev)
+        # EV_MSC (MSC_TIMESTAMP) must be stripped so libinput uses monotonic uinput timestamps.
+        self.assertFalse(any(t == ev.EV_MSC for t, _, _ in proxy_ev))
+
+        # Focus loss mid-click (e.g. clicking another window) must DEFER EVIOCGRAB(0)
+        # until BTN_LEFT and finger release complete on the proxy.
+        grab_off, lift_ev, _ = tracker.set_active(False)
+        self.assertIsNone(grab_off)
+        self.assertEqual(lift_ev, [])
+        self.assertTrue(tracker.is_grabbed)
+
+        # Release BTN_LEFT while finger is still touching -> still grabbed, forwarded to proxy.
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 0)
+        grab_mid, rel_btn_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIsNone(grab_mid)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 0), rel_btn_ev)
+        self.assertTrue(tracker.is_grabbed)
+
+        # Lift finger -> completes on proxy and releases EVIOCGRAB(0) cleanly.
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_TOUCH, 0)
+        grab_done, lift_done_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIs(grab_done, False)
+        self.assertFalse(tracker.is_grabbed)
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), lift_done_ev)
+
+        # Re-activate and verify duplicate tracking ID -1 is suppressed and force-stop
+        # explicitly releases any held BTN_LEFT on the proxy.
+        grab_re, _, _ = tracker.set_active(True)
+        self.assertIs(grab_re, True)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)  # spurious duplicate
+        _, dup_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertNotIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), dup_ev)
+
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 8)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 1)
+        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        grab_force, force_ev, _ = tracker.set_active(False, force=True)
+        self.assertIs(grab_force, False)
+        self.assertFalse(tracker.is_grabbed)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 0), force_ev)
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), force_ev)
         self.assertTrue(
             viewer_core.detect_nvidia_gpu(
                 path_exists=lambda p: p == "/sys/module/nvidia_drm"
