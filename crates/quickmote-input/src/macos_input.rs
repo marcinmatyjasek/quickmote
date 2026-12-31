@@ -22,6 +22,72 @@ use crate::keymap::{evdev_to_mac_keycode, mac};
 /// `CGEventKeyboardSetUnicodeString` in a single keyboard event.
 pub const MAX_CG_UNICODE_UTF16_UNITS: usize = 20;
 
+/// Minimum interval (in milliseconds) between repeated macOS cursor-visibility reveal attempts
+/// when `CGCursorIsVisible()` reports the cursor is still hidden, preventing IPC bursts while
+/// WindowServer processes asynchronous cursor unhide calls.
+pub const CURSOR_REVEAL_MIN_INTERVAL_MS: u64 = 150;
+
+/// Tracks when a macOS desktop host session should actively unhide/reveal the OS cursor before
+/// posting synthetic `CGEvent` mouse activity.
+///
+/// On macOS (`WindowServer` / SkyLight), two independent hidden states prevent `ScreenCaptureKit`
+/// (`showsCursor = true`) from drawing the cursor during remote desktop sessions:
+/// - Typing/app auto-hide (`CGSObscureCursor` / `NSCursor.setHiddenUntilMouseMoves`), which
+///   moving directly to a new coordinate leaves with `CGCursorIsVisible() == false` until a
+///   zero-distance `kCGEventMouseMoved` at the current location triggers
+///   `Revealed cursor for mouse activity`.
+/// - Explicit cursor hiding (`CGDisplayHideCursor` / `NSCursor.hide`) held by another process,
+///   which requires `SetsCursorInBackground = true` on the CoreGraphics connection plus
+///   `CGDisplayShowCursor(display_id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MacOsCursorRevealTracker {
+    cursor_may_be_obscured: bool,
+    last_reveal_ms: Option<u64>,
+}
+
+impl Default for MacOsCursorRevealTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacOsCursorRevealTracker {
+    /// Creates a new tracker that will reveal the cursor on the first pointer event of a desktop
+    /// session.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cursor_may_be_obscured: true,
+            last_reveal_ms: None,
+        }
+    }
+
+    /// Marks that remote keyboard input was just injected, which may cause macOS apps (browsers,
+    /// editors, terminals) to obscure the cursor until the next pointer activity.
+    pub fn mark_keyboard_activity(&mut self) {
+        self.cursor_may_be_obscured = true;
+    }
+
+    /// Returns `true` if the injector should issue a cursor reveal sequence before posting a
+    /// desktop mouse event at `now_ms`.
+    pub fn should_reveal(&mut self, now_ms: u64, os_cursor_visible: Option<bool>) -> bool {
+        if self.cursor_may_be_obscured {
+            self.cursor_may_be_obscured = false;
+            self.last_reveal_ms = Some(now_ms);
+            return true;
+        }
+        if os_cursor_visible == Some(false)
+            && self
+                .last_reveal_ms
+                .is_none_or(|prev| now_ms.saturating_sub(prev) >= CURSOR_REVEAL_MIN_INTERVAL_MS)
+        {
+            self.last_reveal_ms = Some(now_ms);
+            return true;
+        }
+        false
+    }
+}
+
 const MULTI_CLICK_MAX_INTERVAL_MS: u64 = 500;
 const MULTI_CLICK_MAX_RADIUS_PX: f64 = 5.0;
 const MULTI_CLICK_MAX_COUNT: i64 = 3;
@@ -788,6 +854,74 @@ mod ffi {
         }
     }
 
+    // Allows a headless background CLI (`quickmote-cli host`) to unhide a cursor hidden by another
+    // process via `CGDisplayShowCursor`. Resolved dynamically so linking never depends on private
+    // SkyLight symbols.
+    pub fn enable_background_cursor_control() -> bool {
+        type CgsMainConnectionId = unsafe extern "C" fn() -> i32;
+        type CgsSetConnectionProperty =
+            unsafe extern "C" fn(i32, i32, CFTypeRef, CFTypeRef) -> i32;
+        // SAFETY: Dynamically resolved CoreGraphics/SkyLight C functions are checked for null,
+        // CFString key is checked and released via `CFRelease`, and CoreGraphics stays linked.
+        unsafe {
+            let main_cid_ptr = libc::dlsym(libc::RTLD_DEFAULT, c"CGSMainConnectionID".as_ptr());
+            let set_prop_ptr =
+                libc::dlsym(libc::RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr());
+            if main_cid_ptr.is_null() || set_prop_ptr.is_null() {
+                return false;
+            }
+            let main_cid: CgsMainConnectionId =
+                std::mem::transmute::<*mut c_void, CgsMainConnectionId>(main_cid_ptr);
+            let set_prop: CgsSetConnectionProperty =
+                std::mem::transmute::<*mut c_void, CgsSetConnectionProperty>(set_prop_ptr);
+            let cid = main_cid();
+            if cid == 0 {
+                return false;
+            }
+            let key = CFStringCreateWithCString(
+                ptr::null(),
+                c"SetsCursorInBackground".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if key.is_null() {
+                return false;
+            }
+            let err = set_prop(cid, cid, key, kCFBooleanTrue);
+            CFRelease(key);
+            err == 0
+        }
+    }
+
+    // Queries `CGCursorIsVisible()` dynamically (`boolean_t` -> `u32`) so macOS 26/27 SDK
+    // deprecation headers do not break builds while still detecting hidden/obscured cursor states.
+    pub fn cursor_is_visible() -> Option<bool> {
+        type CgCursorIsVisible = unsafe extern "C" fn() -> u32;
+        static FN: std::sync::OnceLock<Option<CgCursorIsVisible>> = std::sync::OnceLock::new();
+        let query = (*FN.get_or_init(|| {
+            // SAFETY: `CGCursorIsVisible` takes no arguments and returns `boolean_t` (`u32`).
+            unsafe {
+                let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"CGCursorIsVisible".as_ptr());
+                (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, CgCursorIsVisible>(ptr))
+            }
+        }))?;
+        // SAFETY: Read-only CoreGraphics query with no pointer arguments.
+        Some(unsafe { query() != 0 })
+    }
+
+    pub fn current_cursor_location() -> Option<CGPoint> {
+        // SAFETY: `CGEventCreate(NULL)` allocates an event snapshot with the current mouse
+        // location; checked for null and released via `CFRelease`.
+        unsafe {
+            let ev = CGEventCreate(ptr::null_mut());
+            if ev.is_null() {
+                return None;
+            }
+            let loc = CGEventGetLocation(ev);
+            CFRelease(ev.cast());
+            (loc.x.is_finite() && loc.y.is_finite()).then_some(loc)
+        }
+    }
+
     pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     pub const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
 
@@ -849,6 +983,9 @@ mod ffi {
         pub fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
         pub fn CGMainDisplayID() -> u32;
         pub fn CGDisplayBounds(display: u32) -> CGRect;
+        pub fn CGDisplayShowCursor(display: u32) -> i32;
+        pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+        pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
         pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
         pub fn CGEventCreateMouseEvent(
             source: CGEventSourceRef,
@@ -983,6 +1120,10 @@ pub struct MacOsCgEventInjector {
     #[cfg(target_os = "macos")]
     planner: MacOsEventPlanner,
     #[cfg(target_os = "macos")]
+    display_id: u32,
+    #[cfg(target_os = "macos")]
+    cursor_reveal: MacOsCursorRevealTracker,
+    #[cfg(target_os = "macos")]
     window: Option<WindowTarget>,
     #[cfg(target_os = "macos")]
     last_window_check: Option<Instant>,
@@ -1113,16 +1254,16 @@ impl MacOsCgEventInjector {
                 ));
             }
 
+            // SAFETY: `CGMainDisplayID` is a read-only CoreGraphics display query.
+            let display_id = config
+                .display_id
+                .unwrap_or_else(|| unsafe { ffi::CGMainDisplayID() });
             let bounds = match config.bounds_override {
                 Some(override_bounds) => override_bounds,
                 None => {
-                    // SAFETY: `CGMainDisplayID` and `CGDisplayBounds` are read-only CoreGraphics
-                    // display queries taking value types.
-                    let rect = unsafe {
-                        let display_id =
-                            config.display_id.unwrap_or_else(|| ffi::CGMainDisplayID());
-                        ffi::CGDisplayBounds(display_id)
-                    };
+                    // SAFETY: `CGDisplayBounds` is a read-only CoreGraphics display query taking
+                    // value types.
+                    let rect = unsafe { ffi::CGDisplayBounds(display_id) };
                     CgDisplayBounds::new(
                         rect.origin.x,
                         rect.origin.y,
@@ -1149,9 +1290,14 @@ impl MacOsCgEventInjector {
                     "CoreGraphics CGEventSourceCreate returned null".to_owned(),
                 ));
             }
+            if window.is_none() {
+                let _ = ffi::enable_background_cursor_control();
+            }
 
             Ok(Self {
                 planner,
+                display_id,
+                cursor_reveal: MacOsCursorRevealTracker::new(),
                 window,
                 last_window_check: None,
                 last_activation_check: None,
@@ -1263,7 +1409,48 @@ impl MacOsCgEventInjector {
     }
 
     #[cfg(target_os = "macos")]
-    fn post_planned_event(&self, event: &MacOsPlannedEvent) -> Result<(), InputError> {
+    fn ensure_desktop_cursor_visible(
+        &mut self,
+        source: ffi::CGEventSourceRef,
+        fallback_point: ffi::CGPoint,
+    ) {
+        if self.window.is_some() {
+            return;
+        }
+        let now_ms = self
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        if !self
+            .cursor_reveal
+            .should_reveal(now_ms, ffi::cursor_is_visible())
+        {
+            return;
+        }
+        // SAFETY: `source` is a valid non-null `CGEventSourceRef`. `CGDisplayShowCursor`
+        // (enabled for background CLIs via `SetsCursorInBackground` at connect time) clears
+        // explicit `CGDisplayHideCursor` / `NSCursor.hide` states without underflowing, and the
+        // zero-distance `kCGEventMouseMoved` at the current location clears `CGSObscureCursor`
+        // (`Revealed cursor for mouse activity`) so `ScreenCaptureKit` renders the cursor.
+        unsafe {
+            let _ = ffi::CGDisplayShowCursor(self.display_id);
+            let current_pt = ffi::current_cursor_location().unwrap_or(fallback_point);
+            let wake = ffi::CGEventCreateMouseEvent(
+                source,
+                ffi::K_CG_EVENT_MOUSE_MOVED,
+                current_pt,
+                ffi::K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !wake.is_null() {
+                ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, wake);
+                ffi::CFRelease(wake.cast());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn post_planned_event(&mut self, event: &MacOsPlannedEvent) -> Result<(), InputError> {
         let source = self.ensure_active()?;
         match event {
             MacOsPlannedEvent::Mouse {
@@ -1324,6 +1511,7 @@ impl MacOsCgEventInjector {
                 };
 
                 let point = ffi::CGPoint { x: *x, y: *y };
+                self.ensure_desktop_cursor_visible(source, point);
                 // SAFETY: `source` is a valid non-null `CGEventSourceRef`; the returned event is
                 // checked for null and released via `CFRelease` immediately after posting.
                 unsafe {
@@ -1412,6 +1600,9 @@ impl MacOsCgEventInjector {
                     self.post_event(cg_event, false);
                     ffi::CFRelease(cg_event.cast());
                 }
+                if self.window.is_none() {
+                    self.cursor_reveal.mark_keyboard_activity();
+                }
                 Ok(())
             }
             MacOsPlannedEvent::UnicodeText { utf16_units } => {
@@ -1448,6 +1639,9 @@ impl MacOsCgEventInjector {
                     );
                     self.post_event(up, false);
                     ffi::CFRelease(up.cast());
+                }
+                if self.window.is_none() {
+                    self.cursor_reveal.mark_keyboard_activity();
                 }
                 Ok(())
             }

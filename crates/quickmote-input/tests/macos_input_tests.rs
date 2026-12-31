@@ -1,8 +1,8 @@
 use quickmote_input::{
     evdev, mac, modifier_flags_to_cg_flags, normalized_to_cg_point, CgDisplayBounds,
-    InputBackendKind, InputError, InputInjector, MacOsCgEventInjector, MacOsEventPlanner,
-    MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
-    MacOsWindowInputMode,
+    InputBackendKind, InputError, InputInjector, MacOsCgEventInjector, MacOsCursorRevealTracker,
+    MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
+    MacOsWindowInputMode, CURSOR_REVEAL_MIN_INTERVAL_MS,
 };
 use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
@@ -770,4 +770,30 @@ fn macos_cgevent_injector_connect_window_with_mode_validates_identity_and_bounds
             Err(InputError::InvalidArgument(_))
         ));
     }
+}
+
+#[test]
+fn cursor_reveal_tracker_reveals_on_start_after_typing_and_when_hidden_with_cooldown() {
+    let mut tracker = MacOsCursorRevealTracker::new();
+
+    // First pointer event of a desktop session always reveals once.
+    assert!(tracker.should_reveal(10, Some(true)));
+    // Steady-state motion while visible must not emit redundant reveal calls.
+    assert!(!tracker.should_reveal(18, Some(true)));
+    assert!(!tracker.should_reveal(200, Some(true)));
+    assert!(!tracker.should_reveal(400, None));
+
+    // Typing marks the cursor as potentially obscured and reveals immediately on next motion
+    // without waiting for the cooldown window.
+    tracker.mark_keyboard_activity();
+    assert!(tracker.should_reveal(405, Some(true)));
+    assert!(!tracker.should_reveal(412, Some(true)));
+
+    // Explicitly hidden cursor (`Some(false)`, e.g. ref-counted CGDisplayHideCursor) respects
+    // cooldown to avoid IPC bursts, then retries cleanly until WindowServer reports visible.
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS - 1, Some(false)));
+    assert!(tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS, Some(false)));
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS + 10, Some(false)));
+    assert!(tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS * 2, Some(false)));
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS * 3, Some(true)));
 }
