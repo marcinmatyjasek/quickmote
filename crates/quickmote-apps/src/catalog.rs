@@ -1,7 +1,7 @@
 //! Application catalog, self-exclusion, launch policy inheritance, validated project shortcuts,
 //! launch resolution with concurrent deduplication, and live window picker.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -203,29 +203,56 @@ impl AppCatalog {
     }
 
     /// Performs a lazy on-demand scan of Linux `.desktop` files under `desktop_dirs`,
-    /// always excluding Quickmote itself and `NoDisplay=true` entries.
+    /// always excluding Quickmote itself, `NoDisplay=true`, `Hidden=true`, `Terminal=true`,
+    /// non-application entries, console/screensaver/settings-panel categories, and privileged
+    /// launchers, while honoring directory precedence shadowing.
     #[must_use]
     pub fn scan_linux_desktop_entries(
         host_device_id: &str,
         desktop_dirs: &[&Path],
     ) -> Vec<AppEntry> {
+        Self::scan_linux_desktop_entries_with_options(
+            host_device_id,
+            desktop_dirs,
+            &LinuxDesktopScanOptions::default(),
+        )
+    }
+
+    /// Performs a lazy on-demand scan of Linux `.desktop` files under `desktop_dirs` using the
+    /// supplied [`LinuxDesktopScanOptions`] (such as `XDG_CURRENT_DESKTOP` matching and
+    /// `TryExec`/`Exec` executable verification).
+    #[must_use]
+    pub fn scan_linux_desktop_entries_with_options(
+        host_device_id: &str,
+        desktop_dirs: &[&Path],
+        options: &LinuxDesktopScanOptions,
+    ) -> Vec<AppEntry> {
         let mut results = Vec::new();
+        let mut seen_stems = HashSet::new();
         for dir in desktop_dirs {
             let Ok(read_dir) = fs::read_dir(dir) else {
                 continue;
             };
-            for entry in read_dir.flatten() {
-                let path = entry.path();
+            let mut paths: Vec<_> = read_dir.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
                 if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                // Higher-priority desktop directories shadow lower ones even when the override
+                // hides an entry via `NoDisplay=true` or `Hidden=true`.
+                if !seen_stems.insert(stem.to_string()) {
                     continue;
                 }
                 let Ok(content) = fs::read_to_string(&path) else {
                     continue;
                 };
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Some(parsed) = parse_desktop_entry(host_device_id, stem, &content) {
+                if let Some(parsed) =
+                    parse_desktop_entry_with_options(host_device_id, stem, &content, options)
+                {
                     if !is_quickmote_self_app(&parsed.app_id, &parsed.name, &parsed.launch_command)
                     {
                         results.push(parsed);
@@ -493,13 +520,159 @@ fn extract_plist_string(plist: &str, key: &str) -> Option<String> {
     }
 }
 
-fn parse_desktop_entry(host_device_id: &str, stem: &str, content: &str) -> Option<AppEntry> {
+/// Options controlling Freedesktop `.desktop` filtering during Linux app catalog discovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxDesktopScanOptions {
+    /// Active desktop environment identifiers (e.g. from `XDG_CURRENT_DESKTOP`) used to evaluate
+    /// `OnlyShowIn` and `NotShowIn`. When `None`, desktop-environment filtering is skipped.
+    pub current_desktops: Option<Vec<String>>,
+    /// When `true`, require `TryExec` (if present) and the resolved `Exec` program to exist as an
+    /// executable file on disk or on `PATH`.
+    pub verify_executables: bool,
+}
+
+impl LinuxDesktopScanOptions {
+    /// Builds scan options from the live Linux host environment (`XDG_CURRENT_DESKTOP` +
+    /// executable verification enabled).
+    #[must_use]
+    pub fn from_live_env() -> Self {
+        let current_desktops = std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|raw| {
+                raw.split(':')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|list| !list.is_empty());
+        Self {
+            current_desktops,
+            verify_executables: true,
+        }
+    }
+}
+
+fn split_desktop_list(raw: &str) -> Vec<&str> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn extract_exec_program(exec: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in exec.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '\\' => escaped = true,
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if base == "env" {
+            idx += 1;
+            while idx < tokens.len() {
+                let next = &tokens[idx];
+                if next.starts_with('-') || (next.contains('=') && !next.starts_with('=')) {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('=') {
+            idx += 1;
+            continue;
+        }
+        return (!tok.is_empty()).then(|| tok.clone());
+    }
+    None
+}
+
+fn is_privileged_launcher(program: &str) -> bool {
+    let base = program.rsplit('/').next().unwrap_or(program);
+    matches!(
+        base,
+        "pkexec" | "sudo" | "gksudo" | "gksu" | "kdesudo" | "kdesu" | "su-to-root"
+    )
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn desktop_executable_exists(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('/') {
+        return is_executable_file(Path::new(trimmed));
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| is_executable_file(&dir.join(trimmed)))
+}
+
+fn parse_desktop_entry_with_options(
+    host_device_id: &str,
+    stem: &str,
+    content: &str,
+    options: &LinuxDesktopScanOptions,
+) -> Option<AppEntry> {
     let mut in_desktop_entry = false;
     let mut name: Option<String> = None;
+    let mut entry_type: Option<String> = None;
     let mut exec: Option<String> = None;
+    let mut try_exec: Option<String> = None;
     let mut icon: Option<String> = None;
     let mut no_display = false;
     let mut hidden = false;
+    let mut terminal = false;
+    let mut categories_raw: Option<String> = None;
+    let mut only_show_in_raw: Option<String> = None;
+    let mut not_show_in_raw: Option<String> = None;
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -518,19 +691,77 @@ fn parse_desktop_entry(host_device_id: &str, stem: &str, content: &str) -> Optio
         };
         match k.trim() {
             "Name" if name.is_none() => name = Some(v.trim().to_string()),
+            "Type" => entry_type = Some(v.trim().to_string()),
             "Exec" => exec = Some(v.trim().to_string()),
+            "TryExec" => try_exec = Some(v.trim().to_string()),
             "Icon" => icon = Some(v.trim().to_string()),
             "NoDisplay" => no_display = v.trim().eq_ignore_ascii_case("true"),
             "Hidden" => hidden = v.trim().eq_ignore_ascii_case("true"),
+            "Terminal" => terminal = v.trim().eq_ignore_ascii_case("true"),
+            "Categories" => categories_raw = Some(v.trim().to_string()),
+            "OnlyShowIn" => only_show_in_raw = Some(v.trim().to_string()),
+            "NotShowIn" => not_show_in_raw = Some(v.trim().to_string()),
             _ => {}
         }
     }
 
-    if no_display || hidden {
+    if no_display || hidden || terminal {
         return None;
     }
+    if let Some(ref kind) = entry_type {
+        if !kind.eq_ignore_ascii_case("Application") {
+            return None;
+        }
+    }
+    if let Some(ref cats) = categories_raw {
+        if split_desktop_list(cats).iter().any(|cat| {
+            cat.eq_ignore_ascii_case("ConsoleOnly")
+                || cat.eq_ignore_ascii_case("Screensaver")
+                || cat.eq_ignore_ascii_case("X-GNOME-Settings-Panel")
+        }) {
+            return None;
+        }
+    }
+    if let Some(ref desktops) = options.current_desktops {
+        if !desktops.is_empty() {
+            if let Some(ref only_raw) = only_show_in_raw {
+                let allowed = split_desktop_list(only_raw);
+                if !allowed.is_empty()
+                    && !desktops
+                        .iter()
+                        .any(|d| allowed.iter().any(|a| d.eq_ignore_ascii_case(a)))
+                {
+                    return None;
+                }
+            }
+            if let Some(ref not_raw) = not_show_in_raw {
+                let blocked = split_desktop_list(not_raw);
+                if desktops
+                    .iter()
+                    .any(|d| blocked.iter().any(|b| d.eq_ignore_ascii_case(b)))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
     let name = name?;
     let exec = exec?;
+    let exec_program = extract_exec_program(&exec)?;
+    if is_privileged_launcher(&exec_program) {
+        return None;
+    }
+    if options.verify_executables {
+        if let Some(ref te) = try_exec {
+            if !desktop_executable_exists(te) {
+                return None;
+            }
+        }
+        if !desktop_executable_exists(&exec_program) {
+            return None;
+        }
+    }
     let icon_seed = icon.unwrap_or_else(|| stem.to_string());
 
     Some(AppEntry {

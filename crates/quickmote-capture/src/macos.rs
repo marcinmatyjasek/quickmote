@@ -16,8 +16,7 @@ use std::process::Child;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-#[cfg(target_os = "macos")]
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,9 +26,14 @@ use crate::frame::CaptureSourceKind;
 use crate::frame::{
     CaptureError, CapturePixelFormat, CaptureSourceInfo, CapturedFrame, FrameSource,
 };
+use crate::linux_isolated::{
+    ENCODED_AUDIO_CODEC_OPUS, ENCODED_AUDIO_HEADER_BYTES, ENCODED_AUDIO_MAGIC,
+    MAX_ENCODED_AUDIO_BYTES,
+};
 use crate::wayland_encoded::{
     classify_unexpected_bridge_eof_with_name, read_next_qmeh_frame, BitrateTrigger,
-    DirectEncoderKind, DirectVideoCodec, EncodedCaptureFrame, EncodedFrameSource,
+    DirectEncoderKind, DirectVideoCodec, EncodedAudioPacket, EncodedCaptureFrame,
+    EncodedFrameSource, ResizeTrigger,
 };
 
 /// Four-byte wire magic identifying a Quickmote macOS capture frame (`"QMMC"`).
@@ -52,6 +56,8 @@ pub const QMMC_HEADER_BYTES: usize = 41;
 pub const QMMC_MAX_PAYLOAD_BYTES: u32 = 64 * 1024 * 1024;
 
 const DEFAULT_START_TIMEOUT_SECS: u64 = 15;
+const AUDIO_CHANNEL_CAPACITY: usize = 32;
+const MAX_QMEA_AUDIO_CHANNELS: u8 = 8;
 #[cfg(target_os = "macos")]
 const STDOUT_READER_CAPACITY_BYTES: usize = 256 * 1024;
 
@@ -79,6 +85,8 @@ pub struct MacOsCaptureReady {
 pub struct MacOsAppWindowTarget {
     /// CoreGraphics `CGWindowID` for `QuickmoteMacCapture --window-id`.
     pub window_id: u32,
+    /// Local owner of this window. Never obtained from the remote peer.
+    pub owner_pid: i32,
     /// Window origin X coordinate in CoreGraphics display points.
     pub x: f64,
     /// Window origin Y coordinate in CoreGraphics display points.
@@ -87,6 +95,12 @@ pub struct MacOsAppWindowTarget {
     pub width: f64,
     /// Window height in CoreGraphics display points.
     pub height: f64,
+    /// Whether ScreenCaptureKit reports this window as currently on-screen on the active Space.
+    /// Defaults to `true` when omitted by legacy JSON payloads.
+    pub on_screen: bool,
+    /// Whether this window carries a non-empty window title.
+    /// Defaults to `true` when omitted by legacy JSON payloads.
+    pub has_title: bool,
 }
 
 /// Parses the JSON line emitted by `QuickmoteMacCapture --find-window <query>`.
@@ -105,13 +119,24 @@ pub fn parse_macos_find_window_json(raw: &str) -> Option<MacOsAppWindowTarget> {
             .unwrap_or(rest.len());
         rest[..end].parse::<f64>().ok()
     };
-    let window_id = extract_num("window_id").and_then(|v| {
-        if v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX) {
-            Some(v as u32)
+    let extract_bool = |key: &str| -> Option<bool> {
+        let needle = format!("\"{key}\":");
+        let idx = trimmed.find(&needle)?;
+        let rest = trimmed[idx + needle.len()..].trim_start();
+        if rest.starts_with("true") {
+            Some(true)
+        } else if rest.starts_with("false") {
+            Some(false)
         } else {
             None
         }
-    })?;
+    };
+    let positive_id = |key| {
+        let v = extract_num(key)?;
+        (v.fract() == 0.0 && v >= 1.0 && v <= f64::from(u32::MAX)).then_some(v as u32)
+    };
+    let window_id = positive_id("window_id")?;
+    let owner_pid = i32::try_from(positive_id("owner_pid")?).ok()?;
     let x = extract_num("x")?;
     let y = extract_num("y")?;
     let width = extract_num("width")?;
@@ -124,30 +149,55 @@ pub fn parse_macos_find_window_json(raw: &str) -> Option<MacOsAppWindowTarget> {
     }
     Some(MacOsAppWindowTarget {
         window_id,
+        owner_pid,
         x,
         y,
         width,
         height,
+        on_screen: extract_bool("on_screen").unwrap_or(true),
+        has_title: extract_bool("has_title").unwrap_or(true),
     })
 }
 
 /// Queries `QuickmoteMacCapture --find-window <query>` on macOS to locate an application's main
-/// on-screen window for single-window Seamless Apps capture and window-relative input mapping.
+/// window (including off-Space windows) for single-window Seamless Apps capture and
+/// window-relative input mapping.
 #[must_use]
 pub fn find_macos_app_window(
     query: &str,
     capture_bin: Option<&Path>,
 ) -> Option<MacOsAppWindowTarget> {
+    find_macos_app_window_with_exclusions(query, &[], capture_bin)
+}
+
+/// Queries `QuickmoteMacCapture --find-window <query>` on macOS while optionally excluding specific
+/// `CGWindowID`s that previously failed frame verification.
+#[must_use]
+pub fn find_macos_app_window_with_exclusions(
+    query: &str,
+    excluded_window_ids: &[u32],
+    capture_bin: Option<&Path>,
+) -> Option<MacOsAppWindowTarget> {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (query, capture_bin);
+        let _ = (query, excluded_window_ids, capture_bin);
         None
     }
     #[cfg(target_os = "macos")]
     {
         let bin_path = resolve_macos_capture_binary(capture_bin).ok()?;
-        let output = Command::new(bin_path)
-            .args(["--find-window", query])
+        let mut cmd = Command::new(bin_path);
+        cmd.args(["--find-window", query]);
+        let exclude_csv: Vec<String> = excluded_window_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
+            .collect();
+        if !exclude_csv.is_empty() {
+            cmd.args(["--exclude-window-id", &exclude_csv.join(",")]);
+        }
+        let output = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -533,6 +583,9 @@ pub struct MacOsEncodedConfig {
     /// Whether to embed the macOS host cursor inside captured video frames (`false` passes
     /// `--hide-cursor` for 0 ms client-side local cursor rendering).
     pub show_cursor: bool,
+    /// Whether to capture host audio via ScreenCaptureKit (`--audio`) and multiplex Opus `QMEA`
+    /// packets alongside `QMEH` video frames on `stdout`.
+    pub capture_audio: bool,
 }
 
 impl Default for MacOsEncodedConfig {
@@ -551,6 +604,7 @@ impl Default for MacOsEncodedConfig {
             capture_bin: None,
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
             show_cursor: true,
+            capture_audio: false,
         }
     }
 }
@@ -1032,6 +1086,7 @@ pub struct MacOsEncodedCaptureSource {
     ready: Option<MacOsEncodedReady>,
     codec: DirectVideoCodec,
     hardware_accelerated: bool,
+    is_single_window: bool,
     current_bitrate_kbps: Arc<AtomicU32>,
     max_frames: Option<u64>,
     frames_emitted: u64,
@@ -1041,6 +1096,8 @@ pub struct MacOsEncodedCaptureSource {
     stdin: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child: Option<Child>,
     stderr_thread: Option<JoinHandle<String>>,
+    audio_tx: Option<SyncSender<EncodedAudioPacket>>,
+    audio_rx: Option<Receiver<EncodedAudioPacket>>,
 }
 
 impl MacOsEncodedCaptureSource {
@@ -1069,41 +1126,7 @@ impl MacOsEncodedCaptureSource {
             let bin_path = resolve_macos_capture_binary(config.capture_bin.as_deref())?;
 
             let mut cmd = Command::new(&bin_path);
-            cmd.args([
-                "--encode",
-                "--width",
-                &config.width.to_string(),
-                "--height",
-                &config.height.to_string(),
-                "--fps",
-                &config.fps.to_string(),
-                "--codec",
-                config.codec.map_or("auto", DirectVideoCodec::as_str),
-                "--bitrate-kbps",
-                &config.bitrate_kbps.to_string(),
-                "--gop-size",
-                &config.gop_size.to_string(),
-            ]);
-            if let Some(display_id) = config.display_id {
-                cmd.args(["--display-id", &display_id.to_string()]);
-            }
-            if let Some(window_id) = config.window_id {
-                cmd.args(["--window-id", &window_id.to_string()]);
-            }
-            let effective_scale_percent = if config.scale_percent == 0 {
-                100
-            } else {
-                config.scale_percent
-            };
-            if effective_scale_percent < 100 {
-                cmd.args(["--scale-percent", &effective_scale_percent.to_string()]);
-            }
-            if let Some(max_frames) = config.max_frames {
-                cmd.args(["--frames", &max_frames.to_string()]);
-            }
-            if !config.show_cursor {
-                cmd.arg("--hide-cursor");
-            }
+            cmd.args(build_macos_encoded_args(&config));
 
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1220,12 +1243,19 @@ impl MacOsEncodedCaptureSource {
 
             let codec = ready.codec;
             let hardware_accelerated = ready.hardware_accelerated;
+            let (audio_tx, audio_rx) = if config.capture_audio {
+                let (tx, rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAPACITY);
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
 
             Ok(Self {
                 info,
                 ready: Some(ready),
                 codec,
                 hardware_accelerated,
+                is_single_window: config.window_id.is_some(),
                 current_bitrate_kbps: Arc::new(AtomicU32::new(config.bitrate_kbps)),
                 max_frames: config.max_frames,
                 frames_emitted: 0,
@@ -1238,13 +1268,15 @@ impl MacOsEncodedCaptureSource {
                 stdin: Arc::new(Mutex::new(Some(Box::new(stdin)))),
                 child: Some(child),
                 stderr_thread: Some(stderr_thread),
+                audio_tx,
+                audio_rx,
             })
         }
     }
 
     /// Creates a [`MacOsEncodedCaptureSource`] backed by an arbitrary [`Read`] stream of `QMEH`
-    /// packets and an optional [`Write`] control channel without spawning an external process.
-    /// Intended for deterministic testing.
+    /// (and optional interleaved `QMEA` audio) packets and an optional [`Write`] control channel
+    /// without spawning an external process. Intended for deterministic testing.
     #[must_use]
     pub fn from_reader(
         info: CaptureSourceInfo,
@@ -1253,11 +1285,13 @@ impl MacOsEncodedCaptureSource {
         reader: Box<dyn Read + Send>,
         control_writer: Option<Box<dyn Write + Send>>,
     ) -> Self {
+        let (audio_tx, audio_rx) = mpsc::sync_channel(AUDIO_CHANNEL_CAPACITY);
         Self {
             info,
             ready: None,
             codec,
             hardware_accelerated: true,
+            is_single_window: false,
             current_bitrate_kbps: Arc::new(AtomicU32::new(initial_bitrate_kbps)),
             max_frames: None,
             frames_emitted: 0,
@@ -1267,6 +1301,8 @@ impl MacOsEncodedCaptureSource {
             stdin: Arc::new(Mutex::new(control_writer)),
             child: None,
             stderr_thread: None,
+            audio_tx: Some(audio_tx),
+            audio_rx: Some(audio_rx),
         }
     }
 
@@ -1308,6 +1344,7 @@ impl MacOsEncodedCaptureSource {
             let _ = stdin.write_all(b"STOP\n");
             let _ = stdin.flush();
         }
+        drop(self.audio_tx.take());
         drop(self.reader.take());
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + Duration::from_millis(500);
@@ -1352,6 +1389,35 @@ fn write_keyframe_command(
     })
 }
 
+fn write_resize_command(
+    stdin_shared: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    width: u32,
+    height: u32,
+) -> Result<(), CaptureError> {
+    if width < 64 || height < 64 {
+        return Err(CaptureError::InvalidConfig(format!(
+            "live resize dimensions {width}x{height} must be at least 64x64"
+        )));
+    }
+    let mut guard = stdin_shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(stdin) = guard.as_mut() else {
+        return Err(CaptureError::EndOfStream);
+    };
+    let cmd = format!("RESIZE {width} {height}\n");
+    stdin.write_all(cmd.as_bytes()).map_err(|err| {
+        CaptureError::Io(format!(
+            "failed sending RESIZE command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })?;
+    stdin.flush().map_err(|err| {
+        CaptureError::Io(format!(
+            "failed flushing RESIZE command to QuickmoteMacCapture --encode: {err}"
+        ))
+    })
+}
+
 fn write_bitrate_command(
     stdin_shared: &Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     current_bitrate: &Arc<AtomicU32>,
@@ -1381,6 +1447,120 @@ fn write_bitrate_command(
     })?;
     current_bitrate.store(bitrate_kbps, Ordering::Relaxed);
     Ok(())
+}
+
+#[allow(dead_code)]
+fn build_macos_encoded_args(config: &MacOsEncodedConfig) -> Vec<String> {
+    let mut args = vec![
+        "--encode".to_owned(),
+        "--width".to_owned(),
+        config.width.to_string(),
+        "--height".to_owned(),
+        config.height.to_string(),
+        "--fps".to_owned(),
+        config.fps.to_string(),
+        "--codec".to_owned(),
+        config
+            .codec
+            .map_or("auto", DirectVideoCodec::as_str)
+            .to_owned(),
+        "--bitrate-kbps".to_owned(),
+        config.bitrate_kbps.to_string(),
+        "--gop-size".to_owned(),
+        config.gop_size.to_string(),
+    ];
+    if let Some(display_id) = config.display_id {
+        args.push("--display-id".to_owned());
+        args.push(display_id.to_string());
+    }
+    if let Some(window_id) = config.window_id {
+        args.push("--window-id".to_owned());
+        args.push(window_id.to_string());
+    }
+    let effective_scale_percent = if config.scale_percent == 0 {
+        100
+    } else {
+        config.scale_percent
+    };
+    if effective_scale_percent < 100 {
+        args.push("--scale-percent".to_owned());
+        args.push(effective_scale_percent.to_string());
+    }
+    if let Some(max_frames) = config.max_frames {
+        args.push("--frames".to_owned());
+        args.push(max_frames.to_string());
+    }
+    if !config.show_cursor {
+        args.push("--hide-cursor".to_owned());
+    }
+    if config.capture_audio {
+        args.push("--audio".to_owned());
+    }
+    args
+}
+
+fn read_macos_encoded_frame<R: Read>(
+    reader: &mut R,
+    sequence: u64,
+    audio_tx: Option<&SyncSender<EncodedAudioPacket>>,
+) -> Result<EncodedCaptureFrame, CaptureError> {
+    let io_error = |e: io::Error| CaptureError::Io(e.to_string());
+    loop {
+        let mut magic = [0u8; 4];
+        let mut magic_read = 0usize;
+        while magic_read < 4 {
+            match reader.read(&mut magic[magic_read..]) {
+                Ok(0) => {
+                    if magic_read == 0 {
+                        return Err(CaptureError::EndOfStream);
+                    }
+                    return Err(CaptureError::Io(format!(
+                        "truncated macOS encoded packet magic: expected 4 bytes, got {magic_read}"
+                    )));
+                }
+                Ok(n) => magic_read += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(io_error(err)),
+            }
+        }
+
+        if &magic == ENCODED_AUDIO_MAGIC {
+            let mut hdr = [0u8; ENCODED_AUDIO_HEADER_BYTES];
+            reader.read_exact(&mut hdr).map_err(io_error)?;
+            let payload_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let sample_rate_hz = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let channels = hdr[8];
+            let codec = hdr[9];
+            let _reserved = u16::from_be_bytes([hdr[10], hdr[11]]);
+
+            if payload_len == 0 || payload_len > MAX_ENCODED_AUDIO_BYTES {
+                return Err(CaptureError::Io(format!(
+                    "invalid QMEA audio payload length: {payload_len}"
+                )));
+            }
+            if !(1..=MAX_QMEA_AUDIO_CHANNELS).contains(&channels) {
+                return Err(CaptureError::Io(format!(
+                    "invalid QMEA audio channel count: {channels}"
+                )));
+            }
+
+            let mut payload = vec![0u8; payload_len as usize];
+            reader.read_exact(&mut payload).map_err(io_error)?;
+
+            if codec == ENCODED_AUDIO_CODEC_OPUS && sample_rate_hz > 0 {
+                if let Some(tx) = audio_tx {
+                    let _ = tx.try_send(EncodedAudioPacket {
+                        sample_rate_hz,
+                        channels,
+                        payload,
+                    });
+                }
+            }
+            continue;
+        }
+
+        return read_next_qmeh_frame(&mut magic.as_slice().chain(reader), sequence, u64::MAX);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1462,7 +1642,7 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
         };
 
         let sequence = self.frames_emitted;
-        match read_next_qmeh_frame(reader, sequence, u64::MAX) {
+        match read_macos_encoded_frame(reader, sequence, self.audio_tx.as_ref()) {
             Ok(mut frame) => {
                 let capture_us = frame.capture_duration_us();
                 let encode_us = frame.encode_duration_us();
@@ -1489,6 +1669,7 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take(),
                 );
+                drop(self.audio_tx.take());
                 drop(self.reader.take());
                 if let Some(mut child) = self.child.take() {
                     let exit_code = child.wait().ok().and_then(|status| status.code());
@@ -1514,6 +1695,7 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take(),
                 );
+                drop(self.audio_tx.take());
                 drop(self.reader.take());
                 if let Some(mut child) = self.child.take() {
                     let _ = child.kill();
@@ -1547,6 +1729,18 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
         write_keyframe_command(&self.stdin)
     }
 
+    fn request_resize(&mut self, width: u32, height: u32) -> Result<(), CaptureError> {
+        if !self.is_single_window {
+            return Err(CaptureError::BackendUnavailable(
+                "fixed capture size".into(),
+            ));
+        }
+        if self.stopped {
+            return Err(CaptureError::EndOfStream);
+        }
+        write_resize_command(&self.stdin, width, height)
+    }
+
     fn keyframe_trigger(&self) -> Option<Arc<dyn Fn() -> Result<(), CaptureError> + Send + Sync>> {
         let stdin_shared = Arc::clone(&self.stdin);
         Some(Arc::new(move || write_keyframe_command(&stdin_shared)))
@@ -1557,6 +1751,16 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
         let current_bitrate = Arc::clone(&self.current_bitrate_kbps);
         Some(Arc::new(move |bitrate_kbps: u32| {
             write_bitrate_command(&stdin_shared, &current_bitrate, bitrate_kbps)
+        }))
+    }
+
+    fn resize_trigger(&self) -> Option<ResizeTrigger> {
+        if !self.is_single_window {
+            return None;
+        }
+        let stdin_shared = Arc::clone(&self.stdin);
+        Some(Arc::new(move |width: u32, height: u32| {
+            write_resize_command(&stdin_shared, width, height)
         }))
     }
 
@@ -1572,6 +1776,10 @@ impl EncodedFrameSource for MacOsEncodedCaptureSource {
                 let _ = stdin.flush();
             }
         }))
+    }
+
+    fn take_audio_rx(&mut self) -> Option<Receiver<EncodedAudioPacket>> {
+        self.audio_rx.take()
     }
 
     fn stop(&mut self) {
@@ -1655,6 +1863,7 @@ mod tests {
             ready: None,
             codec: DirectVideoCodec::Hevc,
             hardware_accelerated: true,
+            is_single_window: false,
             current_bitrate_kbps: Arc::new(AtomicU32::new(12_000)),
             max_frames: None,
             frames_emitted: 0,
@@ -1664,6 +1873,8 @@ mod tests {
             stdin: Arc::new(Mutex::new(None)),
             child: Some(child),
             stderr_thread: Some(stderr_thread),
+            audio_tx: None,
+            audio_rx: None,
         };
 
         let started = Instant::now();
@@ -1675,6 +1886,74 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "error path must kill child before joining stderr_thread (elapsed={:?})",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn macos_encoded_source_writes_resize_command_only_for_single_window_mode() {
+        let shared = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let info = CaptureSourceInfo {
+            kind: CaptureSourceKind::MacOsScreenCaptureKit,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            pixel_format: CapturePixelFormat::Nv12,
+            display_id: "macos-window-42".to_string(),
+            used_restore_token: false,
+            display_picker_shown: false,
+        };
+        let mut src = MacOsEncodedCaptureSource::from_reader(
+            info,
+            DirectVideoCodec::Hevc,
+            12_000,
+            Box::new(Cursor::new(Vec::new())),
+            Some(Box::new(SharedBuf(Arc::clone(&shared)))),
+        );
+        assert!(src.resize_trigger().is_none());
+        assert!(src.request_resize(900, 600).is_err());
+
+        src.is_single_window = true;
+        let trigger = src
+            .resize_trigger()
+            .expect("single-window source exposes resize_trigger");
+        trigger(960, 640).expect("resize trigger writes command");
+        src.request_resize(1100, 700)
+            .expect("request_resize writes command");
+        assert!(trigger(32, 32).is_err(), "tiny dimensions must be rejected");
+        let written = String::from_utf8(shared.lock().unwrap().clone()).unwrap();
+        assert_eq!(written, "RESIZE 960 640\nRESIZE 1100 700\n");
+    }
+
+    #[test]
+    fn macos_encoded_cli_args_include_audio_flag_only_when_enabled() {
+        let desktop_cfg = MacOsEncodedConfig::default();
+        assert!(!desktop_cfg.capture_audio);
+        let desktop_args = build_macos_encoded_args(&desktop_cfg);
+        assert!(
+            !desktop_args.iter().any(|arg| arg == "--audio"),
+            "desktop default must omit --audio: {desktop_args:?}"
+        );
+
+        let app_cfg = MacOsEncodedConfig {
+            window_id: Some(42),
+            capture_audio: true,
+            ..MacOsEncodedConfig::default()
+        };
+        let app_args = build_macos_encoded_args(&app_cfg);
+        assert!(
+            app_args.iter().any(|arg| arg == "--audio"),
+            "capture_audio=true must include --audio: {app_args:?}"
         );
     }
 }

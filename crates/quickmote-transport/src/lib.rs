@@ -40,8 +40,8 @@ pub use quic::{
 };
 pub use session::{
     effective_reassembly_age_us, pair_over_quic, wan_pacing_burst_fragments, ClientConnectConfig,
-    ClientRecvEvent, ClientStreamPreferences, ClientVideoSession, HostControlEvent,
-    HostControlSession, HostStreamConfig, HostTransportStats, HostVideoSession,
+    ClientRecvEvent, ClientStreamPreferences, ClientVideoSession, HostAudioSender,
+    HostControlEvent, HostControlSession, HostStreamConfig, HostTransportStats, HostVideoSession,
     IncomingPeerConnection, IncomingPeerConnectionWithState, QuicPairApproval, QuicPairResult,
     QuicVideoServer, RetransmitCache, VideoStreamParams, DEFAULT_RETRANSMIT_CACHE_CAPACITY,
 };

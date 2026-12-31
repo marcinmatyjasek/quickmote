@@ -297,6 +297,79 @@ fn catalog_scans_macos_and_linux_excluding_quickmote_and_handles_500_plus_entrie
     assert_eq!(linux_scanned.len(), 1);
     assert_eq!(linux_scanned[0].app_id, "code");
 
+    // Strict Freedesktop filtering: Terminal=true (Vim, TeXInfo), non-Application, ConsoleOnly,
+    // Settings-Panel, privileged launchers, OnlyShowIn/NotShowIn, TryExec/Exec existence, and
+    // user-dir shadowing over system-dir entries.
+    let user_dir = make_temp_dir("linux-user-apps");
+    let sys_dir = make_temp_dir("linux-sys-apps");
+    fs::write(
+        sys_dir.join("vim.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Vim\nExec=vim %F\nTerminal=true\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("info.desktop"),
+        "[Desktop Entry]\nType=Application\nName=TeXInfo\nExec=info %f\nTerminal=true\nCategories=ConsoleOnly;Utility;\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("link.desktop"),
+        "[Desktop Entry]\nType=Link\nName=Docs\nExec=firefox\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("panel.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Display Panel\nExec=gnome-control-center display\nCategories=Settings;X-GNOME-Settings-Panel;\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("gparted.desktop"),
+        "[Desktop Entry]\nType=Application\nName=GParted\nExec=pkexec /usr/sbin/gparted\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("kde-only.desktop"),
+        "[Desktop Entry]\nType=Application\nName=KDE Tool\nExec=/bin/sh\nOnlyShowIn=KDE;\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("not-gnome.desktop"),
+        "[Desktop Entry]\nType=Application\nName=XFCE Tool\nExec=/bin/sh\nNotShowIn=GNOME;\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("missing-bin.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Missing\nTryExec=/no/such/binary\nExec=/bin/sh\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("shadowed.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Shadowed\nExec=/bin/sh\n",
+    )
+    .unwrap();
+    fs::write(
+        user_dir.join("shadowed.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Shadowed\nNoDisplay=true\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("good-gui.desktop"),
+        "[Desktop Entry]\nType=Application\nName=Good GUI\nExec=env FOO=1 /bin/sh -c true\nTerminal=false\nCategories=Utility;\nOnlyShowIn=GNOME;ubuntu;\n",
+    )
+    .unwrap();
+
+    let strict_opts = quickmote_apps::catalog::LinuxDesktopScanOptions {
+        current_desktops: Some(vec!["ubuntu".into(), "GNOME".into()]),
+        verify_executables: true,
+    };
+    let strict_scanned = AppCatalog::scan_linux_desktop_entries_with_options(
+        "ubuntu-host",
+        &[user_dir.as_path(), sys_dir.as_path()],
+        &strict_opts,
+    );
+    assert_eq!(strict_scanned.len(), 1, "{strict_scanned:?}");
+    assert_eq!(strict_scanned[0].app_id, "good-gui");
+
     // Scale test: 520 entries, search, filtering, pinning, hiding, reordering, exclusions, offline cache.
     let mut catalog = AppCatalog::new();
     let mut bulk = Vec::new();

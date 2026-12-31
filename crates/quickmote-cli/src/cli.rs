@@ -234,6 +234,27 @@ impl InputModeChoice {
     }
 }
 
+/// Host input routing mode for macOS Seamless Apps windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppInputModeChoice {
+    /// Route events directly to the captured window's process without moving the Mac cursor (default).
+    #[default]
+    Background,
+    /// Activate the captured app and post events at global display coordinates so hover and menus work.
+    Foreground,
+}
+
+impl AppInputModeChoice {
+    /// Returns the canonical lowercase CLI identifier (`"background"` or `"foreground"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
 /// Host cursor capture mode for remote desktop sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorModeChoice {
@@ -365,6 +386,8 @@ pub struct HostCliConfig {
     pub input_backend: InputBackendChoice,
     /// Host cursor rendering strategy (default: [`CursorModeChoice::Local`] for 0 ms client cursor).
     pub cursor: CursorModeChoice,
+    /// Input routing mode for macOS Seamless Apps windows (default: [`AppInputModeChoice::Background`]).
+    pub app_input_mode: AppInputModeChoice,
     /// QUIC maximum idle timeout in seconds (`0` disables idle timeout; default: `120`).
     pub idle_timeout_secs: u64,
     /// Optional Quickmote configuration directory for persistent host identity and trust store.
@@ -1132,6 +1155,7 @@ HOST OPTIONS:\n\
     --input <auto|wayland|macos|fake|none>           Remote input injector (default: auto)\n\
     --input-backend <auto|mutter|portal>             Wayland RemoteDesktop D-Bus backend (default: auto)\n\
     --cursor <local|embedded>                        Cursor mode: local (0ms client cursor, default) or embedded (host video cursor)\n\
+    --app-input-mode <background|foreground>         macOS Seamless App input: background (keep Mac cursor free, default) or foreground (hover & focus)\n\
     --idle-timeout-secs <u64>                        QUIC idle disconnect timeout in seconds (0 = unlimited, default: 120)\n\
     --text | --json                                  Output format (default: --text)\n\
 \n\
@@ -1306,6 +1330,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
     let mut input = InputInjectorChoice::Auto;
     let mut input_backend = InputBackendChoice::Auto;
     let mut cursor = CursorModeChoice::Local;
+    let mut app_input_mode = AppInputModeChoice::Background;
     let mut idle_timeout_secs = DEFAULT_MAX_IDLE_TIMEOUT.as_secs();
     let mut config_dir: Option<PathBuf> = None;
     let mut require_trust = false;
@@ -1463,6 +1488,18 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
                     }
                 };
             }
+            "--app-input-mode" => {
+                let val = next_value(args, &mut idx, "--app-input-mode")?;
+                app_input_mode = match val {
+                    "background" => AppInputModeChoice::Background,
+                    "foreground" => AppInputModeChoice::Foreground,
+                    other => {
+                        return Err(M2Error::Cli(format!(
+                            "invalid `--app-input-mode` value `{other}` (expected background|foreground)"
+                        )));
+                    }
+                };
+            }
             "--idle-timeout-secs" => {
                 let val = next_value(args, &mut idx, "--idle-timeout-secs")?;
                 idle_timeout_secs = parse_u64(val, "--idle-timeout-secs")?;
@@ -1512,6 +1549,7 @@ fn parse_host_args(args: &[String]) -> Result<CliAction, M2Error> {
         input,
         input_backend,
         cursor,
+        app_input_mode,
         idle_timeout_secs,
         config_dir,
         require_trust,

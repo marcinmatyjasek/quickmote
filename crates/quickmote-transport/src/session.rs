@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use quickmote_media::{EncodedPacket, EncoderBackendKind};
 use quickmote_protocol::{
-    classify_datagram_channel_for_version, encode_audio_datagram, encode_window_pointer_datagram,
-    fragment_encoded_packet, fragment_encoded_packet_with_fec, fragment_window_packet,
-    fragment_window_packet_with_fec, negotiate_session, parse_video_datagram,
-    parse_window_video_datagram, AudioDatagram, ControlMessage, DatagramChannel, DropReason,
-    FeatureFlags, FrameReassembler, FrameReassemblerConfig, KeyframeRequestReason, NackRequest,
-    NegotiatedSession, NegotiationError, NegotiationOffer, ProtocolError, ProtocolVersion,
-    ReassembledFrame, StreamPreamble, TlvField, TrafficClass, WindowFrameMeta,
-    WindowPointerDatagram, FLAG_FEC_PARITY, MAX_NACK_FRAGMENTS,
+    classify_datagram_channel_for_version, decode_audio_datagram, encode_audio_datagram,
+    encode_window_pointer_datagram, fragment_encoded_packet, fragment_encoded_packet_with_fec,
+    fragment_window_packet, fragment_window_packet_with_fec, negotiate_session,
+    parse_video_datagram, parse_window_video_datagram, AudioDatagram, ControlMessage,
+    DatagramChannel, DropReason, FeatureFlags, FrameReassembler, FrameReassemblerConfig,
+    KeyframeRequestReason, NackRequest, NegotiatedSession, NegotiationError, NegotiationOffer,
+    ProtocolError, ProtocolVersion, ReassembledFrame, StreamPreamble, TlvField, TrafficClass,
+    WindowFrameMeta, WindowPointerDatagram, FLAG_FEC_PARITY, MAX_NACK_FRAGMENTS,
 };
 use tokio::sync::Semaphore;
 
@@ -1229,6 +1229,25 @@ impl HostVideoSession {
             .contains(FeatureFlags::VIDEO_FEC)
     }
 
+    /// Returns `true` when [`FeatureFlags::APP_AUDIO`] was negotiated for this session.
+    #[must_use]
+    pub const fn app_audio_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::APP_AUDIO)
+    }
+
+    /// Returns a lightweight, cloneable [`HostAudioSender`] for transmitting v1.1+ channel-5
+    /// [`AudioDatagram`] packets concurrently with video streaming without locking
+    /// [`HostVideoSession`].
+    #[must_use]
+    pub fn audio_sender(&self) -> HostAudioSender {
+        HostAudioSender {
+            connection: self.connection.clone(),
+            version: self.negotiated.version,
+        }
+    }
+
     /// Accepts the client-initiated bidirectional QUIC clipboard stream configured at
     /// [`TrafficClass::Clipboard`] stream priority (`10`).
     ///
@@ -1755,6 +1774,34 @@ impl HostVideoSession {
     }
 }
 
+/// Lightweight, cloneable host-side sender for v1.1+ channel-5 [`AudioDatagram`] packets.
+///
+/// Returned by [`HostVideoSession::audio_sender`] so a dedicated audio thread or task can
+/// transmit Opus packets concurrently with video datagrams without locking [`HostVideoSession`].
+#[derive(Debug, Clone)]
+pub struct HostAudioSender {
+    connection: quinn::Connection,
+    version: ProtocolVersion,
+}
+
+impl HostAudioSender {
+    /// Encodes and transmits a v1.1+ channel-5 [`AudioDatagram`] as an unreliable QUIC datagram.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] when
+    /// the negotiated protocol version does not support Seamless Apps (`< 1.1`),
+    /// [`TransportError::Protocol`] if `datagram` fails validation/encoding, or
+    /// [`TransportError::Datagram`] / [`TransportError::SessionEnded`] if sending fails.
+    pub fn send_audio_datagram(&self, datagram: &AudioDatagram) -> Result<(), TransportError> {
+        require_apps_version(self.version, "audio_datagram")?;
+        let encoded = encode_audio_datagram(datagram)?;
+        self.connection
+            .send_datagram(encoded.into())
+            .map_err(map_send_datagram_error)
+    }
+}
+
 /// Active client-side QUIC session receiving and reassembling video datagrams from a Quickmote host.
 ///
 /// Clients offering input control to a Tailscale peer use a 50 ms idle probe in place of
@@ -1776,6 +1823,8 @@ pub struct ClientVideoSession {
     latest_permissions_bits: Option<u32>,
     input_sender_taken: bool,
     nack_requests_sent: u64,
+    audio_tx: Option<tokio::sync::mpsc::Sender<AudioDatagram>>,
+    initial_sync_retry_interval: Option<Duration>,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -1917,6 +1966,8 @@ impl ClientVideoSession {
                 latest_permissions_bits: None,
                 input_sender_taken: false,
                 nack_requests_sent: 0,
+                audio_tx: None,
+                initial_sync_retry_interval: None,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -1990,6 +2041,36 @@ impl ClientVideoSession {
         self.negotiated
             .active_features
             .contains(FeatureFlags::VIDEO_FEC)
+    }
+
+    /// Returns `true` when [`FeatureFlags::APP_AUDIO`] was negotiated for this session.
+    #[must_use]
+    pub const fn app_audio_enabled(&self) -> bool {
+        self.negotiated
+            .active_features
+            .contains(FeatureFlags::APP_AUDIO)
+    }
+
+    /// Registers a bounded channel sender to receive decoded v1.1+ channel-5 [`AudioDatagram`]
+    /// packets as they arrive inside [`Self::recv_next_frame`].
+    pub fn set_audio_sender(&mut self, tx: tokio::sync::mpsc::Sender<AudioDatagram>) {
+        self.audio_tx = Some(tx);
+    }
+
+    /// Clears any registered audio datagram sender, closing its channel receiver.
+    pub fn clear_audio_sender(&mut self) {
+        self.audio_tx = None;
+    }
+
+    /// Configures an optional periodic `KeyframeRequestReason::InitialSync` retry interval used
+    /// inside [`Self::recv_next_frame`] while no video frame has been delivered yet.
+    ///
+    /// When `Some(interval)` is set (with a non-zero duration), if the first video frame has not
+    /// arrived after `interval`, `recv_next_frame` periodically requests a fresh IDR keyframe
+    /// without counting as packet loss so a lost initial IDR on a static host window recovers
+    /// automatically.
+    pub fn set_initial_sync_retry_interval(&mut self, interval: Option<Duration>) {
+        self.initial_sync_retry_interval = interval.filter(|d| !d.is_zero());
     }
 
     /// Returns the cumulative number of selective retransmission [`ControlMessage::Nack`] requests
@@ -2422,6 +2503,14 @@ impl ClientVideoSession {
         let mut nack_armed = false;
         let mut armed_nack_deadline_us = 0u64;
 
+        let initial_sync_interval = self.initial_sync_retry_interval.filter(|_| {
+            self.reassembler.last_delivered_sequence().is_none() && self.ready_frames.is_empty()
+        });
+        let initial_sync_timer =
+            tokio::time::sleep(initial_sync_interval.unwrap_or_else(|| Duration::from_secs(3600)));
+        tokio::pin!(initial_sync_timer);
+        let mut initial_sync_armed = initial_sync_interval.is_some();
+
         loop {
             let now_us = self.elapsed_us();
             match self.reassembler.next_expiry_delay_us(now_us) {
@@ -2474,19 +2563,26 @@ impl ClientVideoSession {
                 datagram_res = self.connection.read_datagram() => {
                     match datagram_res {
                         Ok(bytes) => {
-                            if matches!(
-                                classify_datagram_channel_for_version(
-                                    &bytes,
-                                    self.negotiated.version,
-                                ),
+                            match classify_datagram_channel_for_version(
+                                &bytes,
+                                self.negotiated.version,
+                            ) {
+                                Ok(DatagramChannel::Audio) => {
+                                    if let Some(ref tx) = self.audio_tx {
+                                        if let Ok(audio) = decode_audio_datagram(&bytes) {
+                                            let _ = tx.try_send(audio);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 Ok(
                                     DatagramChannel::PointerPosition
                                     | DatagramChannel::WindowPointer
-                                    | DatagramChannel::WindowVideo
-                                    | DatagramChannel::Audio
-                                )
-                            ) {
-                                continue;
+                                    | DatagramChannel::WindowVideo,
+                                ) => {
+                                    continue;
+                                }
+                                _ => {}
                             }
                             datagrams_received += 1;
                             bytes_received += bytes.len();
@@ -2517,6 +2613,12 @@ impl ClientVideoSession {
                                     last_good,
                                 )
                                 .await?;
+                                if let Some(interval) = initial_sync_interval {
+                                    let next_delay = interval.max(Duration::from_millis(500));
+                                    initial_sync_timer
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + next_delay);
+                                }
                             }
 
                             if !output.ready_frames.is_empty() {
@@ -2571,19 +2673,26 @@ impl ClientVideoSession {
                             )
                             .await
                             {
-                                if matches!(
-                                    classify_datagram_channel_for_version(
-                                        &bytes,
-                                        self.negotiated.version,
-                                    ),
+                                match classify_datagram_channel_for_version(
+                                    &bytes,
+                                    self.negotiated.version,
+                                ) {
+                                    Ok(DatagramChannel::Audio) => {
+                                        if let Some(ref tx) = self.audio_tx {
+                                            if let Ok(audio) = decode_audio_datagram(&bytes) {
+                                                let _ = tx.try_send(audio);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     Ok(
                                         DatagramChannel::PointerPosition
                                         | DatagramChannel::WindowPointer
-                                        | DatagramChannel::WindowVideo
-                                        | DatagramChannel::Audio
-                                    )
-                                ) {
-                                    continue;
+                                        | DatagramChannel::WindowVideo,
+                                    ) => {
+                                        continue;
+                                    }
+                                    _ => {}
                                 }
                                 datagrams_received += 1;
                                 bytes_received += bytes.len();
@@ -2696,6 +2805,33 @@ impl ClientVideoSession {
                             last_good,
                         )
                         .await?;
+                        if let Some(interval) = initial_sync_interval {
+                            let next_delay = interval.max(Duration::from_millis(500));
+                            initial_sync_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + next_delay);
+                        }
+                    }
+                }
+
+                () = &mut initial_sync_timer, if initial_sync_armed => {
+                    if self.reassembler.last_delivered_sequence().is_some()
+                        || !self.ready_frames.is_empty()
+                    {
+                        initial_sync_armed = false;
+                    } else if let Some(interval) = initial_sync_interval {
+                        keyframe_requested = true;
+                        self.send_keyframe_request(
+                            KeyframeRequestReason::InitialSync,
+                            None,
+                        )
+                        .await?;
+                        let next_delay = interval.max(Duration::from_millis(500));
+                        initial_sync_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + next_delay);
+                    } else {
+                        initial_sync_armed = false;
                     }
                 }
             }

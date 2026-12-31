@@ -1,7 +1,7 @@
 //! Build script for `quickmote-input`.
 //!
 //! Links Apple CoreGraphics, ApplicationServices, and CoreFoundation frameworks when compiling
-//! for macOS so the in-process `CGEvent` host input injector has zero external crate dependencies.
+//! for the in-process macOS `CGEvent` host input injector.
 //! Non-macOS targets (such as Linux) emit no framework linker flags.
 
 fn main() {

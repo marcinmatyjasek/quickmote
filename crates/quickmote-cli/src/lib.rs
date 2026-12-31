@@ -24,8 +24,8 @@ pub use apps_cli::{
 };
 pub use cli::{
     help_text, parse_args, recommended_bitrate_kbps, version_text, AccessAction, AccessCheckKind,
-    AccessCliConfig, AppsAction, AppsCliConfig, AppsLaunchPolicyChoice, CliAction,
-    ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
+    AccessCliConfig, AppInputModeChoice, AppsAction, AppsCliConfig, AppsLaunchPolicyChoice,
+    CliAction, ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
     CursorModeChoice, DecoderChoice, DevicesAction, DevicesCliConfig, DiagnosticsCliConfig,
     DisconnectCliConfig, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
     InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat,
@@ -85,8 +85,9 @@ pub use runner::{
 };
 pub use sink::{
     resolve_linux_viewer_script, resolve_viewer_binary, FrameSink, HeadlessBenchSink,
-    LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry, PIPE_FRAME_SUBHEADER_BYTES,
-    PIPE_H264_FLAG_HEVC, PIPE_H264_FLAG_KEYFRAME, PIPE_H264_SUBHEADER_BYTES,
-    PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME, PIPE_MAGIC_H264, PIPE_MAGIC_TELEMETRY,
+    LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry, PIPE_AUDIO_CODEC_OPUS,
+    PIPE_AUDIO_HEADER_BYTES, PIPE_FRAME_SUBHEADER_BYTES, PIPE_H264_FLAG_HEVC,
+    PIPE_H264_FLAG_KEYFRAME, PIPE_H264_SUBHEADER_BYTES, PIPE_MAGIC_AUDIO, PIPE_MAGIC_END_OF_STREAM,
+    PIPE_MAGIC_FRAME, PIPE_MAGIC_H264, PIPE_MAGIC_TELEMETRY, PIPE_MAX_AUDIO_PAYLOAD_BYTES,
     PIPE_MAX_FRAME_PAYLOAD_BYTES, PIPE_MAX_H264_PAYLOAD_BYTES, PIPE_MAX_JSON_PAYLOAD_BYTES,
 };

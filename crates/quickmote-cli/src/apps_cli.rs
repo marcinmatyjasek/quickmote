@@ -67,6 +67,38 @@ pub const TLV_APPS_REQ_WINDOWS: u16 = 0x0102;
 /// (value: UTF-8 JSON `{"app_id":"...","project_id":null,"policy":"...","stream":true|false}`).
 pub const TLV_APPS_REQ_LAUNCH: u16 = 0x0103;
 
+/// Session-local app viewport, two big-endian u16 dimensions in logical pixels.
+pub(crate) const TLV_APPS_REQ_RESIZE: u16 = 0x0104;
+
+pub(crate) fn resize_request(width: u16, height: u16) -> TlvField {
+    TlvField {
+        tag: TLV_APPS_REQ_RESIZE,
+        flags: 0,
+        value: [width.to_be_bytes(), height.to_be_bytes()].concat(),
+    }
+}
+
+pub(crate) fn parse_resize_request(field: &TlvField) -> Option<(u32, u32)> {
+    use quickmote_capture::linux_isolated::MAX_KIOSK_VIEWPORT;
+    if field.tag != TLV_APPS_REQ_RESIZE || field.flags != 0 {
+        return None;
+    }
+    let &[a, b, c, d] = field.value.as_slice() else {
+        return None;
+    };
+    let w = u32::from(u16::from_be_bytes([a, b]));
+    let h = u32::from(u16::from_be_bytes([c, d]));
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // Fit oversized windows proportionally, then align to the encoder's 4:2:0 grid.
+    let scale = (f64::from(MAX_KIOSK_VIEWPORT.0) / f64::from(w))
+        .min(f64::from(MAX_KIOSK_VIEWPORT.1) / f64::from(h))
+        .min(1.0);
+    let even = |n: u32| ((f64::from(n) * scale).round() as u32) & !1;
+    Some((even(w).max(360), even(h).max(180)))
+}
+
 /// v1.1 `AppsEnvelope` TLV tag: host reports an application-layer Seamless Apps error
 /// (value: UTF-8 error message).
 pub const TLV_APPS_RESP_ERROR: u16 = 0x02FF;
@@ -409,6 +441,8 @@ pub fn capability_matrix_for_macos_version(version: OsVersion) -> HostCapability
     matrix
 }
 
+const OS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Detects the runtime [`HostCapabilityMatrix`] for the current host OS.
 ///
 /// On macOS, queries `sw_vers -productVersion` to apply the macOS 14.2+ Seamless Apps runtime
@@ -417,9 +451,9 @@ pub fn capability_matrix_for_macos_version(version: OsVersion) -> HostCapability
 #[must_use]
 pub fn detect_host_capability_matrix() -> HostCapabilityMatrix {
     if cfg!(target_os = "macos") {
-        let detected = Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
+        let mut cmd = Command::new("sw_vers");
+        cmd.arg("-productVersion");
+        let detected = crate::m6_mvp::run_command_with_timeout(&mut cmd, OS_PROBE_TIMEOUT)
             .ok()
             .filter(|out| out.status.success())
             .and_then(|out| String::from_utf8(out.stdout).ok())
@@ -495,7 +529,9 @@ pub fn normalize_macos_ioreg_console_users(raw: &str) -> String {
 #[must_use]
 pub fn detect_live_host_lock_state() -> HostLockState {
     if cfg!(target_os = "macos") {
-        let Ok(output) = Command::new("ioreg").args(["-n", "Root", "-d1"]).output() else {
+        let mut cmd = Command::new("ioreg");
+        cmd.args(["-n", "Root", "-d1"]);
+        let Ok(output) = crate::m6_mvp::run_command_with_timeout(&mut cmd, OS_PROBE_TIMEOUT) else {
             return HostLockState::Unknown;
         };
         if !output.status.success() {
@@ -511,37 +547,39 @@ pub fn detect_live_host_lock_state() -> HostLockState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "auto".to_string());
-        let loginctl_out = Command::new("loginctl")
-            .args([
-                "show-session",
-                &session_id,
-                "-p",
-                "LockedHint",
-                "-p",
-                "Active",
-                "-p",
-                "State",
-            ])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .unwrap_or_default();
-        let gnome_active = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.gnome.ScreenSaver",
-                "--object-path",
-                "/org/gnome/ScreenSaver",
-                "--method",
-                "org.gnome.ScreenSaver.GetActive",
-            ])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok());
+        let mut loginctl_cmd = Command::new("loginctl");
+        loginctl_cmd.args([
+            "show-session",
+            &session_id,
+            "-p",
+            "LockedHint",
+            "-p",
+            "Active",
+            "-p",
+            "State",
+        ]);
+        let loginctl_out =
+            crate::m6_mvp::run_command_with_timeout(&mut loginctl_cmd, OS_PROBE_TIMEOUT)
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .unwrap_or_default();
+        let mut gdbus_cmd = Command::new("gdbus");
+        gdbus_cmd.args([
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.ScreenSaver",
+            "--object-path",
+            "/org/gnome/ScreenSaver",
+            "--method",
+            "org.gnome.ScreenSaver.GetActive",
+        ]);
+        let gnome_active =
+            crate::m6_mvp::run_command_with_timeout(&mut gdbus_cmd, OS_PROBE_TIMEOUT)
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok());
         HostLockStateMonitor::parse_linux_session_state(&loginctl_out, gnome_active.as_deref())
     } else {
         HostLockState::Unknown
@@ -823,6 +861,7 @@ pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
     match entry.os_kind {
         HostOsFamily::MacOs => {
             let mut cmd = Command::new("open");
+            cmd.arg("-g"); // Leave the physical user's foreground app in place.
             if !entry.launch_command.trim().is_empty() && Path::new(&entry.launch_command).exists()
             {
                 cmd.arg("-a").arg(&entry.launch_command);
@@ -847,28 +886,7 @@ pub(crate) fn spawn_catalog_app_safely(entry: &AppEntry) -> Result<(), String> {
                 });
             Ok(())
         }
-        HostOsFamily::LinuxWayland => {
-            let argv = parse_desktop_exec_argv(&entry.launch_command);
-            let Some((program, args)) = argv.split_first() else {
-                return Err(format!(
-                    "application `{}` has an empty Linux Exec entry",
-                    sanitize_text(&entry.app_id)
-                ));
-            };
-            let mut child = Command::new(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|err| format!("failed to launch Linux app `{program}`: {err}"))?;
-            let _ = std::thread::Builder::new()
-                .name("quickmote-app-reaper".to_string())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            Ok(())
-        }
+        HostOsFamily::LinuxWayland => Err("Linux app launches require an isolated kiosk".into()),
         HostOsFamily::WindowsPlanned => {
             Err("Windows Seamless Apps launching is planned and not yet available".to_string())
         }
@@ -965,7 +983,16 @@ pub fn scan_local_app_catalog(host_device_id: &str) -> AppCatalog {
     let matrix = detect_host_capability_matrix();
     let dirs = default_local_app_dirs(matrix.os_family);
     let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    scan_app_catalog_in_dirs(host_device_id, matrix.os_family, &refs)
+    if matrix.os_family == HostOsFamily::LinuxWayland {
+        let options = quickmote_apps::catalog::LinuxDesktopScanOptions::from_live_env();
+        let discovered =
+            AppCatalog::scan_linux_desktop_entries_with_options(host_device_id, &refs, &options);
+        let mut catalog = AppCatalog::new();
+        catalog.ingest_discovered(host_device_id, discovered);
+        catalog
+    } else {
+        scan_app_catalog_in_dirs(host_device_id, matrix.os_family, &refs)
+    }
 }
 
 fn default_local_app_dirs(os_family: HostOsFamily) -> Vec<PathBuf> {
@@ -1234,14 +1261,8 @@ pub async fn run_apps_cli_async(
                     return run_apps_cli(config);
                 }
             };
-            let connect_res = connect_live_apps_session(
-                &resolved,
-                &dir,
-                *allow_loopback,
-                *portable,
-                *render != RenderSinkChoice::Headless,
-            )
-            .await;
+            let connect_res =
+                connect_live_apps_session(&resolved, &dir, *allow_loopback, *portable).await;
             let session = match connect_res {
                 Ok(session) => session,
                 Err(err) => {
@@ -1289,7 +1310,6 @@ async fn connect_live_apps_session(
     config_dir: &Path,
     allow_loopback: bool,
     portable: bool,
-    enable_clipboard: bool,
 ) -> Result<ClientVideoSession, M2Error> {
     let storage_mode = if portable {
         StorageMode::PortableEphemeral
@@ -1309,10 +1329,8 @@ async fn connect_live_apps_session(
         Some(fp) => TrustPolicy::PinnedFingerprint(fp),
         None => TrustPolicy::PrototypeTrustOnFirstUse,
     };
-    let mut offer = crate::runner::negotiation_offer_for_apps(true, false, Codec::H264);
-    if enable_clipboard {
-        offer.features = offer.features.union(FeatureFlags::CLIPBOARD_TEXT);
-    }
+    // App sessions must not mirror the physical desktop clipboard, including on older hosts.
+    let offer = crate::runner::negotiation_offer_for_apps(true, false, Codec::H264);
     let session = ClientVideoSession::connect_with_identity(
         resolved.socket_addr,
         ClientConnectConfig {
@@ -1451,8 +1469,7 @@ async fn run_remote_apps_catalog(
 ) -> Result<String, M2Error> {
     let dir = resolve_effective_config_dir(config_dir)?;
     let resolved = crate::m6_mvp::resolve_apps_connect_target(target, &dir)?;
-    let mut session =
-        connect_live_apps_session(&resolved, &dir, allow_loopback, false, false).await?;
+    let mut session = connect_live_apps_session(&resolved, &dir, allow_loopback, false).await?;
 
     let search_bytes = search.unwrap_or("").as_bytes().to_vec();
     session
@@ -1482,8 +1499,7 @@ async fn run_remote_apps_windows(
 ) -> Result<String, M2Error> {
     let dir = resolve_effective_config_dir(config_dir)?;
     let resolved = crate::m6_mvp::resolve_apps_connect_target(target, &dir)?;
-    let mut session =
-        connect_live_apps_session(&resolved, &dir, allow_loopback, false, false).await?;
+    let mut session = connect_live_apps_session(&resolved, &dir, allow_loopback, false).await?;
 
     session
         .send_apps_envelope(vec![TlvField {
@@ -1571,6 +1587,10 @@ async fn run_remote_apps_launch(
     }
 
     let ack_width = json_u32(parsed_ack.get("width"));
+    let app_resize = parsed_ack
+        .get("app_resize")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let ack_height = json_u32(parsed_ack.get("height"));
     let ack_fps = json_u32(parsed_ack.get("fps")).filter(|&f| f > 0);
     let ack_codec = parsed_ack
@@ -1585,21 +1605,6 @@ async fn run_remote_apps_launch(
     let override_dims = ack_width
         .zip(ack_height)
         .and_then(|(w, h)| VideoDimensions::new(w, h).ok());
-
-    let clipboard_task = if session.clipboard_enabled() {
-        match session.open_clipboard_channel().await {
-            Ok(channel) => {
-                let client_origin_id =
-                    u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x434C_4E54;
-                Some(tokio::spawn(async move {
-                    crate::runner::run_clipboard_sync_loop(channel, client_origin_id).await;
-                }))
-            }
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
 
     let client_cli_cfg = ClientCliConfig {
         connect: resolved.socket_addr,
@@ -1618,7 +1623,7 @@ async fn run_remote_apps_launch(
         output_format: format,
     };
     let window_title = format!("{} - {}", resolved.display_name, sanitize_text(app_id));
-    let stream_res = crate::runner::run_connected_client_session_with_video(
+    let report = crate::runner::run_connected_client_session_with_video(
         session,
         &client_cli_cfg,
         Some(&window_title),
@@ -1626,15 +1631,10 @@ async fn run_remote_apps_launch(
         override_dims,
         ack_fps,
         ack_codec,
+        app_resize,
         shutdown,
     )
-    .await;
-
-    if let Some(task) = clipboard_task {
-        task.abort();
-    }
-
-    let report = stream_res?;
+    .await?;
     if render == RenderSinkChoice::StdioPipe {
         return Ok(String::new());
     }
@@ -1800,9 +1800,10 @@ pub(crate) fn render_launch_ack_json(
     host_name: &str,
     policy: &str,
     project_id: Option<&str>,
-    streaming: bool,
+    app_resize: bool,
     video_meta: Option<(u32, u32, u32, Codec)>,
 ) -> String {
+    let streaming = video_meta.is_some();
     let mut out = String::new();
     out.push_str("{\n");
     let _ = writeln!(out, "  \"schema_version\": {SCHEMA_VERSION},");
@@ -1819,6 +1820,9 @@ pub(crate) fn render_launch_ack_json(
         None => out.push_str("  \"project_id\": null,\n"),
     }
     if let Some((w, h, fps, codec)) = video_meta {
+        if app_resize {
+            out.push_str("  \"app_resize\": true,\n");
+        }
         let _ = writeln!(out, "  \"width\": {w},");
         let _ = writeln!(out, "  \"height\": {h},");
         let _ = writeln!(out, "  \"fps\": {fps},");

@@ -31,7 +31,7 @@ pub use latency::{
 pub use macos_input::{
     modifier_flags_to_cg_flags, normalized_to_cg_point, CgDisplayBounds, MacOsCgEventInjector,
     MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
-    MAX_CG_UNICODE_UTF16_UNITS,
+    MacOsWindowInputMode, MAX_CG_UNICODE_UTF16_UNITS,
 };
 pub use uinput_touchpad::{
     RawInputEvent, TouchpadSlotState, UinputTouchpad, TOUCHPAD_HEIGHT_UNITS,

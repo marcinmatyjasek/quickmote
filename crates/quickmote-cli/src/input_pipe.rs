@@ -41,6 +41,15 @@ pub const PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES: u32 = 65_536;
 /// Decoded input message emitted by `QuickmoteViewer` over its standard output pipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerInputMessage {
+    /// App content size in logical pixels, excluding native title bar and borders.
+    AppResize {
+        /// Width of the client viewport.
+        width: u16,
+        /// Height of the client viewport.
+        height: u16,
+        /// Client monotonic timestamp in microseconds.
+        client_ts_us: u64,
+    },
     /// Absolute normalized pointer position update (`QM3P`).
     Pointer {
         /// Normalized horizontal coordinate (`0..=u16::MAX`).
@@ -122,6 +131,8 @@ pub enum ViewerInputMessage {
 /// Translated output produced by [`translate_viewer_input`] ready for QUIC transmission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranslatedViewerInput {
+    /// Layout request for the app control stream, never a desktop input event.
+    AppResize(u16, u16),
     /// Unreliable pointer position datagram (`sequence` is initialized to `0` for the sender to stamp).
     Pointer(PointerPositionDatagram),
     /// Zero or more reliable discrete input payloads with the originating client timestamp.
@@ -149,6 +160,9 @@ pub fn translate_viewer_input(
     translator: &mut InputTranslator,
 ) -> TranslatedViewerInput {
     match msg {
+        ViewerInputMessage::AppResize { width, height, .. } => {
+            TranslatedViewerInput::AppResize(width, height)
+        }
         ViewerInputMessage::Pointer {
             x_norm,
             y_norm,
@@ -252,6 +266,9 @@ pub fn translate_linux_viewer_input(
     translator: &mut LinuxToMacInputTranslator,
 ) -> TranslatedViewerInput {
     match msg {
+        ViewerInputMessage::AppResize { width, height, .. } => {
+            TranslatedViewerInput::AppResize(width, height)
+        }
         ViewerInputMessage::Pointer {
             x_norm,
             y_norm,
@@ -383,6 +400,9 @@ fn split_unicode_text_payloads(text: &str) -> Vec<InputEventPayload> {
 /// [`PIPE_MAX_INPUT_EVENT_PAYLOAD_BYTES`].
 pub fn encode_viewer_input(msg: &ViewerInputMessage) -> Result<Vec<u8>, M2Error> {
     match msg {
+        ViewerInputMessage::AppResize { width, height, client_ts_us } => frame_event_json(&format!(
+            "{{\"kind\":\"app_resize\",\"width\":{width},\"height\":{height},\"client_ts_us\":{client_ts_us}}}"
+        )),
         ViewerInputMessage::Pointer {
             x_norm,
             y_norm,
@@ -733,6 +753,11 @@ fn decode_event_payload(payload: &[u8]) -> Result<ViewerInputMessage, M2Error> {
     let client_ts_us = required_u64(&root, "client_ts_us")?;
 
     match kind {
+        "app_resize" => Ok(ViewerInputMessage::AppResize {
+            width: required_u16(&root, "width")?,
+            height: required_u16(&root, "height")?,
+            client_ts_us,
+        }),
         "mouse_button" => {
             let button = parse_mouse_button(required_str(&root, "button")?)?;
             let state = parse_button_state(required_str(&root, "state")?)?;

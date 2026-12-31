@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use quickmote_capture::{
-    encode_qmmc_frame, parse_macos_capture_control_line, parse_macos_encoded_ready_line,
-    read_next_qmmc_frame, resolve_macos_capture_binary, CaptureError, CapturePixelFormat,
-    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectVideoCodec, EncodedFrameSource,
-    FrameSource, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
-    MacOsScreenCaptureSource, ENCODED_FRAME_FLAG_HEVC, ENCODED_FRAME_FLAG_KEYFRAME,
-    ENCODED_FRAME_MAGIC, QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
+    encode_qmea_packet, encode_qmmc_frame, parse_macos_capture_control_line,
+    parse_macos_encoded_ready_line, read_next_qmmc_frame, resolve_macos_capture_binary,
+    CaptureError, CapturePixelFormat, CaptureSourceInfo, CaptureSourceKind, CapturedFrame,
+    DirectVideoCodec, EncodedAudioPacket, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
+    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource,
+    ENCODED_AUDIO_CODEC_OPUS, ENCODED_AUDIO_MAGIC, ENCODED_FRAME_FLAG_HEVC,
+    ENCODED_FRAME_FLAG_KEYFRAME, ENCODED_FRAME_MAGIC, QMMC_HEADER_BYTES, QMMC_MAGIC,
+    QMMC_MAX_PAYLOAD_BYTES,
 };
 
 #[test]
@@ -663,12 +665,348 @@ fn macos_encoded_connect_validates_config_or_platform() {
 
 #[test]
 fn parse_macos_find_window_json_parses_bounds_and_rejects_not_found() {
-    let raw = r#"{"found":true,"height":1352,"width":2194,"window_id":81292,"x":2920,"y":74}"#;
+    let raw = r#"{"found":true,"height":1352,"width":2194,"window_id":81292,"owner_pid":42,"x":2920,"y":74}"#;
     let parsed = quickmote_capture::parse_macos_find_window_json(raw).expect("valid window JSON");
     assert_eq!(parsed.window_id, 81292);
+    assert_eq!(parsed.owner_pid, 42);
+    for invalid in ["0", "-1", "3.5", "2147483648", "null"] {
+        assert!(quickmote_capture::parse_macos_find_window_json(
+            &raw.replace("42,", &format!("{invalid},"))
+        )
+        .is_none());
+    }
+    assert!(
+        quickmote_capture::parse_macos_find_window_json(&raw.replace("\"owner_pid\":42,", ""))
+            .is_none()
+    );
     assert_eq!(parsed.x, 2920.0);
     assert_eq!(parsed.y, 74.0);
     assert_eq!(parsed.width, 2194.0);
     assert_eq!(parsed.height, 1352.0);
+    assert!(
+        parsed.on_screen,
+        "legacy JSON without on_screen defaults true"
+    );
+    assert!(
+        parsed.has_title,
+        "legacy JSON without has_title defaults true"
+    );
+
+    let offscreen_phantom = r#"{"found":true,"has_title":false,"height":500,"on_screen":false,"owner_pid":77,"width":500,"window_id":999,"x":0,"y":940}"#;
+    let parsed_phantom = quickmote_capture::parse_macos_find_window_json(offscreen_phantom)
+        .expect("off-screen metadata JSON parses");
+    assert_eq!(parsed_phantom.window_id, 999);
+    assert!(!parsed_phantom.on_screen);
+    assert!(!parsed_phantom.has_title);
+
     assert!(quickmote_capture::parse_macos_find_window_json(r#"{"found":false}"#).is_none());
+}
+
+#[test]
+fn macos_encoded_source_parses_interleaved_qmea_audio_and_qmeh_video_packets() {
+    let opus_0 = vec![0xFC, 0x01, 0x02, 0x03, 0x04];
+    let opus_1 = vec![0xFC, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+    let opus_2 = vec![0xFC, 0x10, 0x20];
+    let hevc_kf = vec![
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01,
+    ];
+    let hevc_delta = vec![0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0x55, 0x66];
+
+    let mut wire = Vec::new();
+    // Audio ahead of first video frame
+    wire.extend_from_slice(
+        &encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, &opus_0).expect("qmea 0"),
+    );
+    wire.extend_from_slice(&build_qmeh_packet(
+        ENCODED_FRAME_FLAG_KEYFRAME | ENCODED_FRAME_FLAG_HEVC,
+        1_000,
+        2_000,
+        &hevc_kf,
+    ));
+    // Audio interleaved between video frames
+    wire.extend_from_slice(
+        &encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, &opus_1).expect("qmea 1"),
+    );
+    wire.extend_from_slice(&build_qmeh_packet(
+        ENCODED_FRAME_FLAG_HEVC,
+        700,
+        1_100,
+        &hevc_delta,
+    ));
+    // Trailing audio packet while window is static before EOF
+    wire.extend_from_slice(
+        &encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, &opus_2).expect("qmea 2"),
+    );
+
+    let info = CaptureSourceInfo {
+        kind: CaptureSourceKind::MacOsScreenCaptureKit,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Nv12,
+        display_id: "macos-display-42:videotoolbox-hevc (1920x1080@2.0x)".into(),
+        used_restore_token: false,
+        display_picker_shown: false,
+    };
+
+    let mut source = MacOsEncodedCaptureSource::from_reader(
+        info,
+        DirectVideoCodec::Hevc,
+        15_000,
+        Box::new(Cursor::new(wire)),
+        None,
+    );
+
+    let audio_rx = source
+        .take_audio_rx()
+        .expect("audio receiver available once");
+    assert!(
+        source.take_audio_rx().is_none(),
+        "second take_audio_rx must return None"
+    );
+
+    let f0 = source.next_encoded_frame().expect("frame 0");
+    assert_eq!(f0.sequence, 0);
+    assert!(f0.is_keyframe);
+    assert_eq!(f0.payload, hevc_kf);
+
+    let f1 = source.next_encoded_frame().expect("frame 1");
+    assert_eq!(f1.sequence, 1);
+    assert!(!f1.is_keyframe);
+    assert_eq!(f1.payload, hevc_delta);
+
+    assert_eq!(source.next_encoded_frame(), Err(CaptureError::EndOfStream));
+
+    let received_audio: Vec<EncodedAudioPacket> = audio_rx.try_iter().collect();
+    assert_eq!(
+        received_audio,
+        vec![
+            EncodedAudioPacket {
+                sample_rate_hz: 48_000,
+                channels: 2,
+                payload: opus_0,
+            },
+            EncodedAudioPacket {
+                sample_rate_hz: 48_000,
+                channels: 2,
+                payload: opus_1,
+            },
+            EncodedAudioPacket {
+                sample_rate_hz: 48_000,
+                channels: 2,
+                payload: opus_2,
+            },
+        ]
+    );
+}
+
+#[test]
+fn macos_encoded_source_rejects_invalid_qmea_length_and_channel_count() {
+    let info = CaptureSourceInfo {
+        kind: CaptureSourceKind::MacOsScreenCaptureKit,
+        width: 1280,
+        height: 720,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Nv12,
+        display_id: "macos-display-1".into(),
+        used_restore_token: false,
+        display_picker_shown: false,
+    };
+
+    // 1. Payload length > 4096
+    let mut bad_len = Vec::new();
+    bad_len.extend_from_slice(ENCODED_AUDIO_MAGIC);
+    bad_len.extend_from_slice(&4097u32.to_be_bytes());
+    bad_len.extend_from_slice(&48_000u32.to_be_bytes());
+    bad_len.push(2);
+    bad_len.push(ENCODED_AUDIO_CODEC_OPUS);
+    bad_len.extend_from_slice(&0u16.to_be_bytes());
+
+    let mut src_bad_len = MacOsEncodedCaptureSource::from_reader(
+        info.clone(),
+        DirectVideoCodec::Hevc,
+        12_000,
+        Box::new(Cursor::new(bad_len)),
+        None,
+    );
+    assert!(matches!(
+        src_bad_len.next_encoded_frame(),
+        Err(CaptureError::Io(msg)) if msg.contains("invalid QMEA audio payload length")
+    ));
+
+    // 2. Channels out of 1..=8 range (e.g. 9)
+    let mut bad_ch = Vec::new();
+    bad_ch.extend_from_slice(ENCODED_AUDIO_MAGIC);
+    bad_ch.extend_from_slice(&4u32.to_be_bytes());
+    bad_ch.extend_from_slice(&48_000u32.to_be_bytes());
+    bad_ch.push(9);
+    bad_ch.push(ENCODED_AUDIO_CODEC_OPUS);
+    bad_ch.extend_from_slice(&0u16.to_be_bytes());
+    bad_ch.extend_from_slice(&[0xFC, 1, 2, 3]);
+
+    let mut src_bad_ch = MacOsEncodedCaptureSource::from_reader(
+        info,
+        DirectVideoCodec::Hevc,
+        12_000,
+        Box::new(Cursor::new(bad_ch)),
+        None,
+    );
+    assert!(matches!(
+        src_bad_ch.next_encoded_frame(),
+        Err(CaptureError::Io(msg)) if msg.contains("invalid QMEA audio channel count")
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_encoded_connect_passes_audio_flag_only_when_capture_audio_enabled() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "quickmote_macos_encoded_audio_arg_test_{}",
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&tmp_dir);
+
+    let args_file = tmp_dir.join("captured_args.txt");
+    let script = tmp_dir.join("mock_encoded.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho 'ERROR code=no_display detail=arg_probe' >&2\nexit 1\n",
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Default capture_audio = false must NOT pass --audio
+    let _ = MacOsEncodedCaptureSource::connect(MacOsEncodedConfig {
+        capture_bin: Some(script.clone()),
+        ..MacOsEncodedConfig::default()
+    });
+    let recorded_off = fs::read_to_string(&args_file).expect("recorded args without audio");
+    let args_off: Vec<&str> = recorded_off.lines().collect();
+    assert!(
+        !args_off.contains(&"--audio"),
+        "expected no --audio when capture_audio=false, got {args_off:?}"
+    );
+
+    // capture_audio = true MUST pass --audio
+    let _ = MacOsEncodedCaptureSource::connect(MacOsEncodedConfig {
+        capture_audio: true,
+        capture_bin: Some(script),
+        ..MacOsEncodedConfig::default()
+    });
+    let recorded_on = fs::read_to_string(&args_file).expect("recorded args with audio");
+    let args_on: Vec<&str> = recorded_on.lines().collect();
+    assert!(
+        args_on.contains(&"--audio"),
+        "expected --audio when capture_audio=true, got {args_on:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn macos_encoded_source_delivers_qmea_immediately_while_window_is_static() {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::sync::Condvar;
+    use std::thread;
+    use std::time::Duration;
+
+    // Blocking in-memory pipe simulating stdout from QuickmoteMacCapture while a macOS window is
+    // completely static (producing QMEA packets every 20 ms with zero QMEH video frames).
+    struct PipeState {
+        buf: VecDeque<u8>,
+        closed: bool,
+    }
+    #[derive(Clone)]
+    struct BlockingPipe(Arc<(Mutex<PipeState>, Condvar)>);
+    impl BlockingPipe {
+        fn new() -> Self {
+            Self(Arc::new((
+                Mutex::new(PipeState {
+                    buf: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )))
+        }
+        fn push(&self, data: &[u8]) {
+            let (lock, cvar) = &*self.0;
+            let mut st = lock.lock().unwrap();
+            st.buf.extend(data);
+            cvar.notify_all();
+        }
+        fn close(&self) {
+            let (lock, cvar) = &*self.0;
+            let mut st = lock.lock().unwrap();
+            st.closed = true;
+            cvar.notify_all();
+        }
+    }
+    impl Read for BlockingPipe {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.0;
+            let mut st = lock.lock().unwrap();
+            while st.buf.is_empty() && !st.closed {
+                st = cvar.wait(st).unwrap();
+            }
+            if st.buf.is_empty() {
+                return Ok(0);
+            }
+            let n = out.len().min(st.buf.len());
+            for slot in out.iter_mut().take(n) {
+                *slot = st.buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    let pipe = BlockingPipe::new();
+    let info = CaptureSourceInfo {
+        kind: CaptureSourceKind::MacOsScreenCaptureKit,
+        width: 1280,
+        height: 720,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Nv12,
+        display_id: "macos-window-77".into(),
+        used_restore_token: false,
+        display_picker_shown: false,
+    };
+
+    let mut source = MacOsEncodedCaptureSource::from_reader(
+        info,
+        DirectVideoCodec::Hevc,
+        12_000,
+        Box::new(pipe.clone()),
+        None,
+    );
+    let audio_rx = source.take_audio_rx().expect("audio receiver present");
+
+    // Simulate runner.rs video worker blocked inside next_encoded_frame() waiting for video.
+    let worker = thread::spawn(move || source.next_encoded_frame());
+
+    // Push 3 QMEA packets with ZERO QMEH video frames while the window is static.
+    let payloads = [vec![0xFC, 1, 2], vec![0xFC, 3, 4, 5], vec![0xFC, 6, 7]];
+    for p in &payloads {
+        pipe.push(&encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, p).unwrap());
+    }
+
+    // Audio packets MUST arrive immediately without waiting for any QMEH video frame or EOF!
+    for expected in &payloads {
+        let pkt = audio_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("QMEA packet must be delivered immediately on static window");
+        assert_eq!(pkt.sample_rate_hz, 48_000);
+        assert_eq!(pkt.channels, 2);
+        assert_eq!(&pkt.payload, expected);
+    }
+
+    // Now end the stream cleanly; video worker unblocks with EndOfStream.
+    pipe.close();
+    assert_eq!(worker.join().unwrap(), Err(CaptureError::EndOfStream));
 }

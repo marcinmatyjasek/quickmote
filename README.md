@@ -45,9 +45,21 @@ Quickmote integrates **Seamless Apps** alongside ordinary Remote Desktop in the 
 
 - **Guided access presets.** Grant access using `My Devices`, `Desktop Only`, `Apps Only`, `Selected Apps`, `View Only`, or `Custom` presets stored in a rollback-safe `access-policy.json` sidecar. Apps-only and Selected-Apps peers never receive legacy Desktop view rights.
 - **Catalog, launch policies, and native windows.** Search, pin, and launch authorized applications, manage named workspaces, and use per-window reconnect dimming that clears automatically on the first fresh frame. Pressing `Command+Q` on a focused macOS remote window targets only that remote window without quitting Quickmote or sibling sessions.
-- **Platform capability boundaries.** Quickmote ships as one unprivileged app per OS without weakening SIP, Secure Boot, or TCC:
-  - **macOS:** Remote Desktop remains supported on **macOS 13.0+**. Seamless Apps host features (`includeChildWindows`, `ignoreShadowsSingleWindow`, per-app audio taps) are runtime-gated on **macOS 14.2+**. Because public macOS APIs do not support same-user independent Aqua sessions, macOS hosts expose explicit shared-control Mirror with focus arbitration instead of silent Desktop fallback; third-party notification capture, `loginwindow` unlock, and privileged DriverKit/CMIO/HAL virtual devices are surfaced as OS-limited capabilities.
-  - **Ubuntu (GNOME Wayland):** Independent new application sessions run off the physical display inside a nested Wayland compositor with isolated `XDG_RUNTIME_DIR`, `dbus-run-session`, and single-instance profile flags (`--user-data-dir`). Existing physical desktop windows use portal capture and Mirror without requiring a GNOME Shell extension.
+
+### Working while someone is at the host
+
+Update Quickmote on both computers and launch the application from **Apps**. **Remote Desktop** shares the physical desktop, including its mouse and keyboard. An Apps window fits the first video frame without cropping and skips automatic synchronization with the host's desktop clipboard. If Quickmote cannot set up app capture, it stops the launch without sharing the desktop.
+
+When viewing a Linux app on a Mac, drag a window edge to give the app more space. After a short pause, Quickmote resizes the private Linux display to match the Mac window's content area, up to 2560 × 1600. The running app can rearrange its content without restarting. This requires an updated host and viewer with input control enabled. Older hosts keep the original aspect ratio.
+
+- **Linux host** — Each launch uses a separate virtual display, input devices and D-Bus session. On Ubuntu, install the host dependencies with `sudo apt install xvfb weston xwayland libxtst6 dbus-daemon`. Recognized Chromium and Electron apps and native Firefox use temporary profiles to avoid activating the local browser. Sign-ins and preferences in these profiles are temporary. Apps that require a specific desktop session or only support one instance may fail to open.
+- **Mac host** — Remote Desktop supports macOS 13+. For Seamless Apps use macOS 14.2+ with Screen Recording and Accessibility permissions. By default (`--app-input-mode background`), Quickmote requests a background launch and routes clicks, drag, scroll, and typing directly to the captured window without moving the Mac cursor, though some apps ignore hover while unfocused. Switch **Seamless App Control** to **Full control** (`--app-input-mode foreground`) in Preferences when you need hover, tooltips, or menus and are not using the Mac cursor simultaneously. The Mac still has one shared login; avoid simultaneous work in the same app.
+
+Both modes run with the signed-in user's access to files. Separate app windows do not provide separate user accounts.
+
+Linux app sessions use the viewer's local pointer when the host package includes a matching Weston module. Otherwise the app draws the pointer in the video and the viewer hides its own. Remote Desktop keeps its separate cursor setting.
+
+When building the Linux package, install `pkg-config` and the target Weston development headers (for example, `libweston-13-dev` on Ubuntu 24.04) before running `scripts/build-deb.sh`. The script builds a cursor module for each available Weston major version.
 
 ## Architecture
 

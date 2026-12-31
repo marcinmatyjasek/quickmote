@@ -920,3 +920,126 @@ async fn large_nack_retransmit_does_not_block_handle_control_once_from_servicing
     client.close();
     host_task.await.expect("host task join");
 }
+
+#[tokio::test]
+async fn host_audio_sender_delivers_audio_datagrams_to_client_audio_rx_in_recv_next_frame() {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let server = QuicVideoServer::bind(
+        bind_addr,
+        HostStreamConfig {
+            offer: offer_with(
+                ProtocolVersion::V1_0,
+                ProtocolVersion::V1_1,
+                v1_1_features(),
+            ),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind v1.1 audio server");
+    let server_addr = server.local_addr().unwrap();
+    let server_fp = server.fingerprint();
+
+    let expected_packets: Vec<AudioDatagram> = (0..5u64)
+        .map(|seq| AudioDatagram {
+            stream_id: 1,
+            window_id: 1,
+            sequence: seq,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            payload: vec![0xFC, seq as u8, 0x11, 0x22, 0x33],
+        })
+        .collect();
+    let host_packets = expected_packets.clone();
+
+    let host_task = tokio::spawn(async move {
+        let mut host = server.accept_session().await.expect("accept v1.1 session");
+        assert!(host.app_audio_enabled());
+
+        // Obtain the cloneable HostAudioSender and transmit audio packets from a separate task
+        // concurrently with video frames and without locking HostVideoSession.
+        let audio_sender = host.audio_sender();
+        let audio_handle = tokio::spawn(async move {
+            for pkt in &host_packets[..3] {
+                audio_sender
+                    .send_audio_datagram(pkt)
+                    .expect("send opening audio datagram");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            for pkt in &host_packets[3..] {
+                audio_sender
+                    .send_audio_datagram(pkt)
+                    .expect("send trailing audio datagram");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        host.send_video_packet(&sample_keyframe_packet(1, 512))
+            .expect("send video keyframe");
+        audio_handle.await.expect("audio task join");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        host.send_session_end("audio loopback complete")
+            .await
+            .expect("send session end");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        host.close();
+        server.close();
+    });
+
+    let mut client = ClientVideoSession::connect(
+        server_addr,
+        ClientConnectConfig {
+            offer: offer_with(
+                ProtocolVersion::V1_0,
+                ProtocolVersion::V1_1,
+                v1_1_features(),
+            ),
+            preferred_width: 1280,
+            preferred_height: 720,
+            preferred_fps: 60,
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+            trust_policy: TrustPolicy::PinnedFingerprint(server_fp),
+            reassembler: FrameReassemblerConfig::default(),
+        },
+    )
+    .await
+    .expect("client connect v1.1");
+    assert!(client.app_audio_enabled());
+
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel(32);
+    client.set_audio_sender(audio_tx);
+
+    let mut saw_video = false;
+    let mut saw_end = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !saw_end && Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), client.recv_next_frame())
+            .await
+            .expect("recv_next_frame in time")
+            .expect("recv_next_frame ok")
+        {
+            ClientRecvEvent::Frame { frame, .. } => {
+                assert_eq!(frame.sequence, 1);
+                saw_video = true;
+            }
+            ClientRecvEvent::Ended { reason } => {
+                assert_eq!(reason, "audio loopback complete");
+                saw_end = true;
+            }
+        }
+    }
+    assert!(saw_video, "expected video frame");
+    assert!(saw_end, "expected SessionEnd");
+
+    client.clear_audio_sender();
+    let mut received_audio = Vec::new();
+    while let Some(dgram) = audio_rx.recv().await {
+        received_audio.push(dgram);
+    }
+    assert_eq!(received_audio, expected_packets);
+
+    client.close();
+    host_task.await.expect("host task join");
+}

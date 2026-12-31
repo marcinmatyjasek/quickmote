@@ -1001,10 +1001,20 @@ fn access_block_unpair_revoke_person_and_devices_revoke_deny_and_bump_generation
 
 #[test]
 fn negotiation_offer_keeps_v1_0_min_version_for_v015_compatibility() {
+    use quickmote_protocol::FeatureFlags;
+
     for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
         let offer = negotiation_offer_for_codec(true, true, codec);
         assert_eq!(offer.min_version, ProtocolVersion::V1_0);
         assert_eq!(offer.max_version, ProtocolVersion::V1_0);
+        assert!(!offer.features.contains(FeatureFlags::APP_AUDIO));
+
+        let apps_offer = quickmote_cli::negotiation_offer_for_apps(true, false, codec);
+        assert_eq!(apps_offer.min_version, ProtocolVersion::V1_0);
+        assert_eq!(apps_offer.max_version, ProtocolVersion::V1_1);
+        assert!(apps_offer.features.contains(FeatureFlags::APPS_SESSION));
+        assert!(apps_offer.features.contains(FeatureFlags::WINDOW_MULTIPLEX));
+        assert!(apps_offer.features.contains(FeatureFlags::APP_AUDIO));
     }
 }
 
@@ -1079,6 +1089,7 @@ async fn live_host_serve_cuts_off_revoked_peer_under_100ms() {
         input: InputInjectorChoice::Fake,
         input_backend: InputBackendChoice::Auto,
         cursor: quickmote_cli::cli::CursorModeChoice::Local,
+        app_input_mode: quickmote_cli::cli::AppInputModeChoice::Background,
         idle_timeout_secs: 30,
         config_dir: Some(host_dir.clone()),
         require_trust: true,
@@ -1213,7 +1224,14 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
             "--source",
             "synthetic",
             "--encoder",
-            "fake",
+            // Linux stdio runs a real FFmpeg decoder. Synthetic NALs never yield a frame.
+            if cfg!(target_os = "linux") {
+                "x264"
+            } else {
+                "fake"
+            },
+            "--cursor",
+            "embedded",
             "--input",
             "fake",
             "--config-dir",
@@ -1581,22 +1599,28 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
 
     let mut stream_stdout = stream_child.stdout.take().expect("stream stdout pipe");
     let mut hdr = [0u8; 32];
-    std::io::Read::read_exact(&mut stream_stdout, &mut hdr)
-        .expect("read initial QM2H/QM2F frame header from streaming apps launch");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let read = std::io::Read::read_exact(&mut stream_stdout, &mut hdr);
+        let _ = tx.send((read, hdr, stream_stdout));
+    });
+    let Ok((Ok(()), hdr, _stream_stdout)) = rx.recv_timeout(Duration::from_secs(15)) else {
+        let _ = stream_child.kill();
+        let _ = stream_child.wait();
+        panic!("no frame header from streaming apps launch");
+    };
     assert!(
         &hdr[0..4] == b"QM2H" || &hdr[0..4] == b"QM2F",
         "expected QM2H or QM2F frame header, got {:?}",
         &hdr[0..4]
     );
-    if &hdr[0..4] == b"QM2H" {
-        let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-        let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-        assert_eq!(
-            (w, h),
-            (1280, 720),
-            "QM2H dimensions must match host pipeline (not 64x64 handshake placeholder)"
-        );
-    }
+    let w = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let h = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+    assert_eq!(
+        (w, h),
+        (1280, 720),
+        "frame dimensions must match the host pipeline"
+    );
 
     // While the streaming app session is active, a concurrent catalog query MUST succeed immediately.
     let concurrent_cat_out = Command::new(cli_bin)
@@ -1619,6 +1643,58 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
 
     let _ = stream_child.kill();
     let _ = stream_child.wait();
+    let mut diagnostics = String::new();
+    std::io::Read::read_to_string(&mut stream_child.stderr.take().unwrap(), &mut diagnostics)
+        .unwrap();
+    assert!(
+        diagnostics.contains("client_cursor=true"),
+        "apps must use the local pointer even when the desktop embeds it"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        // Exercise the same external viewer launch path as the GTK Apps catalog,
+        // without connecting this test to the user's real display.
+        let script = tmp.path.join("viewer.py");
+        fs::write(
+            &script,
+            r#"import pathlib, sys
+header = sys.stdin.buffer.read(32)
+assert header[:4] in (b"QM2H", b"QM2F")
+pathlib.Path(__file__).with_suffix(".args").write_text("\n".join(sys.argv[1:]))
+"#,
+        )
+        .unwrap();
+        let mut viewer = ChildProcessGuard {
+            child: Command::new(cli_bin)
+                .args([
+                    "apps",
+                    "launch",
+                    &host_id,
+                    "--app",
+                    &first_app_id,
+                    "--allow-loopback",
+                    "--config-dir",
+                    &client_dir_str,
+                    "--render",
+                    "linux-window",
+                    "--viewer-bin",
+                ])
+                .arg(&script)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while viewer.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "GTK viewer launch timed out");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let args = fs::read_to_string(script.with_extension("args")).unwrap();
+        assert!(args.lines().any(|arg| arg == "--app-window"));
+        assert!(args.lines().any(|arg| arg == "--enable-input"));
+        assert!(!args.lines().any(|arg| arg == "--hide-local-cursor"));
+    }
 
     // Allow host stderr lines to flush briefly, then verify host events!
     std::thread::sleep(Duration::from_millis(100));
@@ -1683,7 +1759,11 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
             &host_id,
             "--allow-loopback",
             "--decoder",
-            "fake",
+            if cfg!(target_os = "linux") {
+                "software"
+            } else {
+                "fake"
+            },
             "--render",
             "headless",
             "--max-frames",
@@ -1707,5 +1787,57 @@ fn live_quic_apps_catalog_denies_legacy_desktop_peer_and_succeeds_after_apps_gra
             .and_then(JsonValue::as_str),
         Some("1.0"),
         "Desktop connect must remain on protocol v1.0 for v0.1.5 backward compatibility"
+    );
+}
+
+#[test]
+fn host_cli_parses_app_input_mode_default_and_values() {
+    let default_action = quickmote_cli::parse_args(&[
+        "host".to_string(),
+        "--bind".to_string(),
+        "127.0.0.1:4433".to_string(),
+        "--allow-loopback".to_string(),
+    ])
+    .expect("default host args");
+    match default_action {
+        quickmote_cli::CliAction::Host(cfg) => {
+            assert_eq!(
+                cfg.app_input_mode,
+                quickmote_cli::cli::AppInputModeChoice::Background
+            );
+        }
+        other => panic!("expected Host action, got {other:?}"),
+    }
+
+    let fg_action = quickmote_cli::parse_args(&[
+        "host".to_string(),
+        "--bind".to_string(),
+        "127.0.0.1:4433".to_string(),
+        "--allow-loopback".to_string(),
+        "--app-input-mode".to_string(),
+        "foreground".to_string(),
+    ])
+    .expect("foreground host args");
+    match fg_action {
+        quickmote_cli::CliAction::Host(cfg) => {
+            assert_eq!(
+                cfg.app_input_mode,
+                quickmote_cli::cli::AppInputModeChoice::Foreground
+            );
+        }
+        other => panic!("expected Host action, got {other:?}"),
+    }
+
+    let invalid = quickmote_cli::parse_args(&[
+        "host".to_string(),
+        "--bind".to_string(),
+        "127.0.0.1:4433".to_string(),
+        "--allow-loopback".to_string(),
+        "--app-input-mode".to_string(),
+        "bogus".to_string(),
+    ]);
+    assert!(
+        invalid.is_err(),
+        "unknown --app-input-mode must be rejected"
     );
 }

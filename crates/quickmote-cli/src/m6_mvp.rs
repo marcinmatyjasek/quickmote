@@ -9,10 +9,10 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1671,6 +1671,102 @@ where
     }
 }
 
+const KILL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILSCALE_CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Runs an external command with `Stdio::null()` stdin and piped stdout/stderr, enforcing a hard
+/// wall-clock timeout. Drains stdout and stderr concurrently on dedicated reader threads so pipes
+/// can never fill and deadlock, and kills + reaps the child before returning [`std::io::ErrorKind::TimedOut`]
+/// if `timeout` elapses.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the child in its own process group so wrapper scripts without `exec`
+        // (such as macOS `/usr/local/bin/tailscale`) cannot leave hanging grandchildren
+        // holding stdout/stderr pipes open after a timeout.
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let child_pid = child.id();
+
+    let kill_child_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if child_pid > 1 {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{child_pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stderr_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_sleep = Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_child_tree(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(20));
+            }
+            Err(err) => {
+                kill_child_tree(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(err);
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -1680,10 +1776,9 @@ fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("kill");
+        cmd.args(["-0", &pid.to_string()]);
+        run_command_with_timeout(&mut cmd, KILL_PROBE_TIMEOUT).is_ok_and(|out| out.status.success())
     }
     #[cfg(not(unix))]
     {
@@ -1695,10 +1790,9 @@ fn is_process_alive(pid: u32) -> bool {
 fn signal_process_cancel(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-INT", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("kill");
+        cmd.args(["-INT", &pid.to_string()]);
+        run_command_with_timeout(&mut cmd, KILL_PROBE_TIMEOUT).is_ok_and(|out| out.status.success())
     }
     #[cfg(not(unix))]
     {
@@ -3329,12 +3423,16 @@ fn probe_tailscale_peers() -> Result<Vec<TailscalePeer>, &'static str> {
     };
     let mut failure = "not_installed";
     for bin in candidates {
-        let Ok(output) = Command::new(bin)
-            .env("TAILSCALE_BE_CLI", "1")
-            .args(["status", "--json"])
-            .output()
-        else {
-            continue;
+        let mut cmd = Command::new(bin);
+        cmd.env("TAILSCALE_BE_CLI", "1").args(["status", "--json"]);
+        let output = match run_command_with_timeout(&mut cmd, TAILSCALE_CLI_PROBE_TIMEOUT) {
+            Ok(output) => output,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    failure = "unavailable";
+                }
+                continue;
+            }
         };
         failure = "unavailable";
         let Ok(stdout) = String::from_utf8(output.stdout) else {
@@ -3797,4 +3895,91 @@ fn write_secure_file(target: &Path, bytes: &[u8]) -> Result<(), M2Error> {
     }
     write_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_and_reaps_hanging_child() {
+        let start = Instant::now();
+        let mut sleep_cmd = Command::new("/bin/sleep");
+        sleep_cmd.arg("30");
+        let err = run_command_with_timeout(&mut sleep_cmd, Duration::from_millis(150))
+            .expect_err("hanging /bin/sleep must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timeout returned too slowly: {:?}",
+            start.elapsed()
+        );
+
+        // Also record the exact child PID via `exec /bin/sleep 30` so we can verify it is both
+        // dead and reaped (`kill -0` returns ESRCH, not alive/zombie).
+        let pid_file =
+            std::env::temp_dir().join(format!("quickmote-timeout-test-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+
+        let start_pid = Instant::now();
+        let mut tracked_cmd = Command::new("/bin/sh");
+        tracked_cmd
+            .args(["-c", "echo $$ > \"$1\"; exec /bin/sleep 30", "_"])
+            .arg(&pid_file);
+        let tracked_err = run_command_with_timeout(&mut tracked_cmd, Duration::from_millis(250))
+            .expect_err("tracked hanging sleep must time out");
+        assert_eq!(tracked_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start_pid.elapsed() < Duration::from_secs(1),
+            "tracked timeout returned too slowly: {:?}",
+            start_pid.elapsed()
+        );
+
+        let raw_pid = fs::read_to_string(&pid_file).expect("child PID file must be written");
+        let _ = fs::remove_file(&pid_file);
+        let child_pid: u32 = raw_pid.trim().parse().expect("valid child PID");
+        assert!(
+            !is_process_alive(child_pid),
+            "timed-out child PID {child_pid} must be killed and reaped"
+        );
+
+        // Verify non-exec wrapper scripts (like macOS `/usr/local/bin/tailscale`) also have
+        // their grandchildren terminated via process-group SIGKILL so pipes close immediately.
+        let grand_pid_file = std::env::temp_dir().join(format!(
+            "quickmote-timeout-grandchild-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&grand_pid_file);
+        let start_grand = Instant::now();
+        let mut wrapper_cmd = Command::new("/bin/sh");
+        wrapper_cmd
+            .args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "_"])
+            .arg(&grand_pid_file);
+        let wrapper_err = run_command_with_timeout(&mut wrapper_cmd, Duration::from_millis(250))
+            .expect_err("wrapper with hanging grandchild must time out");
+        assert_eq!(wrapper_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start_grand.elapsed() < Duration::from_secs(1),
+            "wrapper timeout hung waiting for grandchild pipes: {:?}",
+            start_grand.elapsed()
+        );
+        let raw_grand_pid =
+            fs::read_to_string(&grand_pid_file).expect("grandchild PID file must be written");
+        let _ = fs::remove_file(&grand_pid_file);
+        let grand_pid: u32 = raw_grand_pid.trim().parse().expect("valid grandchild PID");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !is_process_alive(grand_pid),
+            "timed-out grandchild PID {grand_pid} must be killed via process group"
+        );
+
+        // Verify fast normal commands still capture stdout cleanly.
+        let mut ok_cmd = Command::new("/bin/echo");
+        ok_cmd.arg("quickmote-ok");
+        let out = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(2))
+            .expect("echo must succeed");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "quickmote-ok");
+    }
 }

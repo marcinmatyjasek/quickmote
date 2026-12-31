@@ -723,6 +723,18 @@ fn scale_scroll_120_to_px(delta_120: i32) -> i32 {
     clamped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+/// Input routing strategy when targeting a single macOS Seamless App window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacOsWindowInputMode {
+    /// Deliver window-targeted events directly to the owning process without moving the
+    /// physical Mac cursor or raising the window.
+    #[default]
+    Background,
+    /// Activate the target application on incoming input and post events at global display
+    /// coordinates inside the window's live bounds so hover, tooltips, and menus work natively.
+    Foreground,
+}
+
 /// Configuration for establishing a live [`MacOsCgEventInjector`] session.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MacOsInputConfig {
@@ -752,9 +764,29 @@ mod ffi {
     pub type CGEventSourceRef = *mut c_void;
     pub type CFTypeRef = *const c_void;
 
+    pub const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    pub const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+    pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
     pub const K_CG_HID_EVENT_TAP: u32 = 0;
     pub const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
+
+    pub const WINDOW_NUMBER: u32 = 51;
+    pub const WINDOW_UNDER_POINTER: u32 = 91;
+    pub const WINDOW_UNDER_POINTER_HANDLING_EVENT: u32 = 92;
+
+    pub type SetWindowLocation = unsafe extern "C" fn(CGEventRef, CGPoint);
+
+    // AppKit requires window-local coordinates. This CoreGraphics export is
+    // undocumented, so resolve it only for app sessions and fail closed.
+    pub fn window_location_setter() -> Option<SetWindowLocation> {
+        // SAFETY: The symbol has the supplied C ABI and CoreGraphics stays linked.
+        unsafe {
+            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"CGEventSetWindowLocation".as_ptr());
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, SetWindowLocation>(ptr))
+        }
+    }
 
     pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     pub const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
@@ -797,6 +829,24 @@ mod ffi {
 
     extern "C" {
         pub fn AXIsProcessTrusted() -> u8;
+        pub fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        pub fn AXUIElementCopyAttributeValue(
+            element: CFTypeRef,
+            attribute: CFTypeRef,
+            value: *mut CFTypeRef,
+        ) -> i32;
+        pub fn AXUIElementSetAttributeValue(
+            element: CFTypeRef,
+            attribute: CFTypeRef,
+            value: CFTypeRef,
+        ) -> i32;
+        pub static kCFBooleanTrue: CFTypeRef;
+        pub fn CFStringCreateWithCString(
+            alloc: CFTypeRef,
+            c_str: *const i8,
+            encoding: u32,
+        ) -> CFTypeRef;
+        pub fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
         pub fn CGMainDisplayID() -> u32;
         pub fn CGDisplayBounds(display: u32) -> CGRect;
         pub fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
@@ -827,8 +877,100 @@ mod ffi {
         pub fn CGEventSetType(event: CGEventRef, event_type: u32);
         pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
         pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+        pub fn CGEventSetLocation(event: CGEventRef, point: CGPoint);
+        pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
+        pub static kCGWindowOwnerPID: CFTypeRef;
+        pub static kCGWindowBounds: CFTypeRef;
+        pub fn CGWindowListCopyWindowInfo(options: u32, window_id: u32) -> CFTypeRef;
+        pub fn CFArrayGetCount(array: CFTypeRef) -> isize;
+        pub fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+        pub fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        pub fn CFNumberGetValue(number: CFTypeRef, kind: isize, out: *mut i32) -> u8;
+        pub fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
         pub fn CGEventPost(tap: u32, event: CGEventRef);
         pub fn CFRelease(cf: CFTypeRef);
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+struct WindowTarget {
+    id: u32,
+    pid: i32,
+    mode: MacOsWindowInputMode,
+    #[cfg(target_os = "macos")]
+    set_location: Option<ffi::SetWindowLocation>,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowTarget {
+    fn activate_application(self) {
+        // SAFETY: Accessibility trust is verified at connect time; all CoreFoundation
+        // objects created or copied here are null-checked and released before returning.
+        unsafe {
+            let app = ffi::AXUIElementCreateApplication(self.pid);
+            if app.is_null() {
+                return;
+            }
+            let attr = ffi::CFStringCreateWithCString(
+                ptr::null(),
+                c"AXFrontmost".as_ptr(),
+                ffi::K_CF_STRING_ENCODING_UTF8,
+            );
+            if !attr.is_null() {
+                let mut current: ffi::CFTypeRef = ptr::null();
+                let is_frontmost = ffi::AXUIElementCopyAttributeValue(app, attr, &mut current) == 0
+                    && !current.is_null()
+                    && ffi::CFEqual(current, ffi::kCFBooleanTrue) != 0;
+                if !current.is_null() {
+                    ffi::CFRelease(current);
+                }
+                if !is_frontmost {
+                    let _ = ffi::AXUIElementSetAttributeValue(app, attr, ffi::kCFBooleanTrue);
+                }
+                ffi::CFRelease(attr);
+            }
+            ffi::CFRelease(app);
+        }
+    }
+
+    fn current_bounds(self) -> Option<CgDisplayBounds> {
+        // SAFETY: The one-window query owns the returned array. Both dictionary values
+        // are borrowed until CFRelease. CoreGraphics defines their types for these keys.
+        unsafe {
+            let list = ffi::CGWindowListCopyWindowInfo(
+                ffi::K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW,
+                self.id,
+            );
+            if list.is_null() {
+                return None;
+            }
+            let mut pid = 0;
+            let mut rect = std::mem::zeroed::<ffi::CGRect>();
+            let valid = if ffi::CFArrayGetCount(list) == 1 {
+                let info = ffi::CFArrayGetValueAtIndex(list, 0);
+                let owner = ffi::CFDictionaryGetValue(info, ffi::kCGWindowOwnerPID);
+                let bounds = ffi::CFDictionaryGetValue(info, ffi::kCGWindowBounds);
+                !owner.is_null()
+                    && !bounds.is_null()
+                    && ffi::CFNumberGetValue(owner, ffi::K_CF_NUMBER_SINT32_TYPE, &mut pid) != 0
+                    && pid == self.pid
+                    && ffi::CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
+            } else {
+                false
+            };
+            ffi::CFRelease(list);
+            if !valid {
+                return None;
+            }
+            CgDisplayBounds::new(
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height,
+            )
+            .ok()
+        }
     }
 }
 
@@ -840,6 +982,12 @@ mod ffi {
 pub struct MacOsCgEventInjector {
     #[cfg(target_os = "macos")]
     planner: MacOsEventPlanner,
+    #[cfg(target_os = "macos")]
+    window: Option<WindowTarget>,
+    #[cfg(target_os = "macos")]
+    last_window_check: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    last_activation_check: Option<Instant>,
     #[cfg(target_os = "macos")]
     event_source: *mut c_void,
     #[cfg(target_os = "macos")]
@@ -885,9 +1033,67 @@ impl MacOsCgEventInjector {
     /// - Returns [`InputError::BackendUnavailable`] if CoreGraphics fails to create a
     ///   `CGEventSource`.
     pub fn connect(config: MacOsInputConfig) -> Result<Self, InputError> {
+        Self::connect_target(config, None)
+    }
+
+    /// Routes events only to the local process owning the captured window without moving the
+    /// physical Mac cursor ([`MacOsWindowInputMode::Background`]).
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing identities, invalid bounds and the same failures as [`Self::connect`].
+    pub fn connect_window(id: u32, pid: i32, bounds: CgDisplayBounds) -> Result<Self, InputError> {
+        Self::connect_window_with_mode(id, pid, bounds, MacOsWindowInputMode::Background)
+    }
+
+    /// Routes events to the captured macOS app window using the requested [`MacOsWindowInputMode`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects missing identities, invalid bounds and the same failures as [`Self::connect`].
+    pub fn connect_window_with_mode(
+        id: u32,
+        pid: i32,
+        bounds: CgDisplayBounds,
+        mode: MacOsWindowInputMode,
+    ) -> Result<Self, InputError> {
+        if id == 0 || pid <= 0 {
+            return Err(InputError::InvalidArgument(
+                "Invalid macOS app window identity".into(),
+            ));
+        }
+        bounds.validate()?;
+        #[cfg(target_os = "macos")]
+        let set_location = match mode {
+            MacOsWindowInputMode::Background => {
+                Some(ffi::window_location_setter().ok_or_else(|| {
+                    InputError::BackendUnavailable("macOS window-local input is unavailable".into())
+                })?)
+            }
+            MacOsWindowInputMode::Foreground => None,
+        };
+        Self::connect_target(
+            MacOsInputConfig {
+                display_id: None,
+                bounds_override: Some(bounds),
+            },
+            Some(WindowTarget {
+                id,
+                pid,
+                mode,
+                #[cfg(target_os = "macos")]
+                set_location,
+            }),
+        )
+    }
+
+    fn connect_target(
+        config: MacOsInputConfig,
+        window: Option<WindowTarget>,
+    ) -> Result<Self, InputError> {
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = config;
+            let _ = (config, window);
             Err(InputError::UnsupportedPlatform(
                 "macOS CoreGraphics CGEvent input injection is only supported on macOS".to_owned(),
             ))
@@ -928,9 +1134,16 @@ impl MacOsCgEventInjector {
 
             let planner = MacOsEventPlanner::new(bounds)?;
 
+            let state_id = if matches!(
+                window.map(|w| w.mode),
+                Some(MacOsWindowInputMode::Background)
+            ) {
+                ffi::K_CG_EVENT_SOURCE_STATE_PRIVATE
+            } else {
+                ffi::K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE
+            };
             // SAFETY: `CGEventSourceCreate` returns a newly owned `CGEventSourceRef` or NULL.
-            let event_source =
-                unsafe { ffi::CGEventSourceCreate(ffi::K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE) };
+            let event_source = unsafe { ffi::CGEventSourceCreate(state_id) };
             if event_source.is_null() {
                 return Err(InputError::BackendUnavailable(
                     "CoreGraphics CGEventSourceCreate returned null".to_owned(),
@@ -939,6 +1152,9 @@ impl MacOsCgEventInjector {
 
             Ok(Self {
                 planner,
+                window,
+                last_window_check: None,
+                last_activation_check: None,
                 event_source,
                 started_at: Instant::now(),
                 stopped: false,
@@ -967,6 +1183,83 @@ impl MacOsCgEventInjector {
             ));
         }
         Ok(self.event_source)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_input(&mut self, motion: bool) -> Result<(), InputError> {
+        self.ensure_active()?;
+        if let Some(window) = self.window {
+            let needs_bounds_refresh = !motion
+                || !self
+                    .last_window_check
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(32));
+            if needs_bounds_refresh {
+                self.last_window_check = None;
+                self.planner.bounds = window.current_bounds().ok_or_else(|| {
+                    InputError::BackendUnavailable(
+                        "Captured macOS window is no longer available".into(),
+                    )
+                })?;
+                self.last_window_check = Some(Instant::now());
+            }
+            if window.mode == MacOsWindowInputMode::Foreground {
+                let throttle = if motion {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(120)
+                };
+                if !self
+                    .last_activation_check
+                    .is_some_and(|t| t.elapsed() < throttle)
+                {
+                    window.activate_application();
+                    self.last_activation_check = Some(Instant::now());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_background_window(&self) -> bool {
+        matches!(
+            self.window.map(|w| w.mode),
+            Some(MacOsWindowInputMode::Background)
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn post_event(&self, event: ffi::CGEventRef, pointer: bool) {
+        // SAFETY: All callers pass live, non-null events. Never retry a background-mode
+        // window event at the HID tap, even if the app ignores hover while unfocused.
+        unsafe {
+            if let Some(window) = self.window {
+                if window.mode == MacOsWindowInputMode::Background {
+                    if pointer {
+                        let bounds = self.planner.bounds();
+                        let (x, y) = self.planner.cursor_pos();
+                        let local = ffi::CGPoint {
+                            x: x - bounds.origin_x,
+                            y: y - bounds.origin_y,
+                        };
+                        // The hit-test fields alone leave NSEvent.windowNumber at zero.
+                        for field in [
+                            ffi::WINDOW_NUMBER,
+                            ffi::WINDOW_UNDER_POINTER,
+                            ffi::WINDOW_UNDER_POINTER_HANDLING_EVENT,
+                        ] {
+                            ffi::CGEventSetIntegerValueField(event, field, i64::from(window.id));
+                        }
+                        if let Some(set_location) = window.set_location {
+                            set_location(event, local);
+                        }
+                    }
+                    ffi::CGEventPostToPid(window.pid, event);
+                    return;
+                }
+            }
+            ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, event);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1056,10 +1349,10 @@ impl MacOsCgEventInjector {
                     }
                     let active_cg_flags =
                         modifier_flags_to_cg_flags(self.planner.active_modifiers());
-                    if active_cg_flags != 0 {
+                    if self.is_background_window() || active_cg_flags != 0 {
                         ffi::CGEventSetFlags(cg_event, active_cg_flags);
                     }
-                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    self.post_event(cg_event, true);
                     ffi::CFRelease(cg_event.cast());
                 }
                 Ok(())
@@ -1086,10 +1379,14 @@ impl MacOsCgEventInjector {
                     }
                     let active_cg_flags =
                         modifier_flags_to_cg_flags(self.planner.active_modifiers());
-                    if active_cg_flags != 0 {
+                    if self.is_background_window() || active_cg_flags != 0 {
                         ffi::CGEventSetFlags(cg_event, active_cg_flags);
                     }
-                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    if self.window.is_some() {
+                        let (x, y) = self.planner.cursor_pos();
+                        ffi::CGEventSetLocation(cg_event, ffi::CGPoint { x, y });
+                    }
+                    self.post_event(cg_event, true);
                     ffi::CFRelease(cg_event.cast());
                 }
                 Ok(())
@@ -1112,7 +1409,7 @@ impl MacOsCgEventInjector {
                         ffi::CGEventSetType(cg_event, ffi::K_CG_EVENT_FLAGS_CHANGED);
                     }
                     ffi::CGEventSetFlags(cg_event, *flags);
-                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, cg_event);
+                    self.post_event(cg_event, false);
                     ffi::CFRelease(cg_event.cast());
                 }
                 Ok(())
@@ -1134,7 +1431,7 @@ impl MacOsCgEventInjector {
                         utf16_units.len(),
                         utf16_units.as_ptr(),
                     );
-                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, down);
+                    self.post_event(down, false);
                     ffi::CFRelease(down.cast());
 
                     let up = ffi::CGEventCreateKeyboardEvent(source, 0, false);
@@ -1149,7 +1446,7 @@ impl MacOsCgEventInjector {
                         utf16_units.len(),
                         utf16_units.as_ptr(),
                     );
-                    ffi::CGEventPost(ffi::K_CG_HID_EVENT_TAP, up);
+                    self.post_event(up, false);
                     ffi::CFRelease(up.cast());
                 }
                 Ok(())
@@ -1177,7 +1474,7 @@ impl InputInjector for MacOsCgEventInjector {
     fn inject_touchpad_frame(&mut self, contacts: &[TouchpadContact]) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             let events = self.planner.plan_touchpad_frame(contacts);
             for (idx, event) in events.iter().enumerate() {
                 if idx > 0 {
@@ -1199,7 +1496,7 @@ impl InputInjector for MacOsCgEventInjector {
     fn move_pointer_absolute(&mut self, x_norm: u16, y_norm: u16) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(true)?;
             let planned = self.planner.plan_move_pointer(x_norm, y_norm);
             self.post_planned_event(&planned)
         }
@@ -1221,7 +1518,7 @@ impl InputInjector for MacOsCgEventInjector {
     ) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             let now_ms = self
                 .started_at
                 .elapsed()
@@ -1244,7 +1541,7 @@ impl InputInjector for MacOsCgEventInjector {
     fn scroll(&mut self, dx_120: i32, dy_120: i32) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             if let Some(planned) = self.planner.plan_scroll(dx_120, dy_120) {
                 self.post_planned_event(&planned)?;
             }
@@ -1267,7 +1564,7 @@ impl InputInjector for MacOsCgEventInjector {
     ) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             let planned = self.planner.plan_key_event(evdev_code, state, modifiers)?;
             self.post_planned_event(&planned)
         }
@@ -1283,7 +1580,7 @@ impl InputInjector for MacOsCgEventInjector {
     fn unicode_text(&mut self, text: &str) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             let events = self.planner.plan_unicode_text(text)?;
             for event in &events {
                 self.post_planned_event(event)?;
@@ -1302,7 +1599,7 @@ impl InputInjector for MacOsCgEventInjector {
     fn release_all(&mut self) -> Result<(), InputError> {
         #[cfg(target_os = "macos")]
         {
-            let _ = self.ensure_active()?;
+            self.prepare_input(false)?;
             let events = self.planner.plan_release_all();
             let mut first_err: Option<InputError> = None;
             for event in &events {

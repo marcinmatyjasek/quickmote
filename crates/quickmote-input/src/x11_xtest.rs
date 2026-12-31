@@ -343,6 +343,8 @@ mod ffi {
 /// Live Linux X11 XTest [`InputInjector`] that loads `libX11.so.6` and `libXtst.so.6` at runtime.
 pub struct X11XTestInjector {
     config: X11XTestConfig,
+    viewport: Option<std::sync::Arc<std::sync::Mutex<(u32, u32)>>>,
+    display_guard: Option<std::sync::Arc<dyn Send + Sync>>,
     #[cfg(target_os = "linux")]
     api: ffi::X11XTestApi,
     #[cfg(target_os = "linux")]
@@ -369,6 +371,36 @@ impl fmt::Debug for X11XTestInjector {
 }
 
 impl X11XTestInjector {
+    /// Track the active region of a resizable private Weston output.
+    #[must_use]
+    pub fn with_viewport(mut self, viewport: std::sync::Arc<std::sync::Mutex<(u32, u32)>>) -> Self {
+        self.viewport = Some(viewport);
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pointer_position(&self, x_norm: u16, y_norm: u16) -> (i32, i32) {
+        let (width, height) =
+            self.viewport
+                .as_ref()
+                .map_or((self.config.width, self.config.height), |size| {
+                    *size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                });
+        (
+            normalized_to_x11_pixel(x_norm, width),
+            normalized_to_x11_pixel(y_norm, height),
+        )
+    }
+
+    /// Retains the private X server until the input connection has closed.
+    #[must_use]
+    pub fn with_display_guard(mut self, guard: std::sync::Arc<dyn Send + Sync>) -> Self {
+        self.display_guard = Some(guard);
+        self
+    }
+
     /// Connects to the configured X11 display and verifies the XTest extension is available.
     ///
     /// # Errors
@@ -427,6 +459,8 @@ impl X11XTestInjector {
 
         Ok(Self {
             config,
+            viewport: None,
+            display_guard: None,
             api,
             display,
             pressed_buttons: BTreeSet::new(),
@@ -573,8 +607,7 @@ impl InputInjector for X11XTestInjector {
     #[cfg(target_os = "linux")]
     fn move_pointer_absolute(&mut self, x_norm: u16, y_norm: u16) -> Result<(), InputError> {
         let dpy = self.active_display()?;
-        let px = normalized_to_x11_pixel(x_norm, self.config.width);
-        let py = normalized_to_x11_pixel(y_norm, self.config.height);
+        let (px, py) = self.pointer_position(x_norm, y_norm);
         self.fake_motion_raw(dpy, px, py)?;
         self.flush_raw(dpy);
         Ok(())
@@ -596,8 +629,7 @@ impl InputInjector for X11XTestInjector {
         y_norm: u16,
     ) -> Result<(), InputError> {
         let dpy = self.active_display()?;
-        let px = normalized_to_x11_pixel(x_norm, self.config.width);
-        let py = normalized_to_x11_pixel(y_norm, self.config.height);
+        let (px, py) = self.pointer_position(x_norm, y_norm);
         self.fake_motion_raw(dpy, px, py)?;
 
         let x11_btn = mouse_button_to_x11(button);
