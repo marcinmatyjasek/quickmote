@@ -236,6 +236,10 @@ pub struct MacOsCaptureConfig {
     /// Whether to embed the macOS host cursor inside captured video frames (`false` passes
     /// `--hide-cursor` for 0 ms client-side local cursor rendering).
     pub show_cursor: bool,
+    /// When `true` and the active macOS display is ultrawide (`>= 2.1:1`), passes
+    /// `--fit-height-ultrawide` so client viewport bounds preserve vertical sharpness instead of
+    /// crushing a 32:9 display to 540p.
+    pub fit_height_ultrawide: bool,
 }
 
 impl Default for MacOsCaptureConfig {
@@ -252,6 +256,7 @@ impl Default for MacOsCaptureConfig {
             capture_bin: None,
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
             show_cursor: true,
+            fit_height_ultrawide: false,
         }
     }
 }
@@ -586,6 +591,10 @@ pub struct MacOsEncodedConfig {
     /// Whether to capture host audio via ScreenCaptureKit (`--audio`) and multiplex Opus `QMEA`
     /// packets alongside `QMEH` video frames on `stdout`.
     pub capture_audio: bool,
+    /// When `true` and the active macOS display is ultrawide (`>= 2.1:1`), passes
+    /// `--fit-height-ultrawide` so client viewport bounds preserve vertical sharpness instead of
+    /// crushing a 32:9 display to 540p.
+    pub fit_height_ultrawide: bool,
 }
 
 impl Default for MacOsEncodedConfig {
@@ -605,6 +614,7 @@ impl Default for MacOsEncodedConfig {
             start_timeout_secs: DEFAULT_START_TIMEOUT_SECS,
             show_cursor: true,
             capture_audio: false,
+            fit_height_ultrawide: false,
         }
     }
 }
@@ -825,6 +835,9 @@ impl MacOsScreenCaptureSource {
             }
             if !config.show_cursor {
                 cmd.arg("--hide-cursor");
+            }
+            if config.fit_height_ultrawide {
+                cmd.arg("--fit-height-ultrawide");
             }
 
             cmd.stdin(Stdio::piped())
@@ -1495,6 +1508,9 @@ fn build_macos_encoded_args(config: &MacOsEncodedConfig) -> Vec<String> {
     }
     if config.capture_audio {
         args.push("--audio".to_owned());
+    }
+    if config.fit_height_ultrawide {
+        args.push("--fit-height-ultrawide".to_owned());
     }
     args
 }

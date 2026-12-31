@@ -1089,3 +1089,15 @@ async fn end_to_end_qmea_host_to_client_qm2a_loopback_streams_audio_independentl
     assert!(saw_eos);
     assert_eq!(qm2a_payloads, vec![opus_0, opus_1]);
 }
+
+#[test]
+fn preferred_linux_gsk_renderer_defaults_to_gl_on_nvidia_without_overriding_user() {
+    use quickmote_cli::preferred_linux_gsk_renderer;
+
+    assert_eq!(preferred_linux_gsk_renderer(None, true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(Some(""), true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(Some("   "), true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(None, false), None);
+    assert_eq!(preferred_linux_gsk_renderer(Some("vulkan"), true), None);
+    assert_eq!(preferred_linux_gsk_renderer(Some("ngl"), false), None);
+}

@@ -73,18 +73,21 @@ pub use m6_mvp::{
 };
 pub use runner::{
     build_decoder, build_decoder_with_format, build_decoder_with_format_and_codec, build_encoder,
-    current_platform_id, default_negotiation_offer, host_keyframe_interval, negotiation_offer,
+    current_platform_id, default_negotiation_offer, direct_encoded_gop_size, host_keyframe_interval,
+    negotiation_offer,
     negotiation_offer_for_apps, negotiation_offer_for_codec, negotiation_offer_with_touchpad,
     parse_macos_source_display_id, parse_tailscale_peer_direct, preferred_wayland_capture_format,
     resolve_macos_capture_bounds, resolve_network_path_label, run_click_latency_bench,
     run_client_cli, run_client_passthrough_stream, run_client_stream, run_host_cli,
     run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
-    run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport,
+    run_loopback_bench, should_fit_height_ultrawide_macos, should_use_native_h264_passthrough,
+    BuiltEncoder, ClickLatencyBenchReport,
     HostRunReport, HostStreamRunParams, M2SessionReport, M3FunctionalChecks,
     ReactiveClickFrameSource, SCHEMA_VERSION,
 };
 pub use sink::{
-    resolve_linux_viewer_script, resolve_viewer_binary, FrameSink, HeadlessBenchSink,
+    preferred_linux_gsk_renderer, resolve_linux_viewer_script, resolve_viewer_binary, FrameSink,
+    HeadlessBenchSink,
     LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry, PIPE_AUDIO_CODEC_OPUS,
     PIPE_AUDIO_HEADER_BYTES, PIPE_FRAME_SUBHEADER_BYTES, PIPE_H264_FLAG_HEVC,
     PIPE_H264_FLAG_KEYFRAME, PIPE_H264_SUBHEADER_BYTES, PIPE_MAGIC_AUDIO, PIPE_MAGIC_END_OF_STREAM,

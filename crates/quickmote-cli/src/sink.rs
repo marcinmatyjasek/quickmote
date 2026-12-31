@@ -1093,6 +1093,34 @@ pub fn resolve_linux_viewer_script(explicit: Option<&Path>) -> Result<PathBuf, M
     ))
 }
 
+/// Selects a default `GSK_RENDERER` for the Linux GTK4 viewer child process.
+///
+/// On Linux systems with NVIDIA GPUs, GTK4's default Vulkan renderer combined with 60 Hz
+/// `Gdk.MemoryTexture` uploads can stall the GTK main thread in `nvidia_drm` /
+/// `synchronize_rcu_normal`. Defaulting to `"gl"` avoids those kernel stalls while keeping
+/// NVDEC decoding and GPU NV12/CICP presentation active. Explicit user overrides are preserved.
+#[must_use]
+pub fn preferred_linux_gsk_renderer(
+    existing: Option<&str>,
+    nvidia_present: bool,
+) -> Option<&'static str> {
+    if existing.is_some_and(|val| !val.trim().is_empty()) {
+        return None;
+    }
+    nvidia_present.then_some("gl")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_nvidia_gpu_present() -> bool {
+    const PROBE_PATHS: [&str; 3] = ["/dev/nvidia0", "/dev/nvidiactl", "/sys/module/nvidia_drm"];
+    PROBE_PATHS.iter().any(|path| Path::new(path).exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_nvidia_gpu_present() -> bool {
+    false
+}
+
 /// Frame sink that spawns the native Linux GTK4 viewer (`apps/linux-viewer/quickmote_linux_viewer.py`)
 /// and streams `QM2F` / `QM2M` / `QM2E` packets into its standard input via [`PipeViewerSink`],
 /// optionally reading `QM3P` / `QM3I` remote input events from its standard output.
@@ -1203,6 +1231,12 @@ impl LinuxWindowSink {
             cmd.stdout(Stdio::inherit());
         }
         cmd.stdin(Stdio::piped()).stderr(Stdio::inherit());
+        let existing_renderer = std::env::var("GSK_RENDERER").ok();
+        if let Some(renderer) =
+            preferred_linux_gsk_renderer(existing_renderer.as_deref(), linux_nvidia_gpu_present())
+        {
+            cmd.env("GSK_RENDERER", renderer);
+        }
 
         let mut child = cmd
             .spawn()

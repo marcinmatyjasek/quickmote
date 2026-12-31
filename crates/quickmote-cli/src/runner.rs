@@ -662,6 +662,20 @@ pub fn resolve_macos_capture_bounds(
     }
 }
 
+/// Returns `true` when `QuickmoteMacCapture` should pass `--fit-height-ultrawide` so ultrawide
+/// displays (`>= 2.1:1`) bound capture height to `preferred_height` and preserve horizontal resolution
+/// for client Fit-Height panning instead of shrinking height to fit `preferred_width`.
+#[must_use]
+pub fn should_fit_height_ultrawide_macos(
+    config: &HostCliConfig,
+    client_prefs: ClientStreamPreferences,
+) -> bool {
+    !config.explicit_dimensions
+        && config.resolution_scale == ResolutionScaleChoice::Auto
+        && client_prefs.preferred_width >= MIN_CLIENT_PREFERRED_WIDTH
+        && client_prefs.preferred_height >= MIN_CLIENT_PREFERRED_HEIGHT
+}
+
 fn effective_host_dimensions(config: &HostCliConfig) -> (u32, u32) {
     if config.explicit_dimensions {
         (config.width, config.height)
@@ -700,6 +714,8 @@ fn build_macos_capture_config(
     } else {
         resolve_macos_capture_bounds(config, client_prefs)
     };
+    let fit_height_ultrawide =
+        app_window.is_none() && should_fit_height_ultrawide_macos(config, client_prefs);
     MacOsCaptureConfig {
         width,
         height,
@@ -712,6 +728,7 @@ fn build_macos_capture_config(
         capture_bin: None,
         start_timeout_secs: 10,
         show_cursor: config.cursor == CursorModeChoice::Embedded,
+        fit_height_ultrawide,
     }
 }
 
@@ -1935,6 +1952,22 @@ async fn run_host_stream_with_input_codec(
 #[must_use]
 pub fn host_keyframe_interval(fps: u32) -> u32 {
     fps.clamp(1, 60)
+}
+
+/// Computes the GOP size (frames between periodic IDR keyframes) for live direct-encoded
+/// capture pipelines (macOS VideoToolbox, Wayland PipeWire, and isolated X11 kiosk).
+///
+/// Live interactive sessions use a 10-second periodic GOP (`300..=600` frames) because
+/// Quickmote recovers packet loss reactively via NACK, XOR FEC, and on-demand
+/// `KeyframeRequest` PLIs; avoiding forced 2-second IDR bursts eliminates periodic 40-50 ms
+/// frame hitches over Wi-Fi. Bounded test/benchmark runs keep a shorter 2-second GOP.
+#[must_use]
+pub fn direct_encoded_gop_size(fps: u32, bounded_capture: bool) -> u32 {
+    if bounded_capture {
+        fps.saturating_mul(2).clamp(60, 180)
+    } else {
+        fps.saturating_mul(10).clamp(300, 600)
+    }
 }
 
 /// Returns `true` when the client should stream compressed `QM2H` H.264 Access Units directly to
@@ -3977,13 +4010,7 @@ fn try_connect_direct_wayland_encoded(
     };
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
-    let gop_size = if max_frames.is_none() {
-        // Bounded 2-second GOP balances steady-state bitrate efficiency with fast client decoder
-        // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
-        config.fps.saturating_mul(2).clamp(60, 120)
-    } else {
-        config.fps.saturating_mul(2).clamp(60, 180)
-    };
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
     let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
         (config.width, config.height, 100)
     } else {
@@ -4073,7 +4100,7 @@ fn try_connect_direct_macos_encoded(
         return None;
     }
 
-    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
     let (req_width, req_height, scale_percent) = if app_window.is_some() {
         (0, 0, 100)
     } else {
@@ -4094,6 +4121,8 @@ fn try_connect_direct_macos_encoded(
         effective_host_bitrate_kbps(config, 2560, 1440, config.fps, initial_codec)
     };
 
+    let fit_height_ultrawide =
+        app_window.is_none() && should_fit_height_ultrawide_macos(config, client_prefs);
     let encoded_cfg = MacOsEncodedConfig {
         width: req_width,
         height: req_height,
@@ -4109,6 +4138,7 @@ fn try_connect_direct_macos_encoded(
         start_timeout_secs: 10,
         show_cursor: config.cursor == CursorModeChoice::Embedded,
         capture_audio: app_window.is_some(),
+        fit_height_ultrawide,
     };
 
     Some(
@@ -5921,7 +5951,7 @@ fn try_build_linux_isolated_app_pipeline(
     };
     let initial_bitrate_kbps =
         effective_host_bitrate_kbps(config, kiosk_w, kiosk_h, config.fps, Codec::Hevc);
-    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
 
     let injector: Box<dyn InputInjector> = match config.input {
         InputInjectorChoice::None => Box::new(NoopInputInjector::new()),
