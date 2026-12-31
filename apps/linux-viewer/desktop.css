@@ -203,7 +203,7 @@ label.badge-err { color: @qm_danger; }
     padding: 4px 10px 2px;
 }
 .qm-ws-card {
-    padding: 16px;
+    padding: 14px 16px;
 }
 .qm-ws-badge {
     min-width: 36px;
@@ -211,6 +211,14 @@ label.badge-err { color: @qm_danger; }
     border-radius: 9px;
     background: @qm_soft;
     color: @qm_accent;
+}
+button.qm-ws-action {
+    min-height: 32px;
+    padding: 0 12px;
+}
+button.qm-primary.qm-ws-action {
+    min-height: 32px;
+    padding: 0 14px;
 }
 .qm-ws-warning {
     background: alpha(@qm_star, 0.14);
@@ -223,9 +231,15 @@ label.badge-err { color: @qm_danger; }
 .qm-ws-app-chip {
     background: @qm_hover;
     color: @qm_ink;
+    border: 1px solid @qm_line;
     border-radius: 8px;
-    padding: 5px 10px;
+    padding: 4px 10px 4px 6px;
     font-size: 12px;
+}
+.qm-ws-chip-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: @qm_ink;
 }
 .qm-ws-app-chip-offline {
     opacity: 0.72;

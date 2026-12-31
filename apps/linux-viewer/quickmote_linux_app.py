@@ -158,6 +158,159 @@ def _extract_error_message(proc: subprocess.CompletedProcess[str]) -> str:
     return f"Command exited with status {proc.returncode}"
 
 
+_WRAP_BOX_CLS: Any = None
+
+
+def _get_wrap_box_class(Gtk: Any, Gdk: Any) -> Any:
+    """Return a cached pure-GTK4 height-for-width wrapping container widget class."""
+    global _WRAP_BOX_CLS
+    if _WRAP_BOX_CLS is not None:
+        return _WRAP_BOX_CLS
+
+    class _WrapLayout(Gtk.LayoutManager):
+        __gtype_name__ = "QuickmoteWrapLayout"
+
+        def __init__(self, col_spacing: int = 8, row_spacing: int = 8) -> None:
+            super().__init__()
+            self._col_spacing = col_spacing
+            self._row_spacing = row_spacing
+
+        def do_get_request_mode(self, _widget: Any) -> Any:
+            return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+        @staticmethod
+        def _visible_children(widget: Any) -> list[Any]:
+            out: list[Any] = []
+            child = widget.get_first_child()
+            while child is not None:
+                if child.should_layout():
+                    out.append(child)
+                child = child.get_next_sibling()
+            return out
+
+        @staticmethod
+        def _measure_child_height(child: Any, width: int, min_width: int) -> tuple[int, int]:
+            if child.get_request_mode() == Gtk.SizeRequestMode.CONSTANT_SIZE:
+                c_min_h, c_nat_h, _, _ = child.measure(Gtk.Orientation.VERTICAL, -1)
+            else:
+                c_min_h, c_nat_h, _, _ = child.measure(
+                    Gtk.Orientation.VERTICAL, max(width, min_width)
+                )
+            return c_min_h, max(c_min_h, c_nat_h)
+
+        def do_measure(self, widget: Any, orientation: Any, for_size: int) -> tuple[int, int, int, int]:
+            children = self._visible_children(widget)
+            if not children:
+                return (0, 0, -1, -1)
+
+            if orientation == Gtk.Orientation.HORIZONTAL:
+                min_w = 0
+                nat_w = 0
+                for idx, ch in enumerate(children):
+                    c_min, c_nat, _, _ = ch.measure(Gtk.Orientation.HORIZONTAL, -1)
+                    min_w = max(min_w, c_min)
+                    nat_w += c_nat + (self._col_spacing if idx > 0 else 0)
+                return (min_w, max(min_w, nat_w), -1, -1)
+
+            if for_size < 0:
+                row_min = 0
+                row_nat = 0
+                for ch in children:
+                    c_min_w, c_nat_w, _, _ = ch.measure(Gtk.Orientation.HORIZONTAL, -1)
+                    c_min_h, c_nat_h = self._measure_child_height(ch, c_nat_w, c_min_w)
+                    row_min = max(row_min, c_min_h)
+                    row_nat = max(row_nat, c_nat_h)
+                return (row_min, max(row_min, row_nat), -1, -1)
+
+            avail = max(1, for_size)
+            x = 0
+            row_h_min = 0
+            row_h_nat = 0
+            total_min = 0
+            total_nat = 0
+            first_in_row = True
+            for ch in children:
+                c_min_w, c_nat_w, _, _ = ch.measure(Gtk.Orientation.HORIZONTAL, -1)
+                w = min(c_nat_w, avail) if avail >= c_min_w else c_min_w
+                c_min_h, c_nat_h = self._measure_child_height(ch, w, c_min_w)
+                step = w if first_in_row else (self._col_spacing + w)
+                if not first_in_row and x + step > avail:
+                    total_min += row_h_min + self._row_spacing
+                    total_nat += row_h_nat + self._row_spacing
+                    x = w
+                    row_h_min = c_min_h
+                    row_h_nat = c_nat_h
+                else:
+                    x += step
+                    row_h_min = max(row_h_min, c_min_h)
+                    row_h_nat = max(row_h_nat, c_nat_h)
+                    first_in_row = False
+            total_min += row_h_min
+            total_nat += row_h_nat
+            return (total_min, max(total_min, total_nat), -1, -1)
+
+        def do_allocate(self, widget: Any, width: int, _height: int, _baseline: int) -> None:
+            children = self._visible_children(widget)
+            if not children:
+                return
+            avail = max(1, width)
+            rows: list[tuple[list[tuple[Any, int, int, int]], int]] = []
+            cur: list[tuple[Any, int, int, int]] = []
+            x = 0
+            row_h = 0
+            for ch in children:
+                c_min_w, c_nat_w, _, _ = ch.measure(Gtk.Orientation.HORIZONTAL, -1)
+                cw = min(c_nat_w, avail)
+                if cw < c_min_w:
+                    cw = min(c_min_w, avail)
+                _, ch_h = self._measure_child_height(ch, cw, c_min_w)
+                step = cw if not cur else (self._col_spacing + cw)
+                if cur and x + step > avail:
+                    rows.append((cur, row_h))
+                    cur = [(ch, 0, cw, ch_h)]
+                    x = cw
+                    row_h = ch_h
+                else:
+                    cx = 0 if not cur else (x + self._col_spacing)
+                    cur.append((ch, cx, cw, ch_h))
+                    x = cx + cw
+                    row_h = max(row_h, ch_h)
+            if cur:
+                rows.append((cur, row_h))
+
+            y = 0
+            alloc = Gdk.Rectangle()
+            for row_items, rh in rows:
+                for ch, cx, cw, ch_h in row_items:
+                    alloc.x = cx
+                    alloc.y = y + max(0, (rh - ch_h) // 2)
+                    alloc.width = cw
+                    alloc.height = ch_h
+                    ch.size_allocate(alloc, -1)
+                y += rh + self._row_spacing
+
+    class _WrapBox(Gtk.Widget):
+        __gtype_name__ = "QuickmoteWrapBox"
+
+        def __init__(self, col_spacing: int = 8, row_spacing: int = 8, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.set_layout_manager(_WrapLayout(col_spacing, row_spacing))
+
+        def append(self, child: Any) -> None:
+            child.set_parent(self)
+
+        def do_dispose(self) -> None:
+            child = self.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                child.unparent()
+                child = nxt
+            super().do_dispose()
+
+    _WRAP_BOX_CLS = _WrapBox
+    return _WRAP_BOX_CLS
+
+
 def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
     apply_default_gsk_renderer()
     loaded = load_gtk_or_report()
@@ -165,6 +318,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
         return loaded
     Gtk, Gdk, GLib, Gio = loaded
     from gi.repository import Pango
+
+    WrapBox = _get_wrap_box_class(Gtk, Gdk)
 
     settings = load_settings(config_dir=cli_cfg.config_dir, portable=cli_cfg.portable)
     if cli_cfg.portable:
@@ -1138,7 +1293,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 return
 
             if self._apps_layout_mode == "grid":
-                flow = Gtk.FlowBox()
+                flow = Gtk.FlowBox(valign=Gtk.Align.START, vexpand=False)
                 flow.set_selection_mode(Gtk.SelectionMode.NONE)
                 flow.set_column_spacing(12)
                 flow.set_row_spacing(12)
@@ -1148,7 +1303,12 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                     flow.append(self._make_catalog_app_card(entry, compact=True))
                 self._apps_content.append(flow)
             else:
-                panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["qm-panel"])
+                panel = Gtk.Box(
+                    orientation=Gtk.Orientation.VERTICAL,
+                    valign=Gtk.Align.START,
+                    vexpand=False,
+                    css_classes=["qm-panel"],
+                )
                 for entry in filtered:
                     panel.append(self._make_catalog_app_card(entry, compact=False))
                 self._apps_content.append(panel)
@@ -1177,6 +1337,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             if running:
                 classes.append("qm-app-badge-running")
             box = Gtk.Box(
+                hexpand=False,
+                vexpand=False,
                 valign=Gtk.Align.CENTER,
                 halign=Gtk.Align.CENTER,
                 css_classes=classes,
@@ -1465,6 +1627,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             self._workspaces_content = Gtk.Box(
                 orientation=Gtk.Orientation.VERTICAL,
                 spacing=14,
+                vexpand=False,
+                valign=Gtk.Align.START,
                 margin_top=4,
                 margin_bottom=24,
                 margin_start=28,
@@ -1518,6 +1682,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             _clear_box(self._workspaces_content)
 
             if not self._settings.workspaces:
+                self._workspaces_content.set_valign(Gtk.Align.FILL)
                 empty = Gtk.Box(
                     orientation=Gtk.Orientation.VERTICAL,
                     spacing=12,
@@ -1554,6 +1719,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 self._workspaces_content.append(empty)
                 return
 
+            self._workspaces_content.set_valign(Gtk.Align.START)
             for ws in self._settings.workspaces:
                 self._workspaces_content.append(self._make_workspace_card(ws))
 
@@ -1565,12 +1731,16 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             card = Gtk.Box(
                 orientation=Gtk.Orientation.VERTICAL,
-                spacing=12,
+                spacing=10,
+                vexpand=False,
+                valign=Gtk.Align.START,
                 css_classes=["qm-card", "qm-ws-card"],
             )
 
-            header = Gtk.Box(spacing=12, valign=Gtk.Align.CENTER)
+            header = Gtk.Box(spacing=12, vexpand=False, valign=Gtk.Align.CENTER)
             icon_box = Gtk.Box(
+                hexpand=False,
+                vexpand=False,
                 valign=Gtk.Align.CENTER,
                 halign=Gtk.Align.CENTER,
                 css_classes=["qm-ws-badge"],
@@ -1588,7 +1758,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             header.append(icon_box)
 
             title_box = Gtk.Box(
-                orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True, valign=Gtk.Align.CENTER
+                orientation=Gtk.Orientation.VERTICAL,
+                spacing=2,
+                hexpand=True,
+                vexpand=False,
+                valign=Gtk.Align.CENTER,
             )
             title_box.append(
                 Gtk.Label(
@@ -1621,18 +1795,11 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
             )
             header.append(title_box)
 
-            actions = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
-            open_btn = Gtk.Button(
-                label=self._t("workspace_open"),
-                sensitive=self._builder is not None and len(launchable) > 0,
-                css_classes=["qm-action", "qm-primary"],
-            )
-            open_btn.connect("clicked", lambda _, w=workspace: self._launch_workspace(w))
-            actions.append(open_btn)
-
+            actions = Gtk.Box(spacing=8, vexpand=False, valign=Gtk.Align.CENTER)
             edit_btn = Gtk.Button(
                 label=self._t("workspace_edit"),
-                css_classes=["qm-action", "qm-secondary", "qm-btn-pad"],
+                valign=Gtk.Align.CENTER,
+                css_classes=["qm-action", "qm-secondary", "qm-ws-action"],
             )
             edit_btn.connect(
                 "clicked", lambda _, w=workspace: self._open_workspace_editor_dialog(workspace=w)
@@ -1641,17 +1808,27 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
 
             delete_btn = Gtk.Button(
                 label=self._t("workspace_delete"),
-                css_classes=["qm-action", "qm-disconnect", "qm-btn-pad"],
+                valign=Gtk.Align.CENTER,
+                css_classes=["qm-action", "qm-disconnect", "qm-ws-action"],
             )
             delete_btn.connect(
                 "clicked", lambda _, w=workspace: self._confirm_delete_workspace(w)
             )
             actions.append(delete_btn)
+
+            open_btn = Gtk.Button(
+                label=self._t("workspace_open"),
+                valign=Gtk.Align.CENTER,
+                sensitive=self._builder is not None and len(launchable) > 0,
+                css_classes=["qm-action", "qm-primary", "qm-ws-action"],
+            )
+            open_btn.connect("clicked", lambda _, w=workspace: self._launch_workspace(w))
+            actions.append(open_btn)
             header.append(actions)
             card.append(header)
 
             if unavailable:
-                warn = Gtk.Box(spacing=8, css_classes=["qm-ws-warning"])
+                warn = Gtk.Box(spacing=8, vexpand=False, css_classes=["qm-ws-warning"])
                 warn.append(
                     Gtk.Image(
                         icon_name="dialog-warning-symbolic",
@@ -1670,18 +1847,26 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 card.append(warn)
 
             if workspace.targets:
-                chips = Gtk.FlowBox()
-                chips.set_selection_mode(Gtk.SelectionMode.NONE)
-                chips.set_column_spacing(8)
-                chips.set_row_spacing(8)
-                chips.set_homogeneous(False)
-                chips.set_max_children_per_line(10)
+                chips = WrapBox(
+                    col_spacing=8,
+                    row_spacing=8,
+                    hexpand=True,
+                    vexpand=False,
+                    valign=Gtk.Align.START,
+                )
                 for target in workspace.targets:
                     is_offline = target.key in unavailable_keys
                     chip_classes = ["qm-ws-app-chip"]
                     if is_offline:
                         chip_classes.append("qm-ws-app-chip-offline")
-                    chip = Gtk.Box(spacing=7, valign=Gtk.Align.CENTER, css_classes=chip_classes)
+                    chip = Gtk.Box(
+                        spacing=6,
+                        hexpand=False,
+                        vexpand=False,
+                        halign=Gtk.Align.START,
+                        valign=Gtk.Align.CENTER,
+                        css_classes=chip_classes,
+                    )
                     chip.append(
                         self._make_app_badge(target.app_name, target.app_id, small=True)
                     )
@@ -1689,7 +1874,8 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                         Gtk.Label(
                             label=target.app_name,
                             ellipsize=Pango.EllipsizeMode.END,
-                            max_width_chars=24,
+                            max_width_chars=28,
+                            css_classes=["qm-ws-chip-name"],
                         )
                     )
                     resolved_host = device_map.get(target.host_device_id) or target.host_name
@@ -1698,7 +1884,7 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                             Gtk.Label(
                                 label=f"· {resolved_host}",
                                 ellipsize=Pango.EllipsizeMode.END,
-                                max_width_chars=18,
+                                max_width_chars=26,
                                 css_classes=["qm-dim"],
                             )
                         )
@@ -1820,7 +2006,12 @@ def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
                 running: bool = False,
                 offline: bool = False,
             ) -> None:
-                row = Gtk.Box(spacing=10, css_classes=["qm-checklist-row"])
+                row = Gtk.Box(
+                    spacing=10,
+                    vexpand=False,
+                    valign=Gtk.Align.START,
+                    css_classes=["qm-checklist-row"],
+                )
                 chk = Gtk.CheckButton(
                     active=(target.key in selected_targets),
                     valign=Gtk.Align.CENTER,

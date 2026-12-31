@@ -603,3 +603,131 @@ exec sleep 30
 
         self.assertEqual(rc, 2)
         self.assertEqual(events, ["apply_gsk", "load_gtk"])
+
+    def test_workspaces_layout_compact_cards_and_wrapping_chips(self):
+        from app_core import CatalogAppEntry, SavedWorkspace, WorkspaceTarget
+
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
+            ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name), lang="pl"))
+        ui._app.set_application_id("dev.quickmote.WorkspacesLayoutTest")
+        ui._refresh_all = lambda: None
+        ui._refresh_apps_catalog = lambda target=None: None
+        ui._app.register()
+        ui._app.activate()
+        self.addCleanup(ui._window.destroy)
+        ui._window.set_default_size(960, 620)
+
+        mac_dev = desktop.DeviceEntry(
+            "mac-1", "MacBook Pro (Studio)", "192.0.2.10:4433",
+            True, True, True, "direct", "control", True, False,
+        )
+        lin_dev = desktop.DeviceEntry(
+            "lin-1", "workstation-linux", "192.0.2.20:4433",
+            True, False, True, "direct", "control", True, False,
+        )
+        ui._devices = [mac_dev, lin_dev]
+        ui._catalog_apps = [
+            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "lin-1", "workstation-linux", "linux", running=True),
+            CatalogAppEntry("dev.zed.Zed", "Zed", "lin-1", "workstation-linux", "linux", running=True),
+            CatalogAppEntry("app.zen_browser.zen", "Zen Browser", "lin-1", "workstation-linux", "linux", running=False),
+            CatalogAppEntry("com.google.antigravity", "Antigravity", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
+            CatalogAppEntry("com.nvidia.geforcenow", "GeForceNOW", "mac-1", "MacBook Pro (Studio)", "macos", running=False),
+            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
+        ]
+
+        # 1. Single workspace with 3 compact apps (matches macOS reference layout)
+        ws_prog = SavedWorkspace(
+            workspace_id="ws-prog",
+            name="Programowanie",
+            targets=(
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "workstation-linux", "linux"),
+                WorkspaceTarget("lin-1", "dev.zed.Zed", "Zed", "workstation-linux", "linux"),
+                WorkspaceTarget("lin-1", "app.zen_browser.zen", "Zen Browser", "workstation-linux", "linux"),
+            ),
+        )
+        ui._settings.workspaces = (ws_prog,)
+        ui._stack.set_visible_child_name("workspaces")
+        for lang in ("pl", "en"):
+            ui._apply_language(lang)
+            self.layout()
+            self.assertEqual(ui._workspaces_content.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(ui._workspaces_content.compute_expand(self.Gtk.Orientation.VERTICAL))
+
+            card = ui._workspaces_content.get_first_child()
+            self.assertIsNotNone(card)
+            self.assertEqual(card.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(card.get_vexpand())
+            self.assertFalse(card.compute_expand(self.Gtk.Orientation.VERTICAL))
+            # Card stays compact at natural height instead of stretching to fill the viewport.
+            self.assertLess(card.get_height(), 180)
+
+            header = card.get_first_child()
+            icon_box = header.get_first_child()
+            self.assertFalse(icon_box.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+            self.assertFalse(icon_box.compute_expand(self.Gtk.Orientation.VERTICAL))
+            actions = header.get_last_child()
+            btn_heights = [w.get_height() for w in actions if isinstance(w, self.Gtk.Button)]
+            self.assertEqual(len(btn_heights), 3)
+            self.assertLessEqual(max(btn_heights) - min(btn_heights), 2)
+
+            chips = card.get_last_child()
+            self.assertEqual(chips.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(chips.compute_expand(self.Gtk.Orientation.VERTICAL))
+            chip_widgets = []
+            ch = chips.get_first_child()
+            while ch is not None:
+                chip_widgets.append(ch)
+                ch = ch.get_next_sibling()
+            self.assertEqual(len(chip_widgets), 3)
+            chip_bounds = []
+            for chip in chip_widgets:
+                self.assertEqual(chip.get_halign(), self.Gtk.Align.START)
+                self.assertFalse(chip.get_hexpand())
+                self.assertFalse(chip.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+                self.assertFalse(chip.compute_expand(self.Gtk.Orientation.VERTICAL))
+                badge = chip.get_first_child()
+                self.assertFalse(badge.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+                self.assertFalse(badge.compute_expand(self.Gtk.Orientation.VERTICAL))
+                ok, rect = chip.compute_bounds(chips)
+                self.assertTrue(ok)
+                chip_bounds.append(rect)
+            # All 3 short chips fit on a single row with tight 8px gaps and natural content widths.
+            self.assertEqual(len({round(r.origin.y) for r in chip_bounds}), 1)
+            self.assertLess(chip_bounds[1].origin.x - (chip_bounds[0].origin.x + chip_bounds[0].size.width), 12)
+            self.assertLess(chip_bounds[2].origin.x - (chip_bounds[1].origin.x + chip_bounds[1].size.width), 12)
+            self.assertLess(chip_bounds[0].size.width, card.get_width() * 0.45)
+
+        # 2. Multi-row wrapping with wider host names stays compact and wraps cleanly
+        ws_wrap = SavedWorkspace(
+            workspace_id="ws-wrap",
+            name="test",
+            targets=(
+                WorkspaceTarget("mac-1", "com.google.antigravity", "Antigravity", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("mac-1", "com.nvidia.geforcenow", "GeForceNOW", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("mac-1", "com.mitchellh.ghostty", "Ghostty", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "workstation-linux", "linux"),
+            ),
+        )
+        ui._settings.workspaces = (ws_wrap,)
+        ui._render_workspaces_page()
+        self.layout()
+        card = ui._workspaces_content.get_first_child()
+        self.assertLess(card.get_height(), 220)
+        chips = card.get_last_child()
+        ys = []
+        ch = chips.get_first_child()
+        while ch is not None:
+            ok, rect = ch.compute_bounds(chips)
+            self.assertTrue(ok)
+            self.assertLessEqual(rect.origin.x + rect.size.width, chips.get_width() + 1)
+            ys.append(round(rect.origin.y))
+            ch = ch.get_next_sibling()
+        self.assertGreaterEqual(len(set(ys)), 2)
+
+        # 3. Empty state restores FILL vertical alignment so empty prompt stays centered
+        ui._settings.workspaces = ()
+        ui._render_workspaces_page()
+        self.layout()
+        self.assertEqual(ui._workspaces_content.get_valign(), self.Gtk.Align.FILL)
