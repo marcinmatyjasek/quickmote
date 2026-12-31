@@ -64,6 +64,7 @@ from viewer_core import (  # noqa: E402
     ViewerConfig,
     ViewportState,
     WindowSurfaceIdentity,
+    apply_default_gsk_renderer,
     bgra_viewport_slice_bounds,
     build_audio_playback_caps,
     format_diagnostics_overlay,
@@ -92,6 +93,8 @@ GTK_INSTALL_HINT = (
 
 EVDEV_KEY_RIGHTALT = 100
 POINTER_MIN_INTERVAL_US = 4_166  # ~240 Hz cap for pointer motion bursts
+WAYLAND_SAMPLE_MS = 2
+WAYLAND_IDLE_US = 80_000
 
 
 def monotonic_us() -> int:
@@ -1442,7 +1445,29 @@ def load_gtk_or_report(
         return 2
 
 
+def create_blank_cursor(gdk_module: Any, glib_module: Any) -> Any:
+    """Creates an invisible cursor preferring native Wayland/X11 ``"none"`` with 1x1 fallback."""
+    tex = gdk_module.MemoryTexture.new(
+        1,
+        1,
+        gdk_module.MemoryFormat.B8G8R8A8,
+        glib_module.Bytes.new(b"\x00\x00\x00\x00"),
+        4,
+    )
+    fallback = gdk_module.Cursor.new_from_texture(tex, 0, 0, None)
+    new_from_name = getattr(gdk_module.Cursor, "new_from_name", None)
+    if callable(new_from_name):
+        try:
+            named = new_from_name("none", fallback)
+            if named is not None:
+                return named
+        except Exception:
+            pass
+    return fallback
+
+
 def _create_gtk_viewer(config: ViewerConfig) -> Any:
+    apply_default_gsk_renderer()
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
         return loaded
@@ -1476,6 +1501,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._device_badge_label: Any = None
             self._touchpad_notice_box: Any = None
             self._stream_status: Any = None
+            self._stream_dot: Any = None
             self._hud_revealer: Any = None
             self._hud_label: Any = None
             self._fullscreen_btn: Any = None
@@ -1541,6 +1567,9 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._last_observed_picture_size: Optional[tuple[int, int]] = None
             self._last_app_resize_sent: Optional[tuple[int, int]] = None
             self._app_resize_source_id: Optional[int] = None
+            self._pointer_sample_source_id: Optional[int] = None
+            self._pointer_changed_us = 0
+            self._pressed_mouse_buttons: set[str] = set()
             self._local_cursor_hidden = False
             self._blank_cursor: Any = None
             self._shortcuts_inhibited = False
@@ -1561,6 +1590,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             try:
                 return int(self._app.run([]))
             finally:
+                self._stop_pointer_timers()
                 if self._touchpad_registered:
                     self._touchpad_broker.unregister_window(self._identity.window_id)
                     self._touchpad_registered = False
@@ -1957,6 +1987,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 click.set_button(0)  # Listen to all mouse buttons (1/2/3/8/9)
                 click.connect("pressed", self._on_mouse_pressed)
                 click.connect("released", self._on_mouse_released)
+                click.connect("cancel", self._on_mouse_cancelled)
                 picture.add_controller(click)
 
                 scroll = Gtk.EventControllerScroll.new(
@@ -2237,7 +2268,6 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
 
                 self._render_current_frame()
                 self._on_fresh_frame_received()
-                self._update_local_cursor()
                 if self._status_label is not None and self._status_label.get_visible():
                     self._status_label.set_visible(False)
                     self._stream_status.set_label(loc.connected)
@@ -2256,6 +2286,11 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     if self._hud_visible:
                         self._refresh_hud()
                     return False
+
+            if frame is not None and not ended and error is None:
+                # The first frame, reconnect or a resize may change the hit area
+                # even if the pointer has not moved. Unchanged positions coalesce.
+                self._sync_pointer()
 
             if self._hud_visible:
                 self._refresh_hud()
@@ -2281,6 +2316,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 generation=self._reconnect.identity.generation,
             )
             if tr.cleared_dimming:
+                self._sync_evdev_touchpad()
                 if self._picture is not None:
                     self._picture.set_opacity(tr.brightness)
                 if self._reconnect_box is not None:
@@ -2294,6 +2330,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             tr = self._reconnect.on_disconnect(reason=reason)
             if tr.emit_release_all:
                 self._emit_release_all()
+            self._sync_pointer()
+            self._sync_evdev_touchpad()
             if self._picture is not None:
                 self._picture.set_opacity(tr.brightness)
             if self._status_label is not None:
@@ -2325,6 +2363,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             if tr.emit_release_all:
                 self._emit_release_all()
             self._audio_player.stop()
+            self._sync_pointer()
+            self._sync_evdev_touchpad()
             if kind in ("host_locked", "revoked"):
                 # Redact stale screen contents immediately on host lock or access revocation.
                 self._last_frame = None
@@ -2359,15 +2399,29 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             )
             self._hud_label.set_label(text)
 
-        def _map_picture_coords(self, x: float, y: float) -> Optional[tuple[int, int]]:
-            if self._picture is None or self._video_width <= 0 or self._video_height <= 0:
+        def _pointer_target(
+            self, *, release_at: Optional[tuple[float, float]] = None
+        ) -> Optional[tuple[int, int]]:
+            """Use the same hit test for input and embedded cursor visibility."""
+            pos = release_at if release_at is not None else self._pointer_widget_pos
+            if (
+                input_writer is None
+                or self._window is None
+                or not self._window.is_active()
+                or not self._reconnect.can_accept_input()
+                or self._picture is None
+                or pos is None
+                or self._video_width <= 0
+                or self._video_height <= 0
+            ):
                 return None
             view_w = float(self._picture.get_width())
             view_h = float(self._picture.get_height())
             if view_w <= 0.0 or view_h <= 0.0:
                 return None
             return map_view_to_normalized_viewport(
-                x, y, view_w, view_h, self._video_width, self._video_height, self._viewport
+                *pos, view_w, view_h, self._video_width, self._video_height, self._viewport,
+                clamp_to_edges=release_at is not None,
             )
 
         def _stop_edge_pan_timer(self) -> None:
@@ -2381,7 +2435,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._edge_pan_source_id = GLib.timeout_add(16, self._on_edge_pan_tick)
 
         def _on_edge_pan_tick(self) -> bool:
-            if self._picture is None or self._pointer_widget_pos is None:
+            if self._pointer_target() is None or not self._game_mode.allows_hover_controls():
                 self._edge_pan_source_id = None
                 return False
             view_w = float(self._picture.get_width())
@@ -2396,50 +2450,35 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             dt_s = min(0.05, max(0.001, now - self._edge_pan_last_ts))
             self._edge_pan_last_ts = now
 
-            px, py = self._pointer_widget_pos
-            if not self._viewport.edge_pan_step(px, view_w, dt_s):
+            if not self._viewport.edge_pan_step(self._pointer_widget_pos[0], view_w, dt_s):
                 self._edge_pan_source_id = None
                 return False
 
             self._render_current_frame()
-            if input_writer is not None:
-                mapped = self._map_picture_coords(px, py)
-                if mapped is not None:
-                    self._send_pointer_norm(mapped)
+            self._sync_pointer()
             return True
 
         def _get_blank_cursor(self) -> Any:
             if self._blank_cursor is None:
-                # 1x1 transparent texture cursor is guaranteed invisible on every Wayland/X11
-                # cursor theme (unlike theme-dependent "none" cursor names).
-                tex = Gdk.MemoryTexture.new(
-                    1,
-                    1,
-                    Gdk.MemoryFormat.B8G8R8A8,
-                    GLib.Bytes.new(b"\x00\x00\x00\x00"),
-                    4,
-                )
-                self._blank_cursor = Gdk.Cursor.new_from_texture(tex, 0, 0, None)
+                self._blank_cursor = create_blank_cursor(Gdk, GLib)
             return self._blank_cursor
 
-        def _update_local_cursor(self) -> None:
-            if self._picture is None:
-                return
-            window_active = bool(self._window is not None and self._window.is_active())
-            should_hide = (
-                config.hide_local_cursor
-                and config.enable_input
-                and self._keyboard_captured
-                and window_active
-                and self._pointer_widget_pos is not None
-                and self._video_width > 0
-            )
-            if should_hide != self._local_cursor_hidden:
-                self._local_cursor_hidden = should_hide
-                if should_hide:
-                    self._picture.set_cursor(self._get_blank_cursor())
-                else:
-                    self._picture.set_cursor(None)
+        def _sync_pointer(self, *, send: bool = True) -> Optional[tuple[int, int]]:
+            mapped = self._pointer_target()
+            # Releasing keyboard shortcuts does not release the mouse. Keep the
+            # local cursor hidden exactly while the host draws a moving cursor.
+            hide = config.hide_local_cursor and mapped is not None
+            if self._picture is not None and hide != self._local_cursor_hidden:
+                self._picture.set_cursor(self._get_blank_cursor() if hide else None)
+                self._local_cursor_hidden = hide
+
+            if mapped is None:
+                self._stop_pointer_timers()
+                self._last_pointer_norm = None
+                self._last_pointer_ts_us = 0
+            elif send:
+                self._send_pointer_norm(mapped)
+            return mapped
 
         def _sync_system_shortcuts_inhibit(self) -> None:
             if self._window is None:
@@ -2478,7 +2517,10 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._pointer_flush_source_id = None
             pending = self._pending_pointer_norm
             self._pending_pointer_norm = None
-            if input_writer is None or pending is None or pending == self._last_pointer_norm:
+            if (
+                input_writer is None or pending is None or pending == self._last_pointer_norm
+                or pending != self._pointer_target()
+            ):
                 return False
             now_us = monotonic_us()
             self._last_pointer_norm = pending
@@ -2494,14 +2536,15 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._pending_pointer_norm = None
                 return
             now_us = monotonic_us()
-            if (now_us - self._last_pointer_ts_us) < POINTER_MIN_INTERVAL_US:
+            delay_us = POINTER_MIN_INTERVAL_US - (now_us - self._last_pointer_ts_us)
+            if delay_us > 0:
                 self._pending_pointer_norm = mapped
                 if self._pointer_flush_source_id is None:
                     self._pointer_flush_source_id = GLib.timeout_add(
-                        5, self._flush_pending_pointer
+                        (delay_us + 999) // 1000, self._flush_pending_pointer
                     )
                 return
-            self._pending_pointer_norm = None
+            self._stop_pointer_flush_timer()
             self._last_pointer_norm = mapped
             self._last_pointer_ts_us = now_us
             input_writer.write_packet(
@@ -2529,70 +2572,134 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             elif self._evdev_touchpad is not None:
                 self._evdev_touchpad.set_window_active(should_capture)
 
-        def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
-            self._pointer_widget_pos = (float(x), float(y))
-            self._update_local_cursor()
-            self._sync_evdev_touchpad()
+        def _stop_pointer_timers(self) -> None:
+            self._stop_edge_pan_timer()
+            self._stop_pointer_flush_timer()
+            if self._pointer_sample_source_id is not None:
+                GLib.source_remove(self._pointer_sample_source_id)
+                self._pointer_sample_source_id = None
 
-        def _on_pointer_motion(self, _ctrl: Any, x: float, y: float) -> None:
+        def _wayland_pointer_position(self, device: Any) -> Optional[tuple[float, float]]:
+            # The Wayland seat tracks the most recent protocol coordinates even
+            # when GTK compresses motion callbacks while rendering a frame.
+            surface, sx, sy = device.get_surface_at_position()
+            if surface is None or self._window is None or surface != self._window.get_surface():
+                return None
+            tx, ty = self._window.get_surface_transform()
+            wx, wy = sx - tx, sy - ty
+            if self._window.pick(wx, wy, Gtk.PickFlags.DEFAULT) != self._picture:
+                return None
+            return self._window.translate_coordinates(self._picture, wx, wy)
+
+        def _sample_wayland_pointer(self, device: Any) -> bool:
+            if (
+                self._pointer_target() is None
+                or monotonic_us() - self._pointer_changed_us >= WAYLAND_IDLE_US
+            ):
+                self._pointer_sample_source_id = None
+                return False
+            pos = self._wayland_pointer_position(device)
+            if pos is None:
+                self._on_pointer_leave(None)
+                return False
+            if pos != self._pointer_widget_pos:
+                self._track_pointer(*pos)
+            return self._pointer_sample_source_id is not None
+
+        def _on_pointer_enter(self, _ctrl: Any, x: float, y: float) -> None:
+            self._track_pointer(x, y)
+
+        def _on_pointer_motion(self, ctrl: Any, x: float, y: float) -> None:
+            device = None
+            if (
+                input_writer is not None and ctrl is not None
+                and self._window.get_display().__gtype__.name == "GdkWaylandDisplay"
+            ):
+                device = ctrl.get_current_event_device()
+                if device is not None and device.get_source() != Gdk.InputSource.MOUSE:
+                    device = None
+            if device is not None:
+                # A queued GTK event may be older than a sample already sent.
+                pos = self._wayland_pointer_position(device)
+                if pos is None:
+                    self._on_pointer_leave(ctrl)
+                    return
+                x, y = pos
+            active = self._track_pointer(x, y)
+            if active and device is not None and self._pointer_sample_source_id is None:
+                self._pointer_sample_source_id = GLib.timeout_add(
+                    WAYLAND_SAMPLE_MS, self._sample_wayland_pointer, device
+                )
+
+        def _track_pointer(self, x: float, y: float) -> bool:
             was_outside = self._pointer_widget_pos is None
+            if self._pointer_widget_pos != (x, y):
+                self._pointer_changed_us = monotonic_us()
             self._pointer_widget_pos = (float(x), float(y))
-            self._update_local_cursor()
             if was_outside:
                 self._sync_evdev_touchpad()
+            if self._sync_pointer() is None:
+                return False
 
-            if self._picture is not None and self._game_mode.allows_hover_controls():
-                view_w = float(self._picture.get_width())
-                view_h = float(self._picture.get_height())
-                if self._viewport.can_pan_horizontal(
+            view_w = float(self._picture.get_width())
+            view_h = float(self._picture.get_height())
+            if (
+                self._game_mode.allows_hover_controls()
+                and self._viewport.can_pan_horizontal(
                     view_w, view_h, self._video_width, self._video_height
-                ):
-                    margin = view_w * 0.08
-                    if x < margin or x > view_w - margin:
-                        self._ensure_edge_pan_timer()
-                    else:
-                        self._stop_edge_pan_timer()
-
-            if input_writer is None or not self._reconnect.can_accept_input():
-                return
-            mapped = self._map_picture_coords(x, y)
-            if mapped is None:
-                return
-            self._send_pointer_norm(mapped)
+                )
+                and (x < view_w * 0.08 or x > view_w * 0.92)
+            ):
+                self._ensure_edge_pan_timer()
+            else:
+                self._stop_edge_pan_timer()
+            return True
 
         def _on_pointer_leave(self, _ctrl: Any) -> None:
             self._pointer_widget_pos = None
-            self._stop_pointer_flush_timer()
-            self._last_pointer_norm = None
-            self._stop_edge_pan_timer()
-            self._update_local_cursor()
+            self._sync_pointer()
             self._sync_evdev_touchpad()
 
         def _emit_mouse_button(
             self, gesture: Any, state: str, x: float, y: float
         ) -> None:
-            if input_writer is None or not self._reconnect.can_accept_input():
+            if input_writer is None:
                 return
-            if self._pointer_widget_pos is None:
-                self._pointer_widget_pos = (float(x), float(y))
-                self._sync_evdev_touchpad()
             button_name = gdk_button_to_mouse_button(int(gesture.get_current_button()))
             if button_name is None:
                 return
-            # Suppress spurious libinput tap-to-click (especially 2-finger right-click)
-            # triggered during staggered 3/4-finger gesture landing.
-            if (
+            release = state == "released"
+            if release:
+                if button_name not in self._pressed_mouse_buttons:
+                    return
+                self._pressed_mouse_buttons.remove(button_name)
+            elif (
                 button_name in ("right", "left")
                 and (time.monotonic() - self._last_multi_gesture_ts) < 0.12
             ):
+                # Suppress spurious taps from staggered multi-finger landings.
                 return
-            mapped = self._map_picture_coords(x, y)
-            if mapped is None:
-                return
-            self._stop_pointer_flush_timer()
+            # A release after leave must not re-enter the picture or re-hide the cursor.
+            if self._pointer_widget_pos is not None or not release:
+                entering = self._pointer_widget_pos is None
+                self._pointer_widget_pos = (float(x), float(y))
+                if entering:
+                    self._sync_evdev_touchpad()
+            mapped = self._sync_pointer(send=False)
             now_us = monotonic_us()
-            self._last_pointer_norm = mapped
-            self._last_pointer_ts_us = now_us
+            if mapped is None:
+                if not release:
+                    return
+                mapped = self._pointer_target(release_at=(x, y))
+                if mapped is None:
+                    self._emit_release_all()
+                    return
+            else:
+                self._stop_pointer_flush_timer()
+                self._last_pointer_norm = mapped
+                self._last_pointer_ts_us = now_us
+            if not release:
+                self._pressed_mouse_buttons.add(button_name)
             input_writer.write_packet(
                 InputPipeEncoder.encode_mouse_button(
                     button_name, state, mapped[0], mapped[1], now_us
@@ -2609,8 +2716,12 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
         ) -> None:
             self._emit_mouse_button(gesture, "released", x, y)
 
+        def _on_mouse_cancelled(self, _gesture: Any, _sequence: Any) -> None:
+            if self._pressed_mouse_buttons:
+                self._emit_release_all()
+
         def _on_scroll(self, ctrl: Any, dx: float, dy: float) -> bool:
-            if input_writer is None or not self._reconnect.can_accept_input():
+            if input_writer is None or self._pointer_target() is None:
                 return False
             unit = "wheel"
             get_unit = getattr(ctrl, "get_unit", None)
@@ -2761,7 +2872,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._emit_release_all()
             if self._game_mode_hint_label is not None:
                 self._game_mode_hint_label.set_visible(active)
-            self._update_local_cursor()
+            self._sync_pointer()
 
         def _release_game_mode(self) -> None:
             if self._game_mode.active:
@@ -2769,7 +2880,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._emit_release_all()
                 if self._game_mode_hint_label is not None:
                     self._game_mode_hint_label.set_visible(False)
-                self._update_local_cursor()
+                self._sync_pointer()
 
         def _on_key_pressed(
             self, _ctrl: Any, keyval: int, keycode: int, state: Any
@@ -2783,7 +2894,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._emit_release_all()
                 if self._game_mode_hint_label is not None:
                     self._game_mode_hint_label.set_visible(False)
-                self._update_local_cursor()
+                self._sync_pointer()
                 return True
 
             local_action = shortcuts.match(modifiers, evdev_code)
@@ -2841,8 +2952,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             input_writer.write_packet(packet)
 
         def _emit_release_all(self) -> None:
-            self._stop_edge_pan_timer()
-            self._stop_pointer_flush_timer()
+            self._stop_pointer_timers()
+            self._pressed_mouse_buttons.clear()
             self._legacy_pinch_active = False
             touchpad_synth.reset()
             self._pressed_evdev_keys.clear()
@@ -2859,7 +2970,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             if not is_active:
                 self._emit_release_all()
             self._sync_evdev_touchpad()
-            self._update_local_cursor()
+            self._sync_pointer()
             self._sync_system_shortcuts_inhibit()
 
         def _on_window_fullscreened_changed(self, window: Any, _pspec: Any) -> None:
@@ -2892,6 +3003,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._stop_edge_pan_timer()
             self._sync_view_mode_toolbar()
             self._render_current_frame()
+            self._sync_pointer()
 
         def _set_pan_zone(self, zone: str) -> None:
             self._user_chose_view_mode = True
@@ -2899,6 +3011,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._stop_edge_pan_timer()
             self._sync_view_mode_toolbar()
             self._render_current_frame()
+            self._sync_pointer()
 
         def _toggle_fullscreen(self) -> None:
             if self._window is None:
@@ -2949,7 +3062,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             if not self._keyboard_captured:
                 self._emit_release_all()
             self._sync_evdev_touchpad()
-            self._update_local_cursor()
+            self._sync_pointer()
             self._sync_system_shortcuts_inhibit()
             if self._capture_btn is not None:
                 self._capture_btn.set_css_classes(

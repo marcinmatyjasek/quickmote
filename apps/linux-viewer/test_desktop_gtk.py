@@ -1,12 +1,13 @@
 """Native desktop checks. Run under xvfb-run on Ubuntu with the GTK4 bindings installed."""
 
+import json
 import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app_core import StatusSnapshot, TailscaleSummary
 import quickmote_linux_app as desktop
@@ -289,7 +290,11 @@ exec sleep 30
             self.layout()
             reader.assert_not_called()
             self.assertIn("Wyłączone w preferencjach", session._hud_label.get_label())
-            self.assertTrue(session._on_scroll(None, 0, 1))
+            session._enqueue_decoded_frame(viewer.VideoFrame(1, 320, 200, 0, bytes(320 * 200 * 4)))
+            self.layout()
+            with patch.object(session._window, "is_active", return_value=True):
+                session._on_pointer_enter(None, 320, 320)
+                self.assertTrue(session._on_scroll(None, 0, 1))
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
             if ui._app.get_dbus_connection() is None:
                 self.skipTest("Live preference updates require a session bus")
@@ -314,7 +319,9 @@ exec sleep 30
             self.assertEqual(release[:4], b"QM3T")
             self.assertEqual(release[-1], 0)
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
-            self.assertTrue(session._on_scroll(None, 0, 1))
+            with patch.object(session._window, "is_active", return_value=True):
+                session._on_pointer_enter(None, 320, 320)
+                self.assertTrue(session._on_scroll(None, 0, 1))
 
     def test_seamless_fits_video_once_and_discards_superseded_pointer_positions(self):
         with patch.object(viewer, "InputPipeWriter") as writer, \
@@ -345,13 +352,164 @@ exec sleep 30
                 self.assertIsNone(ui._pending_pointer_norm)
                 ui._send_pointer_norm((3, 3))
                 gesture = self.Gtk.GestureClick()
-                with patch.object(viewer, "gdk_button_to_mouse_button", return_value="left"):
+                with patch.object(viewer, "gdk_button_to_mouse_button", return_value="left"), \
+                        patch.object(ui._window, "is_active", return_value=True):
                     ui._emit_mouse_button(gesture, "pressed", 50, 50)
                 self.assertIsNone(ui._pending_pointer_norm)
                 self.assertIsNone(ui._pointer_flush_source_id)
                 self.assertEqual(writer.return_value.write_packet.call_args.args[0][:4], b"QM3I")
             ui._enter_dimmed_reconnect("test")
             self.assertTrue(ui._reconnect_box.get_visible())
+
+    def pointer_session(self, *, embedded=True):
+        with patch.object(viewer, "InputPipeWriter") as writer:
+            session = viewer._create_gtk_viewer(
+                viewer.ViewerConfig(enable_input=True, hide_local_cursor=embedded)
+            )
+        # Simulate focus explicitly because Xvfb has no window manager.
+        session._window = Mock()
+        session._window.is_active.return_value = True
+        session._picture = self.Gtk.Picture()
+        session._picture.get_width = lambda: 1280
+        session._picture.get_height = lambda: 720
+        session._video_width, session._video_height = 1920, 1200
+        self.addCleanup(session._stop_pointer_timers)
+        return session, writer.return_value.write_packet
+
+    def test_embedded_cursor_tracks_mouse_independently_of_keyboard(self):
+        for embedded in (False, True):
+            session, send = self.pointer_session(embedded=embedded)
+            session._on_pointer_enter(None, 640, 360)
+            self.assertEqual(session._picture.get_cursor() is not None, embedded)
+            self.assertEqual(send.call_args.args[0][:4], b"QM3P")
+            session._toggle_keyboard_capture()
+            self.assertFalse(session._keyboard_captured)
+            self.assertEqual(session._picture.get_cursor() is not None, embedded)
+            send.reset_mock()
+            session._last_pointer_ts_us = 0
+            session._on_pointer_motion(None, 660, 360)
+            self.assertEqual(send.call_args.args[0][:4], b"QM3P")
+            session._on_pointer_leave(None)
+            self.assertIsNone(session._picture.get_cursor())
+
+    def test_focus_reconnect_and_enter_resync_once_without_motion(self):
+        session, send = self.pointer_session()
+        session._video_width = 0
+        session._on_pointer_enter(None, 640, 360)
+        send.assert_not_called()
+        self.assertIsNone(session._picture.get_cursor())
+        frame = viewer.VideoFrame(1, 320, 200, 0, bytes(320 * 200 * 4))
+        session._enqueue_decoded_frame(frame)
+        self.layout()
+        send.assert_called_once()
+        self.assertIsNotNone(session._picture.get_cursor())
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        send.reset_mock()
+        session._on_pointer_motion(None, 832, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        send.assert_not_called()
+        session._window.is_active.return_value = True
+        session._on_window_active_changed(session._window, None)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0][8:12], bytes.fromhex("aaaa8000"))
+        session._enter_dimmed_reconnect("test")
+        send.reset_mock()
+        self.assertIsNone(session._picture.get_cursor())
+        session._on_pointer_motion(None, 832, 360)
+        send.assert_not_called()
+        for _ in range(2):
+            session._enqueue_decoded_frame(frame)
+            self.layout()
+        send.assert_called_once()
+        self.assertIsNotNone(session._picture.get_cursor())
+        session._handle_terminal_state("revoked")
+        self.assertIsNone(session._picture.get_cursor())
+
+    def test_black_bars_and_release_outside_image(self):
+        session, send = self.pointer_session()
+        click = Mock()
+        click.get_current_button.return_value = 1
+        session._on_pointer_enter(None, 10, 360)
+        session._on_mouse_pressed(click, 1, 10, 360)
+        session._on_mouse_released(click, 1, 80, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        self.assertFalse(session._on_scroll(None, 0, 1))
+        send.assert_not_called()
+
+        session._on_mouse_pressed(click, 1, 640, 360)
+        session._on_pointer_motion(None, 1220, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        session._on_pointer_leave(None)
+        session._on_mouse_released(click, 1, 1300, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        down, up = [json.loads(c.args[0][8:]) for c in send.call_args_list]
+        self.assertEqual((down["state"], up["state"]), ("pressed", "released"))
+        self.assertEqual(up["x_norm"], 65535)
+        self.assertFalse(session._pressed_mouse_buttons)
+        session._on_mouse_pressed(click, 1, 640, 360)
+        session._on_mouse_cancelled(click, None)
+        self.assertFalse(session._pressed_mouse_buttons)
+        self.assertEqual(json.loads(send.call_args.args[0][8:])["kind"], "release_all")
+
+    def test_edge_pan_and_queued_motion_stop_on_focus_loss_and_reconnect(self):
+        session, send = self.pointer_session()
+        session._viewport.set_zone("center")
+        session._video_width = 3840
+        with patch.object(viewer, "monotonic_us", return_value=100_000):
+            session._on_pointer_enter(None, 10, 360)
+            session._on_pointer_motion(None, 11, 360)
+        self.assertIsNotNone(session._edge_pan_source_id)
+        self.assertIsNotNone(session._pointer_flush_source_id)
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertIsNone(session._pointer_flush_source_id)
+        send.reset_mock()
+        session._on_pointer_motion(None, 12, 360)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertFalse(session._on_edge_pan_tick())
+        self.assertFalse(session._flush_pending_pointer())
+        send.assert_not_called()
+        session._window.is_active.return_value = True
+        session._enter_dimmed_reconnect()
+        send.reset_mock()
+        session._on_pointer_motion(None, 13, 360)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertFalse(session._on_edge_pan_tick())
+        send.assert_not_called()
+
+    def test_wayland_sample_uses_latest_position_until_idle_or_leave(self):
+        session, send = self.pointer_session()
+        from gi.repository import Gdk
+        display = session._window.get_display.return_value
+        display.__gtype__ = Mock()
+        display.__gtype__.name = "GdkWaylandDisplay"
+        session._window.get_surface_transform.return_value = (5, 5)
+        session._window.pick.return_value = session._picture
+        session._window.translate_coordinates.side_effect = lambda _p, x, y: (x, y - 45)
+        ctrl = Mock()
+        device = ctrl.get_current_event_device.return_value
+        device.get_source.return_value = Gdk.InputSource.MOUSE
+        surface = session._window.get_surface()
+        device.get_surface_at_position.return_value = (surface, 645, 410)
+        session._on_pointer_motion(ctrl, 620, 360)
+        self.assertEqual(session._pointer_widget_pos, (640, 360))
+        self.assertIsNotNone(session._pointer_sample_source_id)
+        send.assert_called_once()
+        device.get_surface_at_position.return_value = (surface, 665, 410)
+        self.layout()
+        self.assertEqual(session._pointer_widget_pos, (660, 360))
+        self.assertIsNone(session._pointer_sample_source_id)
+        self.assertEqual(send.call_count, 2)
+        session._on_pointer_motion(ctrl, 625, 360)
+        self.assertEqual(session._pointer_widget_pos, (660, 360))
+        self.assertEqual(send.call_count, 2)
+        device.get_surface_at_position.return_value = (None, 0, 0)
+        session._on_pointer_motion(ctrl, 625, 360)
+        self.assertIsNone(session._pointer_sample_source_id)
+        self.assertIsNone(session._picture.get_cursor())
+        self.assertEqual(send.call_count, 2)
 
     def test_session_titlebar_leaves_picture_clickable(self):
         ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl"))
@@ -428,3 +586,20 @@ exec sleep 30
         ui._on_host_event(desktop.HostEvent(kind="paired", detail="Office"), "192.0.2.1:4433")
         self.assertTrue(any(isinstance(w, self.Gtk.Entry) and w.get_placeholder_text() == "Type here to test remote control"
                             for w in descendants(ui._window)))
+
+    def test_create_gtk_app_applies_default_gsk_renderer_before_loading_gtk(self):
+        events: list[str] = []
+
+        def fake_apply() -> None:
+            events.append("apply_gsk")
+
+        def fake_load() -> int:
+            events.append("load_gtk")
+            return 2
+
+        with patch.object(desktop, "apply_default_gsk_renderer", side_effect=fake_apply), \
+                patch.object(desktop, "load_gtk_or_report", side_effect=fake_load):
+            rc = desktop._create_gtk_app(desktop.AppCliConfig())
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(events, ["apply_gsk", "load_gtk"])

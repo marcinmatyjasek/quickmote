@@ -108,6 +108,7 @@ from app_core import (  # noqa: E402
 
 
 from evdev_touchpad import TouchpadCaptureStatus, probe_linux_touchpad_status  # noqa: E402
+from viewer_core import apply_default_gsk_renderer  # noqa: E402
 
 
 ARTWORK = Path(_SCRIPT_DIR).parent / "desktop" / "Artwork"
@@ -158,6 +159,7 @@ def _extract_error_message(proc: subprocess.CompletedProcess[str]) -> str:
 
 
 def _create_gtk_app(cli_cfg: AppCliConfig) -> Any:
+    apply_default_gsk_renderer()
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
         return loaded

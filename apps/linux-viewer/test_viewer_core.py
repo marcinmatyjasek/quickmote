@@ -997,6 +997,25 @@ class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
         self.assertLess(swipe_up[0][2], swipe_start[0][2])
         self.assertEqual(synth.on_swipe("end", 4, 0.0, 0.0), [])
 
+    def test_video_hit_test_excludes_bars_but_clamps_drag_releases(self) -> None:
+        viewport = ViewportState()
+        for w, h, x, y, edge in (
+            (1280, 720, 63, 360, (0, 32768)),
+            (1280, 720, 1216, 360, (65535, 32768)),
+            (960, 720, 480, 59, (32768, 0)),
+            (960, 720, 480, 660, (32768, 65535)),
+        ):
+            args = x, y, w, h, 1920, 1200, viewport
+            with self.subTest(view=(w, h), pointer=(x, y)):
+                self.assertIsNone(map_view_to_normalized_viewport(*args, clamp_to_edges=False))
+                self.assertEqual(map_view_to_normalized_viewport(*args), edge)
+        self.assertEqual(
+            map_view_to_normalized_viewport(
+                64, 0, 1280, 720, 1920, 1200, viewport, clamp_to_edges=False
+            ),
+            (0, 0),
+        )
+
     def test_ultrawide_viewport_crop_zones_edge_pan_and_mouse_mapping(self) -> None:
         self.assertTrue(should_auto_fit_height(3840, 1080, 1280, 800))
         self.assertTrue(should_auto_fit_height(3440, 1440, 1280, 800))
@@ -2519,6 +2538,62 @@ class TestLinuxToMacTrackpadGestures(unittest.TestCase):
         self.assertIn('/etc/udev/rules.d/70-quickmote-touchpad.rules', content)
         self.assertIn('ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"', content)
         self.assertIn('KERNEL=="uinput", MODE="0660", TAG+="uaccess"', content)
+
+    def test_select_and_apply_default_gsk_renderer_for_nvidia_linux(self) -> None:
+        self.assertTrue(
+            viewer_core.detect_nvidia_gpu(path_exists=lambda p: p == "/dev/nvidia0")
+        )
+        self.assertTrue(
+            viewer_core.detect_nvidia_gpu(
+                path_exists=lambda p: p == "/sys/module/nvidia_drm"
+            )
+        )
+        self.assertFalse(viewer_core.detect_nvidia_gpu(path_exists=lambda _p: False))
+
+        self.assertEqual(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertEqual(
+            viewer_core.select_default_gsk_renderer(
+                {"GSK_RENDERER": "   "}, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {"GSK_RENDERER": "vulkan"}, platform="linux", nvidia_detected=True
+            )
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="linux", nvidia_detected=False
+            )
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="darwin", nvidia_detected=True
+            )
+        )
+
+        env: dict[str, str] = {}
+        self.assertEqual(
+            viewer_core.apply_default_gsk_renderer(
+                env, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertEqual(env["GSK_RENDERER"], "gl")
+
+        user_env = {"GSK_RENDERER": "vulkan"}
+        self.assertIsNone(
+            viewer_core.apply_default_gsk_renderer(
+                user_env, platform="linux", nvidia_detected=True
+            )
+        )
+        self.assertEqual(user_env["GSK_RENDERER"], "vulkan")
 
 
 def _make_fake_audio_gst(

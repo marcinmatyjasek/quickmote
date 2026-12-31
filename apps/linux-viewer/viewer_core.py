@@ -15,11 +15,23 @@ from dataclasses import dataclass
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import sys
 import threading
 import time
-from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1019,6 +1031,63 @@ _EDGE_PAN_MARGIN_FRACTION = 0.08
 _EDGE_PAN_MAX_SPEED_PER_SEC = 0.85
 
 
+_NVIDIA_GPU_PROBE_PATHS: tuple[str, ...] = (
+    "/dev/nvidia0",
+    "/dev/nvidiactl",
+    "/sys/module/nvidia_drm",
+)
+
+
+def detect_nvidia_gpu(path_exists: Callable[[str], bool] = os.path.exists) -> bool:
+    """Returns ``True`` when an NVIDIA Linux GPU device or DRM module is present."""
+    for probe in _NVIDIA_GPU_PROBE_PATHS:
+        try:
+            if path_exists(probe):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def select_default_gsk_renderer(
+    env: Mapping[str, str],
+    *,
+    platform: str = sys.platform,
+    nvidia_detected: Optional[bool] = None,
+) -> Optional[str]:
+    """Selects a safe default ``GSK_RENDERER`` for the Linux GTK4 viewer.
+
+    On Linux systems with NVIDIA GPUs, GTK4's default Vulkan renderer combined with
+    60 Hz ``Gdk.MemoryTexture`` uploads can stall the GTK main thread inside
+    ``nvidia_drm`` / ``synchronize_rcu_normal``. Selecting the hardware OpenGL
+    renderer (``"gl"``) eliminates those kernel stalls while keeping NVDEC decoding
+    and GPU NV12/CICP presentation intact. Any explicit user-provided ``GSK_RENDERER``
+    is always preserved.
+    """
+    existing = env.get("GSK_RENDERER", "").strip()
+    if existing:
+        return None
+    if not platform.startswith("linux"):
+        return None
+    has_nvidia = detect_nvidia_gpu() if nvidia_detected is None else bool(nvidia_detected)
+    return "gl" if has_nvidia else None
+
+
+def apply_default_gsk_renderer(
+    env: MutableMapping[str, str] = os.environ,
+    *,
+    platform: str = sys.platform,
+    nvidia_detected: Optional[bool] = None,
+) -> Optional[str]:
+    """Applies :func:`select_default_gsk_renderer` into ``env`` before GTK initializes."""
+    selected = select_default_gsk_renderer(
+        env, platform=platform, nvidia_detected=nvidia_detected
+    )
+    if selected is not None:
+        env["GSK_RENDERER"] = selected
+    return selected
+
+
 def should_auto_fit_height(
     video_w: int, video_h: int, view_w: float, view_h: float
 ) -> bool:
@@ -1443,23 +1512,35 @@ def map_view_to_normalized_viewport(
     video_w: int,
     video_h: int,
     viewport: ViewportState,
-) -> tuple[int, int]:
-    """Maps widget pointer coordinates through ``viewport`` to full-video ``0..=65535`` coords."""
+    *,
+    clamp_to_edges: bool = True,
+) -> Optional[tuple[int, int]]:
+    """Map the displayed image to full-video coordinates.
+
+    Hover and new presses reject unused margins. A drag ending outside the
+    picture still needs a button release at the nearest video edge.
+    """
     if view_w <= 0 or view_h <= 0 or video_w <= 0 or video_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     src_x, src_y, src_w, src_h = viewport.compute_crop(view_w, view_h, video_w, video_h)
     if src_w <= 0 or src_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     scale = min(view_w / src_w, view_h / src_h)
     rendered_w = src_w * scale
     rendered_h = src_h * scale
     if rendered_w <= 0 or rendered_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     offset_x = (view_w - rendered_w) / 2.0
     offset_y = (view_h - rendered_h) / 2.0
+
+    if not clamp_to_edges and not (
+        offset_x <= view_x < offset_x + rendered_w
+        and offset_y <= view_y < offset_y + rendered_h
+    ):
+        return None
 
     local_x = max(0.0, min(1.0, (view_x - offset_x) / rendered_w))
     local_y = max(0.0, min(1.0, (view_y - offset_y) / rendered_h))
