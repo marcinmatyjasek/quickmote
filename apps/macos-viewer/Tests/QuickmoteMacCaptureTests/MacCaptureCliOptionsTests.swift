@@ -173,4 +173,16 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             }
         }
     }
+
+    func testParsesFitHeightUltrawideFlag() throws {
+        let defaults = try MacCaptureCliOptions.parse([])
+        XCTAssertFalse(defaults.fitHeightUltrawide)
+
+        let enabled = try MacCaptureCliOptions.parse(["--width", "1920", "--height", "1200", "--fit-height-ultrawide"])
+        XCTAssertTrue(enabled.fitHeightUltrawide)
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--fit-height-ultrawide=true"])) { error in
+            XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--fit-height-ultrawide=true"))
+        }
+    }
 }

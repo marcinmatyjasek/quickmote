@@ -115,6 +115,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var excludeWindowIds: Set<UInt32>
     public var frames: UInt64
     public var hideCursor: Bool
+    public var fitHeightUltrawide: Bool
     public var captureAudio: Bool
     public var encode: Bool
     public var codec: MacCaptureVideoCodec
@@ -137,6 +138,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         excludeWindowIds: Set<UInt32> = [],
         frames: UInt64 = 0,
         hideCursor: Bool = false,
+        fitHeightUltrawide: Bool = false,
         captureAudio: Bool = false,
         encode: Bool = false,
         codec: MacCaptureVideoCodec = .hevc,
@@ -158,6 +160,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.excludeWindowIds = excludeWindowIds
         self.frames = frames
         self.hideCursor = hideCursor
+        self.fitHeightUltrawide = fitHeightUltrawide
         self.captureAudio = captureAudio
         self.encode = encode
         self.codec = codec
@@ -184,6 +187,7 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --exclude-window-id <u32,...> Exclude specific CGWindowID(s) during --find-window queries
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
+      --fit-height-ultrawide        Preserve vertical height (up to 3840w) on >=2.1:1 ultrawide displays
       --audio                       Capture host audio via ScreenCaptureKit and stream Opus QMEA packets
       --encode                      Encode directly with VideoToolbox and stream QMEH packets
       --codec <auto|hevc|h264>      Video codec for --encode mode (default: hevc)
@@ -315,6 +319,12 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.unknownOption(token)
                 }
                 options.hideCursor = true
+
+            case "--fit-height-ultrawide":
+                guard inlineValue == nil else {
+                    throw MacCaptureCliParseError.unknownOption(token)
+                }
+                options.fitHeightUltrawide = true
 
             case "--audio":
                 guard inlineValue == nil else {

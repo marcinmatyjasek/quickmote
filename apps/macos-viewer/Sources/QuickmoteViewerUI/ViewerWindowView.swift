@@ -286,7 +286,7 @@ private struct DiagnosticsHudCard: View {
             if let recovery = formattedRecoveryNackFec {
                 metricRow(recovery.label, recovery.value)
             }
-            metricRow(strings.inputControl, formattedInputControl)
+            metricRow(strings.inputControl, formattedInputControl, valueLines: 2)
             if inputEnabled {
                 metricRow(strings.trackpadGesturesLabel, gestureStatus, valueLines: 2)
             }
@@ -309,7 +309,7 @@ private struct DiagnosticsHudCard: View {
             }
         }
         .padding(12)
-        .frame(width: 356, alignment: .leading)
+        .frame(width: 396, alignment: .leading)
         .background(Color.black.opacity(0.75))
         .cornerRadius(10)
         .overlay(
@@ -340,6 +340,7 @@ private struct DiagnosticsHudCard: View {
                 .foregroundColor(.white)
                 .lineLimit(valueLines)
                 .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

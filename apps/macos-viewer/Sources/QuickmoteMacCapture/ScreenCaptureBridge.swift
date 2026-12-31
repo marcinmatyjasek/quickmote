@@ -302,7 +302,8 @@ private func resolveCaptureTarget(
             requestedWidth: options.width,
             requestedHeight: options.height,
             pixelFormat: pixelFormat,
-            scalePercent: options.scalePercent
+            scalePercent: options.scalePercent,
+            fitHeightUltrawide: options.fitHeightUltrawide
         )
     } catch let error as DisplaySelectionError {
         switch error {

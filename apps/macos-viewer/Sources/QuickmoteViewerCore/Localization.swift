@@ -448,7 +448,7 @@ public struct LocalizedStrings: Equatable, Sendable {
         allDisplayGapsLabel: "Wszystkie przerwy obrazu w sesji (>100 ms)",
         droppedNetworkShort: "sieć",
         droppedDependencyShort: "zal",
-        droppedRenderSkipShort: "pominięte",
+        droppedRenderSkipShort: "pom.",
         keyframeRequestsLabel: "Żądania klatek kluczowych",
         recoveryNackFecLabel: "Odzyskiwanie (NACK / FEC)",
         recoveryNackOkSentFecLabel: "Odzyskiwanie (NACK ok/wysł / FEC)",
