@@ -15,6 +15,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertFalse(options.probeJson)
         XCTAssertEqual(options.probeFrames, 3)
         XCTAssertFalse(options.selfTest)
+        XCTAssertFalse(options.captureAudio)
         XCTAssertFalse(options.encode)
         XCTAssertEqual(options.codec, .hevc)
         XCTAssertEqual(options.bitrateKbps, 15_000)
@@ -30,6 +31,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             "--pixel-format", "bgra8",
             "--display-id", "69733248",
             "--frames", "120",
+            "--audio",
             "--encode",
             "--codec", "h264",
             "--bitrate-kbps", "22000",
@@ -46,6 +48,7 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertEqual(options.pixelFormat, .bgra8)
         XCTAssertEqual(options.displayId, 69_733_248)
         XCTAssertEqual(options.frames, 120)
+        XCTAssertTrue(options.captureAudio)
         XCTAssertTrue(options.encode)
         XCTAssertEqual(options.codec, .h264)
         XCTAssertEqual(options.bitrateKbps, 22_000)
@@ -142,11 +145,32 @@ final class MacCaptureCliOptionsTests: XCTestCase {
         XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--encode=true"])) { error in
             XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--encode=true"))
         }
+
+        XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--audio=true"])) { error in
+            XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--audio=true"))
+        }
     }
 
     func testParsesFindWindowAndWindowIdOptions() throws {
-        let parsed = try MacCaptureCliOptions.parse(["--find-window", "com.apple.calculator", "--window-id", "42"])
+        let parsed = try MacCaptureCliOptions.parse([
+            "--find-window", "com.apple.calculator",
+            "--window-id", "42",
+            "--exclude-window-id", "101,202",
+            "--exclude-window-id=303",
+        ])
         XCTAssertEqual(parsed.findWindow, "com.apple.calculator")
         XCTAssertEqual(parsed.windowId, 42)
+        XCTAssertEqual(parsed.excludeWindowIds, [101, 202, 303])
+
+        for invalid in ["0", "abc", "101,", ""] {
+            XCTAssertThrowsError(
+                try MacCaptureCliOptions.parse(["--exclude-window-id", invalid])
+            ) { error in
+                XCTAssertEqual(
+                    error as? MacCaptureCliParseError,
+                    .invalidValue(option: "--exclude-window-id", value: invalid)
+                )
+            }
+        }
     }
 }

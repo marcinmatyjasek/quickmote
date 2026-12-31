@@ -45,7 +45,10 @@ var finalExitCode: Int32 = 1
 
 Task {
     if let query = options.findWindow {
-        finalExitCode = await runFindWindowJson(query: query)
+        finalExitCode = await runFindWindowJson(
+            query: query,
+            excludedWindowIds: options.excludeWindowIds
+        )
     } else if options.probeJson {
         finalExitCode = await runProbeJson(probeFrames: options.probeFrames)
     } else if options.encode {

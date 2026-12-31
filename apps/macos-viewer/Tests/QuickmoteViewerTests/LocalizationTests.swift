@@ -61,6 +61,9 @@ final class LocalizationTests: XCTestCase {
         XCTAssertFalse(strings.sectionStream.isEmpty)
         XCTAssertFalse(strings.sectionPipeline.isEmpty)
         XCTAssertFalse(strings.sectionTransport.isEmpty)
+        XCTAssertFalse(strings.muteAudio.isEmpty)
+        XCTAssertFalse(strings.unmuteAudio.isEmpty)
+        XCTAssertNotEqual(strings.muteAudio, strings.unmuteAudio)
     }
 
     func testPolishStringsProvideLocalizedLabelsAndYesNo() {
@@ -116,6 +119,9 @@ final class LocalizationTests: XCTestCase {
         XCTAssertNotEqual(pl.sectionStream, en.sectionStream)
         XCTAssertNotEqual(pl.sectionPipeline, en.sectionPipeline)
         XCTAssertNotEqual(pl.sectionTransport, en.sectionTransport)
+        XCTAssertNotEqual(pl.muteAudio, en.muteAudio)
+        XCTAssertNotEqual(pl.unmuteAudio, en.unmuteAudio)
+        XCTAssertNotEqual(pl.muteAudio, pl.unmuteAudio)
         XCTAssertTrue(pl.toggleDiagnosticsHint.contains("D"))
     }
 

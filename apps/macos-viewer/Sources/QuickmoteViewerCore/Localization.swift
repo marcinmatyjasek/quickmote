@@ -98,6 +98,8 @@ public struct LocalizedStrings: Equatable, Sendable {
     public let gameModeEscapeHint: String
     public let cornerDwellLabel: String
     public let closeRemoteWindow: String
+    public let muteAudio: String
+    public let unmuteAudio: String
 
     public init(
         windowTitle: String,
@@ -184,7 +186,9 @@ public struct LocalizedStrings: Equatable, Sendable {
         gameModeLabel: String,
         gameModeEscapeHint: String,
         cornerDwellLabel: String,
-        closeRemoteWindow: String
+        closeRemoteWindow: String,
+        muteAudio: String,
+        unmuteAudio: String
     ) {
         self.windowTitle = windowTitle
         self.waitingForVideoStream = waitingForVideoStream
@@ -271,6 +275,8 @@ public struct LocalizedStrings: Equatable, Sendable {
         self.gameModeEscapeHint = gameModeEscapeHint
         self.cornerDwellLabel = cornerDwellLabel
         self.closeRemoteWindow = closeRemoteWindow
+        self.muteAudio = muteAudio
+        self.unmuteAudio = unmuteAudio
     }
 
     public func yesNo(_ value: Bool) -> String {
@@ -371,7 +377,9 @@ public struct LocalizedStrings: Equatable, Sendable {
         gameModeLabel: "Game Mode",
         gameModeEscapeHint: "Game Mode active — press Ctrl+Option+Esc to release pointer & keyboard",
         cornerDwellLabel: "1s Corner Dwell Controls",
-        closeRemoteWindow: "Close Remote Window"
+        closeRemoteWindow: "Close Remote Window",
+        muteAudio: "Mute Audio",
+        unmuteAudio: "Unmute Audio"
     )
 
     public static let polish = LocalizedStrings(
@@ -459,6 +467,8 @@ public struct LocalizedStrings: Equatable, Sendable {
         gameModeLabel: "Tryb gry",
         gameModeEscapeHint: "Tryb gry aktywny — naciśnij Ctrl+Option+Esc, aby zwolnić kursor i klawiaturę",
         cornerDwellLabel: "Sterowanie w rogu (1 s)",
-        closeRemoteWindow: "Zamknij zdalne okno"
+        closeRemoteWindow: "Zamknij zdalne okno",
+        muteAudio: "Wycisz dźwięk",
+        unmuteAudio: "Włącz dźwięk"
     )
 }

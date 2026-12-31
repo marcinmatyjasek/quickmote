@@ -55,6 +55,11 @@ struct SessionTitlebar: View {
                 )
             }
             control(
+                state.audioMuted ? strings.unmuteAudio : strings.muteAudio,
+                symbol: state.audioMuted ? "speaker.slash.fill" : "speaker.wave.2",
+                action: state.toggleAudioMute
+            )
+            control(
                 state.hudVisible ? strings.hideDiagnostics : strings.showDiagnostics,
                 symbol: state.hudVisible ? "chart.bar.fill" : "chart.bar",
                 shortcut: "⌃⌥D",
@@ -116,12 +121,12 @@ struct SessionTitlebar: View {
             .accessibilityLabel(strings.sessionControls)
             .help(strings.sessionControls)
         }
-        .frame(width: state.deviceBadge?.isEmpty == false ? 290 : 212, height: 22, alignment: .trailing)
+        .frame(width: state.deviceBadge?.isEmpty == false ? 316 : 240, height: 22, alignment: .trailing)
         .padding(.trailing, 8)
     }
 
     private func control(
-        _ title: String, symbol: String, shortcut: String, action: @escaping () -> Void
+        _ title: String, symbol: String, shortcut: String? = nil, action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
@@ -130,7 +135,7 @@ struct SessionTitlebar: View {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(title)
-        .help("\(title)  \(shortcut)")
+        .help(shortcut.map { "\(title)  \($0)" } ?? title)
     }
 
     private var connectionStatus: (color: Color, label: String) {

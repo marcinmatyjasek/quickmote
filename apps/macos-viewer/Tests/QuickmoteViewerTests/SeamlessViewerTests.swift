@@ -199,7 +199,60 @@ final class SeamlessViewerTests: XCTestCase {
         XCTAssertEqual(coordinator.registeredConsumerCount, 0)
     }
 
-    // MARK: - App Window Disables Auto-Centering Fit-to-Stream
+    @MainActor
+    func testAppResizeCoalescesContentChangesAndRequiresHostSupport() async throws {
+        _ = NSApplication.shared
+        let pipe = Pipe()
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        XCTAssertEqual(fcntl(fd, F_SETFL, O_NONBLOCK), 0)
+        let controller = ViewerSessionWindowController(
+            options: ViewerCliOptions(enableInput: true, isAppWindow: true),
+            inputWriteHandle: pipe.fileHandleForWriting
+        )
+        defer { controller.cleanup() }
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let window = controller.prepareWindow()
+        let wide = NSSize(width: 984, height: 480)
+        controller.fitWindowToStreamResolution(width: 1280, height: 800)
+        XCTAssertGreaterThan(window.contentAspectRatio.width, 0)
+        window.setContentSize(NSSize(width: 800, height: 500))
+        try await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertLessThan(Darwin.read(fd, &buffer, buffer.count), 0)
+        controller.applyNegotiatedFeatures(inputEnabled: true, touchpadPassthrough: false,
+                                           showLocalCursor: true, appResizeEnabled: true)
+        XCTAssertEqual(window.contentAspectRatio, .zero)
+        window.setContentSize(NSSize(width: 750, height: 480))
+        window.setContentSize(wide)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        let count = Darwin.read(fd, &buffer, buffer.count)
+        guard count > 0 else { return XCTFail("No resize request on viewer pipe") }
+        var decoder = InputPipeDecoder()
+        let messages = try decoder.append(Data(buffer.prefix(count)))
+        XCTAssertEqual(messages.count, 1)
+        guard case .appResize(984, 480, _) = messages.first else {
+            return XCTFail("Expected the final logical content size")
+        }
+        controller.fitWindowToStreamResolution(width: 984, height: 480)
+        XCTAssertEqual(window.contentView?.bounds.size, wide)
+        controller.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        try await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertLessThan(Darwin.read(fd, &buffer, buffer.count), 0)
+    }
+
+    @MainActor
+    func testAppWindowFitsKioskAndUltrawideStreamsWithoutCropping() {
+        let available = NSSize(width: 1280, height: 720)
+        XCTAssertEqual(
+            ViewerSessionWindowController.fittedAppContentSize(
+                video: NSSize(width: 1280, height: 800), available: available
+            ), NSSize(width: 1152, height: 720)
+        )
+        XCTAssertEqual(
+            ViewerSessionWindowController.fittedAppContentSize(
+                video: NSSize(width: 3840, height: 1080), available: available
+            ), NSSize(width: 1280, height: 360)
+        )
+    }
 
     @MainActor
     func testAppWindowDisablesFitWindowToStreamAutoCentering() {
@@ -241,6 +294,7 @@ final class SeamlessViewerTests: XCTestCase {
         let parsed = try ViewerCliOptions.parse([
             "--lang", "pl",
             "--app-window",
+            "--resize-app",
             "--device-badge", "Studio Linux",
             "--corner-dwell",
             "--game-mode",
@@ -248,6 +302,7 @@ final class SeamlessViewerTests: XCTestCase {
         ])
         XCTAssertEqual(parsed.language, .pl)
         XCTAssertTrue(parsed.isAppWindow)
+        XCTAssertTrue(parsed.appResizeEnabled)
         XCTAssertEqual(parsed.deviceBadge, "Studio Linux")
         XCTAssertTrue(parsed.enableCornerDwell)
         XCTAssertTrue(parsed.gameModeEnabled)

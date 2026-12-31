@@ -31,20 +31,13 @@ enum QuickmoteEngineError: LocalizedError {
     }
 }
 
-/// Raw stdout/stderr result of a short-lived `Process` execution.
-private struct ProcessOutput: Sendable {
-    let exitCode: Int32
-    let stdout: String
-    let stderr: String
-}
-
 /// Central `@MainActor` state store orchestrating `quickmote-cli` CLI commands,
 /// the background `host --serve` listener, and per-device `connect` viewer sessions.
 @MainActor
 final class QuickmoteStore: ObservableObject {
     @Published var settings: AppSettings {
         didSet {
-            settings.save()
+            settings.save(to: userDefaults)
             if settings.captureGestures != oldValue.captureGestures {
                 for viewer in activeViewers.values { viewer.captureGestures = settings.captureGestures }
             }
@@ -81,7 +74,16 @@ final class QuickmoteStore: ObservableObject {
     @Published private(set) var missingGesturePermission: GesturePermission?
     @Published var dismissedGesturePermission: GesturePermission?
 
+    private struct PendingRefreshRequest {
+        var silent: Bool
+        var alsoRefreshCatalog: Bool
+        var catalogTargetDeviceId: String?
+    }
+
+    private let userDefaults: UserDefaults
     private let resolver = BinaryPathResolver()
+    private let processTracker = ManagedProcessTracker()
+    private let longLivedTeardownTracker = ManagedProcessTracker()
     private var hostProcess: Process?
     private var hostBindIp: String = "127.0.0.1"
     private var hostStoppingIntentionally: Bool = false
@@ -90,6 +92,11 @@ final class QuickmoteStore: ObservableObject {
     private var activeViewers: [String: ViewerSessionWindowController] = [:]
     private var intentionallyDisconnectedIds: Set<String> = []
     private var refreshTimer: Timer?
+    private var refreshTask: Task<Void, Never>?
+    private var catalogRefreshTask: Task<Void, Never>?
+    private var isRefreshInFlight: Bool = false
+    private var pendingRefresh: PendingRefreshRequest?
+    private var isShuttingDown: Bool = false
     private var pendingLoginStart = false
 
     func setLoginSharing(_ enabled: Bool) {
@@ -110,12 +117,14 @@ final class QuickmoteStore: ObservableObject {
         }
     }
 
-    init(initialLanguage: AppLanguage? = nil) {
-        var loaded = AppSettings.load()
+    init(initialLanguage: AppLanguage? = nil, userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        var loaded = AppSettings.load(from: userDefaults)
         if let initialLanguage {
             loaded.language = initialLanguage
         }
         self.settings = loaded
+        self.workspaces = loaded.workspaces
         self.cliBinaryPath = resolver.resolveQuickmoteCli()
         self.viewerBinaryPath = resolveEffectiveViewerBinary()
         refreshPermissions()
@@ -224,12 +233,42 @@ final class QuickmoteStore: ObservableObject {
         )
     }
 
+    private static func catalogPreferenceKey(hostDeviceId: String, appId: String) -> String {
+        "\(hostDeviceId)::\(appId)"
+    }
+
+    private func persistCatalogPreferences() {
+        var pinned = Set(settings.pinnedAppKeys)
+        var hidden = Set(settings.hiddenAppKeys)
+        for entry in catalogApps {
+            let key = Self.catalogPreferenceKey(hostDeviceId: entry.hostDeviceId, appId: entry.appId)
+            if entry.pinned { pinned.insert(key) } else { pinned.remove(key) }
+            if entry.hidden { hidden.insert(key) } else { hidden.remove(key) }
+        }
+        settings.pinnedAppKeys = pinned.sorted()
+        settings.hiddenAppKeys = hidden.sorted()
+    }
+
+    private func applyPersistedCatalogPreferences(forHostId hostId: String) {
+        let pinned = Set(settings.pinnedAppKeys)
+        let hidden = Set(settings.hiddenAppKeys)
+        for idx in catalogApps.indices where catalogApps[idx].hostDeviceId == hostId {
+            let key = Self.catalogPreferenceKey(
+                hostDeviceId: catalogApps[idx].hostDeviceId,
+                appId: catalogApps[idx].appId
+            )
+            if pinned.contains(key) { catalogApps[idx].pinned = true }
+            if hidden.contains(key) { catalogApps[idx].hidden = true }
+        }
+    }
+
     func togglePinCatalogApp(_ entry: CatalogAppEntry) {
         CatalogFilterEngine.togglePin(
             appId: entry.appId,
             hostDeviceId: entry.hostDeviceId,
             in: &catalogApps
         )
+        persistCatalogPreferences()
     }
 
     func setHiddenCatalogApp(_ entry: CatalogAppEntry, hidden: Bool) {
@@ -239,10 +278,24 @@ final class QuickmoteStore: ObservableObject {
             hostDeviceId: entry.hostDeviceId,
             in: &catalogApps
         )
+        persistCatalogPreferences()
     }
 
     func refreshCatalog(targetDeviceId: String? = nil) {
-        guard !guest else { return }
+        guard !isShuttingDown else { return }
+        if isLoadingCatalog && targetDeviceId == nil {
+            return
+        }
+        catalogRefreshTask?.cancel()
+        catalogRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performRefreshCatalog(targetDeviceId: targetDeviceId)
+            self.catalogRefreshTask = nil
+        }
+    }
+
+    private func performRefreshCatalog(targetDeviceId: String?) async {
+        guard !guest, !isShuttingDown, !Task.isCancelled else { return }
         guard let cliPath = resolver.resolveQuickmoteCli() else {
             errorMessage = strings.binaryMissingWarning
             return
@@ -266,76 +319,82 @@ final class QuickmoteStore: ObservableObject {
         }
 
         isLoadingCatalog = true
+        defer {
+            self.isLoadingCatalog = false
+        }
         let allowLoopbackSetting = settings.allowLoopback
         let language = settings.language
+        let tracker = processTracker
 
-        Task {
-            defer {
-                self.isLoadingCatalog = false
-            }
+        enum FetchOutcome: Sendable {
+            case success(DeviceEntry, ParsedCatalogResult)
+            case failure(DeviceEntry, String)
+        }
 
-            enum FetchOutcome: Sendable {
-                case success(DeviceEntry, ParsedCatalogResult)
-                case failure(DeviceEntry, String)
-            }
-
-            let outcomes: [FetchOutcome] = await withTaskGroup(of: FetchOutcome.self) { group in
-                for device in targets {
-                    let isLoopback = device.address?.hasPrefix("127.0.0.1:") == true
-                        || device.address?.hasPrefix("[::1]:") == true
-                    let args = CliCommandBuilder.appsCatalog(
-                        target: device.deviceId,
-                        allowLoopback: allowLoopbackSetting || isLoopback
-                    )
-                    group.addTask {
-                        do {
-                            let output = try await Self.executeProcess(executable: cliPath, arguments: args)
-                            if output.exitCode != 0 {
-                                let errText = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let fallback = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                                let message = errText.isEmpty ? fallback : errText
-                                return .failure(
-                                    device,
-                                    message.isEmpty ? "Command failed with exit code \(output.exitCode)." : message
-                                )
-                            }
-                            let parsed = try CatalogResponseParser.parse(
-                                data: Data(output.stdout.utf8),
-                                fallbackHostId: device.deviceId,
-                                fallbackHostName: device.name
+        let outcomes: [FetchOutcome] = await withTaskGroup(of: FetchOutcome.self) { group in
+            for device in targets {
+                let isLoopback = device.address?.hasPrefix("127.0.0.1:") == true
+                    || device.address?.hasPrefix("[::1]:") == true
+                let args = CliCommandBuilder.appsCatalog(
+                    target: device.deviceId,
+                    allowLoopback: allowLoopbackSetting || isLoopback
+                )
+                group.addTask {
+                    do {
+                        let output = try await Self.executeProcess(
+                            executable: cliPath,
+                            arguments: args,
+                            timeoutSeconds: 25.0,
+                            tracker: tracker
+                        )
+                        if output.exitCode != 0 {
+                            let errText = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let fallback = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let message = errText.isEmpty ? fallback : errText
+                            return .failure(
+                                device,
+                                message.isEmpty ? "Command failed with exit code \(output.exitCode)." : message
                             )
-                            return .success(device, parsed)
-                        } catch {
-                            return .failure(device, error.localizedDescription)
                         }
+                        let parsed = try CatalogResponseParser.parse(
+                            data: Data(output.stdout.utf8),
+                            fallbackHostId: device.deviceId,
+                            fallbackHostName: device.name
+                        )
+                        return .success(device, parsed)
+                    } catch {
+                        return .failure(device, error.localizedDescription)
                     }
                 }
-
-                var collected: [FetchOutcome] = []
-                for await outcome in group {
-                    collected.append(outcome)
-                }
-                return collected
             }
 
-            for outcome in outcomes {
-                switch outcome {
-                case .success(let device, let parsed):
-                    self.catalogApps = CatalogFilterEngine.mergeRemoteCatalog(
-                        existing: self.catalogApps,
-                        incoming: parsed.apps,
-                        forHostId: device.deviceId
-                    )
-                    if let caps = parsed.capabilities {
-                        self.hostCapabilitiesByDeviceId[device.deviceId] = caps
-                    }
-                    self.catalogNoticesByDeviceId.removeValue(forKey: device.deviceId)
-                case .failure(let device, let rawError):
-                    self.catalogNoticesByDeviceId[device.deviceId] = CatalogNoticeFormatter.format(
-                        errorMessage: rawError,
-                        language: language
-                    )
+            var collected: [FetchOutcome] = []
+            for await outcome in group {
+                collected.append(outcome)
+            }
+            return collected
+        }
+
+        guard !Task.isCancelled, !isShuttingDown else { return }
+
+        for outcome in outcomes {
+            switch outcome {
+            case .success(let device, let parsed):
+                self.catalogApps = CatalogFilterEngine.mergeRemoteCatalog(
+                    existing: self.catalogApps,
+                    incoming: parsed.apps,
+                    forHostId: device.deviceId
+                )
+                self.applyPersistedCatalogPreferences(forHostId: device.deviceId)
+                if let caps = parsed.capabilities {
+                    self.hostCapabilitiesByDeviceId[device.deviceId] = caps
                 }
+                self.catalogNoticesByDeviceId.removeValue(forKey: device.deviceId)
+            case .failure(let device, let rawError):
+                self.catalogNoticesByDeviceId[device.deviceId] = CatalogNoticeFormatter.format(
+                    errorMessage: rawError,
+                    language: language
+                )
             }
         }
     }
@@ -368,8 +427,8 @@ final class QuickmoteStore: ObservableObject {
             hudVisible: false,
             enableInput: true,
             inputModeLabel: settings.inputMode.rawValue,
-            touchpadPassthrough: true,
-            showLocalCursor: settings.cursorMode == .local,
+            touchpadPassthrough: false,
+            showLocalCursor: true,
             isAppWindow: true,
             deviceBadge: entry.hostName,
             enableCornerDwell: settings.enableCornerDwell,
@@ -386,11 +445,77 @@ final class QuickmoteStore: ObservableObject {
         )
     }
 
+    // MARK: - Workspaces CRUD, Membership & Launch
+
+    private func persistWorkspaces() {
+        settings.workspaces = workspaces
+    }
+
+    func workspaces(containing entry: CatalogAppEntry) -> [WorkspaceSummary] {
+        WorkspaceEngine.workspaces(containing: entry, in: workspaces)
+    }
+
+    func isApp(_ entry: CatalogAppEntry, in workspace: WorkspaceSummary) -> Bool {
+        WorkspaceEngine.contains(appId: entry.appId, hostDeviceId: entry.hostDeviceId, in: workspace)
+    }
+
+    @discardableResult
+    func createWorkspace(name: String, targets: [WorkspaceTarget]) -> WorkspaceSummary? {
+        guard let created = WorkspaceEngine.createWorkspace(name: name, targets: targets, in: &workspaces) else {
+            return nil
+        }
+        persistWorkspaces()
+        return created
+    }
+
+    @discardableResult
+    func updateWorkspace(id: String, name: String, targets: [WorkspaceTarget]) -> WorkspaceSummary? {
+        guard let updated = WorkspaceEngine.updateWorkspace(id: id, name: name, targets: targets, in: &workspaces) else {
+            return nil
+        }
+        persistWorkspaces()
+        return updated
+    }
+
+    func deleteWorkspace(id: String) {
+        if WorkspaceEngine.deleteWorkspace(id: id, in: &workspaces) {
+            persistWorkspaces()
+        }
+    }
+
+    @discardableResult
+    func toggleAppInWorkspace(_ entry: CatalogAppEntry, workspaceId: String) -> Bool {
+        let isNowMember = WorkspaceEngine.toggleApp(entry, inWorkspaceId: workspaceId, workspaces: &workspaces)
+        persistWorkspaces()
+        return isNowMember
+    }
+
+    func evaluateWorkspaceTargets(
+        _ workspace: WorkspaceSummary
+    ) -> [(target: WorkspaceTarget, availability: WorkspaceTargetAvailability)] {
+        WorkspaceEngine.evaluateTargets(of: workspace, devices: devices, catalogApps: catalogApps)
+    }
+
+    func resolvedHostName(for target: WorkspaceTarget) -> String {
+        WorkspaceEngine.resolvedHostName(for: target, devices: devices, catalogApps: catalogApps)
+    }
+
     func launchWorkspace(_ workspace: WorkspaceSummary) {
-        for target in workspace.targets {
-            if let entry = catalogApps.first(where: {
-                $0.hostDeviceId == target.hostDeviceId && $0.appId == target.appId && $0.isAccessible
-            }) {
+        if catalogApps.isEmpty && !isLoadingCatalog {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.performRefreshCatalog(targetDeviceId: nil)
+                self.launchAvailableTargets(in: workspace)
+            }
+            return
+        }
+        launchAvailableTargets(in: workspace)
+    }
+
+    private func launchAvailableTargets(in workspace: WorkspaceSummary) {
+        let evaluated = evaluateWorkspaceTargets(workspace)
+        for item in evaluated {
+            if case .available(let entry) = item.availability {
                 launchCatalogApp(entry)
             }
         }
@@ -427,7 +552,7 @@ final class QuickmoteStore: ObservableObject {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshAll(silent: true)
+                self?.refreshAll(silent: true, skipIfBusy: true)
             }
         }
     }
@@ -435,23 +560,69 @@ final class QuickmoteStore: ObservableObject {
     func refreshAll(
         silent: Bool = false,
         alsoRefreshCatalog: Bool = false,
-        catalogTargetDeviceId: String? = nil
+        catalogTargetDeviceId: String? = nil,
+        skipIfBusy: Bool = false
     ) {
+        guard !isShuttingDown else { return }
+
+        if isRefreshInFlight {
+            if skipIfBusy {
+                return
+            }
+            if var existing = pendingRefresh {
+                existing.silent = existing.silent && silent
+                if alsoRefreshCatalog {
+                    if !existing.alsoRefreshCatalog {
+                        existing.alsoRefreshCatalog = true
+                        existing.catalogTargetDeviceId = catalogTargetDeviceId
+                    } else if catalogTargetDeviceId == nil {
+                        existing.catalogTargetDeviceId = nil
+                    }
+                }
+                pendingRefresh = existing
+            } else {
+                pendingRefresh = PendingRefreshRequest(
+                    silent: silent,
+                    alsoRefreshCatalog: alsoRefreshCatalog,
+                    catalogTargetDeviceId: catalogTargetDeviceId
+                )
+            }
+            if !silent {
+                isRefreshing = true
+            }
+            return
+        }
+
         cliBinaryPath = resolver.resolveQuickmoteCli()
         viewerBinaryPath = resolveEffectiveViewerBinary()
         refreshPermissions()
 
+        isRefreshInFlight = true
         if !silent {
             isRefreshing = true
         }
-        Task {
+        let tracker = processTracker
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
             defer {
-                if !silent {
+                self.isRefreshInFlight = false
+                self.refreshTask = nil
+                if !self.isShuttingDown, !Task.isCancelled, let next = self.pendingRefresh {
+                    self.pendingRefresh = nil
+                    self.refreshAll(
+                        silent: next.silent,
+                        alsoRefreshCatalog: next.alsoRefreshCatalog,
+                        catalogTargetDeviceId: next.catalogTargetDeviceId,
+                        skipIfBusy: false
+                    )
+                } else {
                     self.isRefreshing = false
                 }
             }
-            async let tsIpTask = Self.detectTailscaleIPv4()
+
+            async let tsIpTask = Self.detectTailscaleIPv4(tracker: tracker)
             let detectedIp = await tsIpTask
+            guard !Task.isCancelled, !self.isShuttingDown else { return }
             self.localTailscaleIp = detectedIp
 
             guard cliBinaryPath != nil else {
@@ -473,7 +644,7 @@ final class QuickmoteStore: ObservableObject {
                     CliCommandBuilder.diagnostics()
                 )
                 let (d, s, diag) = try await (devicesResult, statusResult, diagResult)
-                guard wasGuest == guest else { return }
+                guard !Task.isCancelled, !self.isShuttingDown, wasGuest == guest else { return }
                 self.devices = d.devices
                 self.status = s
                 if pendingLoginStart && settings.shouldStartSharing(
@@ -490,7 +661,7 @@ final class QuickmoteStore: ObservableObject {
                     self.refreshCatalog(targetDeviceId: catalogTargetDeviceId)
                 }
             } catch {
-                if !silent {
+                if !silent && !Task.isCancelled && !self.isShuttingDown {
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -513,7 +684,7 @@ final class QuickmoteStore: ObservableObject {
     }
 
     private func startHost() {
-        guard !guest, !hostState.isRunning else { return }
+        guard !isShuttingDown, !guest, !hostState.isRunning else { return }
         guard let cliPath = resolver.resolveQuickmoteCli() else {
             hostState = .error(strings.binaryMissingWarning)
             return
@@ -535,6 +706,7 @@ final class QuickmoteStore: ObservableObject {
         let args = CliCommandBuilder.hostServe(
             bindAddress: bindAddress,
             cursorMode: settings.cursorMode,
+            appInputMode: settings.appInputMode,
             fps: settings.hostFps,
             allowLoopback: settings.allowLoopback,
             bitrateKbps: settings.maxBitrateKbps,
@@ -545,6 +717,7 @@ final class QuickmoteStore: ObservableObject {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cliPath)
         process.arguments = args
+        process.environment = ManagedProcessRunner.childEnvironment()
 
         let stderrPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -607,6 +780,8 @@ final class QuickmoteStore: ObservableObject {
             try process.run()
             self.hostProcess = process
         } catch {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
             hostState = .error(error.localizedDescription)
         }
     }
@@ -615,10 +790,8 @@ final class QuickmoteStore: ObservableObject {
         hostStoppingIntentionally = true
         hostNotice = nil
         if let proc = hostProcess {
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGINT)
-            }
             hostProcess = nil
+            terminateLongLivedInBackground([proc], initialSignal: SIGINT, graceSeconds: 1.2)
         }
         hostState = .stopped
     }
@@ -741,9 +914,11 @@ final class QuickmoteStore: ObservableObject {
         invitation: String?,
         isAppSession: Bool
     ) {
+        guard !isShuttingDown else { return }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cliPath)
         process.arguments = args
+        process.environment = ManagedProcessRunner.childEnvironment()
 
         let videoPipe = Pipe()
         let inputPipe = Pipe()
@@ -795,7 +970,8 @@ final class QuickmoteStore: ObservableObject {
                         self.activeViewers[sessionKey]?.applyNegotiatedFeatures(
                             inputEnabled: negotiated.inputEnabled,
                             touchpadPassthrough: negotiated.touchpadPassthrough,
-                            showLocalCursor: negotiated.clientCursorEnabled
+                            showLocalCursor: negotiated.clientCursorEnabled,
+                            appResizeEnabled: negotiated.appResizeEnabled
                         )
                     }
                 } else {
@@ -856,6 +1032,7 @@ final class QuickmoteStore: ObservableObject {
             errorMessage = nil
             viewerController.show()
         } catch {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
             viewerController.cleanup()
             errorMessage = error.localizedDescription
         }
@@ -874,12 +1051,9 @@ final class QuickmoteStore: ObservableObject {
             viewer.onWindowClosed = nil
             viewer.close()
         }
-        if let proc = activeConnections[deviceId] {
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGINT)
-            }
-            activeConnections.removeValue(forKey: deviceId)
+        if let proc = activeConnections.removeValue(forKey: deviceId) {
             activeSessionIds.remove(deviceId)
+            terminateLongLivedInBackground([proc], initialSignal: SIGINT, graceSeconds: 1.2)
             return
         }
         Task {
@@ -1030,7 +1204,8 @@ final class QuickmoteStore: ObservableObject {
                     expectedFingerprint: expectedFingerprint,
                     favorite: favorite,
                     allowLoopback: settings.allowLoopback
-                )
+                ),
+                timeoutSeconds: 25.0
             )
             guard !Task.isCancelled, !guest else { return false }
             let device = DeviceEntry(deviceId: paired.hostDeviceId, name: paired.hostName,
@@ -1047,12 +1222,21 @@ final class QuickmoteStore: ObservableObject {
     }
 
     func shutdownAllProcesses() {
+        isShuttingDown = true
+        pendingRefresh = nil
+
         refreshTimer?.invalidate()
         refreshTimer = nil
 
+        refreshTask?.cancel()
+        refreshTask = nil
+        catalogRefreshTask?.cancel()
+        catalogRefreshTask = nil
+
         hostStoppingIntentionally = true
-        if let hostProc = hostProcess, hostProc.isRunning {
-            kill(hostProc.processIdentifier, SIGINT)
+        var allLongLived: [Process] = []
+        if let hostProc = hostProcess {
+            allLongLived.append(hostProc)
         }
         hostProcess = nil
         hostState = .stopped
@@ -1062,15 +1246,49 @@ final class QuickmoteStore: ObservableObject {
             viewer.cleanup()
         }
         activeViewers.removeAll()
+        waiting.removeAll()
 
         for (deviceId, proc) in activeConnections {
             intentionallyDisconnectedIds.insert(deviceId)
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGINT)
-            }
+            allLongLived.append(proc)
         }
         activeConnections.removeAll()
         activeSessionIds.removeAll()
+
+        allLongLived.append(contentsOf: longLivedTeardownTracker.drainProcesses(closeTracker: true))
+
+        // Terminate and reap all tracked in-flight short-lived CLI processes first.
+        processTracker.terminateAllAndClose(graceSeconds: 0.4)
+
+        // Gracefully terminate, escalate if needed, and reap host + viewer connection processes.
+        ManagedProcessRunner.terminateGracefully(
+            allLongLived,
+            initialSignal: SIGINT,
+            graceSeconds: 1.2
+        )
+    }
+
+    private func terminateLongLivedInBackground(
+        _ processes: [Process],
+        initialSignal: Int32 = SIGINT,
+        graceSeconds: TimeInterval = 1.2
+    ) {
+        let launched = processes.filter { $0.processIdentifier > 0 }
+        guard !launched.isEmpty else { return }
+        let tracker = longLivedTeardownTracker
+        for proc in launched {
+            tracker.register(proc)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            ManagedProcessRunner.terminateGracefully(
+                launched,
+                initialSignal: initialSignal,
+                graceSeconds: graceSeconds
+            )
+            for proc in launched {
+                tracker.unregister(proc)
+            }
+        }
     }
 
     func copyToPasteboard(_ text: String) {
@@ -1081,8 +1299,11 @@ final class QuickmoteStore: ObservableObject {
 
     // MARK: - Async Process Execution Helpers
 
-    private func runCliJson<T: Decodable & Sendable>(_ arguments: [String]) async throws -> T {
-        let output = try await runCliRaw(arguments)
+    private func runCliJson<T: Decodable & Sendable>(
+        _ arguments: [String],
+        timeoutSeconds: TimeInterval = 15.0
+    ) async throws -> T {
+        let output = try await runCliRaw(arguments, timeoutSeconds: timeoutSeconds)
         do {
             return try JSONDecoder().decode(T.self, from: Data(output.stdout.utf8))
         } catch {
@@ -1090,11 +1311,24 @@ final class QuickmoteStore: ObservableObject {
         }
     }
 
-    private func runCliRaw(_ arguments: [String], input: String? = nil) async throws -> ProcessOutput {
+    private func runCliRaw(
+        _ arguments: [String],
+        input: String? = nil,
+        timeoutSeconds: TimeInterval = 15.0
+    ) async throws -> ProcessOutput {
+        guard !isShuttingDown else {
+            throw ManagedProcessError.cancelled(executable: cliBinaryPath ?? "quickmote-cli")
+        }
         guard let cliPath = resolver.resolveQuickmoteCli() else {
             throw QuickmoteEngineError.cliNotFound(settings.language)
         }
-        let output = try await Self.executeProcess(executable: cliPath, arguments: arguments, input: input)
+        let output = try await Self.executeProcess(
+            executable: cliPath,
+            arguments: arguments,
+            input: input,
+            timeoutSeconds: timeoutSeconds,
+            tracker: processTracker
+        )
         if output.exitCode != 0 {
             let errText = output.stderr.isEmpty ? output.stdout : output.stderr
             throw QuickmoteEngineError.commandFailed(status: output.exitCode, message: errText)
@@ -1102,7 +1336,7 @@ final class QuickmoteStore: ObservableObject {
         return output
     }
 
-    private nonisolated static func detectTailscaleIPv4() async -> String? {
+    private nonisolated static func detectTailscaleIPv4(tracker: ManagedProcessTracker) async -> String? {
         let candidates = [
             "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
             "/opt/homebrew/bin/tailscale",
@@ -1117,7 +1351,9 @@ final class QuickmoteStore: ObservableObject {
             if let result = try? await executeProcess(
                 executable: binary,
                 arguments: ["ip", "-4"],
-                extraEnvironment: cliEnv
+                extraEnvironment: cliEnv,
+                timeoutSeconds: 10.0,
+                tracker: tracker
             ),
                result.exitCode == 0,
                let ip = TailscaleOutputParser.firstIPv4(in: result.stdout)
@@ -1132,16 +1368,23 @@ final class QuickmoteStore: ObservableObject {
         executable: String,
         arguments: [String],
         input: String? = nil,
-        extraEnvironment: [String: String]? = nil
+        extraEnvironment: [String: String]? = nil,
+        timeoutSeconds: TimeInterval = 15.0,
+        tracker: ManagedProcessTracker
     ) async throws -> ProcessOutput {
-        try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try runProcessSynchronously(
+                    let result = try ManagedProcessRunner.runSynchronously(
                         executable: executable,
                         arguments: arguments,
                         input: input,
-                        extraEnvironment: extraEnvironment
+                        extraEnvironment: extraEnvironment,
+                        timeoutSeconds: timeoutSeconds,
+                        tracker: tracker
                     )
                     continuation.resume(returning: result)
                 } catch {
@@ -1149,63 +1392,6 @@ final class QuickmoteStore: ObservableObject {
                 }
             }
         }
-    }
-
-    private nonisolated static func runProcessSynchronously(
-        executable: String,
-        arguments: [String],
-        input: String? = nil,
-        extraEnvironment: [String: String]? = nil
-    ) throws -> ProcessOutput {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-        if let extraEnvironment, !extraEnvironment.isEmpty {
-            var merged = ProcessInfo.processInfo.environment
-            for (key, value) in extraEnvironment {
-                merged[key] = value
-            }
-            process.environment = merged
-        }
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        if let input {
-            let pipe = Pipe()
-            process.standardInput = pipe
-            try pipe.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
-            try pipe.fileHandleForWriting.close()
-        }
-        try process.run()
-
-        // Read stdout and stderr concurrently to avoid pipe deadlocks on large outputs.
-        let group = DispatchGroup()
-        var stdoutData = Data()
-        var stderrData = Data()
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-
-        process.waitUntilExit()
-        group.wait()
-
-        return ProcessOutput(
-            exitCode: process.terminationStatus,
-            stdout: String(decoding: stdoutData, as: UTF8.self),
-            stderr: String(decoding: stderrData, as: UTF8.self)
-        )
     }
 }
 

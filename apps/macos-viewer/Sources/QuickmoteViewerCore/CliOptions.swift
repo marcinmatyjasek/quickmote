@@ -39,6 +39,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
     public var touchpadPassthrough: Bool
     public var showLocalCursor: Bool
     public var isAppWindow: Bool
+    public var appResizeEnabled = false
     public var deviceBadge: String?
     public var enableCornerDwell: Bool
     public var gameModeEnabled: Bool
@@ -94,6 +95,7 @@ public struct ViewerCliOptions: Equatable, Sendable {
       --touchpad-passthrough                Enable native multitouch trackpad passthrough over stdout (QM3T)
       --show-local-cursor                   Keep native macOS local cursor visible (0ms mode when host hides cursor)
       --app-window                          Treat this window as a Seamless Apps remote window (disables auto-centering)
+      --resize-app                          Forward app viewport changes to a compatible host
       --device-badge <string>               Compact host device badge shown in the titlebar
       --corner-dwell                        Enable optional 1-second corner dwell controls (auto-disabled in Game Mode)
       --game-mode                           Enable Game Mode relative pointer capture with visible escape hint
@@ -186,6 +188,10 @@ public struct ViewerCliOptions: Equatable, Sendable {
                     throw CliParseError.unknownOption(arg)
                 }
                 options.isAppWindow = true
+
+            case "--resize-app":
+                guard inlineValue == nil else { throw CliParseError.unknownOption(arg) }
+                options.appResizeEnabled = true
 
             case "--device-badge":
                 options.deviceBadge = try nextValue()

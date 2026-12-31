@@ -544,4 +544,210 @@ final class PipeProtocolTests: XCTestCase {
         let decoded = try decoder.append(encodedKey + encodedDelta)
         XCTAssertEqual(decoded, [.h264Frame(hevcKey), .h264Frame(hevcDelta)])
     }
+
+    func testDecodesAndEncodesExactBigEndianWireBytesForAudioPacket() throws {
+        // Exact QM2A wire layout:
+        // [0..4]   magic "QM2A" (0x51 0x4D 0x32 0x41)
+        // [4..8]   payload_len (UInt32 BE, 1..=4096) — raw Opus packet byte count only
+        // [8..16]  sequence (UInt64 BE)
+        // [16..20] sample_rate_hz (UInt32 BE, 8000..=192000)
+        // [20..21] channels (UInt8, 1..=8)
+        // [21..22] codec (UInt8, 1 = Opus)
+        // [22..24] reserved (UInt16 BE, 0)
+        // [24..24+payload_len] raw Opus packet bytes
+        let opusPayload = Data([0xFC, 0xB0, 0x2E, 0xC3, 0x08, 0x07, 0xA1, 0x0A, 0xEE])
+        var expectedWire = Data([0x51, 0x4D, 0x32, 0x41])
+        appendBigEndianUInt32(UInt32(opusPayload.count), to: &expectedWire)
+        appendBigEndianUInt64(42, to: &expectedWire)
+        appendBigEndianUInt32(48_000, to: &expectedWire)
+        expectedWire.append(2) // channels
+        expectedWire.append(1) // codec = Opus
+        expectedWire.append(contentsOf: [0x00, 0x00]) // reserved
+        expectedWire.append(opusPayload)
+
+        XCTAssertEqual(expectedWire.count, 24 + opusPayload.count)
+
+        let packet = AudioPacket(
+            sequence: 42,
+            sampleRateHz: 48_000,
+            channels: 2,
+            codec: 1,
+            payload: opusPayload
+        )
+
+        let encodedDirect = try PipeMessageEncoder.encodeAudio(packet)
+        let encodedViaEnum = try PipeMessageEncoder.encode(.audio(packet))
+        XCTAssertEqual(encodedDirect, expectedWire)
+        XCTAssertEqual(encodedViaEnum, expectedWire)
+
+        var decoder = PipeFrameDecoder()
+        let messages = try decoder.append(expectedWire)
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+        XCTAssertEqual(messages, [.audio(packet)])
+    }
+
+    func testAudioPacketsInterleavedWithH264TelemetryAndPartialChunks() throws {
+        let h264 = H264FramePacket(
+            sequence: 1,
+            width: 1280,
+            height: 720,
+            isKeyframe: true,
+            captureUs: 1000,
+            encodeUs: 1500,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x65, 0x88])
+        )
+        let audio1 = AudioPacket(
+            sequence: 10,
+            sampleRateHz: 48_000,
+            channels: 2,
+            codec: PipeProtocolConstants.audioCodecOpus,
+            payload: Data([0xFC, 0x01, 0x02, 0x03, 0x04])
+        )
+        let telemetry = TelemetrySnapshot(
+            width: 1280,
+            height: 720,
+            fps: 60.0,
+            codec: "H.264",
+            statusText: "Streaming"
+        )
+        let audio2 = AudioPacket(
+            sequence: 11,
+            sampleRateHz: 24_000,
+            channels: 1,
+            codec: PipeProtocolConstants.audioCodecOpus,
+            payload: Data(repeating: 0xAB, count: 120)
+        )
+
+        var stream = Data()
+        stream.append(try PipeMessageEncoder.encode(.h264Frame(h264)))
+        stream.append(try PipeMessageEncoder.encode(.audio(audio1)))
+        stream.append(try PipeMessageEncoder.encode(.telemetry(telemetry)))
+        stream.append(try PipeMessageEncoder.encode(.audio(audio2)))
+        stream.append(try PipeMessageEncoder.encode(.endOfStream))
+
+        let expected: [PipeMessage] = [
+            .h264Frame(h264),
+            .audio(audio1),
+            .telemetry(telemetry),
+            .audio(audio2),
+            .endOfStream,
+        ]
+
+        // 1-byte-at-a-time streaming splits inside the 24-byte QM2A header and mid-payload.
+        var byteDecoder = PipeFrameDecoder()
+        var decodedBytes: [PipeMessage] = []
+        for byte in stream {
+            decodedBytes.append(contentsOf: try byteDecoder.append(Data([byte])))
+        }
+        XCTAssertEqual(decodedBytes, expected)
+        XCTAssertEqual(byteDecoder.bufferedByteCount, 0)
+
+        // Prime-sized chunks (13 bytes) via UnsafeRawBufferPointer.
+        var rawDecoder = PipeFrameDecoder()
+        var decodedRaw: [PipeMessage] = []
+        let bytes = [UInt8](stream)
+        var offset = 0
+        try bytes.withUnsafeBytes { fullBuf in
+            while offset < bytes.count {
+                let len = min(13, bytes.count - offset)
+                let slice = UnsafeRawBufferPointer(start: fullBuf.baseAddress?.advanced(by: offset), count: len)
+                decodedRaw.append(contentsOf: try rawDecoder.append(slice))
+                offset += len
+            }
+        }
+        XCTAssertEqual(decodedRaw, expected)
+        XCTAssertEqual(rawDecoder.bufferedByteCount, 0)
+
+        // Truncated QM2A packet at EOF leaves bytes buffered cleanly without emitting corrupt packets.
+        let truncated = try PipeMessageEncoder.encodeAudio(audio2).prefix(20)
+        var eofDecoder = PipeFrameDecoder()
+        let partialMessages = try eofDecoder.append(Data(truncated))
+        XCTAssertTrue(partialMessages.isEmpty)
+        XCTAssertEqual(eofDecoder.bufferedByteCount, 20)
+    }
+
+    func testRejectsInvalidAudioPacketBoundsAndAcceptsBoundaryValues() throws {
+        XCTAssertEqual(PipeProtocolConstants.audioMagic, "QM2A")
+        XCTAssertEqual(PipeProtocolConstants.audioHeaderByteCount, 24)
+        XCTAssertEqual(PipeProtocolConstants.maxAudioPayloadBytes, 4096)
+
+        // 1. Empty payload (payload_len == 0) rejected immediately on 8-byte header
+        var emptyHeader = Data("QM2A".utf8)
+        appendBigEndianUInt32(0, to: &emptyHeader)
+        var decoder1 = PipeFrameDecoder()
+        XCTAssertThrowsError(try decoder1.append(emptyHeader)) { error in
+            XCTAssertEqual(error as? PipeProtocolError, .emptyAudioPayload)
+        }
+
+        // 2. Oversized payload (payload_len == 4097) rejected immediately on 8-byte header
+        var oversizedHeader = Data("QM2A".utf8)
+        appendBigEndianUInt32(4097, to: &oversizedHeader)
+        var decoder2 = PipeFrameDecoder()
+        XCTAssertThrowsError(try decoder2.append(oversizedHeader)) { error in
+            XCTAssertEqual(
+                error as? PipeProtocolError,
+                .payloadTooLarge(magic: "QM2A", length: 4097, limit: 4096)
+            )
+        }
+
+        // 3. Invalid sample rates (below 8000 and above 192000) rejected on 24-byte header
+        for badRate: UInt32 in [0, 7_999, 192_001] {
+            var badRateWire = Data("QM2A".utf8)
+            appendBigEndianUInt32(4, to: &badRateWire)
+            appendBigEndianUInt64(1, to: &badRateWire)
+            appendBigEndianUInt32(badRate, to: &badRateWire)
+            badRateWire.append(2) // channels
+            badRateWire.append(1) // codec
+            badRateWire.append(contentsOf: [0, 0]) // reserved
+            var d = PipeFrameDecoder()
+            XCTAssertThrowsError(try d.append(badRateWire)) { error in
+                XCTAssertEqual(error as? PipeProtocolError, .invalidAudioSampleRate(badRate))
+            }
+        }
+
+        // 4. Invalid channel counts (0 and 9) rejected on 24-byte header
+        for badChannels: UInt8 in [0, 9, 255] {
+            var badChWire = Data("QM2A".utf8)
+            appendBigEndianUInt32(4, to: &badChWire)
+            appendBigEndianUInt64(1, to: &badChWire)
+            appendBigEndianUInt32(48_000, to: &badChWire)
+            badChWire.append(badChannels)
+            badChWire.append(1) // codec
+            badChWire.append(contentsOf: [0, 0]) // reserved
+            var d = PipeFrameDecoder()
+            XCTAssertThrowsError(try d.append(badChWire)) { error in
+                XCTAssertEqual(error as? PipeProtocolError, .invalidAudioChannelCount(badChannels))
+            }
+        }
+
+        // 5. Encoder rejects invalid bounds too
+        XCTAssertThrowsError(
+            try PipeMessageEncoder.encodeAudio(AudioPacket(sequence: 1, sampleRateHz: 48_000, channels: 2, payload: Data()))
+        ) { error in
+            XCTAssertEqual(error as? PipeProtocolError, .emptyAudioPayload)
+        }
+        XCTAssertThrowsError(
+            try PipeMessageEncoder.encodeAudio(AudioPacket(sequence: 1, sampleRateHz: 48_000, channels: 2, payload: Data(repeating: 1, count: 4097)))
+        ) { error in
+            XCTAssertEqual(error as? PipeProtocolError, .payloadTooLarge(magic: "QM2A", length: 4097, limit: 4096))
+        }
+        XCTAssertThrowsError(
+            try PipeMessageEncoder.encodeAudio(AudioPacket(sequence: 1, sampleRateHz: 4_000, channels: 2, payload: Data([0xFC])))
+        ) { error in
+            XCTAssertEqual(error as? PipeProtocolError, .invalidAudioSampleRate(4_000))
+        }
+        XCTAssertThrowsError(
+            try PipeMessageEncoder.encodeAudio(AudioPacket(sequence: 1, sampleRateHz: 48_000, channels: 0, payload: Data([0xFC])))
+        ) { error in
+            XCTAssertEqual(error as? PipeProtocolError, .invalidAudioChannelCount(0))
+        }
+
+        // 6. Boundary valid packets (min/max sampleRateHz, min/max channels, max 4096-byte payload)
+        let minBoundary = AudioPacket(sequence: 1, sampleRateHz: 8_000, channels: 1, codec: 1, payload: Data([0xFC]))
+        let maxBoundary = AudioPacket(sequence: 2, sampleRateHz: 192_000, channels: 8, codec: 1, payload: Data(repeating: 0x55, count: 4096))
+        var boundaryDecoder = PipeFrameDecoder()
+        let encoded = try PipeMessageEncoder.encodeAudio(minBoundary) + PipeMessageEncoder.encodeAudio(maxBoundary)
+        let decoded = try boundaryDecoder.append(encoded)
+        XCTAssertEqual(decoded, [.audio(minBoundary), .audio(maxBoundary)])
+    }
 }

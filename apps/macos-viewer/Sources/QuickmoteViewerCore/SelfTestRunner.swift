@@ -226,7 +226,7 @@ public enum SelfTestRunner {
                     decodeTracker.record(durationUs: decodedSurface.decodeDurationUs)
                     h264VerifiedCount += 1
 
-                case .telemetry, .endOfStream:
+                case .audio, .telemetry, .endOfStream:
                     break
                 }
             }

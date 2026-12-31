@@ -297,18 +297,358 @@ final class SeamlessAppsTests: XCTestCase {
         XCTAssertFalse(decoded.enableCornerDwell)
         XCTAssertEqual(decoded.preferredScaleMode, .fit)
         XCTAssertFalse(decoded.gameModeEnabled)
+        XCTAssertEqual(decoded.workspaces, [])
 
-        // Round-trip customized values
+        // Round-trip customized values including persisted workspaces
         var updated = decoded
         updated.defaultDeviceAction = .apps
         updated.startupTab = .apps
         updated.enableCornerDwell = true
         updated.preferredScaleMode = .native
         updated.gameModeEnabled = true
+        updated.workspaces = [
+            WorkspaceSummary(
+                workspaceId: "ws-coding",
+                name: "Coding",
+                targets: [
+                    WorkspaceTarget(
+                        id: "host-1::dev.zed.Zed",
+                        hostDeviceId: "host-1",
+                        appId: "dev.zed.Zed",
+                        displayName: "Zed",
+                        mode: "app",
+                        hostName: "work-linux"
+                    ),
+                    WorkspaceTarget(
+                        id: "host-1::org.mozilla.firefox",
+                        hostDeviceId: "host-1",
+                        appId: "org.mozilla.firefox",
+                        displayName: "Firefox",
+                        mode: "app",
+                        hostName: "work-linux"
+                    ),
+                ]
+            ),
+        ]
 
         let encoded = try JSONEncoder().encode(updated)
         let roundTripped = try JSONDecoder().decode(AppSettings.self, from: encoded)
         XCTAssertEqual(roundTripped, updated)
+        XCTAssertEqual(roundTripped.workspaces.count, 1)
+        XCTAssertEqual(roundTripped.workspaces[0].name, "Coding")
+        XCTAssertEqual(roundTripped.workspaces[0].targets.map(\.displayName), ["Zed", "Firefox"])
+        XCTAssertEqual(roundTripped.workspaces[0].targets.first?.hostName, "work-linux")
+    }
+
+    func testLegacyWorkspaceTargetWithoutHostNameDecodesCleanly() throws {
+        let legacyWorkspaceJson = """
+        {
+          "workspace_id": "ws-legacy",
+          "name": "Daily",
+          "targets": [
+            {
+              "id": "t-1",
+              "hostDeviceId": "dev-1",
+              "appId": "org.mozilla.firefox",
+              "displayName": "Firefox",
+              "mode": "app"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(legacyWorkspaceJson.utf8))
+        XCTAssertEqual(decoded.workspaceId, "ws-legacy")
+        XCTAssertEqual(decoded.name, "Daily")
+        XCTAssertFalse(decoded.suppressIncompleteWarning)
+        XCTAssertEqual(decoded.targets.count, 1)
+        XCTAssertNil(decoded.targets[0].hostName)
+    }
+
+    // MARK: - AppBadgeStyle Category Symbol & Monogram Resolution
+
+    func testAppBadgeStyleResolvesCategorySymbolsAndDeterministicMonograms() {
+        // Browsers -> globe
+        for (name, appId) in [
+            ("Firefox", "org.mozilla.firefox"),
+            ("Zen Browser", "app.zen_browser.zen"),
+            ("Google Chrome", "com.google.Chrome"),
+            ("Chromium", "org.chromium.Chromium"),
+            ("Helium", "net.imput.helium"),
+            ("Safari", "com.apple.Safari"),
+            ("Microsoft Edge", "com.microsoft.Edge"),
+            ("Brave Browser", "com.brave.Browser"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "globe", "Expected globe for \(name) (\(appId))")
+            XCTAssertEqual(style.tint, .blue)
+        }
+
+        // Terminals -> terminal
+        for (name, appId) in [
+            ("Terminal", "com.apple.Terminal"),
+            ("Ptyxis", "org.gnome.Ptyxis"),
+            ("Kitty", "net.kovidgoyal.kitty"),
+            ("Alacritty", "org.alacritty"),
+            ("Warp", "dev.warp.Warp-Stable"),
+            ("iTerm2", "com.googlecode.iterm2"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "terminal", "Expected terminal for \(name) (\(appId))")
+            XCTAssertEqual(style.tint, .slate)
+        }
+
+        // Code editors & IDEs -> chevron.left.forwardslash.chevron.right
+        for (name, appId) in [
+            ("Zed", "dev.zed.Zed"),
+            ("Code", "com.visualstudio.code"),
+            ("Visual Studio Code", "code.desktop"),
+            ("VS Code", "vscode"),
+            ("Xcode", "com.apple.dt.Xcode"),
+            ("Cursor", "com.todesktop.cursor"),
+            ("Sublime Text", "com.sublimetext.4"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(
+                style.symbolName,
+                "chevron.left.forwardslash.chevron.right",
+                "Expected code symbol for \(name) (\(appId))"
+            )
+            XCTAssertEqual(style.tint, .indigo)
+        }
+
+        // App stores -> bag
+        for (name, appId) in [
+            ("App Center", "snap-store"),
+            ("Bazaar", "io.github.kolunmi.Bazaar"),
+            ("App Store", "com.apple.AppStore"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "bag", "Expected bag for \(name) (\(appId))")
+            XCTAssertEqual(style.tint, .teal)
+        }
+
+        // File managers -> folder
+        for (name, appId) in [
+            ("Files", "org.gnome.Nautilus"),
+            ("Pliki", "org.gnome.Nautilus"),
+            ("Finder", "com.apple.finder"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "folder", "Expected folder for \(name) (\(appId))")
+            XCTAssertEqual(style.tint, .blue)
+        }
+
+        // Calculator -> plus.forwardslash.minus
+        XCTAssertEqual(
+            AppBadgeStyle.resolve(name: "Calculator", appId: "org.gnome.Calculator").symbolName,
+            "plus.forwardslash.minus"
+        )
+        XCTAssertEqual(
+            AppBadgeStyle.resolve(name: "Kalkulator", appId: "com.apple.calculator").symbolName,
+            "plus.forwardslash.minus"
+        )
+
+        // Clocks -> clock
+        XCTAssertEqual(AppBadgeStyle.resolve(name: "Clocks", appId: "org.gnome.clocks").symbolName, "clock")
+
+        // Settings / Network -> gearshape
+        XCTAssertEqual(AppBadgeStyle.resolve(name: "Settings", appId: "org.gnome.Settings").symbolName, "gearshape")
+        XCTAssertEqual(AppBadgeStyle.resolve(name: "Network", appId: "nm-connection-editor").symbolName, "gearshape")
+
+        // Messaging / AI -> message
+        for (name, appId) in [
+            ("Slack", "com.tinyspeck.slackmacgap"),
+            ("Discord", "com.discordapp.Discord"),
+            ("Messages", "com.apple.MobileSMS"),
+            ("Claude", "com.anthropic.claude"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "message", "Expected message for \(name)")
+            XCTAssertEqual(style.tint, .purple)
+        }
+
+        // Notes / Text / Obsidian -> doc.text
+        for (name, appId) in [
+            ("Notes", "com.apple.Notes"),
+            ("Text Editor", "org.gnome.TextEditor"),
+            ("Obsidian", "md.obsidian"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "doc.text", "Expected doc.text for \(name)")
+            XCTAssertEqual(style.tint, .green)
+        }
+
+        // Disk / Monitor -> chart.pie
+        for (name, appId) in [
+            ("Disk Usage Analyzer", "org.gnome.baobab"),
+            ("System Monitor", "org.gnome.SystemMonitor"),
+            ("Disk Utility", "com.apple.DiskUtility"),
+        ] {
+            let style = AppBadgeStyle.resolve(name: name, appId: appId)
+            XCTAssertEqual(style.symbolName, "chart.pie", "Expected chart.pie for \(name)")
+            XCTAssertEqual(style.tint, .teal)
+        }
+
+        // Substring false-positive resistance + crisp 1-letter monogram fallback
+        let unicodeTool = AppBadgeStyle.resolve(name: "Unicode Converter", appId: "org.example.unicode")
+        XCTAssertNil(unicodeTool.symbolName)
+        XCTAssertEqual(unicodeTool.monogram, "U")
+
+        let restoreTool = AppBadgeStyle.resolve(name: "Restore Wizard", appId: "org.example.restore")
+        XCTAssertNil(restoreTool.symbolName)
+        XCTAssertEqual(restoreTool.monogram, "R")
+
+        let citizenApp = AppBadgeStyle.resolve(name: "Citizen Portal", appId: "org.example.citizen")
+        XCTAssertNil(citizenApp.symbolName)
+        XCTAssertEqual(citizenApp.monogram, "C")
+
+        let blenderFirst = AppBadgeStyle.resolve(name: "Blender", appId: "org.blender.Blender")
+        let blenderSecond = AppBadgeStyle.resolve(name: "Blender", appId: "org.blender.Blender")
+        XCTAssertNil(blenderFirst.symbolName)
+        XCTAssertEqual(blenderFirst.monogram, "B")
+        XCTAssertEqual(blenderFirst, blenderSecond)
+
+        let blankFallback = AppBadgeStyle.resolve(name: "   ", appId: "---")
+        XCTAssertNil(blankFallback.symbolName)
+        XCTAssertEqual(blankFallback.monogram, "A")
+    }
+
+    // MARK: - WorkspaceEngine CRUD, Membership Toggle & Availability Evaluation
+
+    func testWorkspaceEngineCrudToggleMembershipAndAvailability() {
+        let onlineHost = DeviceEntry(
+            deviceId: "host-linux",
+            name: "Linux Studio",
+            address: "192.0.2.10:4433",
+            paired: true,
+            favorite: true,
+            online: true,
+            connectionType: "direct",
+            permissions: "view,control,clipboard",
+            canConnect: true,
+            canWake: false
+        )
+        let offlineHost = DeviceEntry(
+            deviceId: "host-mac",
+            name: "Studio Mac",
+            address: "192.0.2.11:4433",
+            paired: true,
+            favorite: false,
+            online: false,
+            connectionType: "direct",
+            permissions: "view,control,clipboard",
+            canConnect: false,
+            canWake: false
+        )
+
+        let zed = CatalogAppEntry(
+            appId: "dev.zed.Zed",
+            name: "Zed",
+            hostDeviceId: "host-linux",
+            hostName: "Linux Studio",
+            osKind: "linux",
+            running: true
+        )
+        let firefox = CatalogAppEntry(
+            appId: "org.mozilla.firefox",
+            name: "Firefox",
+            hostDeviceId: "host-linux",
+            hostName: "Linux Studio",
+            osKind: "linux",
+            running: false
+        )
+        let revokedApp = CatalogAppEntry(
+            appId: "com.secret.app",
+            name: "Revoked Tool",
+            hostDeviceId: "host-linux",
+            hostName: "Linux Studio",
+            osKind: "linux",
+            launchPolicy: "revoked"
+        )
+        let safariTarget = WorkspaceTarget(
+            hostDeviceId: "host-mac",
+            appId: "com.apple.Safari",
+            displayName: "Safari",
+            hostName: "Studio Mac"
+        )
+
+        var workspaces: [WorkspaceSummary] = []
+
+        // Validation: blank name or empty targets rejected
+        XCTAssertNil(WorkspaceEngine.createWorkspace(name: "   ", targets: [WorkspaceTarget(entry: zed)], in: &workspaces))
+        XCTAssertNil(WorkspaceEngine.createWorkspace(name: "Empty", targets: [], in: &workspaces))
+        XCTAssertTrue(workspaces.isEmpty)
+
+        // Create with trimming and deduplication
+        let created = WorkspaceEngine.createWorkspace(
+            name: "  Coding  ",
+            targets: [WorkspaceTarget(entry: zed), WorkspaceTarget(entry: zed), safariTarget],
+            workspaceId: "ws-1",
+            in: &workspaces
+        )
+        XCTAssertEqual(created?.workspaceId, "ws-1")
+        XCTAssertEqual(created?.name, "Coding")
+        XCTAssertEqual(created?.targets.count, 2)
+
+        // Membership lookup & toggleApp
+        XCTAssertEqual(WorkspaceEngine.workspaces(containing: zed, in: workspaces).map(\.workspaceId), ["ws-1"])
+        XCTAssertTrue(WorkspaceEngine.workspaces(containing: firefox, in: workspaces).isEmpty)
+
+        XCTAssertTrue(WorkspaceEngine.toggleApp(firefox, inWorkspaceId: "ws-1", workspaces: &workspaces))
+        XCTAssertEqual(WorkspaceEngine.workspaces(containing: firefox, in: workspaces).map(\.workspaceId), ["ws-1"])
+        XCTAssertEqual(workspaces[0].targets.count, 3)
+
+        XCTAssertFalse(WorkspaceEngine.toggleApp(firefox, inWorkspaceId: "ws-1", workspaces: &workspaces))
+        XCTAssertTrue(WorkspaceEngine.workspaces(containing: firefox, in: workspaces).isEmpty)
+        XCTAssertEqual(workspaces[0].targets.count, 2)
+
+        // Update preserves workspaceId
+        let updated = WorkspaceEngine.updateWorkspace(
+            id: "ws-1",
+            name: "Deep Work",
+            targets: [WorkspaceTarget(entry: zed), safariTarget, WorkspaceTarget(entry: revokedApp)],
+            in: &workspaces
+        )
+        XCTAssertEqual(updated?.workspaceId, "ws-1")
+        XCTAssertEqual(updated?.name, "Deep Work")
+        XCTAssertEqual(updated?.targets.count, 3)
+
+        // Availability evaluation distinguishes available, offline host, and unavailable/revoked
+        let evaluated = WorkspaceEngine.evaluateTargets(
+            of: workspaces[0],
+            devices: [onlineHost, offlineHost],
+            catalogApps: [zed, firefox, revokedApp]
+        )
+        XCTAssertEqual(evaluated.count, 3)
+        XCTAssertEqual(evaluated[0].availability, .available(zed))
+        XCTAssertEqual(evaluated[1].availability, .hostOffline)
+        XCTAssertEqual(evaluated[2].availability, .unavailable)
+        XCTAssertTrue(
+            WorkspaceEngine.hasUnavailableTargets(
+                in: workspaces[0],
+                devices: [onlineHost, offlineHost],
+                catalogApps: [zed, firefox, revokedApp]
+            )
+        )
+
+        // Resolved host name falls back gracefully when device is missing
+        XCTAssertEqual(
+            WorkspaceEngine.resolvedHostName(for: safariTarget, devices: [], catalogApps: []),
+            "Studio Mac"
+        )
+        XCTAssertEqual(
+            WorkspaceEngine.resolvedHostName(
+                for: WorkspaceTarget(hostDeviceId: "dev-unknown", appId: "x", displayName: "X"),
+                devices: [],
+                catalogApps: []
+            ),
+            "dev-unknown"
+        )
+
+        // Delete
+        XCTAssertFalse(WorkspaceEngine.deleteWorkspace(id: "missing-id", in: &workspaces))
+        XCTAssertTrue(WorkspaceEngine.deleteWorkspace(id: "ws-1", in: &workspaces))
+        XCTAssertTrue(workspaces.isEmpty)
     }
 
     // MARK: - Command+Q Remote Window Safety Policy
@@ -625,6 +965,27 @@ final class SeamlessAppsTests: XCTestCase {
     }
 
     func testCatalogNoticeFormatterExplainsPermissionDeniedAndOlderPeerInEnAndPl() {
+        for error in [
+            "Could not start the isolated Linux app session.",
+            "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            "The Linux app executable could not be found on the host. The desktop was not shared.",
+            "Could not locate the macOS app window.",
+        ] {
+            XCTAssertTrue(CatalogNoticeFormatter.format(errorMessage: error, language: .en).contains("desktop was not shared"))
+            XCTAssertTrue(CatalogNoticeFormatter.format(errorMessage: error, language: .pl).contains("Pulpit nie został udostępniony"))
+        }
+        let appExitEn = CatalogNoticeFormatter.format(
+            errorMessage: "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            language: .en
+        )
+        let appExitPl = CatalogNoticeFormatter.format(
+            errorMessage: "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+            language: .pl
+        )
+        XCTAssertFalse(appExitEn.contains("Xvfb"))
+        XCTAssertFalse(appExitPl.contains("Xvfb"))
+        XCTAssertTrue(appExitEn.contains("closed before opening a window"))
+        XCTAssertTrue(appExitPl.contains("zamknęła się przed otwarciem okna"))
         let permEn = CatalogNoticeFormatter.format(
             errorMessage: "unauthorized: missing apps capability for peer",
             language: .en
@@ -677,6 +1038,7 @@ final class SeamlessAppsTests: XCTestCase {
             ("catalogUnpin", en.catalogUnpin, pl.catalogUnpin),
             ("catalogHide", en.catalogHide, pl.catalogHide),
             ("catalogLaunch", en.catalogLaunch, pl.catalogLaunch),
+            ("catalogMoreActions", en.catalogMoreActions, pl.catalogMoreActions),
             ("catalogEmptyTitle", en.catalogEmptyTitle, pl.catalogEmptyTitle),
             ("catalogEmptySubtitle", en.catalogEmptySubtitle, pl.catalogEmptySubtitle),
             ("catalogChooseAppPrompt", en.catalogChooseAppPrompt, pl.catalogChooseAppPrompt),
@@ -687,6 +1049,25 @@ final class SeamlessAppsTests: XCTestCase {
             ("workspacesEmptyTitle", en.workspacesEmptyTitle, pl.workspacesEmptyTitle),
             ("workspacesEmptySubtitle", en.workspacesEmptySubtitle, pl.workspacesEmptySubtitle),
             ("workspaceLaunchAll", en.workspaceLaunchAll, pl.workspaceLaunchAll),
+            ("workspaceIncompleteWarning", en.workspaceIncompleteWarning, pl.workspaceIncompleteWarning),
+            ("workspaceCreate", en.workspaceCreate, pl.workspaceCreate),
+            ("workspaceCreateTitle", en.workspaceCreateTitle, pl.workspaceCreateTitle),
+            ("workspaceEdit", en.workspaceEdit, pl.workspaceEdit),
+            ("workspaceEditTitle", en.workspaceEditTitle, pl.workspaceEditTitle),
+            ("workspaceDelete", en.workspaceDelete, pl.workspaceDelete),
+            ("workspaceDeleteConfirmTitle", en.workspaceDeleteConfirmTitle, pl.workspaceDeleteConfirmTitle),
+            ("workspaceDeleteConfirmMessage", en.workspaceDeleteConfirmMessage, pl.workspaceDeleteConfirmMessage),
+            ("workspaceNameLabel", en.workspaceNameLabel, pl.workspaceNameLabel),
+            ("workspaceNamePlaceholder", en.workspaceNamePlaceholder, pl.workspaceNamePlaceholder),
+            ("workspaceSelectAppsLabel", en.workspaceSelectAppsLabel, pl.workspaceSelectAppsLabel),
+            ("workspaceSelectedCount", en.workspaceSelectedCount, pl.workspaceSelectedCount),
+            ("workspaceAddTo", en.workspaceAddTo, pl.workspaceAddTo),
+            ("workspaceNewWithApp", en.workspaceNewWithApp, pl.workspaceNewWithApp),
+            ("workspaceNoAppsToAdd", en.workspaceNoAppsToAdd, pl.workspaceNoAppsToAdd),
+            ("workspaceHostOfflineBadge", en.workspaceHostOfflineBadge, pl.workspaceHostOfflineBadge),
+            ("workspaceTargetUnavailableBadge", en.workspaceTargetUnavailableBadge, pl.workspaceTargetUnavailableBadge),
+            ("workspaceSave", en.workspaceSave, pl.workspaceSave),
+            ("workspaceCancel", en.workspaceCancel, pl.workspaceCancel),
             ("permissionPresetLabel", en.permissionPresetLabel, pl.permissionPresetLabel),
             ("missingGrantsHeader", en.missingGrantsHeader, pl.missingGrantsHeader),
             ("allGrantsSatisfied", en.allGrantsSatisfied, pl.allGrantsSatisfied),

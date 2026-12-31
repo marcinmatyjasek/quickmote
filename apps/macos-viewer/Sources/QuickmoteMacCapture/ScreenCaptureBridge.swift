@@ -184,13 +184,14 @@ func makeStreamConfiguration(
     fps: UInt32,
     pixelFormat: MacCapturePixelFormat,
     showsCursor: Bool = true,
-    singleWindowMode: Bool = false
+    singleWindowMode: Bool = false,
+    capturesAudio: Bool = false
 ) -> SCStreamConfiguration {
     let config = SCStreamConfiguration()
     config.width = Int(width)
     config.height = Int(height)
     config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-    config.queueDepth = 3
+    config.queueDepth = 5
     config.showsCursor = showsCursor
     config.scalesToFit = true
     if singleWindowMode {
@@ -198,6 +199,12 @@ func makeStreamConfiguration(
             config.includeChildWindows = true
             config.ignoreShadowsSingleWindow = true
         }
+    }
+    if capturesAudio {
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 2
+        config.excludesCurrentProcessAudio = true
     }
     switch pixelFormat {
     case .nv12:
@@ -218,6 +225,7 @@ private struct ResolvedCaptureTarget {
     let displayCount: Int
     let scale: Double
     let isSingleWindow: Bool
+    let ownerPid: pid_t?
 }
 
 private struct CaptureTargetError: Error {
@@ -257,20 +265,32 @@ private func resolveCaptureTarget(
                 exitCode: 1
             ))
         }
-        let scale = descriptors.first(where: { $0.isPrimary })?.scaleFactor ?? 2.0
-        let rawW = options.width > 0 ? Int(options.width) : max(2, Int((targetWindow.frame.width * scale).rounded()))
-        let rawH = options.height > 0 ? Int(options.height) : max(2, Int((targetWindow.frame.height * scale).rounded()))
-        let evenW = pixelFormat == .nv12 ? max(2, rawW & ~1) : max(1, rawW)
-        let evenH = pixelFormat == .nv12 ? max(2, rawH & ~1) : max(1, rawH)
         let filter = SCContentFilter(desktopIndependentWindow: targetWindow)
+        let scale: Double
+        if #available(macOS 14.2, *) {
+            scale = max(1, Double(filter.pointPixelScale))
+        } else {
+            scale = descriptors.first(where: { $0.isPrimary })?.scaleFactor ?? 2.0
+        }
+        let maxDim: Double = options.codec == .h264 ? 4096.0 : 5120.0
+        let dims = AppWindowSelection.singleWindowCaptureDimensions(
+            frameWidth: targetWindow.frame.width,
+            frameHeight: targetWindow.frame.height,
+            scale: scale,
+            requestedWidth: options.width,
+            requestedHeight: options.height,
+            maxDimension: maxDim,
+            requireEven: pixelFormat == .nv12
+        )
         return .success(ResolvedCaptureTarget(
             filter: filter,
-            width: UInt32(evenW),
-            height: UInt32(evenH),
+            width: dims.width,
+            height: dims.height,
             displayId: requestedWindowId,
             displayCount: max(1, content.displays.count),
             scale: scale,
-            isSingleWindow: true
+            isSingleWindow: true,
+            ownerPid: targetWindow.owningApplication?.processID
         ))
     }
 
@@ -311,7 +331,8 @@ private func resolveCaptureTarget(
         displayId: plan.display.displayId,
         displayCount: plan.displayCount,
         scale: plan.display.scaleFactor,
-        isSingleWindow: false
+        isSingleWindow: false,
+        ownerPid: nil
     ))
 }
 
@@ -698,7 +719,10 @@ func runLiveStreaming(options: MacCaptureCliOptions) async -> Int32 {
 
     let content: SCShareableContent
     do {
-        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        content = try await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: options.windowId == nil
+        )
     } catch {
         writeStderrLine(
             QmmcFrameCodec.formatErrorLine(
@@ -1040,23 +1064,41 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
     private(set) var hardwareAccelerated: Bool = false
 
     private let fps: UInt32
+    private let gopSize: UInt32
     private let maxFrames: UInt64
+    private let encodeQueue: DispatchQueue
+    private let keyframeFallbackDelayMs: Int = 25
 
     // Lock discipline:
-    // - `sessionLock` protects `session`, `sessionInvalidated`, `forceNextKeyframe`, `encodedFrameIndex`.
-    // - `writeLock` serializes `QMEH` packet writes to `STDOUT_FILENO`.
+    // - `sessionLock` protects `session`, `sessionInvalidated`, `forceNextKeyframe`,
+    //   `encodedFrameIndex`, `currentWidth`, `currentHeight`, `currentBitrateKbps`,
+    //   `lastPixelBuffer`, `outputEnabled`, `firstFrameSignaled`, `keyframeRequestGeneration`.
+    // - `audioLock` serializes `audioEncoder` access independently of video encoding.
+    // - `writeLock` serializes `QMEH` and `QMEA` packet writes to `STDOUT_FILENO`.
     // - `stateLock` is a leaf lock protecting `emittedFrames`, `finished`, `exitCode`.
     // `handleEncodedSample` MUST NOT acquire `sessionLock` because VideoToolbox may invoke the
     // callback synchronously inside `VTCompressionSessionEncodeFrame`.
     private let sessionLock = NSLock()
+    private let audioLock = NSLock()
     private let writeLock = NSLock()
     private let stateLock = NSLock()
     private let doneSemaphore = DispatchSemaphore(value: 0)
+    private let firstFrameSemaphore = DispatchSemaphore(value: 0)
+
+    private let audioEncoder: OpusAudioEncoder?
+    var audioEnabled: Bool { audioEncoder != nil }
 
     private var session: VTCompressionSession?
     private var sessionInvalidated = false
     private var forceNextKeyframe = true
     private var encodedFrameIndex: Int64 = 0
+    private var currentWidth: UInt32
+    private var currentHeight: UInt32
+    private var currentBitrateKbps: UInt32
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var outputEnabled: Bool
+    private var firstFrameSignaled = false
+    private var keyframeRequestGeneration: UInt64 = 0
     private var emittedFrames: UInt64 = 0
     private var finished = false
     private var exitCode: Int32 = 0
@@ -1068,7 +1110,10 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         requestedCodec: MacCaptureVideoCodec,
         bitrateKbps: UInt32,
         gopSize: UInt32,
-        maxFrames: UInt64
+        maxFrames: UInt64,
+        capturesAudio: Bool = false,
+        encodeQueue: DispatchQueue,
+        waitForFirstFrame: Bool = false
     ) throws {
         let initialIsHevc: Bool
         switch requestedCodec {
@@ -1079,15 +1124,45 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         self.fps = max(1, fps)
+        self.gopSize = max(1, gopSize)
         self.maxFrames = maxFrames
+        self.encodeQueue = encodeQueue
+        self.outputEnabled = !waitForFirstFrame
         self.isHevc = initialIsHevc
         self.codecName = initialIsHevc ? "hevc" : "h264"
+        self.currentWidth = width
+        self.currentHeight = height
+        self.currentBitrateKbps = max(1, bitrateKbps)
+        if capturesAudio {
+            do {
+                self.audioEncoder = try OpusAudioEncoder()
+            } catch {
+                writeStderrLine("WARN audio_encoder_unavailable: \(error)")
+                self.audioEncoder = nil
+            }
+        } else {
+            self.audioEncoder = nil
+        }
         super.init()
 
+        let vtSession = try createCompressionSession(
+            width: width,
+            height: height,
+            bitrateKbps: self.currentBitrateKbps
+        )
+        self.session = vtSession
+        self.hardwareAccelerated = queryHardwareAccelerated(vtSession)
+    }
+
+    private func createCompressionSession(
+        width: UInt32,
+        height: UInt32,
+        bitrateKbps: UInt32
+    ) throws -> VTCompressionSession {
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue as Any,
         ]
-        let cmCodecType: CMVideoCodecType = initialIsHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        let cmCodecType: CMVideoCodecType = isHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let selfRef = Unmanaged.passUnretained(self).toOpaque()
 
         var createdSession: VTCompressionSession?
@@ -1130,14 +1205,14 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         _ = VTSessionSetProperty(
             vtSession,
             key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-            value: NSNumber(value: Int32(clamping: max(1, gopSize)))
+            value: NSNumber(value: Int32(clamping: gopSize))
         )
         _ = VTSessionSetProperty(
             vtSession,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
             value: NSNumber(value: Int32(clamping: self.fps))
         )
-        if initialIsHevc {
+        if isHevc {
             _ = VTSessionSetProperty(
                 vtSession,
                 key: kVTCompressionPropertyKey_ProfileLevel,
@@ -1168,24 +1243,202 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
             VTCompressionSessionInvalidate(vtSession)
             throw VideoToolboxInitError.prepareFailed(status: prepStatus)
         }
+        return vtSession
+    }
 
-        self.session = vtSession
-        self.hardwareAccelerated = queryHardwareAccelerated(vtSession)
+    func reconfigure(width: UInt32, height: UInt32) -> Bool {
+        guard width >= 2, height >= 2 else { return false }
+        sessionLock.lock()
+        if sessionInvalidated {
+            sessionLock.unlock()
+            return false
+        }
+        if width == currentWidth && height == currentHeight {
+            forceNextKeyframe = true
+            sessionLock.unlock()
+            return true
+        }
+        let bitrate = currentBitrateKbps
+        sessionLock.unlock()
+
+        guard let newSession = try? createCompressionSession(
+            width: width,
+            height: height,
+            bitrateKbps: bitrate
+        ) else {
+            return false
+        }
+
+        sessionLock.lock()
+        if sessionInvalidated {
+            sessionLock.unlock()
+            VTCompressionSessionInvalidate(newSession)
+            return false
+        }
+        let oldSession = session
+        session = newSession
+        currentWidth = width
+        currentHeight = height
+        lastPixelBuffer = nil
+        forceNextKeyframe = true
+        sessionLock.unlock()
+
+        if let oldSession {
+            _ = VTCompressionSessionCompleteFrames(oldSession, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(oldSession)
+        }
+        return true
+    }
+
+    func currentDimensions() -> (UInt32, UInt32) {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return (currentWidth, currentHeight)
     }
 
     deinit {
         shutdownSession()
     }
 
+    private func signalFirstFrameWaiter() {
+        sessionLock.lock()
+        if !firstFrameSignaled {
+            firstFrameSignaled = true
+            firstFrameSemaphore.signal()
+        }
+        sessionLock.unlock()
+    }
+
+    /// Blocks until the first complete video frame is captured (or the stream stops/times out).
+    func waitForFirstFrame(timeoutSeconds: Double) -> Bool {
+        _ = firstFrameSemaphore.wait(timeout: .now() + max(0.05, timeoutSeconds))
+        if isFinished() {
+            return false
+        }
+        sessionLock.lock()
+        let ready = !sessionInvalidated && lastPixelBuffer != nil
+        sessionLock.unlock()
+        return ready
+    }
+
+    /// Enables stdout packet emission after `READY_ENCODED` has been written and schedules an
+    /// immediate IDR encode of the captured initial buffer so even a static window emits Frame 0.
+    func enableOutputAndEmitInitialKeyframe() {
+        sessionLock.lock()
+        outputEnabled = true
+        forceNextKeyframe = true
+        keyframeRequestGeneration &+= 1
+        let targetGen = keyframeRequestGeneration
+        let canEmit = !sessionInvalidated && lastPixelBuffer != nil
+        sessionLock.unlock()
+
+        guard canEmit else { return }
+        encodeQueue.async { [weak self] in
+            self?.reencodeLastFrameIfKeyframeStillPending(expectedGeneration: targetGen)
+        }
+    }
+
     func requestKeyframe() {
         sessionLock.lock()
         forceNextKeyframe = true
+        keyframeRequestGeneration &+= 1
+        let targetGen = keyframeRequestGeneration
+        let canSchedule = !sessionInvalidated && outputEnabled
         sessionLock.unlock()
+
+        guard canSchedule else { return }
+        // If ScreenCaptureKit is idle on a static window and does not deliver a live callback
+        // within 25 ms, re-encode the retained CVPixelBuffer immediately as an IDR keyframe.
+        encodeQueue.asyncAfter(deadline: .now() + .milliseconds(keyframeFallbackDelayMs)) { [weak self] in
+            self?.reencodeLastFrameIfKeyframeStillPending(expectedGeneration: targetGen)
+        }
+    }
+
+    private func encodePixelBufferLocked(
+        vtSession: VTCompressionSession,
+        pixelBuffer: CVPixelBuffer,
+        captureUs: UInt64,
+        encodeStartUs: UInt64,
+        forceKeyframe: Bool
+    ) -> (status: OSStatus, refcon: UnsafeMutableRawPointer) {
+        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+
+        // Feed a steady monotonic PTS based on frame index rather than raw wall-clock capture PTS
+        // so idle gaps on a static screen do not cause VideoToolbox rate control to emit a huge
+        // catch-up burst on the next frame.
+        let frameIndex = encodedFrameIndex
+        encodedFrameIndex += 1
+        let encodePts = CMTime(value: frameIndex, timescale: CMTimeScale(fps))
+
+        let frameProperties: CFDictionary? = forceKeyframe
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
+            : nil
+
+        let timingCtx = EncodedFrameTimingContext(
+            captureUs: captureUs,
+            encodeStartUs: encodeStartUs
+        )
+        let frameRefcon = Unmanaged.passRetained(timingCtx).toOpaque()
+        let encodeStatus = VTCompressionSessionEncodeFrame(
+            vtSession,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: encodePts,
+            duration: duration,
+            frameProperties: frameProperties,
+            sourceFrameRefcon: frameRefcon,
+            infoFlagsOut: nil
+        )
+        return (encodeStatus, frameRefcon)
+    }
+
+    private func reencodeLastFrameIfKeyframeStillPending(expectedGeneration: UInt64) {
+        guard !isFinished() else {
+            return
+        }
+        let encodeStartUs = monotonicNowUs()
+        sessionLock.lock()
+        guard !sessionInvalidated,
+              outputEnabled,
+              forceNextKeyframe,
+              keyframeRequestGeneration == expectedGeneration,
+              let vtSession = session,
+              let pixelBuffer = lastPixelBuffer
+        else {
+            sessionLock.unlock()
+            return
+        }
+        let pbWidth = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        let pbHeight = UInt32(CVPixelBufferGetHeight(pixelBuffer))
+        guard pbWidth == currentWidth && pbHeight == currentHeight else {
+            sessionLock.unlock()
+            return
+        }
+        forceNextKeyframe = false
+        let (encodeStatus, frameRefcon) = encodePixelBufferLocked(
+            vtSession: vtSession,
+            pixelBuffer: pixelBuffer,
+            captureUs: 0,
+            encodeStartUs: encodeStartUs,
+            forceKeyframe: true
+        )
+        sessionLock.unlock()
+
+        if encodeStatus != noErr {
+            Unmanaged<EncodedFrameTimingContext>.fromOpaque(frameRefcon).release()
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(
+                    code: .backendUnavailable,
+                    detail: "VTCompressionSessionEncodeFrame (keyframe refresh) failed with OSStatus \(encodeStatus)"
+                )
+            )
+            requestStop(exitCode: 1)
+        }
     }
 
     func setBitrateKbps(_ bitrateKbps: UInt32) {
         guard bitrateKbps > 0 else { return }
         sessionLock.lock()
+        currentBitrateKbps = bitrateKbps
         if !sessionInvalidated, let vtSession = session {
             applyVideoToolboxBitrate(
                 session: vtSession,
@@ -1203,6 +1456,7 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
             doneSemaphore.signal()
         }
         stateLock.unlock()
+        signalFirstFrameWaiter()
     }
 
     func waitUntilFinished() -> Int32 {
@@ -1215,8 +1469,13 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
     func shutdownSession() {
         sessionLock.lock()
         sessionInvalidated = true
+        lastPixelBuffer = nil
         let activeSession = session
         session = nil
+        if !firstFrameSignaled {
+            firstFrameSignaled = true
+            firstFrameSemaphore.signal()
+        }
         sessionLock.unlock()
 
         if let activeSession {
@@ -1231,7 +1490,20 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         return finished
     }
 
+    private func isOutputEnabled() -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return outputEnabled && !sessionInvalidated
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            guard isOutputEnabled() else {
+                return
+            }
+            handleAudioSampleBuffer(sampleBuffer)
+            return
+        }
         guard type == .screen, isCompleteFrameSampleBuffer(sampleBuffer) else {
             return
         }
@@ -1257,40 +1529,36 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
 
         let encodeStartUs = monotonicNowUs()
-        let duration = CMTime(value: 1, timescale: CMTimeScale(fps))
+        let pbWidth = UInt32(CVPixelBufferGetWidth(pixelBuffer))
+        let pbHeight = UInt32(CVPixelBufferGetHeight(pixelBuffer))
 
         sessionLock.lock()
         guard !sessionInvalidated, let vtSession = session else {
             sessionLock.unlock()
             return
         }
+        if pbWidth != currentWidth || pbHeight != currentHeight {
+            sessionLock.unlock()
+            return
+        }
+        lastPixelBuffer = pixelBuffer
+        if !firstFrameSignaled {
+            firstFrameSignaled = true
+            firstFrameSemaphore.signal()
+        }
+        guard outputEnabled else {
+            sessionLock.unlock()
+            return
+        }
         let shouldForceKeyframe = forceNextKeyframe
         forceNextKeyframe = false
 
-        // Feed a steady monotonic PTS based on frame index rather than raw wall-clock capture PTS
-        // so idle gaps on a static screen do not cause VideoToolbox rate control to emit a huge
-        // catch-up burst on the next frame.
-        let frameIndex = encodedFrameIndex
-        encodedFrameIndex += 1
-        let encodePts = CMTime(value: frameIndex, timescale: CMTimeScale(fps))
-
-        let frameProperties: CFDictionary? = shouldForceKeyframe
-            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
-            : nil
-
-        let timingCtx = EncodedFrameTimingContext(
+        let (encodeStatus, frameRefcon) = encodePixelBufferLocked(
+            vtSession: vtSession,
+            pixelBuffer: pixelBuffer,
             captureUs: captureUs,
-            encodeStartUs: encodeStartUs
-        )
-        let frameRefcon = Unmanaged.passRetained(timingCtx).toOpaque()
-        let encodeStatus = VTCompressionSessionEncodeFrame(
-            vtSession,
-            imageBuffer: pixelBuffer,
-            presentationTimeStamp: encodePts,
-            duration: duration,
-            frameProperties: frameProperties,
-            sourceFrameRefcon: frameRefcon,
-            infoFlagsOut: nil
+            encodeStartUs: encodeStartUs,
+            forceKeyframe: shouldForceKeyframe
         )
         sessionLock.unlock()
 
@@ -1412,6 +1680,40 @@ final class LiveQmehEncodedWriter: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
     }
 
+    private func handleAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard !isFinished(), let encoder = audioEncoder else {
+            return
+        }
+
+        audioLock.lock()
+        let packets = encoder.encodeSampleBuffer(sampleBuffer)
+        let sampleRateHz = encoder.outputSampleRateHz
+        let channels = encoder.outputChannels
+        audioLock.unlock()
+
+        guard !packets.isEmpty else {
+            return
+        }
+
+        for payload in packets {
+            guard !payload.isEmpty, payload.count <= QmeaPacketEncoder.maxDatagramPayloadBytes else {
+                continue
+            }
+            let wireBytes = QmeaPacketEncoder.encode(
+                payload: payload,
+                sampleRateHz: sampleRateHz,
+                channels: channels
+            )
+            writeLock.lock()
+            let wroteOk = !isFinished() && writeAll(fd: STDOUT_FILENO, data: wireBytes)
+            writeLock.unlock()
+            if !wroteOk {
+                requestStop(exitCode: 0)
+                return
+            }
+        }
+    }
+
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         requestStop(exitCode: 1)
     }
@@ -1441,7 +1743,10 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
 
     let content: SCShareableContent
     do {
-        content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        content = try await SCShareableContent.excludingDesktopWindows(
+            false,
+            onScreenWindowsOnly: options.windowId == nil
+        )
     } catch {
         writeStderrLine(
             QmmcFrameCodec.formatErrorLine(
@@ -1462,6 +1767,7 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
         return err.exitCode
     }
 
+    let queue = DispatchQueue(label: "quickmote.maccapture.encoded", qos: .userInteractive)
     let writer: LiveQmehEncodedWriter
     do {
         writer = try LiveQmehEncodedWriter(
@@ -1471,7 +1777,10 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
             requestedCodec: options.codec,
             bitrateKbps: options.bitrateKbps,
             gopSize: options.gopSize,
-            maxFrames: options.frames
+            maxFrames: options.frames,
+            capturesAudio: options.captureAudio,
+            encodeQueue: queue,
+            waitForFirstFrame: resolved.isSingleWindow
         )
     } catch {
         if options.codec == .auto && resolved.width <= 4096 && resolved.height <= 4096 {
@@ -1483,7 +1792,10 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
                     requestedCodec: .h264,
                     bitrateKbps: options.bitrateKbps,
                     gopSize: options.gopSize,
-                    maxFrames: options.frames
+                    maxFrames: options.frames,
+                    capturesAudio: options.captureAudio,
+                    encodeQueue: queue,
+                    waitForFirstFrame: resolved.isSingleWindow
                 )
             } catch let fallbackError {
                 writeStderrLine(
@@ -1512,13 +1824,23 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
         fps: options.fps,
         pixelFormat: .nv12,
         showsCursor: !options.hideCursor,
-        singleWindowMode: resolved.isSingleWindow
+        singleWindowMode: resolved.isSingleWindow,
+        capturesAudio: writer.audioEnabled
     )
-    let queue = DispatchQueue(label: "quickmote.maccapture.encoded", qos: .userInteractive)
     let stream = SCStream(filter: filter, configuration: config, delegate: writer)
 
+    var audioOutputActive = false
     do {
         try stream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: queue)
+        if options.captureAudio && writer.audioEnabled {
+            let audioQueue = DispatchQueue(label: "quickmote.maccapture.audio", qos: .userInteractive)
+            do {
+                try stream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: audioQueue)
+                audioOutputActive = true
+            } catch {
+                writeStderrLine("WARN audio_stream_output_unavailable: \(error.localizedDescription)")
+            }
+        }
         try await stream.startCapture()
     } catch {
         writer.shutdownSession()
@@ -1529,6 +1851,32 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
             )
         )
         return 1
+    }
+
+    // In single-window mode, verify ScreenCaptureKit actually delivers a complete frame before
+    // advertising READY_ENCODED. Unordered AppKit phantom windows, minimized windows, and
+    // transient splash windows accept startCapture() cleanly yet emit zero video frames forever.
+    if resolved.isSingleWindow {
+        let gotFirstFrame = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: writer.waitForFirstFrame(timeoutSeconds: 1.5))
+            }
+        }
+        if !gotFirstFrame {
+            do {
+                try await stream.stopCapture()
+            } catch {
+                // Ignore stop errors if the window already closed.
+            }
+            writer.shutdownSession()
+            writeStderrLine(
+                QmmcFrameCodec.formatErrorLine(
+                    code: .noDisplay,
+                    detail: "window \(resolved.displayId) produced no video frames"
+                )
+            )
+            return 1
+        }
     }
 
     // Install clean signal handlers for SIGINT / SIGTERM.
@@ -1542,8 +1890,15 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
     sigtermSource.setEventHandler { writer.requestStop(exitCode: 0) }
     sigtermSource.resume()
 
-    // Read live stdin control commands ("KEYFRAME\n", "BITRATE <kbps>\n", "STOP\n") and exit
-    // cleanly on stdin EOF when launched over a pipe.
+    // Read live stdin control commands ("KEYFRAME\n", "BITRATE <kbps>\n", "RESIZE <w> <h>\n",
+    // "STOP\n") and exit cleanly on stdin EOF when launched over a pipe.
+    let resizeCoordinator = WindowResizeCoordinator(
+        stream: stream,
+        writer: writer,
+        options: options,
+        resolved: resolved,
+        capturesAudio: audioOutputActive
+    )
     if isatty(STDIN_FILENO) == 0 {
         DispatchQueue.global(qos: .userInteractive).async {
             var lineBuffer = Data()
@@ -1576,6 +1931,19 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
                         if let kbps = UInt32(arg), kbps > 0 {
                             writer.setBitrateKbps(kbps)
                         }
+                    } else if cmd.hasPrefix("RESIZE ") {
+                        let parts = cmd.dropFirst("RESIZE ".count)
+                            .split(whereSeparator: { $0.isWhitespace })
+                        if parts.count == 2,
+                           let reqW = UInt32(parts[0]),
+                           let reqH = UInt32(parts[1]),
+                           reqW >= 64,
+                           reqH >= 64
+                        {
+                            Task {
+                                await resizeCoordinator.requestResize(width: reqW, height: reqH)
+                            }
+                        }
                     }
                 }
             }
@@ -1594,6 +1962,9 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
         hardwareAccelerated: writer.hardwareAccelerated
     )
     writeStderrLine(readyLine)
+    if resolved.isSingleWindow {
+        writer.enableOutputAndEmitInitialKeyframe()
+    }
 
     let exitCode = await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1615,9 +1986,208 @@ func runLiveEncodedStreaming(options: MacCaptureCliOptions) async -> Int32 {
     return exitCode
 }
 
-/// Locates the primary on-screen window owned by the application matching `query` (bundle ID or
-/// application name) via ScreenCaptureKit, strictly excluding Quickmote's own windows.
-func runFindWindowJson(query: String) async -> Int32 {
+/// Serializes live Accessibility window resizes and ScreenCaptureKit/VideoToolbox reconfigurations
+/// for single-window macOS Seamless Apps streams.
+private actor WindowResizeCoordinator {
+    private let stream: SCStream
+    private let writer: LiveQmehEncodedWriter
+    private let options: MacCaptureCliOptions
+    private let resolved: ResolvedCaptureTarget
+    private let capturesAudio: Bool
+
+    init(
+        stream: SCStream,
+        writer: LiveQmehEncodedWriter,
+        options: MacCaptureCliOptions,
+        resolved: ResolvedCaptureTarget,
+        capturesAudio: Bool
+    ) {
+        self.stream = stream
+        self.writer = writer
+        self.options = options
+        self.resolved = resolved
+        self.capturesAudio = capturesAudio
+    }
+
+    func requestResize(width: UInt32, height: UInt32) async {
+        guard resolved.isSingleWindow,
+              let windowId = options.windowId,
+              let ownerPid = resolved.ownerPid,
+              ownerPid > 0
+        else {
+            return
+        }
+
+        _ = resizeMacWindowViaAccessibility(
+            ownerPid: ownerPid,
+            windowId: CGWindowID(windowId),
+            requestedWidth: Double(width),
+            requestedHeight: Double(height)
+        )
+
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        guard let actualFrame = queryWindowBounds(windowId: CGWindowID(windowId)),
+              actualFrame.width >= 50,
+              actualFrame.height >= 50
+        else {
+            return
+        }
+
+        let maxDim: Double = writer.isHevc ? 5120.0 : 4096.0
+        let maxSide = max(actualFrame.width, actualFrame.height, 1.0)
+        let effectiveScale = min(resolved.scale, maxDim / maxSide)
+        let evenW = UInt32(max(2, Int((actualFrame.width * effectiveScale).rounded()) & ~1))
+        let evenH = UInt32(max(2, Int((actualFrame.height * effectiveScale).rounded()) & ~1))
+
+        let (prevW, prevH) = writer.currentDimensions()
+        guard writer.reconfigure(width: evenW, height: evenH) else {
+            return
+        }
+        let updatedConfig = makeStreamConfiguration(
+            width: evenW,
+            height: evenH,
+            fps: options.fps,
+            pixelFormat: .nv12,
+            showsCursor: !options.hideCursor,
+            singleWindowMode: true,
+            capturesAudio: capturesAudio
+        )
+        do {
+            try await stream.updateConfiguration(updatedConfig)
+            writer.requestKeyframe()
+        } catch {
+            // Roll back encoder dimensions if macOS rejects a transient update so incoming
+            // SCStream frames at the previous resolution are not silently dropped.
+            _ = writer.reconfigure(width: prevW, height: prevH)
+        }
+    }
+}
+
+private typealias AxGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+
+private func queryWindowBounds(windowId: CGWindowID) -> CGRect? {
+    guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowId) as? [[String: Any]],
+          let info = list.first,
+          let boundsDict = info[kCGWindowBounds as String]
+    else {
+        return nil
+    }
+    var rect = CGRect.zero
+    guard CGRectMakeWithDictionaryRepresentation(boundsDict as! CFDictionary, &rect) else {
+        return nil
+    }
+    return rect
+}
+
+private func resizeMacWindowViaAccessibility(
+    ownerPid: pid_t,
+    windowId: CGWindowID,
+    requestedWidth: Double,
+    requestedHeight: Double
+) -> Bool {
+    guard AXIsProcessTrusted() else { return false }
+    let currentBounds = queryWindowBounds(windowId: windowId)
+
+    let displayId: CGDirectDisplayID = {
+        if let rect = currentBounds {
+            var matched: CGDirectDisplayID = 0
+            var count: UInt32 = 0
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if CGGetDisplaysWithPoint(center, 1, &matched, &count) == .success && count > 0 {
+                return matched
+            }
+        }
+        return CGMainDisplayID()
+    }()
+    let displayRect = CGDisplayBounds(displayId)
+    let topMargin: Double = displayId == CGMainDisplayID() ? 32.0 : 0.0
+    let maxW = max(320.0, displayRect.width)
+    let maxH = max(240.0, displayRect.height - topMargin)
+    let targetW = min(max(320.0, requestedWidth), maxW)
+    let targetH = min(max(240.0, requestedHeight), maxH)
+
+    let appEl = AXUIElementCreateApplication(ownerPid)
+    var windowsRef: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+          let axWindows = windowsRef as? [AXUIElement],
+          !axWindows.isEmpty
+    else {
+        return false
+    }
+
+    let getWindowSym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
+    let getWindowFn = getWindowSym.map { unsafeBitCast($0, to: AxGetWindowFn.self) }
+
+    var matchedWindow: AXUIElement?
+    if let getWindowFn {
+        for candidate in axWindows {
+            var candidateId: CGWindowID = 0
+            if getWindowFn(candidate, &candidateId) == .success && candidateId == windowId {
+                matchedWindow = candidate
+                break
+            }
+        }
+    }
+    if matchedWindow == nil, let bounds = currentBounds {
+        var bestDist = Double.greatestFiniteMagnitude
+        for candidate in axWindows {
+            var posRef: CFTypeRef?
+            var sizeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(candidate, kAXPositionAttribute as CFString, &posRef) == .success,
+                  AXUIElementCopyAttributeValue(candidate, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                  let posVal = posRef,
+                  let sizeVal = sizeRef
+            else {
+                continue
+            }
+            var pos = CGPoint.zero
+            var size = CGSize.zero
+            if AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+               AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+            {
+                let dist = abs(pos.x - bounds.origin.x) + abs(pos.y - bounds.origin.y)
+                    + abs(size.width - bounds.width) + abs(size.height - bounds.height)
+                if dist < bestDist {
+                    bestDist = dist
+                    matchedWindow = candidate
+                }
+            }
+        }
+    }
+    guard let targetAxWindow = matchedWindow ?? axWindows.first else {
+        return false
+    }
+
+    if let rect = currentBounds {
+        var newOrigin = rect.origin
+        let minY = displayRect.minY + topMargin
+        if newOrigin.x + targetW > displayRect.maxX {
+            newOrigin.x = max(displayRect.minX, displayRect.maxX - targetW)
+        }
+        if newOrigin.y + targetH > displayRect.maxY {
+            newOrigin.y = max(minY, displayRect.maxY - targetH)
+        }
+        if newOrigin != rect.origin {
+            var mutableOrigin = newOrigin
+            if let posValue = AXValueCreate(.cgPoint, &mutableOrigin) {
+                _ = AXUIElementSetAttributeValue(targetAxWindow, kAXPositionAttribute as CFString, posValue)
+            }
+        }
+    }
+
+    var newSize = CGSize(width: targetW, height: targetH)
+    guard let sizeValue = AXValueCreate(.cgSize, &newSize) else {
+        return false
+    }
+    return AXUIElementSetAttributeValue(targetAxWindow, kAXSizeAttribute as CFString, sizeValue) == .success
+}
+
+/// Locates the primary window owned by the application matching `query` (bundle ID or
+/// application name) via ScreenCaptureKit (including windows on other macOS Spaces),
+/// filtering out invisible/tiny/off-display helper windows and strictly excluding Quickmote's own
+/// windows.
+func runFindWindowJson(query: String, excludedWindowIds: Set<UInt32> = []) async -> Int32 {
     let caps = MacOsHostCapabilities.current
     guard caps.seamlessAppsHostSupported else {
         writeStdoutLine("{\"found\":false,\"reason\":\"macos_version_below_14_2\"}")
@@ -1626,55 +2196,73 @@ func runFindWindowJson(query: String) async -> Int32 {
 
     let content: SCShareableContent
     do {
-        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
     } catch {
         writeStdoutLine("{\"found\":false,\"reason\":\"screen_recording_unavailable\"}")
         return 0
     }
 
-    let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let queryBase = normalizedQuery.hasSuffix(".app")
-        ? String(normalizedQuery.dropLast(4))
-        : normalizedQuery
+    let cgList = (CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]) ?? []
+    var cgWindowInfoById: [CGWindowID: [String: Any]] = [:]
+    cgWindowInfoById.reserveCapacity(cgList.count)
+    for info in cgList {
+        if let wid = info[kCGWindowNumber as String] as? UInt32 {
+            cgWindowInfoById[wid] = info
+        }
+    }
+    let displayFrames = content.displays.map(\.frame)
 
-    let candidates = content.windows.filter { window in
-        guard window.windowLayer == 0 else { return false }
-        guard window.frame.width >= 50, window.frame.height >= 50 else { return false }
-        let bundleId = window.owningApplication?.bundleIdentifier ?? ""
-        if MacOsHostCapabilities.shouldExcludeWindow(bundleIdentifier: bundleId) {
-            return false
+    let candidates: [AppWindowCandidate] = content.windows.compactMap { window in
+        guard let owner = window.owningApplication, owner.processID > 0 else {
+            return nil
         }
-        let appName = window.owningApplication?.applicationName ?? ""
-        let bundleLower = bundleId.lowercased()
-        let nameLower = appName.lowercased()
-        if bundleLower == normalizedQuery || nameLower == normalizedQuery || nameLower == queryBase {
-            return true
-        }
-        if !queryBase.isEmpty && (bundleLower.contains(queryBase) || nameLower.contains(queryBase)) {
-            return true
-        }
-        return false
+        let cgInfo = cgWindowInfoById[window.windowID]
+        let alpha = (cgInfo?[kCGWindowAlpha as String] as? Double)
+            ?? (cgInfo?[kCGWindowAlpha as String] as? NSNumber)?.doubleValue
+            ?? 1.0
+        let sharingState = (cgInfo?[kCGWindowSharingState as String] as? Int)
+            ?? (cgInfo?[kCGWindowSharingState as String] as? NSNumber)?.intValue
+            ?? 1
+        let intersectsDisplay = displayFrames.isEmpty
+            || displayFrames.contains { $0.intersects(window.frame) }
+
+        return AppWindowCandidate(
+            windowId: window.windowID,
+            ownerPid: owner.processID,
+            bundleIdentifier: owner.bundleIdentifier,
+            applicationName: owner.applicationName,
+            title: window.title,
+            windowLayer: window.windowLayer,
+            isOnScreen: window.isOnScreen,
+            alpha: alpha,
+            sharingState: sharingState,
+            x: window.frame.origin.x,
+            y: window.frame.origin.y,
+            width: window.frame.size.width,
+            height: window.frame.size.height,
+            intersectsAnyDisplay: intersectsDisplay
+        )
     }
 
-    guard let best = candidates.max(by: { lhs, rhs in
-        if lhs.isOnScreen != rhs.isOnScreen {
-            return !lhs.isOnScreen && rhs.isOnScreen
-        }
-        let lhsArea = lhs.frame.width * lhs.frame.height
-        let rhsArea = rhs.frame.width * rhs.frame.height
-        return lhsArea < rhsArea
-    }) else {
+    guard let best = AppWindowSelection.selectBest(
+        candidates: candidates,
+        query: query,
+        excludedWindowIds: excludedWindowIds
+    ) else {
         writeStdoutLine("{\"found\":false}")
         return 0
     }
 
     let payload: [String: Any] = [
         "found": true,
-        "window_id": best.windowID,
-        "x": best.frame.origin.x,
-        "y": best.frame.origin.y,
-        "width": best.frame.size.width,
-        "height": best.frame.size.height,
+        "window_id": best.windowId,
+        "owner_pid": best.ownerPid,
+        "x": best.x,
+        "y": best.y,
+        "width": best.width,
+        "height": best.height,
+        "on_screen": best.isOnScreen,
+        "has_title": best.hasNonEmptyTitle,
     ]
     if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
        let text = String(data: data, encoding: .utf8)

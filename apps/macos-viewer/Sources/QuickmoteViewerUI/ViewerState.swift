@@ -57,6 +57,7 @@ final class ViewerState: ObservableObject {
     @Published var deviceBadge: String?
     @Published var enableCornerDwell: Bool
     @Published var gameModeEnabled: Bool
+    @Published var audioMuted: Bool = false
     @Published private(set) var reconnectState: ReconnectOverlayState = .active
 
     /// Per-window touch identity mapper shared between `VideoLayerNSView` and the window controller.
@@ -94,6 +95,7 @@ final class ViewerState: ObservableObject {
     private let videoReadHandle: FileHandle?
     private let videoReadFd: Int32
     private let inputWriter: InputPipeWriter?
+    let audioPlayer: RemoteAudioPlayer
     private var latencyTracker = RenderLatencyTracker()
     private var lastStatsPublishNs: UInt64 = 0
     private var pendingCoalescedFrames: UInt64 = 0
@@ -135,7 +137,8 @@ final class ViewerState: ObservableObject {
     init(
         options: ViewerCliOptions,
         videoReadHandle: FileHandle? = nil,
-        inputWriteHandle: FileHandle? = nil
+        inputWriteHandle: FileHandle? = nil,
+        audioPlayer: RemoteAudioPlayer = RemoteAudioPlayer()
     ) {
         self.language = options.language
         self.hudVisible = options.hudVisible
@@ -149,6 +152,8 @@ final class ViewerState: ObservableObject {
         self.deviceBadge = options.deviceBadge
         self.enableCornerDwell = options.enableCornerDwell
         self.gameModeEnabled = options.gameModeEnabled
+        self.audioPlayer = audioPlayer
+        self.audioMuted = audioPlayer.isMuted
         self.videoReadHandle = videoReadHandle
         self.videoReadFd = videoReadHandle?.fileDescriptor ?? STDIN_FILENO
         if options.enableInput {
@@ -168,6 +173,16 @@ final class ViewerState: ObservableObject {
 
     func toggleLanguage() {
         language = (language == .en) ? .pl : .en
+    }
+
+    func toggleAudioMute() {
+        setAudioMuted(!audioMuted)
+    }
+
+    func setAudioMuted(_ muted: Bool) {
+        guard audioMuted != muted else { return }
+        audioMuted = muted
+        audioPlayer.setMuted(muted)
     }
 
     func toggleInputCapture() {
@@ -319,6 +334,11 @@ final class ViewerState: ObservableObject {
         inputEventsEmitted = rawInputEventsEmitted
     }
 
+    func emitAppResize(width: UInt16, height: UInt16) {
+        guard isAppWindow, inputEnabled, !reconnectState.blocksInput, let writer = inputWriter else { return }
+        writer.enqueueDiscrete(.appResize(width: width, height: height, clientTsUs: Self.monotonicTimestampUs()))
+    }
+
     func emitReleaseAll() {
         guard inputEnabled, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()
@@ -392,9 +412,11 @@ final class ViewerState: ObservableObject {
         let stopFlag = self.stopFlag
         let readFd = self.videoReadFd
         let retainedReadHandle = self.videoReadHandle
+        let audioPlayer = self.audioPlayer
 
         readerQueue.async { [weak self] in
             defer {
+                audioPlayer.stop()
                 if let retainedReadHandle {
                     try? retainedReadHandle.close()
                 }
@@ -473,6 +495,8 @@ final class ViewerState: ObservableObject {
                                         }
                                     }
                                 }
+                            case .audio(let packet):
+                                audioPlayer.enqueue(packet)
                             case .telemetry(let snapshot):
                                 DispatchQueue.main.async { [weak self] in
                                     MainActor.assumeIsolated {
@@ -545,6 +569,7 @@ final class ViewerState: ObservableObject {
 
     func stopPipeReader() {
         stopFlag.set()
+        audioPlayer.stop()
         inputWriter?.close()
     }
 

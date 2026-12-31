@@ -37,7 +37,7 @@ final class QuickmoteAppDelegate: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        store.refreshAll(silent: true)
+        store.refreshAll(silent: true, skipIfBusy: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

@@ -306,6 +306,19 @@ public enum CatalogNoticeFormatter {
         let trimmed = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
+        if lower.contains("linux app exited during startup") {
+            return strings.catalogAppExitedNotice
+        }
+        if lower.contains("linux app executable could not be found") {
+            return strings.catalogAppExecutableMissingNotice
+        }
+        if lower.contains("isolated linux app session") {
+            return strings.catalogIsolationFailedNotice
+        }
+        if lower.contains("locate the macos app window") {
+            return strings.catalogWindowMissingNotice
+        }
+
         if lower.contains("unauthorized")
             || lower.contains("permission")
             || lower.contains("denied")
@@ -765,6 +778,205 @@ public enum HostCapabilityNotice: Equatable, Sendable {
     }
 }
 
+/// Semantic color tint palette for remote application badges in the Apps catalog and Workspaces.
+public enum AppBadgeTint: String, CaseIterable, Equatable, Hashable, Sendable {
+    case blue
+    case indigo
+    case slate
+    case teal
+    case orange
+    case purple
+    case green
+    case coral
+}
+
+/// Visual badge metadata resolved purely from a remote application's display name and identifier.
+public struct AppBadgeStyle: Equatable, Hashable, Sendable {
+    /// SF Symbol name when matched to a recognizable application category; `nil` for monogram badges.
+    public let symbolName: String?
+    /// Single uppercase fallback monogram character derived from the application's name or ID.
+    public let monogram: String
+    /// Tasteful semantic tint for the rounded squircle background and glyph.
+    public let tint: AppBadgeTint
+
+    public init(symbolName: String?, monogram: String, tint: AppBadgeTint) {
+        self.symbolName = symbolName
+        self.monogram = monogram
+        self.tint = tint
+    }
+
+    /// Resolves a deterministic SF Symbol category badge (or crisp 1-letter monogram fallback)
+    /// from an app's display name and identifier.
+    public static func resolve(name: String, appId: String) -> AppBadgeStyle {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedId = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let monogram = resolveMonogram(name: trimmedName, appId: trimmedId)
+
+        let lowerName = trimmedName.lowercased()
+        let lowerId = trimmedId.lowercased()
+        let combined = "\(lowerName) \(lowerId)"
+        let tokens = tokenize(lowerName).union(tokenize(lowerId))
+
+        // 1. Web Browsers
+        if matchesAnyToken(tokens, [
+            "firefox", "zen", "chrome", "chromium", "helium", "safari", "edge", "msedge",
+            "brave", "vivaldi", "opera", "arc", "epiphany", "librewolf", "waterfox",
+            "floorp", "browser", "przegladarka", "przeglądarka", "torbrowser",
+        ]) || matchesAnyPhrase(combined, ["zen browser", "zen_browser", "zen-browser", "microsoft-edge", "google-chrome", "tor browser"]) {
+            return AppBadgeStyle(symbolName: "globe", monogram: monogram, tint: .blue)
+        }
+
+        // 2. Terminals & Shells
+        if matchesAnyToken(tokens, [
+            "terminal", "ptyxis", "kitty", "alacritty", "warp", "iterm", "iterm2",
+            "wezterm", "ghostty", "konsole", "tilix", "terminator", "foot", "kgx",
+            "tmux", "hyper", "tabby", "rio", "xterm", "urxvt", "sakura",
+        ]) || matchesAnyPhrase(combined, ["gnome-console", "gnome.console", "gnome-terminal", "gnome.terminal", "xfce4-terminal"]) {
+            return AppBadgeStyle(symbolName: "terminal", monogram: monogram, tint: .slate)
+        }
+
+        // 3. Code Editors & IDEs
+        if matchesAnyToken(tokens, [
+            "zed", "vscode", "vscodium", "codium", "xcode", "cursor", "windsurf",
+            "sublime", "neovim", "nvim", "gvim", "emacs", "intellij", "pycharm",
+            "webstorm", "clion", "goland", "rider", "rubymine", "phpstorm", "datagrip",
+            "jetbrains", "qtcreator", "kdevelop", "eclipse", "netbeans", "lapce",
+            "helix", "code", "visualstudio", "positron", "fleet",
+        ]) || matchesAnyPhrase(combined, ["vs code", "visual studio", "android studio", "sublime text"]) {
+            return AppBadgeStyle(symbolName: "chevron.left.forwardslash.chevron.right", monogram: monogram, tint: .indigo)
+        }
+
+        // 4. App Stores / Package Centers
+        if matchesAnyToken(tokens, [
+            "bazaar", "appcenter", "appstore", "flathub", "discover", "store", "sklep",
+        ]) || matchesAnyPhrase(combined, [
+            "app center", "app store", "software center", "gnome-software", "gnome.software",
+            "snap-store", "snap store", "centrum aplikacji", "discover",
+        ]) {
+            return AppBadgeStyle(symbolName: "bag", monogram: monogram, tint: .teal)
+        }
+
+        // 5. File Managers
+        if matchesAnyToken(tokens, [
+            "files", "nautilus", "finder", "dolphin", "thunar", "nemo", "caja",
+            "pcmanfm", "krusader", "yazi", "pliki", "ranger",
+        ]) || matchesAnyPhrase(combined, ["file manager", "menedżer plików", "menedzer plikow"]) {
+            return AppBadgeStyle(symbolName: "folder", monogram: monogram, tint: .blue)
+        }
+
+        // 6. Calculators
+        if matchesAnyToken(tokens, [
+            "calculator", "kalkulator", "kcalc", "qalculate", "speedcrunch", "galculator",
+        ]) {
+            return AppBadgeStyle(symbolName: "plus.forwardslash.minus", monogram: monogram, tint: .orange)
+        }
+
+        // 7. Clocks & Timers
+        if matchesAnyToken(tokens, [
+            "clock", "clocks", "zegar", "zegary", "kclock", "pomodoro", "timer",
+        ]) {
+            return AppBadgeStyle(symbolName: "clock", monogram: monogram, tint: .orange)
+        }
+
+        // 8. Messaging, Chat & AI Assistants
+        if matchesAnyToken(tokens, [
+            "slack", "slackmacgap", "discord", "messages", "wiadomosci", "wiadomości",
+            "claude", "telegram", "signal", "whatsapp", "element", "teams", "chatgpt",
+            "messenger", "thunderbird", "mail", "poczta", "geary", "evolution", "zulip",
+        ]) {
+            return AppBadgeStyle(symbolName: "message", monogram: monogram, tint: .purple)
+        }
+
+        // 9. Notes, Text Editors & Documents
+        if matchesAnyToken(tokens, [
+            "notes", "notatki", "textedit", "gedit", "kate", "kwrite", "obsidian",
+            "notion", "logseq", "typora", "joplin", "simplenote", "bear", "writer",
+            "libreoffice", "pages", "apostrophe", "marktext", "text", "markdown",
+            "texteditor",
+        ]) || matchesAnyPhrase(combined, ["text editor", "text-editor", "edytor tekstu", "gnome.texteditor"]) {
+            return AppBadgeStyle(symbolName: "doc.text", monogram: monogram, tint: .green)
+        }
+
+        // 10. Disk Utilities & System Monitors
+        if matchesAnyToken(tokens, [
+            "disk", "disks", "diskutility", "dyski", "dysk", "dyskowe", "baobab", "gparted",
+            "monitor", "systemmonitor", "missioncenter", "htop", "btop", "ksysguard",
+        ]) || matchesAnyPhrase(combined, [
+            "system monitor", "system-monitor", "activity monitor", "monitor systemu",
+            "mission center", "disk usage", "analizator dysku",
+        ]) {
+            return AppBadgeStyle(symbolName: "chart.pie", monogram: monogram, tint: .teal)
+        }
+
+        // 11. Settings, Preferences & Network
+        if matchesAnyToken(tokens, [
+            "settings", "ustawienia", "preferencje", "preferences", "systempreferences",
+            "network", "siec", "sieć", "tweaks", "dconf", "blueman", "bluetooth",
+            "pavucontrol", "printer", "printers", "controlcenter",
+        ]) || matchesAnyPhrase(combined, [
+            "control-center", "control center", "system settings", "nm-connection-editor",
+        ]) {
+            return AppBadgeStyle(symbolName: "gearshape", monogram: monogram, tint: .slate)
+        }
+
+        // Fallback: crisp 1-letter monogram with deterministic tint
+        let fallbackPalette: [AppBadgeTint] = [.blue, .indigo, .teal, .green, .orange, .purple, .coral]
+        let hash = fnv1a64("\(lowerName)|\(lowerId)")
+        let tint = fallbackPalette[Int(hash % UInt64(fallbackPalette.count))]
+        return AppBadgeStyle(symbolName: nil, monogram: monogram, tint: tint)
+    }
+
+    private static func resolveMonogram(name: String, appId: String) -> String {
+        for source in [name, appId] {
+            if let char = source.first(where: { $0.isLetter || $0.isNumber }) {
+                return String(char).uppercased()
+            }
+        }
+        return "A"
+    }
+
+    private static func tokenize(_ value: String) -> Set<String> {
+        var result: Set<String> = []
+        var current = ""
+        for scalar in value.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                result.insert(current)
+                current = ""
+            }
+        }
+        if !current.isEmpty {
+            result.insert(current)
+        }
+        return result
+    }
+
+    private static func matchesAnyToken(_ tokens: Set<String>, _ candidates: [String]) -> Bool {
+        for candidate in candidates where tokens.contains(candidate) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesAnyPhrase(_ text: String, _ phrases: [String]) -> Bool {
+        for phrase in phrases where text.contains(phrase) {
+            return true
+        }
+        return false
+    }
+
+    /// Deterministic 64-bit FNV-1a hash so fallback tints stay stable across runs.
+    private static func fnv1a64(_ text: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return hash
+    }
+}
+
 /// Single remote target inside a saved multi-app workspace.
 public struct WorkspaceTarget: Codable, Equatable, Identifiable, Hashable, Sendable {
     public let id: String
@@ -772,19 +984,54 @@ public struct WorkspaceTarget: Codable, Equatable, Identifiable, Hashable, Senda
     public let appId: String
     public let displayName: String
     public let mode: String
+    public let hostName: String?
 
     public init(
         id: String = UUID().uuidString,
         hostDeviceId: String,
         appId: String,
         displayName: String,
-        mode: String = "app"
+        mode: String = "app",
+        hostName: String? = nil
     ) {
         self.id = id
         self.hostDeviceId = hostDeviceId
         self.appId = appId
         self.displayName = displayName
         self.mode = mode
+        self.hostName = hostName
+    }
+
+    /// Creates a `WorkspaceTarget` from a catalog entry using a deterministic target identity.
+    public init(entry: CatalogAppEntry) {
+        self.init(
+            id: WorkspaceEngine.targetKey(hostDeviceId: entry.hostDeviceId, appId: entry.appId),
+            hostDeviceId: entry.hostDeviceId,
+            appId: entry.appId,
+            displayName: entry.name,
+            mode: "app",
+            hostName: entry.hostName.isEmpty ? nil : entry.hostName
+        )
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case hostDeviceId
+        case appId
+        case displayName
+        case mode
+        case hostName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        hostDeviceId = try container.decode(String.self, forKey: .hostDeviceId)
+        appId = try container.decode(String.self, forKey: .appId)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        id = try container.decodeIfPresent(String.self, forKey: .id)
+            ?? WorkspaceEngine.targetKey(hostDeviceId: hostDeviceId, appId: appId)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "app"
+        hostName = try container.decodeIfPresent(String.self, forKey: .hostName)
     }
 }
 
@@ -813,6 +1060,177 @@ public struct WorkspaceSummary: Codable, Equatable, Identifiable, Sendable {
         case name
         case targets
         case suppressIncompleteWarning = "suppress_incomplete_warning"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        workspaceId = try container.decode(String.self, forKey: .workspaceId)
+        name = try container.decode(String.self, forKey: .name)
+        targets = try container.decodeIfPresent([WorkspaceTarget].self, forKey: .targets) ?? []
+        suppressIncompleteWarning = try container.decodeIfPresent(Bool.self, forKey: .suppressIncompleteWarning) ?? false
+    }
+}
+
+/// Live availability status of a single `WorkspaceTarget` against discovered devices and catalog entries.
+public enum WorkspaceTargetAvailability: Equatable, Sendable {
+    case available(CatalogAppEntry)
+    case hostOffline
+    case unavailable
+
+    public var isAvailable: Bool {
+        if case .available = self { return true }
+        return false
+    }
+
+    public var catalogEntry: CatalogAppEntry? {
+        if case .available(let entry) = self { return entry }
+        return nil
+    }
+}
+
+/// Pure, testable workspace CRUD, membership, and availability logic.
+public enum WorkspaceEngine {
+    public static func targetKey(hostDeviceId: String, appId: String) -> String {
+        "\(hostDeviceId)::\(appId)"
+    }
+
+    public static func contains(appId: String, hostDeviceId: String, in workspace: WorkspaceSummary) -> Bool {
+        workspace.targets.contains { $0.hostDeviceId == hostDeviceId && $0.appId == appId }
+    }
+
+    public static func workspaces(containing entry: CatalogAppEntry, in workspaces: [WorkspaceSummary]) -> [WorkspaceSummary] {
+        workspaces.filter { contains(appId: entry.appId, hostDeviceId: entry.hostDeviceId, in: $0) }
+    }
+
+    public static func deduplicatedTargets(_ targets: [WorkspaceTarget]) -> [WorkspaceTarget] {
+        var seen: Set<String> = []
+        var result: [WorkspaceTarget] = []
+        result.reserveCapacity(targets.count)
+        for target in targets {
+            let key = targetKey(hostDeviceId: target.hostDeviceId, appId: target.appId)
+            if seen.insert(key).inserted {
+                result.append(target)
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    public static func createWorkspace(
+        name: String,
+        targets: [WorkspaceTarget],
+        workspaceId: String = UUID().uuidString,
+        in workspaces: inout [WorkspaceSummary]
+    ) -> WorkspaceSummary? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uniqueTargets = deduplicatedTargets(targets)
+        guard !trimmed.isEmpty, !uniqueTargets.isEmpty else { return nil }
+        let created = WorkspaceSummary(workspaceId: workspaceId, name: trimmed, targets: uniqueTargets)
+        workspaces.append(created)
+        return created
+    }
+
+    @discardableResult
+    public static func updateWorkspace(
+        id: String,
+        name: String,
+        targets: [WorkspaceTarget],
+        in workspaces: inout [WorkspaceSummary]
+    ) -> WorkspaceSummary? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uniqueTargets = deduplicatedTargets(targets)
+        guard !trimmed.isEmpty, !uniqueTargets.isEmpty else { return nil }
+        guard let idx = workspaces.firstIndex(where: { $0.workspaceId == id }) else { return nil }
+        workspaces[idx].name = trimmed
+        workspaces[idx].targets = uniqueTargets
+        return workspaces[idx]
+    }
+
+    @discardableResult
+    public static func deleteWorkspace(id: String, in workspaces: inout [WorkspaceSummary]) -> Bool {
+        let before = workspaces.count
+        workspaces.removeAll { $0.workspaceId == id }
+        return workspaces.count != before
+    }
+
+    /// Toggles membership of `entry` inside the workspace matching `workspaceId`.
+    /// Returns `true` if the app is now a member, `false` if removed (or workspace not found).
+    @discardableResult
+    public static func toggleApp(
+        _ entry: CatalogAppEntry,
+        inWorkspaceId workspaceId: String,
+        workspaces: inout [WorkspaceSummary]
+    ) -> Bool {
+        guard let idx = workspaces.firstIndex(where: { $0.workspaceId == workspaceId }) else {
+            return false
+        }
+        if let targetIdx = workspaces[idx].targets.firstIndex(where: {
+            $0.hostDeviceId == entry.hostDeviceId && $0.appId == entry.appId
+        }) {
+            workspaces[idx].targets.remove(at: targetIdx)
+            return false
+        } else {
+            workspaces[idx].targets.append(WorkspaceTarget(entry: entry))
+            return true
+        }
+    }
+
+    public static func targetAvailability(
+        _ target: WorkspaceTarget,
+        devices: [DeviceEntry],
+        catalogApps: [CatalogAppEntry]
+    ) -> WorkspaceTargetAvailability {
+        let device = devices.first(where: { $0.deviceId == target.hostDeviceId })
+        if let device, !device.online {
+            return .hostOffline
+        }
+        if let entry = catalogApps.first(where: {
+            $0.hostDeviceId == target.hostDeviceId && $0.appId == target.appId && $0.isAccessible
+        }) {
+            return .available(entry)
+        }
+        return .unavailable
+    }
+
+    public static func evaluateTargets(
+        of workspace: WorkspaceSummary,
+        devices: [DeviceEntry],
+        catalogApps: [CatalogAppEntry]
+    ) -> [(target: WorkspaceTarget, availability: WorkspaceTargetAvailability)] {
+        workspace.targets.map { target in
+            (target: target, availability: targetAvailability(target, devices: devices, catalogApps: catalogApps))
+        }
+    }
+
+    public static func hasUnavailableTargets(
+        in workspace: WorkspaceSummary,
+        devices: [DeviceEntry],
+        catalogApps: [CatalogAppEntry]
+    ) -> Bool {
+        workspace.targets.contains {
+            !targetAvailability($0, devices: devices, catalogApps: catalogApps).isAvailable
+        }
+    }
+
+    public static func resolvedHostName(
+        for target: WorkspaceTarget,
+        devices: [DeviceEntry],
+        catalogApps: [CatalogAppEntry]
+    ) -> String {
+        if let device = devices.first(where: { $0.deviceId == target.hostDeviceId }),
+           !device.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return device.name
+        }
+        if let entry = catalogApps.first(where: { $0.hostDeviceId == target.hostDeviceId }),
+           !entry.hostName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return entry.hostName
+        }
+        if let stored = target.hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty {
+            return stored
+        }
+        return target.hostDeviceId
     }
 }
 

@@ -89,6 +89,24 @@ struct SettingsView: View {
                         )
                     }
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(s.appInputModeLabel)
+                            Spacer()
+                            DesktopDropdown(
+                                title: s.appInputModeLabel,
+                                selection: $store.settings.appInputMode,
+                                options: [
+                                    (.background, s.appInputBackground),
+                                    (.foreground, s.appInputForeground),
+                                ]
+                            )
+                        }
+                        Text(s.appInputModeHelp)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
                     HStack {
                         Text(s.qualityProfileLabel)
                         Spacer()

@@ -160,6 +160,10 @@ public struct AppStrings: Equatable, Sendable {
     public let cursorModeLabel: String
     public let cursorLocal: String
     public let cursorEmbedded: String
+    public let appInputModeLabel: String
+    public let appInputBackground: String
+    public let appInputForeground: String
+    public let appInputModeHelp: String
     public let qualityProfileLabel: String
     public let qualityProfileAuto: String
     public let qualityProfileCoding: String
@@ -216,7 +220,11 @@ public struct AppStrings: Equatable, Sendable {
     public let catalogPin: String
     public let catalogUnpin: String
     public let catalogHide: String
+    public let catalogUnhide: String
+    public let catalogShowHidden: String
+    public let catalogHiddenBadge: String
     public let catalogLaunch: String
+    public let catalogMoreActions: String
     public let catalogEmptyTitle: String
     public let catalogEmptySubtitle: String
     public let catalogChooseAppPrompt: String
@@ -225,11 +233,33 @@ public struct AppStrings: Equatable, Sendable {
     public let catalogPermissionDeniedNotice: String
     public let catalogOlderPeerNotice: String
     public let catalogUnreachableNotice: String
+    public let catalogIsolationFailedNotice: String
+    public let catalogAppExitedNotice: String
+    public let catalogAppExecutableMissingNotice: String
+    public let catalogWindowMissingNotice: String
     public let workspacesEmptyTitle: String
     public let workspacesEmptySubtitle: String
     public let workspaceLaunchAll: String
     public let workspaceTargetsCount: String
     public let workspaceIncompleteWarning: String
+    public let workspaceCreate: String
+    public let workspaceCreateTitle: String
+    public let workspaceEdit: String
+    public let workspaceEditTitle: String
+    public let workspaceDelete: String
+    public let workspaceDeleteConfirmTitle: String
+    public let workspaceDeleteConfirmMessage: String
+    public let workspaceNameLabel: String
+    public let workspaceNamePlaceholder: String
+    public let workspaceSelectAppsLabel: String
+    public let workspaceSelectedCount: String
+    public let workspaceAddTo: String
+    public let workspaceNewWithApp: String
+    public let workspaceNoAppsToAdd: String
+    public let workspaceHostOfflineBadge: String
+    public let workspaceTargetUnavailableBadge: String
+    public let workspaceSave: String
+    public let workspaceCancel: String
     public let presetMyDevicesTitle: String
     public let presetMyDevicesDesc: String
     public let presetDesktopOnlyTitle: String
@@ -411,6 +441,10 @@ public struct AppStrings: Equatable, Sendable {
         cursorModeLabel: "Cursor Rendering",
         cursorLocal: "Local (0 ms client cursor)",
         cursorEmbedded: "Embedded in video stream",
+        appInputModeLabel: "Seamless App Control",
+        appInputBackground: "Background (keep Mac cursor free)",
+        appInputForeground: "Full control (hover & focus, moves Mac cursor)",
+        appInputModeHelp: "Background keeps your Mac cursor free while sending clicks, scroll, and typing to the app. Full control enables hover and menus by moving the Mac cursor.",
         qualityProfileLabel: "Quality Profile",
         qualityProfileAuto: "Auto (Recommended)",
         qualityProfileCoding: "Coding (Sharp text)",
@@ -463,7 +497,11 @@ public struct AppStrings: Equatable, Sendable {
         catalogPin: "Pin",
         catalogUnpin: "Unpin",
         catalogHide: "Hide",
+        catalogUnhide: "Show again",
+        catalogShowHidden: "Show hidden",
+        catalogHiddenBadge: "Hidden",
         catalogLaunch: "Open",
+        catalogMoreActions: "App actions",
         catalogEmptyTitle: "No remote apps yet",
         catalogEmptySubtitle: "Connect a paired computer with Seamless Apps enabled, or pick an app to pin here for one-click launch.",
         catalogChooseAppPrompt: "Browse all apps",
@@ -472,11 +510,33 @@ public struct AppStrings: Equatable, Sendable {
         catalogPermissionDeniedNotice: "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
         catalogOlderPeerNotice: "This host is running an older Quickmote version that does not support Seamless Apps yet. Remote Desktop still works; update Quickmote on the host to browse apps.",
         catalogUnreachableNotice: "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
+        catalogIsolationFailedNotice: "Could not start a separate app session. Check Xvfb, Weston and D-Bus on the Linux host. The desktop was not shared.",
+        catalogAppExitedNotice: "The application closed before opening a window in the separate session. Some Snap, single-instance, or system apps cannot run isolated. The desktop was not shared.",
+        catalogAppExecutableMissingNotice: "The application executable was not found on the Linux host. Refresh the app list or reinstall the app. The desktop was not shared.",
+        catalogWindowMissingNotice: "Could not find the app window on the Mac. Check Screen Recording permission. The desktop was not shared.",
         workspacesEmptyTitle: "No saved workspaces",
         workspacesEmptySubtitle: "Group frequently used remote apps across your computers to launch them together.",
         workspaceLaunchAll: "Open Workspace",
         workspaceTargetsCount: "targets",
         workspaceIncompleteWarning: "Some targets in this workspace are currently offline or unavailable.",
+        workspaceCreate: "New Workspace",
+        workspaceCreateTitle: "Create Workspace",
+        workspaceEdit: "Edit",
+        workspaceEditTitle: "Edit Workspace",
+        workspaceDelete: "Delete",
+        workspaceDeleteConfirmTitle: "Delete workspace?",
+        workspaceDeleteConfirmMessage: "This saved workspace will be removed. Your remote apps will not be affected.",
+        workspaceNameLabel: "Workspace Name",
+        workspaceNamePlaceholder: "e.g. Coding, Design, Review",
+        workspaceSelectAppsLabel: "Applications",
+        workspaceSelectedCount: "selected",
+        workspaceAddTo: "Add to Workspace",
+        workspaceNewWithApp: "New Workspace with this app…",
+        workspaceNoAppsToAdd: "No remote apps available yet. Connect an online paired host with Seamless Apps enabled.",
+        workspaceHostOfflineBadge: "Host offline",
+        workspaceTargetUnavailableBadge: "Unavailable",
+        workspaceSave: "Save Workspace",
+        workspaceCancel: "Cancel",
         presetMyDevicesTitle: "My Devices",
         presetMyDevicesDesc: "Full Desktop, Seamless Apps, input control, and clipboard sync across your own computers.",
         presetDesktopOnlyTitle: "Desktop Only",
@@ -652,6 +712,10 @@ public struct AppStrings: Equatable, Sendable {
         cursorModeLabel: "Renderowanie kursora",
         cursorLocal: "Lokalny (kursor klienta 0 ms)",
         cursorEmbedded: "Osadzony w strumieniu wideo",
+        appInputModeLabel: "Sterowanie aplikacją (Apps)",
+        appInputBackground: "W tle (nie przejmuj kursora Maca)",
+        appInputForeground: "Pełne sterowanie (hover i focus, rusza kursorem Maca)",
+        appInputModeHelp: "Tryb w tle zostawia kursor Maca wolny i wysyła kliknięcia, scroll oraz pisanie do okna. Pełne sterowanie włącza hover i menu kosztem przesuwania kursora Maca.",
         qualityProfileLabel: "Profil jakości",
         qualityProfileAuto: "Automatyczny (zalecany)",
         qualityProfileCoding: "Kodowanie (ostry tekst)",
@@ -704,7 +768,11 @@ public struct AppStrings: Equatable, Sendable {
         catalogPin: "Przypnij",
         catalogUnpin: "Odepnij",
         catalogHide: "Ukryj",
+        catalogUnhide: "Pokaż ponownie",
+        catalogShowHidden: "Pokaż ukryte",
+        catalogHiddenBadge: "Ukryta",
         catalogLaunch: "Otwórz",
+        catalogMoreActions: "Opcje aplikacji",
         catalogEmptyTitle: "Brak zdalnych aplikacji",
         catalogEmptySubtitle: "Połącz sparowany komputer z włączonymi Zdalnymi Aplikacjami lub przypnij aplikacje do szybkiego uruchamiania.",
         catalogChooseAppPrompt: "Przeglądaj wszystkie aplikacje",
@@ -713,11 +781,33 @@ public struct AppStrings: Equatable, Sendable {
         catalogPermissionDeniedNotice: "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
         catalogOlderPeerNotice: "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
         catalogUnreachableNotice: "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
+        catalogIsolationFailedNotice: "Nie udało się uruchomić osobnej sesji aplikacji. Sprawdź Xvfb, Weston i D-Bus na komputerze z Linuksem. Pulpit nie został udostępniony.",
+        catalogAppExitedNotice: "Aplikacja zamknęła się przed otwarciem okna w osobnej sesji. Część aplikacji systemowych, Snap lub jednokopiowych nie obsługuje izolacji. Pulpit nie został udostępniony.",
+        catalogAppExecutableMissingNotice: "Nie znaleziono pliku wykonywalnego aplikacji na komputerze z Linuksem. Odśwież listę aplikacji lub zainstaluj aplikację ponownie. Pulpit nie został udostępniony.",
+        catalogWindowMissingNotice: "Nie znaleziono okna aplikacji na Macu. Sprawdź uprawnienia do nagrywania ekranu. Pulpit nie został udostępniony.",
         workspacesEmptyTitle: "Brak zapisanych przestrzeni",
         workspacesEmptySubtitle: "Grupuj często używane zdalne aplikacje z różnych komputerów, aby uruchamiać je razem.",
         workspaceLaunchAll: "Otwórz przestrzeń",
         workspaceTargetsCount: "elementów",
         workspaceIncompleteWarning: "Część celów w tej przestrzeni jest obecnie offline lub niedostępna.",
+        workspaceCreate: "Nowa przestrzeń",
+        workspaceCreateTitle: "Utwórz przestrzeń",
+        workspaceEdit: "Edytuj",
+        workspaceEditTitle: "Edytuj przestrzeń",
+        workspaceDelete: "Usuń",
+        workspaceDeleteConfirmTitle: "Usunąć przestrzeń?",
+        workspaceDeleteConfirmMessage: "Zapisana przestrzeń zostanie usunięta. Zdalne aplikacje nie zostaną zmienione.",
+        workspaceNameLabel: "Nazwa przestrzeni",
+        workspaceNamePlaceholder: "np. Programowanie, Projekt, Przegląd",
+        workspaceSelectAppsLabel: "Aplikacje",
+        workspaceSelectedCount: "wybrano",
+        workspaceAddTo: "Dodaj do przestrzeni",
+        workspaceNewWithApp: "Nowa przestrzeń z tą aplikacją…",
+        workspaceNoAppsToAdd: "Brak dostępnych zdalnych aplikacji. Połącz sparowany komputer online z włączonymi Zdalnymi Aplikacjami.",
+        workspaceHostOfflineBadge: "Komputer offline",
+        workspaceTargetUnavailableBadge: "Niedostępna",
+        workspaceSave: "Zapisz przestrzeń",
+        workspaceCancel: "Anuluj",
         presetMyDevicesTitle: "Moje urządzenia",
         presetMyDevicesDesc: "Pełny pulpit, Zdalne Aplikacje, sterowanie wejściem i synchronizacja schowka na własnych komputerach.",
         presetDesktopOnlyTitle: "Tylko pulpit",

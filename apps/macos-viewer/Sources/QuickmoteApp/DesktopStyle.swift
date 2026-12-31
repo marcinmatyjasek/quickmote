@@ -103,14 +103,22 @@ struct DesktopDropdown<SelectionValue: Hashable>: View {
     }
 
     var body: some View {
+        // Use explicit Menu buttons instead of an inline Picker: when an ancestor sets
+        // `.toggleStyle(.switch)` (as SettingsView does), SwiftUI renders inline Pickers
+        // inside a Menu as empty separators on newer macOS releases.
         Menu {
-            Picker(title, selection: $selection) {
-                ForEach(options.indices, id: \.self) { index in
-                    Text(options[index].label).tag(options[index].value)
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                Button {
+                    selection = option.value
+                } label: {
+                    if selection == option.value {
+                        Label(option.label, systemImage: "checkmark")
+                    } else {
+                        Text(option.label)
+                    }
                 }
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
         } label: {
             HStack(spacing: 8) {
                 Text(selectedLabel)

@@ -235,6 +235,7 @@ public enum CliCommandBuilder {
     public static func hostServe(
         bindAddress: String,
         cursorMode: CursorMode,
+        appInputMode: AppInputMode = .background,
         fps: UInt32 = 60,
         allowLoopback: Bool = false,
         configDir: String? = nil,
@@ -253,6 +254,7 @@ public enum CliCommandBuilder {
             "--input", "macos",
             "--encoder", "videotoolbox",
             "--cursor", cursorMode.rawValue,
+            "--app-input-mode", appInputMode.rawValue,
             "--fps", String(fps),
         ]
         if let width, let height, width > 0, height > 0 {
@@ -515,11 +517,13 @@ public struct ClientNegotiatedEvent: Equatable, Sendable {
     public let inputEnabled: Bool
     public let touchpadPassthrough: Bool
     public let clientCursorEnabled: Bool
+    public let appResizeEnabled: Bool
 
-    public init(inputEnabled: Bool, touchpadPassthrough: Bool, clientCursorEnabled: Bool) {
+    public init(inputEnabled: Bool, touchpadPassthrough: Bool, clientCursorEnabled: Bool, appResizeEnabled: Bool = false) {
         self.inputEnabled = inputEnabled
         self.touchpadPassthrough = touchpadPassthrough
         self.clientCursorEnabled = clientCursorEnabled
+        self.appResizeEnabled = appResizeEnabled
     }
 }
 
@@ -561,7 +565,8 @@ public enum ClientEventParser {
         return ClientNegotiatedEvent(
             inputEnabled: inputEnabled,
             touchpadPassthrough: touchpadPassthrough,
-            clientCursorEnabled: clientCursorEnabled
+            clientCursorEnabled: clientCursorEnabled,
+            appResizeEnabled: parts.contains("app_resize=true")
         )
     }
 

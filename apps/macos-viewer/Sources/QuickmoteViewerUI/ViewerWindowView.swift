@@ -54,7 +54,7 @@ struct ViewerWindowView: View {
                 reconnectOverlay(strings: strings)
             }
         }
-        .frame(minWidth: 640, minHeight: 360)
+        .frame(minWidth: state.isAppWindow ? 360 : 640, minHeight: state.isAppWindow ? 180 : 360)
         .overlay(alignment: .bottom) {
             if state.gameModeEnabled && state.inputEnabled && state.inputCaptureActive && !state.reconnectState.isDimmed {
                 Text(strings.gameModeEscapeHint)
@@ -370,10 +370,10 @@ private struct DiagnosticsHudCard: View {
 
     private var formattedResolutionAndFps: String {
         let resText: String
-        if let w = telemetry?.width, let h = telemetry?.height, w > 0, h > 0 {
-            resText = "\(w)x\(h)"
-        } else if let res = resolution {
+        if let res = resolution {
             resText = "\(res.width)x\(res.height)"
+        } else if let w = telemetry?.width, let h = telemetry?.height, w > 0, h > 0 {
+            resText = "\(w)x\(h)"
         } else {
             resText = "—"
         }

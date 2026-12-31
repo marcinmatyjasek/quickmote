@@ -112,8 +112,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var displayId: UInt32?
     public var windowId: UInt32?
     public var findWindow: String?
+    public var excludeWindowIds: Set<UInt32>
     public var frames: UInt64
     public var hideCursor: Bool
+    public var captureAudio: Bool
     public var encode: Bool
     public var codec: MacCaptureVideoCodec
     public var bitrateKbps: UInt32
@@ -132,8 +134,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         displayId: UInt32? = nil,
         windowId: UInt32? = nil,
         findWindow: String? = nil,
+        excludeWindowIds: Set<UInt32> = [],
         frames: UInt64 = 0,
         hideCursor: Bool = false,
+        captureAudio: Bool = false,
         encode: Bool = false,
         codec: MacCaptureVideoCodec = .hevc,
         bitrateKbps: UInt32 = 15_000,
@@ -151,8 +155,10 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.displayId = displayId
         self.windowId = windowId
         self.findWindow = findWindow
+        self.excludeWindowIds = excludeWindowIds
         self.frames = frames
         self.hideCursor = hideCursor
+        self.captureAudio = captureAudio
         self.encode = encode
         self.codec = codec
         self.bitrateKbps = bitrateKbps
@@ -174,9 +180,11 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --pixel-format <nv12|bgra8>   Output pixel layout for raw QMMC mode (default: nv12)
       --display-id <u32>            CGDirectDisplayID to capture (default: primary display)
       --window-id <u32>             CGWindowID for single-window Seamless Apps capture (macOS 14.2+)
-      --find-window <query>         Locate an on-screen app window by bundle ID or app name (JSON)
+      --find-window <query>         Locate an app window by bundle ID or app name (JSON)
+      --exclude-window-id <u32,...> Exclude specific CGWindowID(s) during --find-window queries
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
+      --audio                       Capture host audio via ScreenCaptureKit and stream Opus QMEA packets
       --encode                      Encode directly with VideoToolbox and stream QMEH packets
       --codec <auto|hevc|h264>      Video codec for --encode mode (default: hevc)
       --bitrate-kbps <u32>          Target bitrate in kbps for --encode mode (default: 15000)
@@ -274,6 +282,20 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                 }
                 options.findWindow = trimmed
 
+            case "--exclude-window-id":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                let parts = raw.split(separator: ",", omittingEmptySubsequences: false)
+                guard !parts.isEmpty else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                for part in parts {
+                    let piece = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard let parsed = UInt32(piece), parsed > 0 else {
+                        throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                    }
+                    options.excludeWindowIds.insert(parsed)
+                }
+
             case "--frames":
                 let raw = try requireValue(flag: flag, inline: inlineValue)
                 guard let parsed = UInt64(raw) else {
@@ -293,6 +315,12 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.unknownOption(token)
                 }
                 options.hideCursor = true
+
+            case "--audio":
+                guard inlineValue == nil else {
+                    throw MacCaptureCliParseError.unknownOption(token)
+                }
+                options.captureAudio = true
 
             case "--encode":
                 guard inlineValue == nil else {
