@@ -1382,6 +1382,7 @@ pub async fn run_host_stream_with_input(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_host_stream_with_input_codec(
     mut session: HostVideoSession,
     mut source: Box<dyn FrameSource + Send>,
@@ -3717,7 +3718,9 @@ async fn run_client_stream_inner(
         .is_some();
     let app_close_requested = if let Some(ref bridge) = input_bridge {
         if recv_error.is_none() && !consumer_hit_limit.load(Ordering::Acquire) && !host_ended {
-            bridge.wait_for_close_drain(Duration::from_millis(250)).await
+            bridge
+                .wait_for_close_drain(Duration::from_millis(250))
+                .await
         } else {
             false
         }
@@ -3729,8 +3732,8 @@ async fn run_client_stream_inner(
             .send_apps_envelope(vec![crate::apps_cli::close_app_request()])
             .await;
         let _ = session.send_session_end("app window closed").await;
-        let _ = tokio::time::timeout(Duration::from_millis(250), session.connection().closed())
-            .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(250), session.connection().closed()).await;
     }
     if let Some(ref bridge) = input_bridge {
         bridge.signal_stop();
@@ -6015,7 +6018,7 @@ fn prepare_app_stream(
     };
     // Fail-safe to `true` when app state cannot be queried so pre-existing user apps are never closed.
     let was_running_before_launch =
-        check_macos_app_state(query, None).map_or(true, |state| state.running);
+        check_macos_app_state(query, None).is_none_or(|state| state.running);
     let had_usable_preexisting =
         find_macos_app_window(query, None).is_some_and(|win| win.on_screen || win.has_title);
 

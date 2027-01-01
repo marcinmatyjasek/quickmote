@@ -2101,17 +2101,15 @@ mod tests {
 
     #[test]
     fn parse_macos_check_app_and_terminate_json_handles_all_cases() {
-        let running = parse_macos_check_app_json(
-            r#"{"pids":[4242,4243],"running":true,"window_count":2}"#,
-        )
-        .expect("parse running app state");
+        let running =
+            parse_macos_check_app_json(r#"{"pids":[4242,4243],"running":true,"window_count":2}"#)
+                .expect("parse running app state");
         assert!(running.running);
         assert_eq!(running.pids, vec![4242, 4243]);
         assert_eq!(running.window_count, 2);
 
-        let stopped =
-            parse_macos_check_app_json(r#"{"pids":[],"running":false,"window_count":0}"#)
-                .expect("parse stopped app state");
+        let stopped = parse_macos_check_app_json(r#"{"pids":[],"running":false,"window_count":0}"#)
+            .expect("parse stopped app state");
         assert!(!stopped.running);
         assert!(stopped.pids.is_empty());
         assert_eq!(stopped.window_count, 0);
