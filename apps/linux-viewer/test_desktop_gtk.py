@@ -674,14 +674,14 @@ exec sleep 30
             True, True, True, "direct", "control", True, False,
         )
         lin_dev = desktop.DeviceEntry(
-            "lin-1", "workstation-linux", "192.0.2.20:4433",
+            "lin-1", "linux-box", "192.0.2.20:4433",
             True, False, True, "direct", "control", True, False,
         )
         ui._devices = [mac_dev, lin_dev]
         ui._catalog_apps = [
-            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "lin-1", "workstation-linux", "linux", running=True),
-            CatalogAppEntry("dev.zed.Zed", "Zed", "lin-1", "workstation-linux", "linux", running=True),
-            CatalogAppEntry("app.zen_browser.zen", "Zen Browser", "lin-1", "workstation-linux", "linux", running=False),
+            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "lin-1", "linux-box", "linux", running=True),
+            CatalogAppEntry("dev.zed.Zed", "Zed", "lin-1", "linux-box", "linux", running=True),
+            CatalogAppEntry("app.zen_browser.zen", "Zen Browser", "lin-1", "linux-box", "linux", running=False),
             CatalogAppEntry("com.google.antigravity", "Antigravity", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
             CatalogAppEntry("com.nvidia.geforcenow", "GeForceNOW", "mac-1", "MacBook Pro (Studio)", "macos", running=False),
             CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
@@ -692,9 +692,9 @@ exec sleep 30
             workspace_id="ws-prog",
             name="Programowanie",
             targets=(
-                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "workstation-linux", "linux"),
-                WorkspaceTarget("lin-1", "dev.zed.Zed", "Zed", "workstation-linux", "linux"),
-                WorkspaceTarget("lin-1", "app.zen_browser.zen", "Zen Browser", "workstation-linux", "linux"),
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "linux-box", "linux"),
+                WorkspaceTarget("lin-1", "dev.zed.Zed", "Zed", "linux-box", "linux"),
+                WorkspaceTarget("lin-1", "app.zen_browser.zen", "Zen Browser", "linux-box", "linux"),
             ),
         )
         ui._settings.workspaces = (ws_prog,)
@@ -757,7 +757,7 @@ exec sleep 30
                 WorkspaceTarget("mac-1", "com.google.antigravity", "Antigravity", "MacBook Pro (Studio)", "macos"),
                 WorkspaceTarget("mac-1", "com.nvidia.geforcenow", "GeForceNOW", "MacBook Pro (Studio)", "macos"),
                 WorkspaceTarget("mac-1", "com.mitchellh.ghostty", "Ghostty", "MacBook Pro (Studio)", "macos"),
-                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "workstation-linux", "linux"),
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "linux-box", "linux"),
             ),
         )
         ui._settings.workspaces = (ws_wrap,)

@@ -299,12 +299,19 @@ def _get_wrap_box_class(Gtk: Any, Gdk: Any) -> Any:
         def append(self, child: Any) -> None:
             child.set_parent(self)
 
-        def do_dispose(self) -> None:
+        def _unparent_children(self) -> None:
             child = self.get_first_child()
             while child is not None:
                 nxt = child.get_next_sibling()
                 child.unparent()
                 child = nxt
+
+        def do_unroot(self) -> None:
+            Gtk.Widget.do_unroot(self)
+            self._unparent_children()
+
+        def do_dispose(self) -> None:
+            self._unparent_children()
             super().do_dispose()
 
     _WRAP_BOX_CLS = _WrapBox
