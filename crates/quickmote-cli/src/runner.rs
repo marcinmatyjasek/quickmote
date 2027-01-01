@@ -5063,14 +5063,10 @@ pub(crate) fn should_terminate_macos_app_on_close(
         return false;
     }
     let lower = bundle_id.trim().to_ascii_lowercase();
-    if lower.is_empty()
+    !(lower.is_empty()
         || lower == "com.apple.finder"
         || lower.starts_with("io.quickmote.")
-        || lower.starts_with("dev.quickmote.")
-    {
-        return false;
-    }
-    true
+        || lower.starts_with("dev.quickmote."))
 }
 
 struct PreparedHostPipeline {
