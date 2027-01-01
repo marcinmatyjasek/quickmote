@@ -9,10 +9,10 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -613,6 +613,23 @@ pub fn run_devices_cli_with_peers(
         }
         DevicesAction::Revoke { device_id } => {
             let updated = store.revoke(device_id)?;
+            let policy_path = dir.join(crate::apps_cli::ACCESS_POLICY_FILE);
+            if policy_path.exists() {
+                if let Ok(mut policy_store) =
+                    quickmote_core::FileAccessPolicyStore::open(&policy_path)
+                {
+                    if policy_store.get_policy(device_id).is_some() {
+                        let _ = policy_store.revoke_device(device_id);
+                    }
+                }
+            }
+            let _ = crate::apps_cli::bump_policy_generation(
+                &dir,
+                quickmote_apps::admin_sync::RevocationAction::Unpair,
+                &quickmote_apps::admin_sync::RevocationScope::SingleDevice {
+                    device_id: device_id.clone(),
+                },
+            );
             Ok(render_device_mutation(
                 "revoke",
                 &updated,
@@ -1010,20 +1027,49 @@ pub(crate) fn redeem_pending_pairing_and_trust_client(
 /// Returns [`M2Error`] if the target is a revoked device, lacks `VIEW` permission, has no stored
 /// address, or is neither a paired device nor a valid `ip:port`.
 pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConnectTarget, M2Error> {
-    if let Ok(socket_addr) = config.target.parse::<SocketAddr>() {
+    resolve_connect_target_inner(
+        &config.target,
+        config.config_dir.as_deref(),
+        config.fingerprint,
+        true,
+    )
+}
+
+/// Resolves a Seamless Apps `<target>` argument against the local trust store (by device ID or
+/// name) or as a direct `ip:port` socket address, enforcing revocation and TLS fingerprint pinning
+/// without requiring the legacy Desktop `VIEW` bit (since Apps access is authorized by the host's
+/// v2 access policy).
+pub(crate) fn resolve_apps_connect_target(
+    target: &str,
+    config_dir: &Path,
+) -> Result<ResolvedConnectTarget, M2Error> {
+    resolve_connect_target_inner(target, Some(config_dir), None, false)
+}
+
+fn resolve_connect_target_inner(
+    target: &str,
+    config_dir: Option<&Path>,
+    explicit_fingerprint: Option<CertificateFingerprint>,
+    require_legacy_view: bool,
+) -> Result<ResolvedConnectTarget, M2Error> {
+    if let Ok(socket_addr) = target.parse::<SocketAddr>() {
         // Check trust store even for direct ip:port so revoked hosts are rejected and paired
         // hosts automatically enforce their pinned TLS fingerprint (no silent TOFU bypass).
-        if let Ok(dir) = resolve_effective_config_dir(config.config_dir.as_deref()) {
+        if let Ok(dir) = resolve_effective_config_dir(config_dir) {
             let trust_path = dir.join(TRUST_STORE_FILE);
             if trust_path.exists() {
                 let store = FileTrustStore::open(trust_path)?;
                 let addr_text = socket_addr.to_string();
                 if let Some(device) = store.list_all().into_iter().find(|d| {
-                    d.address
-                        .as_deref()
+                    let stored = d.address.as_deref();
+                    stored
                         .and_then(|a| parse_device_socket_addr(a).ok())
-                        .is_some_and(|parsed| parsed == socket_addr)
-                        || d.address.as_deref() == Some(addr_text.as_str())
+                        .is_some_and(|parsed| {
+                            parsed == socket_addr
+                                || (stored.is_some_and(|raw| raw.parse::<IpAddr>().is_ok())
+                                    && parsed.ip() == socket_addr.ip())
+                        })
+                        || stored == Some(addr_text.as_str())
                 }) {
                     if device.revoked {
                         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
@@ -1033,14 +1079,15 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
                             ),
                         )));
                     }
-                    if !device.permissions.contains(DevicePermissions::VIEW) {
+                    if require_legacy_view && !device.permissions.contains(DevicePermissions::VIEW)
+                    {
                         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
                             format!("paired device `{}` lacks `view` permission", device.name),
                         )));
                     }
                     let pinned =
                         CertificateFingerprint::parse_hex(&device.fingerprint.to_hex_colon())?;
-                    if let Some(explicit_fp) = config.fingerprint {
+                    if let Some(explicit_fp) = explicit_fingerprint {
                         if explicit_fp != pinned {
                             return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
                                 format!(
@@ -1060,7 +1107,7 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             }
         }
 
-        let pinned_fingerprint = config.fingerprint.ok_or_else(|| {
+        let pinned_fingerprint = explicit_fingerprint.ok_or_else(|| {
             M2Error::Mvp(quickmote_core::MvpError::Unauthorized(format!(
                 "unpaired target `{socket_addr}` requires pairing (`pair` / `devices --add`) or an explicit `--fingerprint <hex>`"
             )))
@@ -1069,26 +1116,24 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             socket_addr,
             pinned_fingerprint: Some(pinned_fingerprint),
             device_id: None,
-            display_name: config.target.clone(),
+            display_name: target.to_string(),
         });
     }
 
-    let dir = resolve_effective_config_dir(config.config_dir.as_deref())?;
+    let dir = resolve_effective_config_dir(config_dir)?;
     let trust_path = dir.join(TRUST_STORE_FILE);
     if !trust_path.exists() {
         return Err(M2Error::Cli(format!(
-            "unknown target `{}`: not a valid ip:port and no paired trust store exists",
-            config.target
+            "unknown target `{target}`: not a valid ip:port and no paired trust store exists"
         )));
     }
     let store = FileTrustStore::open(trust_path)?;
     let device = store
-        .get_by_id(&config.target)
-        .or_else(|| store.get_by_name(&config.target))
+        .get_by_id(target)
+        .or_else(|| store.get_by_name(target))
         .ok_or_else(|| {
             M2Error::Cli(format!(
-                "unknown target `{}`: not found in paired devices and not a valid ip:port",
-                config.target
+                "unknown target `{target}`: not found in paired devices and not a valid ip:port"
             ))
         })?;
 
@@ -1100,7 +1145,7 @@ pub fn resolve_connect_target(config: &ConnectCliConfig) -> Result<ResolvedConne
             ),
         )));
     }
-    if !device.permissions.contains(DevicePermissions::VIEW) {
+    if require_legacy_view && !device.permissions.contains(DevicePermissions::VIEW) {
         return Err(M2Error::Mvp(quickmote_core::MvpError::Unauthorized(
             format!("paired device `{}` lacks `view` permission", device.name),
         )));
@@ -1320,19 +1365,30 @@ pub async fn run_connect_cli(
             registered_session = true;
         }
 
-        let clipboard_task = if session.clipboard_enabled() {
+        let (viewer_clipboard, clipboard_task) = if session.clipboard_enabled() {
             match session.open_clipboard_channel().await {
                 Ok(channel) => {
-                    let client_origin_id =
+                    let origin_id =
                         u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x434C_4E54;
-                    Some(tokio::spawn(async move {
-                        run_clipboard_sync_loop(channel, client_origin_id).await;
-                    }))
+                    match config.render {
+                        #[cfg(target_os = "linux")]
+                        crate::cli::RenderSinkChoice::LinuxWindow => {
+                            // A Wayland helper can take focus on every poll. Never fall
+                            // back to polling if the private viewer pipe is unavailable.
+                            crate::viewer_clipboard::ViewerClipboard::start(channel, origin_id)
+                                .map(|(bridge, task)| (Some(bridge), Some(task)))
+                                .unwrap_or_default()
+                        }
+                        _ => (
+                            None,
+                            Some(tokio::spawn(run_clipboard_sync_loop(channel, origin_id))),
+                        ),
+                    }
                 }
-                Err(_) => None,
+                Err(_) => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let client_cli_cfg = ClientCliConfig {
@@ -1356,6 +1412,7 @@ pub async fn run_connect_cli(
             &client_cli_cfg,
             Some(&resolved.display_name),
             "connect",
+            viewer_clipboard,
             shutdown.clone(),
         )
         .await;
@@ -1626,6 +1683,102 @@ where
     }
 }
 
+const KILL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TAILSCALE_CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Runs an external command with `Stdio::null()` stdin and piped stdout/stderr, enforcing a hard
+/// wall-clock timeout. Drains stdout and stderr concurrently on dedicated reader threads so pipes
+/// can never fill and deadlock, and kills + reaps the child before returning [`std::io::ErrorKind::TimedOut`]
+/// if `timeout` elapses.
+pub(crate) fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the child in its own process group so wrapper scripts without `exec`
+        // (such as macOS `/usr/local/bin/tailscale`) cannot leave hanging grandchildren
+        // holding stdout/stderr pipes open after a timeout.
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let child_pid = child.id();
+
+    let kill_child_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        if child_pid > 1 {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{child_pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stderr_pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_sleep = Duration::from_millis(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_child_tree(&mut child);
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {}ms", timeout.as_millis()),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(20));
+            }
+            Err(err) => {
+                kill_child_tree(&mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(err);
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -1635,10 +1788,9 @@ fn is_process_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("kill");
+        cmd.args(["-0", &pid.to_string()]);
+        run_command_with_timeout(&mut cmd, KILL_PROBE_TIMEOUT).is_ok_and(|out| out.status.success())
     }
     #[cfg(not(unix))]
     {
@@ -1650,10 +1802,9 @@ fn is_process_alive(pid: u32) -> bool {
 fn signal_process_cancel(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-INT", &pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success())
+        let mut cmd = Command::new("kill");
+        cmd.args(["-INT", &pid.to_string()]);
+        run_command_with_timeout(&mut cmd, KILL_PROBE_TIMEOUT).is_ok_and(|out| out.status.success())
     }
     #[cfg(not(unix))]
     {
@@ -3284,12 +3435,16 @@ fn probe_tailscale_peers() -> Result<Vec<TailscalePeer>, &'static str> {
     };
     let mut failure = "not_installed";
     for bin in candidates {
-        let Ok(output) = Command::new(bin)
-            .env("TAILSCALE_BE_CLI", "1")
-            .args(["status", "--json"])
-            .output()
-        else {
-            continue;
+        let mut cmd = Command::new(bin);
+        cmd.env("TAILSCALE_BE_CLI", "1").args(["status", "--json"]);
+        let output = match run_command_with_timeout(&mut cmd, TAILSCALE_CLI_PROBE_TIMEOUT) {
+            Ok(output) => output,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    failure = "unavailable";
+                }
+                continue;
+            }
         };
         failure = "unavailable";
         let Ok(stdout) = String::from_utf8(output.stdout) else {
@@ -3752,4 +3907,91 @@ fn write_secure_file(target: &Path, bytes: &[u8]) -> Result<(), M2Error> {
     }
     write_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_kills_and_reaps_hanging_child() {
+        let start = Instant::now();
+        let mut sleep_cmd = Command::new("/bin/sleep");
+        sleep_cmd.arg("30");
+        let err = run_command_with_timeout(&mut sleep_cmd, Duration::from_millis(150))
+            .expect_err("hanging /bin/sleep must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "timeout returned too slowly: {:?}",
+            start.elapsed()
+        );
+
+        // Also record the exact child PID via `exec /bin/sleep 30` so we can verify it is both
+        // dead and reaped (`kill -0` returns ESRCH, not alive/zombie).
+        let pid_file =
+            std::env::temp_dir().join(format!("quickmote-timeout-test-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&pid_file);
+
+        let start_pid = Instant::now();
+        let mut tracked_cmd = Command::new("/bin/sh");
+        tracked_cmd
+            .args(["-c", "echo $$ > \"$1\"; exec /bin/sleep 30", "_"])
+            .arg(&pid_file);
+        let tracked_err = run_command_with_timeout(&mut tracked_cmd, Duration::from_millis(250))
+            .expect_err("tracked hanging sleep must time out");
+        assert_eq!(tracked_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start_pid.elapsed() < Duration::from_secs(1),
+            "tracked timeout returned too slowly: {:?}",
+            start_pid.elapsed()
+        );
+
+        let raw_pid = fs::read_to_string(&pid_file).expect("child PID file must be written");
+        let _ = fs::remove_file(&pid_file);
+        let child_pid: u32 = raw_pid.trim().parse().expect("valid child PID");
+        assert!(
+            !is_process_alive(child_pid),
+            "timed-out child PID {child_pid} must be killed and reaped"
+        );
+
+        // Verify non-exec wrapper scripts (like macOS `/usr/local/bin/tailscale`) also have
+        // their grandchildren terminated via process-group SIGKILL so pipes close immediately.
+        let grand_pid_file = std::env::temp_dir().join(format!(
+            "quickmote-timeout-grandchild-{}.pid",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&grand_pid_file);
+        let start_grand = Instant::now();
+        let mut wrapper_cmd = Command::new("/bin/sh");
+        wrapper_cmd
+            .args(["-c", "/bin/sleep 30 & echo $! > \"$1\"; wait", "_"])
+            .arg(&grand_pid_file);
+        let wrapper_err = run_command_with_timeout(&mut wrapper_cmd, Duration::from_millis(250))
+            .expect_err("wrapper with hanging grandchild must time out");
+        assert_eq!(wrapper_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start_grand.elapsed() < Duration::from_secs(1),
+            "wrapper timeout hung waiting for grandchild pipes: {:?}",
+            start_grand.elapsed()
+        );
+        let raw_grand_pid =
+            fs::read_to_string(&grand_pid_file).expect("grandchild PID file must be written");
+        let _ = fs::remove_file(&grand_pid_file);
+        let grand_pid: u32 = raw_grand_pid.trim().parse().expect("valid grandchild PID");
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            !is_process_alive(grand_pid),
+            "timed-out grandchild PID {grand_pid} must be killed via process group"
+        );
+
+        // Verify fast normal commands still capture stdout cleanly.
+        let mut ok_cmd = Command::new("/bin/echo");
+        ok_cmd.arg("quickmote-ok");
+        let out = run_command_with_timeout(&mut ok_cmd, Duration::from_secs(2))
+            .expect("echo must succeed");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "quickmote-ok");
+    }
 }

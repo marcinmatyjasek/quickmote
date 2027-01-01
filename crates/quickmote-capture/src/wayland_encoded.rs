@@ -2296,8 +2296,22 @@ pub fn build_direct_gst_pipeline_desc_for_codec(
     Ok(format!("{src} ! {pre_enc_queue} ! {middle} ! {sink}"))
 }
 
+/// A single compressed audio packet captured alongside an encoded video stream (e.g. Opus).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedAudioPacket {
+    /// Audio sample rate in Hz (e.g. `48_000`).
+    pub sample_rate_hz: u32,
+    /// Audio channel count (e.g. `2` for stereo).
+    pub channels: u8,
+    /// Compressed audio payload bytes (raw Opus packet).
+    pub payload: Vec<u8>,
+}
+
 /// Thread-safe callback that updates the active direct encoder's target bitrate (in kbps).
 pub type BitrateTrigger = Arc<dyn Fn(u32) -> Result<(), CaptureError> + Send + Sync>;
+
+/// Thread-safe callback that requests a live Seamless App viewport resize (`width`, `height`).
+pub type ResizeTrigger = Arc<dyn Fn(u32, u32) -> Result<(), CaptureError> + Send + Sync>;
 
 /// Synchronous pull-based seam for capture sources that directly output encoded H.264 Access Units.
 pub trait EncodedFrameSource: Send {
@@ -2324,6 +2338,13 @@ pub trait EncodedFrameSource: Send {
     /// Requests an immediate keyframe (IDR) from the active encoder.
     fn request_keyframe(&mut self) -> Result<(), CaptureError>;
 
+    /// Changes the private app viewport without replacing the running application.
+    fn request_resize(&mut self, _width: u32, _height: u32) -> Result<(), CaptureError> {
+        Err(CaptureError::BackendUnavailable(
+            "fixed capture size".into(),
+        ))
+    }
+
     /// Returns an optional thread-safe trigger that requests a keyframe even while another thread
     /// is blocked inside [`Self::next_encoded_frame`].
     fn keyframe_trigger(&self) -> Option<Arc<dyn Fn() -> Result<(), CaptureError> + Send + Sync>> {
@@ -2336,9 +2357,21 @@ pub trait EncodedFrameSource: Send {
         None
     }
 
+    /// Returns an optional thread-safe trigger that requests a live app window resize even while
+    /// another thread is blocked inside [`Self::next_encoded_frame`].
+    fn resize_trigger(&self) -> Option<ResizeTrigger> {
+        None
+    }
+
     /// Returns an optional thread-safe trigger that stops the underlying source and unblocks any
     /// concurrent [`Self::next_encoded_frame`] call.
     fn stop_trigger(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+
+    /// Takes an optional bounded channel receiver yielding compressed audio packets (e.g. Opus)
+    /// captured alongside this encoded video stream.
+    fn take_audio_rx(&mut self) -> Option<std::sync::mpsc::Receiver<EncodedAudioPacket>> {
         None
     }
 

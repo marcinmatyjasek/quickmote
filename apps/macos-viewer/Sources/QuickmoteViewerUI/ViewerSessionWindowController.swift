@@ -31,12 +31,22 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         state.onNextFrame = callback
     }
 
+    public static let remoteWindowIdentifierPrefix = "quickmote.remote."
+
     let state: ViewerState
+    var touchIdentityMapper: TrackpadTouchIdentityMapper {
+        state.touchIdentityMapper
+    }
     private var window: NSWindow?
+    private var registeredWindowId: ObjectIdentifier?
     private var keyMonitor: Any?
     private var titleCancellable: AnyCancellable?
     private var resolutionCancellable: AnyCancellable?
     private var lastAutoSizedResolution: (width: UInt32, height: UInt32)?
+    private var appResizeEnabled: Bool
+    private var pendingResize: Task<Void, Never>?
+    private var lastRequestedSize: NSSize?
+    private var fittingFirstFrame = false
     private var pressedModifierKeyCodes: Set<UInt16> = []
     private var swallowedShortcutKeyCodes: Set<UInt16> = []
     private var gestureTranslator = TrackpadGestureTranslator()
@@ -44,9 +54,6 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     private var swipeRecognizer = TrackpadSwipeRecognizer()
     private var lastRawSwipeNs: UInt64 = 0
     private var lastMultitouchActiveNs: UInt64 = 0
-    private var touchpadEventTap: CFMachPort?
-    private var touchpadEventTapSource: CFRunLoopSource?
-    private var touchpadTapRetryTimer: Timer?
     private var didCleanup = false
 
     /// Invoked once when the viewer window closes.
@@ -66,6 +73,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         videoReadHandle: FileHandle? = nil,
         inputWriteHandle: FileHandle? = nil
     ) {
+        appResizeEnabled = options.isAppWindow && options.enableInput && options.appResizeEnabled
         self.state = ViewerState(
             options: options,
             videoReadHandle: videoReadHandle,
@@ -76,6 +84,39 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
 
     public var isInputEnabled: Bool {
         state.inputEnabled
+    }
+
+    public var isInputCaptureActive: Bool {
+        state.inputCaptureActive
+    }
+
+    public var isKeyRemoteWindow: Bool {
+        window?.isKeyWindow == true
+    }
+
+    public func ownsWindow(_ candidate: NSWindow?) -> Bool {
+        guard let candidate, let window else { return false }
+        return candidate === window
+    }
+
+    public func beginReconnecting(reason: String) {
+        state.beginReconnecting(reason: reason)
+    }
+
+    public func markHostLocked() {
+        state.markHostLocked()
+    }
+
+    public func markRevoked() {
+        state.markRevoked()
+    }
+
+    public func markProcessExited() {
+        state.markProcessExited()
+    }
+
+    public func setExpectedWindowIdentity(_ identity: String?) {
+        state.setExpectedWindowIdentity(identity)
     }
 
     public func toggleHud() {
@@ -90,11 +131,24 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         state.toggleInputCapture()
     }
 
+    public var isAudioMuted: Bool {
+        state.audioMuted
+    }
+
+    public func toggleAudioMute() {
+        state.toggleAudioMute()
+    }
+
+    public func setAudioMuted(_ muted: Bool) {
+        state.setAudioMuted(muted)
+    }
+
     /// Updates runtime input/touchpad/cursor flags after QUIC feature negotiation completes.
     public func applyNegotiatedFeatures(
         inputEnabled: Bool,
         touchpadPassthrough: Bool,
-        showLocalCursor: Bool
+        showLocalCursor: Bool,
+        appResizeEnabled: Bool = false
     ) {
         if !inputEnabled || state.touchpadPassthroughEnabled != touchpadPassthrough {
             cancelActiveTouchpad()
@@ -105,6 +159,22 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         }
         state.touchpadPassthroughEnabled = touchpadPassthrough
         state.showLocalCursor = showLocalCursor
+        self.appResizeEnabled = state.isAppWindow && inputEnabled && appResizeEnabled
+        if self.appResizeEnabled {
+            // Negotiation can arrive after the first frame set a fixed aspect ratio.
+            window?.contentResizeIncrements = NSSize(width: 1, height: 1)
+            if let current = state.currentResolution,
+               let actual = window?.contentView?.bounds.size,
+               actual.width.rounded() != CGFloat(current.width)
+                || actual.height.rounded() != CGFloat(current.height)
+            {
+                scheduleAppResize(content: actual)
+            }
+        } else {
+            pendingResize?.cancel()
+            pendingResize = nil
+            lastRequestedSize = nil
+        }
         refreshGestureCapture()
     }
 
@@ -119,12 +189,26 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
             defer: false
         )
         window.title = state.effectiveWindowTitle
-        window.minSize = NSSize(width: 640, height: 360)
+        window.minSize = state.isAppWindow
+            ? NSSize(width: 360, height: 180)
+            : NSSize(width: 640, height: 360)
         window.backgroundColor = .black
         window.acceptsMouseMovedEvents = true
         window.contentView = hostingView
         window.isReleasedWhenClosed = false
+        window.identifier = NSUserInterfaceItemIdentifier(
+            state.isAppWindow
+                ? "\(remoteWindowIdentifierPrefix)app"
+                : "\(remoteWindowIdentifierPrefix)desktop"
+        )
         window.addTitlebarAccessoryViewController(SessionTitlebar.accessory(for: state))
+        return window
+    }
+
+    func prepareWindow() -> NSWindow {
+        let window = Self.makeWindow(state: state)
+        self.window = window
+        window.delegate = self
         return window
     }
 
@@ -136,11 +220,9 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let window = Self.makeWindow(state: state)
-        window.delegate = self
+        let window = prepareWindow()
         window.center()
         window.makeKeyAndOrderFront(nil)
-        self.window = window
 
         state.onRequestClose = { [weak window] in
             window?.close()
@@ -186,8 +268,12 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     public func cleanup() {
         guard !didCleanup else { return }
         didCleanup = true
+        pendingResize?.cancel()
         releaseTrackedKeys()
-        refreshGestureCapture()
+        if let registeredWindowId {
+            GestureEventTapCoordinator.shared.unregister(windowId: registeredWindowId)
+            self.registeredWindowId = nil
+        }
         state.stopPipeReader()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
@@ -207,6 +293,32 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         releaseTrackedKeys()
     }
 
+    public func windowDidResize(_ notification: Notification) {
+        guard !fittingFirstFrame, let window, window === (notification.object as? NSWindow),
+              let size = window.contentView?.bounds.size else { return }
+        scheduleAppResize(content: size)
+    }
+
+    private func scheduleAppResize(content: NSSize) {
+        guard appResizeEnabled, !didCleanup, content.width > 0, content.height > 0 else { return }
+        // AppKit points correspond to the Linux app's logical pixels. Multiplying
+        // by the Retina scale would halve text size on a high-density Mac display.
+        let size = NSSize(width: content.width.rounded(), height: content.height.rounded())
+        pendingResize?.cancel()
+        pendingResize = nil
+        guard lastRequestedSize != size else { return }
+        pendingResize = Task { [weak self] in
+            // Commit the final drag position, including zoom, tiling and full screen.
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingResize = nil
+            guard !self.state.reconnectState.blocksInput else { return }
+            self.lastRequestedSize = size
+            self.state.emitAppResize(width: UInt16(clamping: Int(size.width)),
+                                     height: UInt16(clamping: Int(size.height)))
+        }
+    }
+
     public func windowWillClose(_ notification: Notification) {
         cleanup()
         let callback = onWindowClosed
@@ -214,20 +326,58 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         callback?()
     }
 
-    /// Resizes the viewer window cleanly to match the incoming video stream's aspect ratio and
-    /// physical pixel dimensions (scaled for Retina `backingScaleFactor`, clamped to the active
-    /// display's `visibleFrame`) whenever stream resolution changes.
-    private func fitWindowToStreamResolution(width: UInt32, height: UInt32) {
+    /// Returns `false` for Seamless Apps windows and Full Screen windows so user window placement
+    /// and resizing never jumps back to screen center on resolution updates.
+    public static func shouldAutoCenterAndFitWindow(isAppWindow: Bool, isFullScreen: Bool) -> Bool {
+        !isAppWindow && !isFullScreen
+    }
+
+    static func fittedAppContentSize(video: NSSize, available: NSSize) -> NSSize {
+        let factor = min(available.width / video.width, available.height / video.height)
+        return NSSize(width: max(1, (video.width * factor).rounded()),
+                      height: max(1, (video.height * factor).rounded()))
+    }
+
+    /// App streams fit once at the user's current position. Desktop streams keep their
+    /// native pixel sizing and centering behavior on each resolution change.
+    func fitWindowToStreamResolution(width: UInt32, height: UInt32) {
         guard width > 0, height > 0, let window else { return }
+        if state.isAppWindow {
+            guard !window.styleMask.contains(.fullScreen), !window.inLiveResize else { return }
+            let video = NSSize(width: CGFloat(width), height: CGFloat(height))
+            if !appResizeEnabled { window.contentAspectRatio = video }
+            guard lastAutoSizedResolution == nil, pendingResize == nil, lastRequestedSize == nil else { return }
+            lastAutoSizedResolution = (width, height)
+            let old = window.frame
+            let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? old
+            let content = appResizeEnabled ? video : window.contentRect(forFrameRect: old).size
+            let available = window.contentRect(forFrameRect: visible)
+            let size = Self.fittedAppContentSize(
+                video: video,
+                available: NSSize(width: min(content.width, available.width),
+                                  height: min(content.height, available.height))
+            )
+            var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+            frame.origin = NSPoint(x: min(max(old.minX, visible.minX), visible.maxX - frame.width),
+                                   y: max(visible.minY, min(old.maxY, visible.maxY) - frame.height))
+            fittingFirstFrame = true
+            window.setFrame(frame, display: true)
+            fittingFirstFrame = false
+            if appResizeEnabled, let actual = window.contentView?.bounds.size, actual != video {
+                scheduleAppResize(content: actual)
+            }
+            return
+        }
+        guard Self.shouldAutoCenterAndFitWindow(
+            isAppWindow: state.isAppWindow,
+            isFullScreen: window.styleMask.contains(.fullScreen)
+        ) else {
+            return
+        }
         if let prev = lastAutoSizedResolution, prev.width == width, prev.height == height {
             return
         }
         lastAutoSizedResolution = (width, height)
-
-        // Never override size when the user already switched to macOS Full Screen.
-        if window.styleMask.contains(.fullScreen) {
-            return
-        }
 
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -273,7 +423,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     private func cancelActiveTouchpad() {
         swipeRecognizer = TrackpadSwipeRecognizer()
         lastRawSwipeNs = 0
-        TrackpadTouchIdentityMapper.shared.reset()
+        touchIdentityMapper.reset()
         if let lift = touchpadTracker.cancel() {
             lastMultitouchActiveNs = DispatchTime.now().uptimeNanoseconds
             state.emitTouchpadFrame(contacts: lift)
@@ -301,123 +451,56 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Recheck without requesting privileges. Returning from System Settings, a capture toggle
-    /// and the retry timer all take the same path, including recovery from a dead port.
+    /// Reconciles registration with the centralized `GestureEventTapCoordinator` without creating
+    /// per-window `CGEventTap` instances or triggering repeated OS permission prompts.
     public func refreshGestureCapture() {
         let previous = state.gestureInterception
-        let next: GestureInterceptionState
         let wantsCapture = captureGestures && !didCleanup && window != nil && state.inputEnabled && state.inputCaptureActive
-        if wantsCapture {
-            next = .probe(
-                accessibilityGranted: AXIsProcessTrusted(),
-                inputMonitoringGranted: CGPreflightListenEventAccess()
-            ) {
-                if let tap = touchpadEventTap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) {
-                    return previous
+
+        if let targetWindow = window {
+            let windowId = ObjectIdentifier(targetWindow)
+            registeredWindowId = windowId
+            GestureEventTapCoordinator.shared.register(
+                windowId: windowId,
+                wantsCapture: wantsCapture,
+                handler: { [weak self] type, event in
+                    self?.handleTouchpadEventTap(type: type, event: event) ?? false
+                },
+                onStateChange: { [weak self] reported in
+                    guard let self else { return }
+                    let effective: GestureInterceptionState = self.captureGestures ? reported : .disabled
+                    if self.state.gestureInterception != effective {
+                        if self.state.gestureInterception.isBlockingMacOsGestures && !effective.isBlockingMacOsGestures {
+                            self.cancelActiveTouchpad()
+                        }
+                        self.state.gestureInterception = effective
+                        self.onGesturePermissionChanged?()
+                    }
                 }
-                removeTouchpadEventTap()
-                return installTouchpadEventTap()
+            )
+            if !wantsCapture {
+                cancelActiveTouchpad()
+                let next: GestureInterceptionState = captureGestures ? .unavailable : .disabled
+                if state.gestureInterception != next {
+                    state.gestureInterception = next
+                    onGesturePermissionChanged?()
+                }
             }
         } else {
-            next = captureGestures ? .unavailable : .disabled
-        }
-        if !wantsCapture || (previous.isBlockingMacOsGestures && !next.isBlockingMacOsGestures) {
+            if let registeredWindowId {
+                GestureEventTapCoordinator.shared.unregister(windowId: registeredWindowId)
+                self.registeredWindowId = nil
+            }
             cancelActiveTouchpad()
-        }
-        if !next.isBlockingMacOsGestures {
-            removeTouchpadEventTap()
-        }
-        if previous != next {
-            state.gestureInterception = next
-            onGesturePermissionChanged?()
-        }
-        if !wantsCapture || next.isBlockingMacOsGestures {
-            touchpadTapRetryTimer?.invalidate()
-            touchpadTapRetryTimer = nil
-        } else if touchpadTapRetryTimer == nil {
-            touchpadTapRetryTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    // Do not repeatedly attempt a privileged operation while access is missing.
-                    if self.missingGesturePermission == .inputMonitoring && !CGPreflightListenEventAccess()
-                        && AXIsProcessTrusted() { return }
-                    self.refreshGestureCapture()
-                }
+            let next: GestureInterceptionState = captureGestures ? .unavailable : .disabled
+            if previous != next {
+                state.gestureInterception = next
+                onGesturePermissionChanged?()
             }
         }
-    }
-
-    private func installTouchpadEventTap() -> GestureInterceptionState? {
-        let levels: [(CGEventTapLocation, GestureInterceptionState)] = [
-            (.cghidEventTap, .hidTap), (.cgSessionEventTap, .sessionTap),
-        ]
-        for (location, level) in levels {
-            guard let tap = CGEvent.tapCreate(
-                tap: location,
-                place: .headInsertEventTap,
-                options: .defaultTap,
-                eventsOfInterest: CGEventMask(TouchpadEventTapPolicy.gestureEventMask),
-                callback: Self.touchpadEventTapCallback,
-                userInfo: Unmanaged.passUnretained(self).toOpaque()
-            ) else { continue }
-            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-                CFMachPortInvalidate(tap)
-                continue
-            }
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-            guard CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) else {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-                CFMachPortInvalidate(tap)
-                continue
-            }
-            touchpadEventTap = tap
-            touchpadEventTapSource = source
-            return level
-        }
-        return nil
-    }
-
-    private func removeTouchpadEventTap() {
-        if let source = touchpadEventTapSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            touchpadEventTapSource = nil
-        }
-        if let tap = touchpadEventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-            CFMachPortInvalidate(tap)
-            touchpadEventTap = nil
-        }
-    }
-
-    /// Synchronous main-run-loop bridge for `CGEventTapCallBack` arguments into `@MainActor`.
-    private struct MainThreadEventTapContext: @unchecked Sendable {
-        let userInfo: UnsafeMutableRawPointer
-        let event: CGEvent
-    }
-
-    private nonisolated static let touchpadEventTapCallback: CGEventTapCallBack = { _, type, event, userInfo in
-        guard let userInfo else {
-            return Unmanaged.passUnretained(event)
-        }
-        let context = MainThreadEventTapContext(userInfo: userInfo, event: event)
-        let shouldConsume = MainActor.assumeIsolated {
-            let controller = Unmanaged<ViewerSessionWindowController>.fromOpaque(context.userInfo).takeUnretainedValue()
-            return controller.handleTouchpadEventTap(type: type, event: context.event)
-        }
-        return shouldConsume ? nil : Unmanaged.passUnretained(event)
     }
 
     private func handleTouchpadEventTap(type: CGEventType, event: CGEvent) -> Bool {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            // Defer invalidating the port until this callback has returned.
-            Task { @MainActor [weak self] in
-                self?.cancelActiveTouchpad()
-                self?.refreshGestureCapture()
-            }
-            return false
-        }
-
         guard let targetWindow = window else {
             return false
         }
@@ -464,7 +547,7 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
         case .consumeOnly:
             return true
         case .forwardTouchesAndConsume:
-            let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(touchingIndirect)
+            let samples = touchIdentityMapper.mapIndirectTouches(touchingIndirect)
             handleTrackpadTouches(samples)
             return true
         }
@@ -606,6 +689,10 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
 
     private func handleKeyboardEvent(_ event: NSEvent) -> NSEvent? {
         guard isEventTargetedAtThisViewerWindow(event) else {
+            return event
+        }
+        if state.reconnectState.blocksInput {
+            // Allow local keyboard focus (e.g. Return/Escape on Cancel button) while disconnected.
             return event
         }
         let modifiers = Self.extractModifiers(from: event.modifierFlags)

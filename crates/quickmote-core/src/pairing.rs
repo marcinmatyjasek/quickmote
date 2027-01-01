@@ -137,10 +137,11 @@ impl PairingChallenge {
         now_secs >= self.expires_at_secs
     }
 
-    /// Returns `true` when this challenge has neither expired nor been consumed.
+    /// Returns `true` when this challenge has not expired, has not been consumed, and does not
+    /// await host approval.
     #[must_use]
     pub const fn is_redeemable(&self, now_secs: u64) -> bool {
-        !self.consumed && !self.is_expired(now_secs)
+        !self.consumed && !self.approval_required && !self.is_expired(now_secs)
     }
 }
 
@@ -157,7 +158,8 @@ impl PairingManager {
         Self::default()
     }
 
-    /// Issues a new cryptographically random single-use [`PairingChallenge`].
+    /// Issues a new cryptographically random single-use [`PairingChallenge`] that is immediately
+    /// redeemable without separate host approval.
     ///
     /// # Errors
     ///
@@ -170,6 +172,37 @@ impl PairingManager {
         host_addr: impl Into<String>,
         now_secs: u64,
         ttl_secs: u64,
+    ) -> Result<PairingChallenge, MvpError> {
+        self.issue_code_with_approval(
+            host_device_id,
+            host_name,
+            host_fingerprint,
+            host_addr,
+            now_secs,
+            ttl_secs,
+            false,
+        )
+    }
+
+    /// Issues a new cryptographically random single-use [`PairingChallenge`] with configurable
+    /// host approval gating.
+    ///
+    /// When `approval_required` is `true`, [`Self::redeem_code`] refuses the challenge until the
+    /// host explicitly releases it via [`Self::approve_code`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvpError::Pairing`] if OS CSPRNG entropy cannot be obtained.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_code_with_approval(
+        &mut self,
+        host_device_id: impl Into<String>,
+        host_name: impl Into<String>,
+        host_fingerprint: DeviceFingerprint,
+        host_addr: impl Into<String>,
+        now_secs: u64,
+        ttl_secs: u64,
+        approval_required: bool,
     ) -> Result<PairingChallenge, MvpError> {
         let mut code = PairingCode::generate()?;
         while self.challenges.contains_key(&code) {
@@ -184,10 +217,45 @@ impl PairingManager {
             host_addr: host_addr.into(),
             created_at_secs: now_secs,
             expires_at_secs: now_secs.saturating_add(ttl_secs),
-            approval_required: false,
+            approval_required,
             consumed: false,
         };
         self.challenges.insert(code, challenge.clone());
+        Ok(challenge)
+    }
+
+    /// Releases a pending approval-gated pairing challenge so it can be redeemed once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvpError::Pairing`] if `code` is malformed, unknown, already consumed, expired,
+    /// or not awaiting approval.
+    pub fn approve_code(
+        &mut self,
+        code: &str,
+        now_secs: u64,
+    ) -> Result<&PairingChallenge, MvpError> {
+        let normalized = PairingCode::parse(code)?;
+        let challenge = self
+            .challenges
+            .get_mut(&normalized)
+            .ok_or_else(|| MvpError::Pairing("unknown pairing code".to_string()))?;
+
+        if challenge.consumed {
+            return Err(MvpError::Pairing(
+                "pairing code has already been used".to_string(),
+            ));
+        }
+        if challenge.is_expired(now_secs) {
+            return Err(MvpError::Pairing("pairing code has expired".to_string()));
+        }
+        if !challenge.approval_required {
+            return Err(MvpError::Pairing(
+                "pairing code does not require approval or is already approved".to_string(),
+            ));
+        }
+
+        challenge.approval_required = false;
         Ok(challenge)
     }
 
@@ -197,7 +265,8 @@ impl PairingManager {
     ///
     /// # Errors
     ///
-    /// Returns [`MvpError::Pairing`] if `code` is malformed, unknown, already consumed, or expired.
+    /// Returns [`MvpError::Pairing`] if `code` is malformed, unknown, already consumed, expired,
+    /// or still awaiting host approval.
     pub fn redeem_code(
         &mut self,
         code: &str,
@@ -216,6 +285,11 @@ impl PairingManager {
         }
         if challenge.is_expired(now_secs) {
             return Err(MvpError::Pairing("pairing code has expired".to_string()));
+        }
+        if challenge.approval_required {
+            return Err(MvpError::Pairing(
+                "pairing code requires host approval before redemption".to_string(),
+            ));
         }
 
         challenge.consumed = true;

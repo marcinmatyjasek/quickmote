@@ -47,6 +47,7 @@ from viewer_core import (
     ViewerConfig,
     ViewportState,
     bgra_viewport_slice_bounds,
+    build_audio_playback_caps,
     format_diagnostics_overlay,
     gdk_button_to_mouse_button,
     gdk_state_to_modifier_flags,
@@ -614,6 +615,10 @@ class TestLocalizationShortcutsCliAndSelfTest(unittest.TestCase):
         self.assertTrue(pl.disconnect)
         self.assertTrue(en.release_keyboard)
         self.assertTrue(pl.release_keyboard)
+        self.assertEqual(en.mute_audio, "Mute Audio")
+        self.assertEqual(en.unmute_audio, "Unmute Audio")
+        self.assertEqual(pl.mute_audio, "Wycisz dźwięk")
+        self.assertEqual(pl.unmute_audio, "Włącz dźwięk")
 
         with self.assertRaises(ValueError):
             Localization.for_language("de")
@@ -991,6 +996,25 @@ class TestTouchpadQm3tAndUltrawideViewport(unittest.TestCase):
         assert swipe_up is not None
         self.assertLess(swipe_up[0][2], swipe_start[0][2])
         self.assertEqual(synth.on_swipe("end", 4, 0.0, 0.0), [])
+
+    def test_video_hit_test_excludes_bars_but_clamps_drag_releases(self) -> None:
+        viewport = ViewportState()
+        for w, h, x, y, edge in (
+            (1280, 720, 63, 360, (0, 32768)),
+            (1280, 720, 1216, 360, (65535, 32768)),
+            (960, 720, 480, 59, (32768, 0)),
+            (960, 720, 480, 660, (32768, 65535)),
+        ):
+            args = x, y, w, h, 1920, 1200, viewport
+            with self.subTest(view=(w, h), pointer=(x, y)):
+                self.assertIsNone(map_view_to_normalized_viewport(*args, clamp_to_edges=False))
+                self.assertEqual(map_view_to_normalized_viewport(*args), edge)
+        self.assertEqual(
+            map_view_to_normalized_viewport(
+                64, 0, 1280, 720, 1920, 1200, viewport, clamp_to_edges=False
+            ),
+            (0, 0),
+        )
 
     def test_ultrawide_viewport_crop_zones_edge_pan_and_mouse_mapping(self) -> None:
         self.assertTrue(should_auto_fit_height(3840, 1080, 1280, 800))
@@ -2514,6 +2538,618 @@ class TestLinuxToMacTrackpadGestures(unittest.TestCase):
         self.assertIn('/etc/udev/rules.d/70-quickmote-touchpad.rules', content)
         self.assertIn('ENV{ID_INPUT_TOUCHPAD}=="1", TAG+="uaccess"', content)
         self.assertIn('KERNEL=="uinput", MODE="0660", TAG+="uaccess"', content)
+
+    def test_select_and_apply_default_gsk_renderer_for_nvidia_linux(self) -> None:
+        self.assertTrue(
+            viewer_core.detect_nvidia_gpu(path_exists=lambda p: p == "/dev/nvidia0")
+        )
+
+    def test_evdev_tracker_defers_ungrab_during_clickpad_press_and_releases_btn_left_on_force_stop(
+        self,
+    ) -> None:
+        import evdev_touchpad as ev
+
+        tracker = ev.EvdevTouchpadTracker(
+            min_x=0, max_x=1000, min_y=0, max_y=1000, proxy_mode=True
+        )
+        grab, _, _ = tracker.set_active(True)
+        self.assertIs(grab, True)
+
+        # Finger down + physical clickpad BTN_LEFT press + EV_MSC timestamp
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 7)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_X, 400)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_POSITION_Y, 500)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_TOUCH, 1)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 1)
+        tracker.feed_event(ev.EV_MSC, 5, 123456)
+        _, proxy_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 1), proxy_ev)
+        # EV_MSC (MSC_TIMESTAMP) must be stripped so libinput uses monotonic uinput timestamps.
+        self.assertFalse(any(t == ev.EV_MSC for t, _, _ in proxy_ev))
+
+        # Focus loss mid-click (e.g. clicking another window) must DEFER EVIOCGRAB(0)
+        # until BTN_LEFT and finger release complete on the proxy.
+        grab_off, lift_ev, _ = tracker.set_active(False)
+        self.assertIsNone(grab_off)
+        self.assertEqual(lift_ev, [])
+        self.assertTrue(tracker.is_grabbed)
+
+        # Release BTN_LEFT while finger is still touching -> still grabbed, forwarded to proxy.
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 0)
+        grab_mid, rel_btn_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIsNone(grab_mid)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 0), rel_btn_ev)
+        self.assertTrue(tracker.is_grabbed)
+
+        # Lift finger -> completes on proxy and releases EVIOCGRAB(0) cleanly.
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_TOUCH, 0)
+        grab_done, lift_done_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertIs(grab_done, False)
+        self.assertFalse(tracker.is_grabbed)
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), lift_done_ev)
+
+        # Re-activate and verify duplicate tracking ID -1 is suppressed and force-stop
+        # explicitly releases any held BTN_LEFT on the proxy.
+        grab_re, _, _ = tracker.set_active(True)
+        self.assertIs(grab_re, True)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_SLOT, 0)
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1)  # spurious duplicate
+        _, dup_ev, _ = tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        self.assertNotIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), dup_ev)
+
+        tracker.feed_event(ev.EV_ABS, ev.ABS_MT_TRACKING_ID, 8)
+        tracker.feed_event(ev.EV_KEY, ev.BTN_LEFT, 1)
+        tracker.feed_event(ev.EV_SYN, ev.SYN_REPORT, 0)
+        grab_force, force_ev, _ = tracker.set_active(False, force=True)
+        self.assertIs(grab_force, False)
+        self.assertFalse(tracker.is_grabbed)
+        self.assertIn((ev.EV_KEY, ev.BTN_LEFT, 0), force_ev)
+        self.assertIn((ev.EV_ABS, ev.ABS_MT_TRACKING_ID, -1), force_ev)
+        self.assertTrue(
+            viewer_core.detect_nvidia_gpu(
+                path_exists=lambda p: p == "/sys/module/nvidia_drm"
+            )
+        )
+        self.assertFalse(viewer_core.detect_nvidia_gpu(path_exists=lambda _p: False))
+
+        self.assertEqual(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertEqual(
+            viewer_core.select_default_gsk_renderer(
+                {"GSK_RENDERER": "   "}, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {"GSK_RENDERER": "vulkan"}, platform="linux", nvidia_detected=True
+            )
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="linux", nvidia_detected=False
+            )
+        )
+        self.assertIsNone(
+            viewer_core.select_default_gsk_renderer(
+                {}, platform="darwin", nvidia_detected=True
+            )
+        )
+
+        env: dict[str, str] = {}
+        self.assertEqual(
+            viewer_core.apply_default_gsk_renderer(
+                env, platform="linux", nvidia_detected=True
+            ),
+            "gl",
+        )
+        self.assertEqual(env["GSK_RENDERER"], "gl")
+
+        user_env = {"GSK_RENDERER": "vulkan"}
+        self.assertIsNone(
+            viewer_core.apply_default_gsk_renderer(
+                user_env, platform="linux", nvidia_detected=True
+            )
+        )
+        self.assertEqual(user_env["GSK_RENDERER"], "vulkan")
+
+
+def _make_fake_audio_gst(
+    available_elements: set[str],
+    *,
+    fail_play_sinks: set[str] | None = None,
+    no_sync_sinks: set[str] | None = None,
+    on_push=None,
+    on_bus_pop=None,
+):
+    """Builds a deterministic fake GStreamer module for GstAudioPlayer unit tests."""
+    fail_play = fail_play_sinks or set()
+    no_sync = no_sync_sinks if no_sync_sinks is not None else {"autoaudiosink"}
+    created_pipelines: list[object] = []
+    pushed_buffers: list[bytes] = []
+    eos_count = [0]
+
+    class _FakeAudioElement:
+        def __init__(self, factory_name: str, name: str) -> None:
+            self.factory_name = factory_name
+            self.name = name
+            self.props: dict[str, object] = {}
+            self.linked_to: list[str] = []
+            self.signals: dict[str, list[object]] = {}
+
+        def find_property(self, key: str):
+            if key == "sync" and self.factory_name in no_sync:
+                return None
+            return object()
+
+        def set_property(self, key: str, value: object) -> None:
+            if key == "sync" and self.factory_name in no_sync:
+                raise TypeError(f"{self.factory_name} does not have property 'sync'")
+            self.props[key] = value
+
+        def connect(self, signal_name: str, callback) -> int:
+            self.signals.setdefault(signal_name, []).append(callback)
+            return len(self.signals[signal_name])
+
+        def link(self, other: _FakeAudioElement) -> bool:
+            self.linked_to.append(other.name)
+            return True
+
+        def emit(self, signal: str, *args: object):
+            if signal == "push-buffer":
+                payload = args[0]
+                pushed_buffers.append(payload)  # type: ignore[arg-type]
+                if on_push is not None:
+                    return on_push(payload)
+                return _FakeAudioGst.FlowReturn.OK
+            if signal == "end-of-stream":
+                eos_count[0] += 1
+                return _FakeAudioGst.FlowReturn.OK
+            return None
+
+    class _FakeAudioPipeline:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.elements: list[_FakeAudioElement] = []
+            self.by_name: dict[str, _FakeAudioElement] = {}
+            self.states: list[str] = []
+            self.sink_factory_name: str = ""
+            created_pipelines.append(self)
+
+        def add(self, el: _FakeAudioElement) -> None:
+            self.elements.append(el)
+            self.by_name[el.name] = el
+            if el.name == "audiosink":
+                self.sink_factory_name = el.factory_name
+
+        def get_by_name(self, name: str):
+            return self.by_name.get(name)
+
+        def set_state(self, state: str) -> str:
+            self.states.append(state)
+            if state == _FakeAudioGst.State.PLAYING:
+                sink_el = self.by_name.get("audiosink")
+                if sink_el is not None and sink_el.factory_name == "autoaudiosink":
+                    # Simulate autoaudiosink dynamically adding a child sink on state change
+                    child = _FakeAudioElement("pulsesink", "actual-sink")
+                    for cb in sink_el.signals.get("element-added", []):
+                        cb(sink_el, child)  # type: ignore[operator]
+                    sink_el.props["_child"] = child
+                if self.sink_factory_name in fail_play:
+                    return _FakeAudioGst.StateChangeReturn.FAILURE
+            return _FakeAudioGst.StateChangeReturn.SUCCESS
+
+        def get_bus(self):
+            return _FakeGstBus(
+                lambda mask: on_bus_pop(mask) if on_bus_pop is not None else None
+            )
+
+    class _FakeAudioGst:
+        pipelines = created_pipelines
+        pushed = pushed_buffers
+        eos_events = eos_count
+
+        class Format:
+            TIME = 3
+
+        class State:
+            NULL = "NULL"
+            PLAYING = "PLAYING"
+
+        class StateChangeReturn:
+            FAILURE = "FAILURE"
+            SUCCESS = "SUCCESS"
+
+        class FlowReturn:
+            OK = "OK"
+            ERROR = "ERROR"
+
+        class MessageType:
+            ERROR = 1
+            EOS = 2
+
+        class Pipeline:
+            @staticmethod
+            def new(name: str) -> _FakeAudioPipeline:
+                return _FakeAudioPipeline(name)
+
+        class ElementFactory:
+            @staticmethod
+            def find(name: str):
+                return name if name in available_elements else None
+
+            @staticmethod
+            def make(factory_name: str, name: str):
+                if factory_name not in available_elements:
+                    return None
+                return _FakeAudioElement(factory_name, name)
+
+        class Caps:
+            @staticmethod
+            def from_string(text: str) -> str:
+                return text
+
+        class Buffer:
+            @staticmethod
+            def new_wrapped(payload: bytes) -> bytes:
+                return payload
+
+        @staticmethod
+        def init(_argv) -> None:
+            return None
+
+    return _FakeAudioGst
+
+
+class TestAudioPlaybackCapsAndGstAudioPlayer(unittest.TestCase):
+    """Opus playback caps builder and GstAudioPlayer lifecycle/mute/fallback tests."""
+
+    def test_build_audio_playback_caps_valid_and_invalid_inputs(self) -> None:
+        self.assertEqual(
+            build_audio_playback_caps(48_000, 2),
+            "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0",
+        )
+        self.assertEqual(
+            build_audio_playback_caps(48_000, 1),
+            "audio/x-opus,rate=48000,channels=1,channel-mapping-family=0",
+        )
+        self.assertEqual(
+            build_audio_playback_caps(8_000, 1),
+            "audio/x-opus,rate=8000,channels=1,channel-mapping-family=0",
+        )
+        self.assertEqual(
+            build_audio_playback_caps(48_000, 6),
+            "audio/x-opus,rate=48000,channels=6,channel-mapping-family=1",
+        )
+        self.assertEqual(
+            build_audio_playback_caps(192_000, 8),
+            "audio/x-opus,rate=192000,channels=8,channel-mapping-family=1",
+        )
+
+        invalid_cases = [
+            (7_999, 2),
+            (192_001, 2),
+            (0, 2),
+            (-48_000, 2),
+            (48_000, 0),
+            (48_000, 9),
+            (48_000, -1),
+            (True, 2),
+            (48_000, False),
+            ("48000", 2),
+            (48_000, "2"),
+        ]
+        for rate, ch in invalid_cases:
+            with self.subTest(rate=rate, ch=ch):
+                with self.assertRaises(ValueError):
+                    build_audio_playback_caps(rate, ch)  # type: ignore[arg-type]
+
+    def test_gst_audio_player_lazy_init_push_mute_rebuild_and_stop(self) -> None:
+        import quickmote_linux_viewer
+
+        core_elements = {
+            "appsrc",
+            "queue",
+            "opusdec",
+            "audioconvert",
+            "audioresample",
+            "volume",
+            "autoaudiosink",
+        }
+        fake_gst = _make_fake_audio_gst(core_elements)
+        err = io.StringIO()
+        player = quickmote_linux_viewer.GstAudioPlayer(
+            gst_module=fake_gst, err_stream=err
+        )
+
+        # Lazy: zero pipelines before first valid Opus AudioPacket
+        self.assertFalse(player.is_active)
+        self.assertEqual(fake_gst.pipelines, [])
+
+        # Toggle mute BEFORE first audio packet arrives -> remembered without starting pipeline
+        self.assertFalse(player.is_muted)
+        self.assertTrue(player.set_muted(True))
+        self.assertTrue(player.is_muted)
+        self.assertEqual(fake_gst.pipelines, [])
+
+        # Non-Opus codec or empty payload are ignored without starting pipeline
+        self.assertFalse(
+            player.push(viewer_core.AudioPacket(1, 48_000, 2, 2, b"\x01\x02"))
+        )
+        self.assertFalse(
+            player.push(viewer_core.AudioPacket(2, 48_000, 2, 1, b""))
+        )
+        self.assertFalse(
+            player.push(viewer_core.AudioPacket(3, 1_000, 2, 1, b"\xfc\x01"))
+        )
+        self.assertEqual(fake_gst.pipelines, [])
+
+        # First valid Opus packet lazily builds pipeline with pre-configured mute=True
+        pkt1 = viewer_core.AudioPacket(4, 48_000, 2, 1, b"\xfc\x01\x02\x03")
+        self.assertTrue(player.push(pkt1))
+        self.assertTrue(player.is_active)
+        self.assertEqual(player.active_format, (48_000, 2))
+        self.assertEqual(len(fake_gst.pipelines), 1)
+        p1 = fake_gst.pipelines[0]
+        self.assertEqual(
+            [e.name for e in p1.elements],  # type: ignore[attr-defined]
+            [
+                "audiosrc",
+                "audioqueue",
+                "opusdec",
+                "audioconvert",
+                "audioresample",
+                "audiovol",
+                "audiosink",
+            ],
+        )
+        audiosrc = p1.get_by_name("audiosrc")  # type: ignore[attr-defined]
+        self.assertEqual(
+            audiosrc.props["caps"],
+            "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0",
+        )
+        self.assertTrue(audiosrc.props["is-live"])
+        self.assertTrue(audiosrc.props["do-timestamp"])
+        self.assertEqual(audiosrc.props["format"], fake_gst.Format.TIME)
+
+        audioqueue = p1.get_by_name("audioqueue")  # type: ignore[attr-defined]
+        self.assertEqual(audioqueue.props["max-size-buffers"], 8)
+        self.assertEqual(audioqueue.props["max-size-time"], 120_000_000)
+        self.assertEqual(audioqueue.props["leaky"], 2)
+
+        opusdec = p1.get_by_name("opusdec")  # type: ignore[attr-defined]
+        self.assertTrue(opusdec.props["plc"])
+        self.assertTrue(opusdec.props["use-inband-fec"])
+
+        audiovol = p1.get_by_name("audiovol")  # type: ignore[attr-defined]
+        self.assertIs(audiovol.props["mute"], True)
+
+        # autoaudiosink child receives sync=False via element-added signal
+        audiosink = p1.get_by_name("audiosink")  # type: ignore[attr-defined]
+        self.assertIs(audiosink.props["_child"].props["sync"], False)
+
+        # Unmuting updates the live volume element immediately
+        self.assertFalse(player.set_muted(False))
+        self.assertIs(audiovol.props["mute"], False)
+
+        # Second packet with same format reuses existing pipeline
+        pkt2 = viewer_core.AudioPacket(5, 48_000, 2, 1, b"\xfc\x04\x05")
+        self.assertTrue(player.push(pkt2))
+        self.assertEqual(len(fake_gst.pipelines), 1)
+        self.assertEqual(fake_gst.pushed, [b"\xfc\x01\x02\x03", b"\xfc\x04\x05"])
+
+        # Mid-stream format change tears down old pipeline and rebuilds with new caps & mute state
+        player.set_muted(True)
+        pkt3 = viewer_core.AudioPacket(6, 24_000, 1, 1, b"\xfc\x09")
+        self.assertTrue(player.push(pkt3))
+        self.assertEqual(len(fake_gst.pipelines), 2)
+        self.assertEqual(p1.states[-1], fake_gst.State.NULL)  # type: ignore[attr-defined]
+        p2 = fake_gst.pipelines[1]
+        self.assertEqual(
+            p2.get_by_name("audiosrc").props["caps"],  # type: ignore[attr-defined]
+            "audio/x-opus,rate=24000,channels=1,channel-mapping-family=0",
+        )
+        self.assertIs(p2.get_by_name("audiovol").props["mute"], True)  # type: ignore[attr-defined]
+        self.assertEqual(player.active_format, (24_000, 1))
+
+        # Idempotent stop sends EOS + NULL once and blocks subsequent pushes
+        player.stop()
+        player.stop()
+        self.assertFalse(player.is_active)
+        self.assertEqual(fake_gst.eos_events[0], 1)
+        self.assertEqual(p2.states[-1], fake_gst.State.NULL)  # type: ignore[attr-defined]
+        self.assertFalse(player.push(pkt3))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_gst_audio_player_sink_fallback_and_custom_sink_factory(self) -> None:
+        import quickmote_linux_viewer
+
+        # autoaudiosink fails to start, pulsesink missing -> falls back cleanly to pipewiresink
+        fake_gst = _make_fake_audio_gst(
+            {
+                "appsrc",
+                "queue",
+                "opusdec",
+                "audioconvert",
+                "audioresample",
+                "volume",
+                "autoaudiosink",
+                "pipewiresink",
+            },
+            fail_play_sinks={"autoaudiosink"},
+        )
+        err = io.StringIO()
+        player = quickmote_linux_viewer.GstAudioPlayer(
+            gst_module=fake_gst, err_stream=err
+        )
+        pkt = viewer_core.AudioPacket(1, 48_000, 2, 1, b"\xfc\xaa\xbb")
+        self.assertTrue(player.push(pkt))
+        self.assertEqual(player.sink.factory_name, "pipewiresink")
+        self.assertIs(player.sink.props["sync"], False)
+        self.assertEqual(err.getvalue(), "")
+        player.stop()
+
+        # Custom string sink_factory="fakesink"
+        fake_gst2 = _make_fake_audio_gst(
+            {
+                "appsrc",
+                "queue",
+                "opusdec",
+                "audioconvert",
+                "audioresample",
+                "volume",
+                "fakesink",
+            }
+        )
+        player2 = quickmote_linux_viewer.GstAudioPlayer(
+            gst_module=fake_gst2, sink_factory="fakesink", err_stream=err
+        )
+        self.assertTrue(player2.push(pkt))
+        self.assertEqual(player2.sink.factory_name, "fakesink")
+        self.assertIs(player2.sink.props["sync"], False)
+        player2.stop()
+
+        # Custom callable sink_factory
+        fake_gst3 = _make_fake_audio_gst(
+            {
+                "appsrc",
+                "queue",
+                "opusdec",
+                "audioconvert",
+                "audioresample",
+                "volume",
+                "appsink",
+            }
+        )
+        player3 = quickmote_linux_viewer.GstAudioPlayer(
+            gst_module=fake_gst3,
+            sink_factory=lambda gst: gst.ElementFactory.make("appsink", "audiosink"),
+            err_stream=err,
+        )
+        self.assertTrue(player3.push(pkt))
+        self.assertEqual(player3.sink.factory_name, "appsink")
+        player3.stop()
+
+    def test_gst_audio_player_degrades_gracefully_and_logs_once(self) -> None:
+        import quickmote_linux_viewer
+        from unittest import mock
+
+        pkt = viewer_core.AudioPacket(1, 48_000, 2, 1, b"\xfc\x01\x02")
+
+        # 1. Missing opusdec plugin -> logs once, never raises
+        fake_no_opus = _make_fake_audio_gst(
+            {"appsrc", "queue", "audioconvert", "audioresample", "volume", "autoaudiosink"}
+        )
+        err1 = io.StringIO()
+        p1 = quickmote_linux_viewer.GstAudioPlayer(
+            gst_module=fake_no_opus, err_stream=err1
+        )
+        self.assertFalse(p1.push(pkt))
+        self.assertFalse(p1.push(pkt))
+        self.assertEqual(len(err1.getvalue().strip().splitlines()), 1)
+        self.assertIn("opusdec", err1.getvalue())
+        p1.stop()
+
+        # 2. Missing GStreamer (`gi` import fails) -> logs once, never raises
+        err2 = io.StringIO()
+        p2 = quickmote_linux_viewer.GstAudioPlayer(err_stream=err2)
+        with mock.patch.dict(sys.modules, {"gi": None}):
+            self.assertFalse(p2.push(pkt))
+            self.assertFalse(p2.push(pkt))
+        self.assertEqual(len(err2.getvalue().strip().splitlines()), 1)
+        self.assertIn("GStreamer unavailable", err2.getvalue())
+        p2.stop()
+
+    def test_live_gst_audio_player_decodes_opus_and_mutes_pcm(self) -> None:
+        import quickmote_linux_viewer
+
+        try:
+            import gi
+
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gst
+        except Exception as exc:
+            self.skipTest(f"GStreamer not available: {exc}")
+
+        Gst.init(None)
+        for plugin in ("audiotestsrc", "opusenc", "opusdec", "appsrc", "appsink", "volume"):
+            if Gst.ElementFactory.find(plugin) is None:
+                self.skipTest(f"GStreamer plugin '{plugin}' not available")
+
+        def _encode_opus(rate: int, channels: int, count: int) -> list[bytes]:
+            pipe = Gst.parse_launch(
+                f"audiotestsrc num-buffers={count} wave=sine freq=440 ! "
+                f"audio/x-raw,rate={rate},channels={channels},format=S16LE ! "
+                "opusenc frame-size=20 ! appsink name=encsink sync=false"
+            )
+            sink = pipe.get_by_name("encsink")
+            pipe.set_state(Gst.State.PLAYING)
+            packets: list[bytes] = []
+            try:
+                for _ in range(count + 2):
+                    sample = sink.emit("try-pull-sample", 500_000_000)
+                    if sample is None:
+                        break
+                    buf = sample.get_buffer()
+                    ok, info = buf.map(Gst.MapFlags.READ)
+                    if ok:
+                        packets.append(bytes(info.data))
+                        buf.unmap(info)
+            finally:
+                pipe.set_state(Gst.State.NULL)
+            return packets
+
+        stereo_packets = _encode_opus(48_000, 2, 8)
+        self.assertGreaterEqual(len(stereo_packets), 6)
+
+        err = io.StringIO()
+        player = quickmote_linux_viewer.GstAudioPlayer(
+            sink_factory="appsink", err_stream=err
+        )
+        try:
+            for idx, raw in enumerate(stereo_packets[:4], start=1):
+                self.assertTrue(
+                    player.push(viewer_core.AudioPacket(idx, 48_000, 2, 1, raw))
+                )
+            unmuted: list[bytes] = []
+            for _ in range(4):
+                sample = player.sink.emit("try-pull-sample", 500_000_000)
+                if sample is None:
+                    break
+                buf = sample.get_buffer()
+                ok, info = buf.map(Gst.MapFlags.READ)
+                self.assertTrue(ok)
+                unmuted.append(bytes(info.data))
+                buf.unmap(info)
+            self.assertGreaterEqual(len(unmuted), 2)
+            self.assertTrue(any(b != 0 for b in b"".join(unmuted)))
+
+            player.set_muted(True)
+            for idx, raw in enumerate(stereo_packets[4:], start=5):
+                self.assertTrue(
+                    player.push(viewer_core.AudioPacket(idx, 48_000, 2, 1, raw))
+                )
+            muted: list[bytes] = []
+            for _ in range(len(stereo_packets) - 4):
+                sample = player.sink.emit("try-pull-sample", 500_000_000)
+                if sample is None:
+                    break
+                buf = sample.get_buffer()
+                ok, info = buf.map(Gst.MapFlags.READ)
+                self.assertTrue(ok)
+                muted.append(bytes(info.data))
+                buf.unmap(info)
+            self.assertGreaterEqual(len(muted), 1)
+            self.assertTrue(all(b == 0 for b in muted[-1]))
+            self.assertEqual(err.getvalue(), "")
+        finally:
+            player.stop()
 
 
 if __name__ == "__main__":

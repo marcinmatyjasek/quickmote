@@ -20,7 +20,7 @@ use quickmote_media::{
     contains_hevc_parameter_sets, contains_parameter_sets, Codec, EncodedPacket,
 };
 
-fn packet_has_inline_param_sets(packet: &EncodedPacket) -> bool {
+pub(crate) fn packet_has_inline_param_sets(packet: &EncodedPacket) -> bool {
     match packet.codec {
         Codec::H264 => contains_parameter_sets(&packet.payload),
         Codec::Hevc => contains_hevc_parameter_sets(&packet.payload),

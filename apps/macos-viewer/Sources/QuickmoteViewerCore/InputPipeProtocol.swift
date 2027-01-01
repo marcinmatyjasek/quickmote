@@ -102,6 +102,7 @@ public enum InputPipeMessage: Equatable, Sendable {
         clientTsUs: UInt64
     )
     case unicodeText(text: String, clientTsUs: UInt64)
+    case appResize(width: UInt16, height: UInt16, clientTsUs: UInt64)
     case releaseAll(clientTsUs: UInt64)
     case touchpadFrame(contacts: [TouchpadContact], clientTsUs: UInt64)
 }
@@ -249,6 +250,18 @@ private struct UnicodeTextWirePayload: Codable {
     }
 }
 
+private struct AppResizeWirePayload: Codable {
+    let kind: String
+    let width: UInt16
+    let height: UInt16
+    let clientTsUs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case kind, width, height
+        case clientTsUs = "client_ts_us"
+    }
+}
+
 private struct ReleaseAllWirePayload: Codable {
     let kind: String
     let clientTsUs: UInt64
@@ -320,6 +333,11 @@ public enum InputPipeEncoder {
                     text: text,
                     clientTsUs: clientTsUs
                 )
+            )
+
+        case .appResize(let width, let height, let clientTsUs):
+            return try encodeEventPayload(
+                AppResizeWirePayload(kind: "app_resize", width: width, height: height, clientTsUs: clientTsUs)
             )
 
         case .releaseAll(let clientTsUs):
@@ -633,6 +651,10 @@ public struct InputPipeDecoder: Sendable {
                     text: payload.text,
                     clientTsUs: payload.clientTsUs
                 )
+
+            case "app_resize":
+                let payload = try decoder.decode(AppResizeWirePayload.self, from: data)
+                return .appResize(width: payload.width, height: payload.height, clientTsUs: payload.clientTsUs)
 
             case "release_all":
                 let payload = try decoder.decode(ReleaseAllWirePayload.self, from: data)

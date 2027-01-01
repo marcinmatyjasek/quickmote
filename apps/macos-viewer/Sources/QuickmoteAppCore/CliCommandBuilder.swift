@@ -235,6 +235,7 @@ public enum CliCommandBuilder {
     public static func hostServe(
         bindAddress: String,
         cursorMode: CursorMode,
+        appInputMode: AppInputMode = .background,
         fps: UInt32 = 60,
         allowLoopback: Bool = false,
         configDir: String? = nil,
@@ -253,6 +254,7 @@ public enum CliCommandBuilder {
             "--input", "macos",
             "--encoder", "videotoolbox",
             "--cursor", cursorMode.rawValue,
+            "--app-input-mode", appInputMode.rawValue,
             "--fps", String(fps),
         ]
         if let width, let height, width > 0, height > 0 {
@@ -339,6 +341,120 @@ public enum CliCommandBuilder {
         args.append("--json")
         return args
     }
+
+    // MARK: - Seamless Apps & Guided Access CLI Builders
+
+    public static func appsCatalog(
+        target: String? = nil,
+        allowLoopback: Bool = false,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["apps", "catalog"]
+        if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if allowLoopback {
+            args.append("--allow-loopback")
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func appsLaunch(
+        target: String,
+        appId: String,
+        render: String? = nil,
+        lang: AppLanguage? = nil,
+        inputMode: InputMode? = nil,
+        allowLoopback: Bool = false,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = [
+            "apps", "launch",
+            target.trimmingCharacters(in: .whitespacesAndNewlines),
+            "--app", appId.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        if let render, !render.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--render", render.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        if let lang {
+            args.append(contentsOf: ["--lang", lang.rawValue])
+        }
+        if let inputMode {
+            args.append(contentsOf: ["--input-mode", inputMode.rawValue])
+        }
+        if allowLoopback {
+            args.append("--allow-loopback")
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        if render == nil {
+            args.append("--json")
+        }
+        return args
+    }
+
+    public static func appsWindows(
+        target: String? = nil,
+        allowLoopback: Bool = false,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["apps", "windows"]
+        if let target, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(target.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if allowLoopback {
+            args.append("--allow-loopback")
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func accessSetPreset(
+        deviceId: String,
+        preset: PermissionPresetChoice,
+        allowedAppIds: [String] = [],
+        configDir: String? = nil
+    ) -> [String] {
+        var args = [
+            "access",
+            "--device", deviceId.trimmingCharacters(in: .whitespacesAndNewlines),
+            "--preset", preset.cliToken,
+        ]
+        for appId in allowedAppIds {
+            let trimmed = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(contentsOf: ["--allow-app", trimmed])
+            }
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
+
+    public static func accessList(
+        deviceId: String? = nil,
+        configDir: String? = nil
+    ) -> [String] {
+        var args = ["access", "list"]
+        if let deviceId, !deviceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args.append(contentsOf: ["--device", deviceId.trimmingCharacters(in: .whitespacesAndNewlines)])
+        }
+        if let configDir, !configDir.isEmpty {
+            args.append(contentsOf: ["--config-dir", configDir])
+        }
+        args.append("--json")
+        return args
+    }
 }
 
 /// Parser for structured `QUICKMOTE_HOST_EVENT` stderr lines emitted by `quickmote-cli host --serve`.
@@ -401,11 +517,13 @@ public struct ClientNegotiatedEvent: Equatable, Sendable {
     public let inputEnabled: Bool
     public let touchpadPassthrough: Bool
     public let clientCursorEnabled: Bool
+    public let appResizeEnabled: Bool
 
-    public init(inputEnabled: Bool, touchpadPassthrough: Bool, clientCursorEnabled: Bool) {
+    public init(inputEnabled: Bool, touchpadPassthrough: Bool, clientCursorEnabled: Bool, appResizeEnabled: Bool = false) {
         self.inputEnabled = inputEnabled
         self.touchpadPassthrough = touchpadPassthrough
         self.clientCursorEnabled = clientCursorEnabled
+        self.appResizeEnabled = appResizeEnabled
     }
 }
 
@@ -447,7 +565,8 @@ public enum ClientEventParser {
         return ClientNegotiatedEvent(
             inputEnabled: inputEnabled,
             touchpadPassthrough: touchpadPassthrough,
-            clientCursorEnabled: clientCursorEnabled
+            clientCursorEnabled: clientCursorEnabled,
+            appResizeEnabled: parts.contains("app_resize=true")
         )
     }
 

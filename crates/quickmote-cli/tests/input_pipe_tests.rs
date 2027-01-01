@@ -12,7 +12,7 @@ use quickmote_protocol::{
 };
 
 #[test]
-fn qm3p_and_all_five_qm3i_messages_round_trip_byte_for_byte() {
+fn qm3p_and_qm3i_messages_round_trip_byte_for_byte() {
     let messages = vec![
         ViewerInputMessage::Pointer {
             x_norm: 32_768,
@@ -58,6 +58,11 @@ fn qm3p_and_all_five_qm3i_messages_round_trip_byte_for_byte() {
         },
         ViewerInputMessage::ReleaseAll {
             client_ts_us: 6_000,
+        },
+        ViewerInputMessage::AppResize {
+            width: 1842,
+            height: 768,
+            client_ts_us: 7_000,
         },
     ];
 

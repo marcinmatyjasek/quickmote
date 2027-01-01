@@ -21,6 +21,7 @@ struct PairingSheetView: View {
     @State private var acceptCode: String = ""
     @State private var peerName: String = ""
     @State private var peerFingerprint: String = ""
+    @State private var selectedPreset: PermissionPresetChoice = .myDevices
     @State private var permissions: PermissionSet = .mvpDefault
     @State private var isAccepting: Bool = false
     @State private var acceptedResult: PairAcceptResponse?
@@ -195,10 +196,42 @@ struct PairingSheetView: View {
                                     }
                                 }
 
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(s.permissionPresetLabel)
+                                            .font(.callout.weight(.medium))
+                                        Spacer()
+                                        Picker(s.permissionPresetLabel, selection: $selectedPreset) {
+                                            ForEach(PermissionPresetChoice.allCases) { preset in
+                                                Text(preset.title(for: store.settings.language)).tag(preset)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .frame(width: 200)
+                                        .onChange(of: selectedPreset) { preset in
+                                            if preset != .custom {
+                                                permissions = preset.defaultPermissionSet
+                                            }
+                                        }
+                                    }
+                                    Text(selectedPreset.description(for: store.settings.language))
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+
                                 HStack(spacing: 16) {
-                                    Toggle(s.permissionView, isOn: $permissions.view)
-                                    Toggle(s.permissionControl, isOn: $permissions.control)
-                                    Toggle(s.permissionClipboard, isOn: $permissions.clipboard)
+                                    Toggle(s.permissionView, isOn: Binding(
+                                        get: { permissions.view },
+                                        set: { permissions.view = $0; selectedPreset = .custom }
+                                    ))
+                                    Toggle(s.permissionControl, isOn: Binding(
+                                        get: { permissions.control },
+                                        set: { permissions.control = $0; selectedPreset = .custom }
+                                    ))
+                                    Toggle(s.permissionClipboard, isOn: Binding(
+                                        get: { permissions.clipboard },
+                                        set: { permissions.clipboard = $0; selectedPreset = .custom }
+                                    ))
                                 }
                                 .padding(.top, 4)
 

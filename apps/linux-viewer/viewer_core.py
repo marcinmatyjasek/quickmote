@@ -15,11 +15,23 @@ from dataclasses import dataclass
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
+import sys
 import threading
 import time
-from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Union,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -29,16 +41,55 @@ from typing import Any, BinaryIO, Iterable, Mapping, Optional, Sequence, Union
 PIPE_HEADER_BYTES = 8
 PIPE_MAGIC_FRAME = b"QM2F"
 PIPE_MAGIC_H264 = b"QM2H"
+PIPE_MAGIC_AUDIO = b"QM2A"
 PIPE_MAGIC_TELEMETRY = b"QM2M"
 PIPE_MAGIC_END_OF_STREAM = b"QM2E"
 
 PIPE_FRAME_SUBHEADER_BYTES = 24
 PIPE_H264_SUBHEADER_BYTES = 36
+PIPE_AUDIO_SUBHEADER_BYTES = 16
+PIPE_AUDIO_CODEC_OPUS = 1
 PIPE_H264_FLAG_KEYFRAME = 0x01
 PIPE_H264_FLAG_HEVC = 0x02
 PIPE_MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 67_108_864 (64 MiB)
 PIPE_MAX_H264_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16_777_216 (16 MiB)
+PIPE_MAX_AUDIO_PAYLOAD_BYTES = 4096  # matches quickmote_protocol::MAX_AUDIO_PAYLOAD_BYTES & PipeProtocol.swift
 PIPE_MAX_JSON_PAYLOAD_BYTES = 1 * 1024 * 1024  # 1_048_576 (1 MiB)
+
+AUDIO_MIN_SAMPLE_RATE_HZ = 8_000
+AUDIO_MAX_SAMPLE_RATE_HZ = 192_000
+AUDIO_MIN_CHANNELS = 1
+AUDIO_MAX_CHANNELS = 8
+
+
+def build_audio_playback_caps(sample_rate_hz: int, channels: int) -> str:
+    """Builds a GStreamer ``audio/x-opus`` caps string for raw Opus playback."""
+    if isinstance(sample_rate_hz, bool) or not isinstance(sample_rate_hz, int):
+        raise ValueError(
+            f"Audio sample rate must be an integer, got {sample_rate_hz!r}"
+        )
+    if (
+        sample_rate_hz < AUDIO_MIN_SAMPLE_RATE_HZ
+        or sample_rate_hz > AUDIO_MAX_SAMPLE_RATE_HZ
+    ):
+        raise ValueError(
+            f"Audio sample rate ({sample_rate_hz} Hz) is outside supported range "
+            f"{AUDIO_MIN_SAMPLE_RATE_HZ}..={AUDIO_MAX_SAMPLE_RATE_HZ}"
+        )
+    if isinstance(channels, bool) or not isinstance(channels, int):
+        raise ValueError(
+            f"Audio channel count must be an integer, got {channels!r}"
+        )
+    if channels < AUDIO_MIN_CHANNELS or channels > AUDIO_MAX_CHANNELS:
+        raise ValueError(
+            f"Audio channel count ({channels}) is outside supported range "
+            f"{AUDIO_MIN_CHANNELS}..={AUDIO_MAX_CHANNELS}"
+        )
+    channel_mapping_family = 0 if channels <= 2 else 1
+    return (
+        f"audio/x-opus,rate={sample_rate_hz},channels={channels},"
+        f"channel-mapping-family={channel_mapping_family}"
+    )
 
 
 class PipeProtocolError(ValueError):
@@ -266,6 +317,21 @@ class TelemetrySnapshot:
 
 
 @dataclass(frozen=True)
+class AudioPacket:
+    """Compressed application audio packet received over ``QM2A``."""
+
+    sequence: int
+    sample_rate_hz: int
+    channels: int
+    codec: int
+    payload: bytes
+
+    @property
+    def kind(self) -> str:
+        return "audio"
+
+
+@dataclass(frozen=True)
 class EndOfStream:
     """Zero-length end-of-stream marker received over ``QM2E``."""
 
@@ -274,7 +340,15 @@ class EndOfStream:
         return "end_of_stream"
 
 
-PipePacket = Union[VideoFrame, EncodedVideoFrame, TelemetrySnapshot, EndOfStream]
+PipePacket = Union[
+    VideoFrame, EncodedVideoFrame, AudioPacket, TelemetrySnapshot, EndOfStream
+]
+
+
+def _pipe_body_byte_len(magic: bytes, payload_len: int) -> int:
+    if magic == PIPE_MAGIC_AUDIO:
+        return PIPE_AUDIO_SUBHEADER_BYTES + payload_len
+    return payload_len
 
 
 def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
@@ -299,6 +373,14 @@ def _validate_pipe_header(magic: bytes, payload_len: int) -> None:
             raise PipeProtocolError(
                 f"QM2H payload length ({payload_len}) exceeds limit "
                 f"({PIPE_MAX_H264_PAYLOAD_BYTES} bytes)"
+            )
+    elif magic == PIPE_MAGIC_AUDIO:
+        if payload_len == 0:
+            raise PipeProtocolError("QM2A audio payload must not be empty")
+        if payload_len > PIPE_MAX_AUDIO_PAYLOAD_BYTES:
+            raise PipeProtocolError(
+                f"QM2A audio payload length ({payload_len}) exceeds limit "
+                f"({PIPE_MAX_AUDIO_PAYLOAD_BYTES} bytes)"
             )
     elif magic == PIPE_MAGIC_TELEMETRY:
         if payload_len == 0:
@@ -365,6 +447,24 @@ def _decode_pipe_payload(magic: bytes, payload: bytes) -> PipePacket:
             payload=au_payload,
         )
 
+    if magic == PIPE_MAGIC_AUDIO:
+        if len(payload) <= PIPE_AUDIO_SUBHEADER_BYTES:
+            raise PipeProtocolError("Truncated or empty QM2A audio payload")
+        sequence, sample_rate_hz, channels, codec, _reserved = struct.unpack_from(
+            "!QIBBH", payload, 0
+        )
+        if sample_rate_hz == 0 or channels == 0:
+            raise PipeProtocolError(
+                f"QM2A audio header has invalid sample_rate={sample_rate_hz}, channels={channels}"
+            )
+        return AudioPacket(
+            sequence=sequence,
+            sample_rate_hz=sample_rate_hz,
+            channels=channels,
+            codec=codec,
+            payload=bytes(payload[PIPE_AUDIO_SUBHEADER_BYTES:]),
+        )
+
     if magic == PIPE_MAGIC_TELEMETRY:
         try:
             text = payload.decode("utf-8")
@@ -428,7 +528,7 @@ class PipeProtocolDecoder:
                 (payload_len,) = struct.unpack("!I", header[4:8])
                 _validate_pipe_header(magic, payload_len)
                 self._pending_magic = magic
-                self._pending_len = payload_len
+                self._pending_len = _pipe_body_byte_len(magic, payload_len)
 
             assert self._pending_len is not None
             if len(self._buffer) < self._pending_len:
@@ -453,13 +553,14 @@ class PipeProtocolDecoder:
         (payload_len,) = struct.unpack("!I", header[4:8])
         _validate_pipe_header(magic, payload_len)
 
-        if payload_len == 0:
+        body_len = _pipe_body_byte_len(magic, payload_len)
+        if body_len == 0:
             payload = b""
         else:
-            payload = _read_exact(stream, payload_len)
-            if len(payload) != payload_len:
+            payload = _read_exact(stream, body_len)
+            if len(payload) != body_len:
                 raise PipeProtocolError(
-                    f"Truncated payload for {magic!r}: expected {payload_len} bytes, "
+                    f"Truncated payload for {magic!r}: expected {body_len} bytes, "
                     f"got {len(payload)}"
                 )
 
@@ -617,6 +718,21 @@ class InputPipeEncoder:
             {
                 "kind": "unicode_text",
                 "text": text,
+                "client_ts_us": ts,
+            }
+        )
+
+    @staticmethod
+    def encode_app_resize(width: int, height: int, client_ts_us: int) -> bytes:
+        """Encodes a ``QM3I`` ``app_resize`` viewport resize packet."""
+        w = _validate_int_range(width, "width", 1, _U16_MAX)
+        h = _validate_int_range(height, "height", 1, _U16_MAX)
+        ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
+        return _frame_qm3i_json(
+            {
+                "kind": "app_resize",
+                "width": w,
+                "height": h,
                 "client_ts_us": ts,
             }
         )
@@ -913,6 +1029,63 @@ VIEW_MODE_FIT = "fit"
 VIEW_MODE_FIT_HEIGHT = "fit-height"
 _EDGE_PAN_MARGIN_FRACTION = 0.08
 _EDGE_PAN_MAX_SPEED_PER_SEC = 0.85
+
+
+_NVIDIA_GPU_PROBE_PATHS: tuple[str, ...] = (
+    "/dev/nvidia0",
+    "/dev/nvidiactl",
+    "/sys/module/nvidia_drm",
+)
+
+
+def detect_nvidia_gpu(path_exists: Callable[[str], bool] = os.path.exists) -> bool:
+    """Returns ``True`` when an NVIDIA Linux GPU device or DRM module is present."""
+    for probe in _NVIDIA_GPU_PROBE_PATHS:
+        try:
+            if path_exists(probe):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def select_default_gsk_renderer(
+    env: Mapping[str, str],
+    *,
+    platform: str = sys.platform,
+    nvidia_detected: Optional[bool] = None,
+) -> Optional[str]:
+    """Selects a safe default ``GSK_RENDERER`` for the Linux GTK4 viewer.
+
+    On Linux systems with NVIDIA GPUs, GTK4's default Vulkan renderer combined with
+    60 Hz ``Gdk.MemoryTexture`` uploads can stall the GTK main thread inside
+    ``nvidia_drm`` / ``synchronize_rcu_normal``. Selecting the hardware OpenGL
+    renderer (``"gl"``) eliminates those kernel stalls while keeping NVDEC decoding
+    and GPU NV12/CICP presentation intact. Any explicit user-provided ``GSK_RENDERER``
+    is always preserved.
+    """
+    existing = env.get("GSK_RENDERER", "").strip()
+    if existing:
+        return None
+    if not platform.startswith("linux"):
+        return None
+    has_nvidia = detect_nvidia_gpu() if nvidia_detected is None else bool(nvidia_detected)
+    return "gl" if has_nvidia else None
+
+
+def apply_default_gsk_renderer(
+    env: MutableMapping[str, str] = os.environ,
+    *,
+    platform: str = sys.platform,
+    nvidia_detected: Optional[bool] = None,
+) -> Optional[str]:
+    """Applies :func:`select_default_gsk_renderer` into ``env`` before GTK initializes."""
+    selected = select_default_gsk_renderer(
+        env, platform=platform, nvidia_detected=nvidia_detected
+    )
+    if selected is not None:
+        env["GSK_RENDERER"] = selected
+    return selected
 
 
 def should_auto_fit_height(
@@ -1339,23 +1512,35 @@ def map_view_to_normalized_viewport(
     video_w: int,
     video_h: int,
     viewport: ViewportState,
-) -> tuple[int, int]:
-    """Maps widget pointer coordinates through ``viewport`` to full-video ``0..=65535`` coords."""
+    *,
+    clamp_to_edges: bool = True,
+) -> Optional[tuple[int, int]]:
+    """Map the displayed image to full-video coordinates.
+
+    Hover and new presses reject unused margins. A drag ending outside the
+    picture still needs a button release at the nearest video edge.
+    """
     if view_w <= 0 or view_h <= 0 or video_w <= 0 or video_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     src_x, src_y, src_w, src_h = viewport.compute_crop(view_w, view_h, video_w, video_h)
     if src_w <= 0 or src_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     scale = min(view_w / src_w, view_h / src_h)
     rendered_w = src_w * scale
     rendered_h = src_h * scale
     if rendered_w <= 0 or rendered_h <= 0:
-        return (0, 0)
+        return (0, 0) if clamp_to_edges else None
 
     offset_x = (view_w - rendered_w) / 2.0
     offset_y = (view_h - rendered_h) / 2.0
+
+    if not clamp_to_edges and not (
+        offset_x <= view_x < offset_x + rendered_w
+        and offset_y <= view_y < offset_y + rendered_h
+    ):
+        return None
 
     local_x = max(0.0, min(1.0, (view_x - offset_x) / rendered_w))
     local_y = max(0.0, min(1.0, (view_y - offset_y) / rendered_h))
@@ -1498,12 +1683,25 @@ class Localization:
     click_to_display_latency: str
     capture_keyboard: str
     release_keyboard: str
+    mute_audio: str
+    unmute_audio: str
     fit_screen: str
     fit_height: str
     zone_left: str
     zone_center: str
     zone_right: str
     shortcut_hint: str
+    reconnecting_banner: str
+    cancel_reconnect: str
+    host_locked_notice: str
+    access_revoked_notice: str
+    process_exited_notice: str
+    reconnect_cancelled_notice: str
+    game_mode_label: str
+    game_mode_escape_hint: str
+    compact_controls_tooltip: str
+    capability_gnome_wayland_notice: str
+    capability_macos_notice: str
 
     def yes_no(self, value: bool) -> str:
         """Returns localized Yes/No string."""
@@ -1574,14 +1772,27 @@ _LOCALIZATION_EN = Localization(
     click_to_display_latency="Click-to-display (p50)",
     capture_keyboard="Capture Keyboard",
     release_keyboard="Release Keyboard",
+    mute_audio="Mute Audio",
+    unmute_audio="Unmute Audio",
     fit_screen="Fit Screen",
     fit_height="Fit Height",
     zone_left="Left",
     zone_center="Center",
     zone_right="Right",
     shortcut_hint=(
-        "Ctrl+Alt+Shift: F fullscreen · Z fit/zoom · 1/2/3 left/center/right · S diagnostics · K release keyboard · Q disconnect"
+        "Ctrl+Alt+Shift: F fullscreen · Z fit/zoom · 1/2/3 left/center/right · S diagnostics · K release keyboard · G game mode · Q disconnect"
     ),
+    reconnecting_banner="Reconnecting to remote window…",
+    cancel_reconnect="Cancel",
+    host_locked_notice="Remote host is locked. Unlock it to continue.",
+    access_revoked_notice="Access to this host was revoked.",
+    process_exited_notice="Remote application exited.",
+    reconnect_cancelled_notice="Reconnection cancelled.",
+    game_mode_label="Game Mode",
+    game_mode_escape_hint="Game Mode active — press Ctrl+Alt+Shift+Esc to release",
+    compact_controls_tooltip="Window controls",
+    capability_gnome_wayland_notice="GNOME Wayland: physical window capture mode",
+    capability_macos_notice="macOS host: Screen Recording and Accessibility required",
 )
 
 _LOCALIZATION_PL = Localization(
@@ -1638,14 +1849,27 @@ _LOCALIZATION_PL = Localization(
     click_to_display_latency="Opóźnienie klik→obraz (p50)",
     capture_keyboard="Przechwyć klawiaturę",
     release_keyboard="Zwolnij klawiaturę",
+    mute_audio="Wycisz dźwięk",
+    unmute_audio="Włącz dźwięk",
     fit_screen="Dopasuj ekran",
     fit_height="Pełna wysokość",
     zone_left="Lewa",
     zone_center="Środek",
     zone_right="Prawa",
     shortcut_hint=(
-        "Ctrl+Alt+Shift: F pełny ekran · Z dopasuj/powiększ · 1/2/3 lewa/środek/prawa · S diagnostyka · K zwolnij klawiaturę · Q rozłącz"
+        "Ctrl+Alt+Shift: F pełny ekran · Z dopasuj/powiększ · 1/2/3 lewa/środek/prawa · S diagnostyka · K zwolnij klawiaturę · G tryb gry · Q rozłącz"
     ),
+    reconnecting_banner="Ponowne łączenie ze zdalnym oknem…",
+    cancel_reconnect="Anuluj",
+    host_locked_notice="Zdalny host jest zablokowany. Odblokuj go, aby kontynuować.",
+    access_revoked_notice="Dostęp do tego hosta został cofnięty.",
+    process_exited_notice="Zdalna aplikacja została zakończona.",
+    reconnect_cancelled_notice="Anulowano ponowne łączenie.",
+    game_mode_label="Tryb gry",
+    game_mode_escape_hint="Tryb gry aktywny — naciśnij Ctrl+Alt+Shift+Esc, aby zwolnić",
+    compact_controls_tooltip="Opcje okna",
+    capability_gnome_wayland_notice="GNOME Wayland: tryb przechwytywania fizycznych okien",
+    capability_macos_notice="Host macOS: wymagane Nagrywanie ekranu i Dostępność",
 )
 
 
@@ -1769,12 +1993,14 @@ def format_diagnostics_overlay(
 # Local Quickmote shortcuts (non-conflicting Ctrl+Alt+Shift chord by default)
 # ---------------------------------------------------------------------------
 
+EVDEV_KEY_ESC = 1
 EVDEV_KEY_1 = 2
 EVDEV_KEY_2 = 3
 EVDEV_KEY_3 = 4
 EVDEV_KEY_Q = 16
 EVDEV_KEY_S = 31
 EVDEV_KEY_F = 33
+EVDEV_KEY_G = 34
 EVDEV_KEY_K = 37
 EVDEV_KEY_Z = 44
 
@@ -1788,11 +2014,450 @@ DEFAULT_LOCAL_SHORTCUTS: dict[tuple[int, int], str] = {
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_F): "toggle_fullscreen",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_S): "toggle_diagnostics",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_K): "toggle_keyboard_capture",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_G): "toggle_game_mode",
+    (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_ESC): "release_game_mode",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_Z): "toggle_view_mode",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_1): "pan_zone_left",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_2): "pan_zone_center",
     (DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_3): "pan_zone_right",
 }
+
+
+# ---------------------------------------------------------------------------
+# Seamless Apps: WindowSurfaceIdentity, ReconnectOverlayState, GameModeState,
+# PresentationClockTracker, and DmabufPresentationPolicy (100% pure stdlib)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WindowSurfaceIdentity:
+    """Identifies a desktop or seamless app window stream surface and generation."""
+
+    session_id: str
+    window_id: str
+    generation: int = 1
+    geometry_epoch: int = 0
+    is_app_window: bool = False
+    device_badge: Optional[str] = None
+
+    def matches_frame(self, window_id: Optional[str], generation: int) -> bool:
+        """Returns ``True`` when a frame belongs to this window identity and generation."""
+        if window_id is not None and window_id != self.window_id:
+            return False
+        return int(generation) == self.generation
+
+    def next_generation(self) -> WindowSurfaceIdentity:
+        return WindowSurfaceIdentity(
+            session_id=self.session_id,
+            window_id=self.window_id,
+            generation=self.generation + 1,
+            geometry_epoch=self.geometry_epoch,
+            is_app_window=self.is_app_window,
+            device_badge=self.device_badge,
+        )
+
+    def with_geometry_epoch(self, epoch: int) -> WindowSurfaceIdentity:
+        return WindowSurfaceIdentity(
+            session_id=self.session_id,
+            window_id=self.window_id,
+            generation=self.generation,
+            geometry_epoch=int(epoch),
+            is_app_window=self.is_app_window,
+            device_badge=self.device_badge,
+        )
+
+
+RECONNECT_STATES = (
+    "active",
+    "dimmed_reconnecting",
+    "host_locked",
+    "revoked",
+    "process_exited",
+    "cancelled",
+)
+TERMINAL_RECONNECT_STATES = frozenset(
+    ("host_locked", "revoked", "process_exited", "cancelled")
+)
+RECONNECT_DIM_BRIGHTNESS = 0.45
+
+
+@dataclass(frozen=True)
+class ReconnectTransition:
+    """Result of a ``ReconnectOverlayState`` transition."""
+
+    state: str
+    brightness: float
+    input_blocked: bool
+    emit_release_all: bool
+    stop_retries: bool
+    cleared_dimming: bool = False
+    reason: Optional[str] = None
+
+
+class ReconnectOverlayState:
+    """State machine for cancellable dimmed reconnect on transient disconnects."""
+
+    def __init__(
+        self,
+        identity: Optional[WindowSurfaceIdentity] = None,
+        *,
+        dim_brightness: float = RECONNECT_DIM_BRIGHTNESS,
+    ) -> None:
+        self._identity = identity or WindowSurfaceIdentity(
+            session_id="default",
+            window_id="primary",
+            generation=1,
+        )
+        self._expected_window_id: str = self._identity.window_id
+        self._expected_generation: int = self._identity.generation
+        self._dim_brightness = max(0.1, min(0.95, float(dim_brightness)))
+        self._state = "active"
+        self._attempt = 0
+        self._reason: Optional[str] = None
+
+    @property
+    def identity(self) -> WindowSurfaceIdentity:
+        return self._identity
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def attempt(self) -> int:
+        return self._attempt
+
+    @property
+    def reason(self) -> Optional[str]:
+        return self._reason
+
+    @property
+    def is_dimmed(self) -> bool:
+        return self._state != "active"
+
+    @property
+    def brightness(self) -> float:
+        return 1.0 if self._state == "active" else self._dim_brightness
+
+    @property
+    def retry_allowed(self) -> bool:
+        return self._state == "dimmed_reconnecting"
+
+    def can_accept_input(self) -> bool:
+        """Blocks stale input whenever the surface is not actively streaming."""
+        return self._state == "active"
+
+    def expect_restored_identity(self, window_id: str, generation: int) -> None:
+        """Sets the exact ``(window_id, generation)`` required to clear dimming."""
+        self._expected_window_id = window_id
+        self._expected_generation = int(generation)
+
+    def on_disconnect(self, reason: Optional[str] = None) -> ReconnectTransition:
+        """Transitions to ``dimmed_reconnecting``, blocks stale input, and emits ``release_all``."""
+        if self._state in TERMINAL_RECONNECT_STATES:
+            return ReconnectTransition(
+                state=self._state,
+                brightness=self.brightness,
+                input_blocked=True,
+                emit_release_all=False,
+                stop_retries=True,
+                cleared_dimming=False,
+                reason=self._reason,
+            )
+        self._state = "dimmed_reconnecting"
+        self._attempt += 1
+        self._reason = reason
+        return ReconnectTransition(
+            state=self._state,
+            brightness=self.brightness,
+            input_blocked=True,
+            emit_release_all=True,
+            stop_retries=False,
+            cleared_dimming=False,
+            reason=reason,
+        )
+
+    def on_frame_received(
+        self, window_id: Optional[str] = None, generation: Optional[int] = None
+    ) -> ReconnectTransition:
+        """Restores ``active`` (1.0 brightness) strictly on the first fresh matching frame."""
+        if self._state in TERMINAL_RECONNECT_STATES:
+            return ReconnectTransition(
+                state=self._state,
+                brightness=self.brightness,
+                input_blocked=True,
+                emit_release_all=False,
+                stop_retries=True,
+                cleared_dimming=False,
+                reason=self._reason,
+            )
+        if self._state != "dimmed_reconnecting":
+            return ReconnectTransition(
+                state="active",
+                brightness=1.0,
+                input_blocked=False,
+                emit_release_all=False,
+                stop_retries=False,
+                cleared_dimming=False,
+            )
+
+        resolved_win = self._expected_window_id if window_id is None else window_id
+        resolved_gen = self._expected_generation if generation is None else int(generation)
+        if resolved_win != self._expected_window_id or resolved_gen < self._expected_generation:
+            return ReconnectTransition(
+                state=self._state,
+                brightness=self.brightness,
+                input_blocked=True,
+                emit_release_all=False,
+                stop_retries=False,
+                cleared_dimming=False,
+                reason=self._reason,
+            )
+
+        self._identity = WindowSurfaceIdentity(
+            session_id=self._identity.session_id,
+            window_id=resolved_win,
+            generation=resolved_gen,
+            geometry_epoch=self._identity.geometry_epoch,
+            is_app_window=self._identity.is_app_window,
+            device_badge=self._identity.device_badge,
+        )
+        self._expected_window_id = resolved_win
+        self._expected_generation = resolved_gen
+        self._state = "active"
+        self._attempt = 0
+        self._reason = None
+        return ReconnectTransition(
+            state="active",
+            brightness=1.0,
+            input_blocked=False,
+            emit_release_all=False,
+            stop_retries=False,
+            cleared_dimming=True,
+        )
+
+    def _enter_terminal(self, state: str, reason: Optional[str] = None) -> ReconnectTransition:
+        self._state = state
+        self._reason = reason
+        return ReconnectTransition(
+            state=state,
+            brightness=self.brightness,
+            input_blocked=True,
+            emit_release_all=True,
+            stop_retries=True,
+            cleared_dimming=False,
+            reason=reason,
+        )
+
+    def on_host_locked(self, reason: Optional[str] = None) -> ReconnectTransition:
+        return self._enter_terminal("host_locked", reason)
+
+    def on_revoked(self, reason: Optional[str] = None) -> ReconnectTransition:
+        return self._enter_terminal("revoked", reason)
+
+    def on_process_exited(self, reason: Optional[str] = None) -> ReconnectTransition:
+        return self._enter_terminal("process_exited", reason)
+
+    def cancel(self, reason: Optional[str] = None) -> ReconnectTransition:
+        return self._enter_terminal("cancelled", reason)
+
+
+class GameModeState:
+    """Tracks relative-pointer Game Mode, hover/corner-dwell suppression, and emergency release."""
+
+    def __init__(
+        self,
+        *,
+        active: bool = False,
+        emergency_release_modifiers: int = DEFAULT_SHORTCUT_MODIFIERS,
+        emergency_release_keys: Sequence[int] = (EVDEV_KEY_ESC, EVDEV_KEY_G),
+    ) -> None:
+        self._active = bool(active)
+        self._relative_pointer = bool(active)
+        self._emergency_mods = emergency_release_modifiers & _SHORTCUT_MODIFIER_MASK
+        self._emergency_keys = frozenset(int(k) for k in emergency_release_keys)
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    @property
+    def relative_pointer(self) -> bool:
+        return self._relative_pointer
+
+    def enable(self) -> None:
+        self._active = True
+        self._relative_pointer = True
+
+    def disable(self) -> None:
+        self._active = False
+        self._relative_pointer = False
+
+    def toggle(self) -> bool:
+        if self._active:
+            self.disable()
+        else:
+            self.enable()
+        return self._active
+
+    def allows_corner_dwell(self) -> bool:
+        """Disables corner-dwell controls while Game Mode is active."""
+        return not self._active
+
+    def allows_hover_controls(self) -> bool:
+        """Disables hover controls while Game Mode is active."""
+        return not self._active
+
+    def check_emergency_release(self, modifiers: int, evdev_code: int) -> bool:
+        """Releases Game Mode cleanly when the emergency release chord is pressed."""
+        if not self._active:
+            return False
+        norm_mods = modifiers & _SHORTCUT_MODIFIER_MASK
+        if norm_mods == self._emergency_mods and evdev_code in self._emergency_keys:
+            self.disable()
+            return True
+        return False
+
+
+@dataclass(frozen=True)
+class PresentationCadenceSnapshot:
+    """Summary of frame presentation cadence for 60/120 Hz verification."""
+
+    sample_count: int
+    measured_hz: float
+    p50_interval_ms: float
+    p95_interval_ms: float
+    p99_interval_ms: float
+    jitter_ms: float
+    missed_vsync_count: int
+
+
+def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * max(0.0, min(1.0, pct))
+    lo = int(math.floor(idx))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+class PresentationClockTracker:
+    """Tracks ``GdkFrameClock`` / presentation timestamp cadence for 60/120 Hz verification."""
+
+    def __init__(self, max_samples: int = 240) -> None:
+        self._max_samples = max(2, int(max_samples))
+        self._last_ts_us: Optional[int] = None
+        self._intervals_ms: deque[float] = deque(maxlen=self._max_samples)
+        self._missed_vsync_count = 0
+
+    def reset(self) -> None:
+        self._last_ts_us = None
+        self._intervals_ms.clear()
+        self._missed_vsync_count = 0
+
+    def record_presentation(
+        self, timestamp_us: int, refresh_interval_us: Optional[int] = None
+    ) -> None:
+        ts = int(timestamp_us)
+        if self._last_ts_us is not None and ts > self._last_ts_us:
+            delta_us = ts - self._last_ts_us
+            self._intervals_ms.append(delta_us / 1000.0)
+            if refresh_interval_us is not None and refresh_interval_us > 0:
+                if delta_us > int(refresh_interval_us * 1.5):
+                    self._missed_vsync_count += 1
+        self._last_ts_us = ts
+
+    def snapshot(self) -> PresentationCadenceSnapshot:
+        if not self._intervals_ms:
+            return PresentationCadenceSnapshot(
+                sample_count=0,
+                measured_hz=0.0,
+                p50_interval_ms=0.0,
+                p95_interval_ms=0.0,
+                p99_interval_ms=0.0,
+                jitter_ms=0.0,
+                missed_vsync_count=self._missed_vsync_count,
+            )
+        ordered = sorted(self._intervals_ms)
+        p50 = _percentile(ordered, 0.50)
+        p95 = _percentile(ordered, 0.95)
+        p99 = _percentile(ordered, 0.99)
+        mean_ms = sum(ordered) / len(ordered)
+        hz = (1000.0 / mean_ms) if mean_ms > 0.0 else 0.0
+        return PresentationCadenceSnapshot(
+            sample_count=len(ordered),
+            measured_hz=hz,
+            p50_interval_ms=p50,
+            p95_interval_ms=p95,
+            p99_interval_ms=p99,
+            jitter_ms=max(0.0, p95 - p50),
+            missed_vsync_count=self._missed_vsync_count,
+        )
+
+    def matches_target_hz(self, target_hz: float, tolerance_hz: float = 3.0) -> bool:
+        snap = self.snapshot()
+        if snap.sample_count < 3:
+            return False
+        return abs(snap.measured_hz - target_hz) <= tolerance_hz
+
+
+@dataclass(frozen=True)
+class DmabufPresentationDecision:
+    """Zero-copy DMA-BUF vs ``Gdk.MemoryTextureBuilder`` fallback selection."""
+
+    backend: str  # "dmabuf", "memory-nv12", "memory-bgra"
+    use_dmabuf_texture_builder: bool
+    use_gtk4paintablesink: bool
+    fallback_reason: Optional[str] = None
+
+
+class DmabufPresentationPolicy:
+    """Selects zero-copy DMA-BUF presentation when available, else clean memory fallback."""
+
+    @staticmethod
+    def prefer_dmabuf_when_available(
+        *,
+        has_dmabuf_builder: bool,
+        has_gtk4paintablesink: bool = False,
+        has_dmabuf_caps: bool = True,
+        in_container: bool = False,
+        force_memory_fallback: bool = False,
+        supports_memory_nv12: bool = True,
+    ) -> DmabufPresentationDecision:
+        if force_memory_fallback:
+            reason = "forced-memory-fallback"
+        elif not has_dmabuf_builder:
+            reason = "dmabuf-texture-builder-unavailable"
+        elif in_container and not has_dmabuf_caps:
+            reason = "container-without-dmabuf"
+        elif not has_dmabuf_caps:
+            reason = "dmabuf-caps-unavailable"
+        else:
+            return DmabufPresentationDecision(
+                backend="dmabuf",
+                use_dmabuf_texture_builder=True,
+                use_gtk4paintablesink=bool(has_gtk4paintablesink),
+                fallback_reason=None,
+            )
+
+        return DmabufPresentationDecision(
+            backend="memory-nv12" if supports_memory_nv12 else "memory-bgra",
+            use_dmabuf_texture_builder=False,
+            use_gtk4paintablesink=False,
+            fallback_reason=reason,
+        )
+
+
+def probe_dmabuf_capabilities(
+    gdk_module: Any, available_gst_elements: Iterable[str] = ()
+) -> tuple[bool, bool]:
+    """Probes GDK ``DmabufTextureBuilder`` and GStreamer ``gtk4paintablesink`` availability."""
+    has_builder = hasattr(gdk_module, "DmabufTextureBuilder")
+    has_sink = "gtk4paintablesink" in set(available_gst_elements)
+    return (has_builder, has_sink)
 
 
 class LocalShortcutMatcher:
@@ -1828,6 +2493,11 @@ class ViewerConfig:
     input_mode: str = "auto-translate"
     hide_local_cursor: bool = False
     self_test: bool = False
+    app_window: bool = False
+    app_resize: bool = False
+    window_id: Optional[str] = None
+    device_badge: Optional[str] = None
+    game_mode: bool = False
 
     def resolved_title(self) -> str:
         """Returns the explicit window title or localized default."""
@@ -1872,6 +2542,34 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         help="Hide local cursor over the video surface (used when host embeds its cursor in video).",
     )
     parser.add_argument(
+        "--app-window",
+        action="store_true",
+        default=False,
+        help="Render as a compact Seamless App window.",
+    )
+    parser.add_argument(
+        "--app-resize",
+        action="store_true",
+        default=False,
+        help="Send debounced viewport resize requests for Seamless App windows.",
+    )
+    parser.add_argument(
+        "--window-id",
+        default=None,
+        help="Remote window identity associated with this viewer surface.",
+    )
+    parser.add_argument(
+        "--device-badge",
+        default=None,
+        help="Optional remote host badge label shown in compact app window chrome.",
+    )
+    parser.add_argument(
+        "--game-mode",
+        action="store_true",
+        default=False,
+        help="Start with Game Mode enabled (relative pointer and suppressed hover UI).",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         default=False,
@@ -1885,6 +2583,11 @@ def parse_cli_args(argv: Optional[Sequence[str]] = None) -> ViewerConfig:
         input_mode=args.input_mode,
         hide_local_cursor=bool(args.hide_local_cursor),
         self_test=bool(args.self_test),
+        app_window=bool(args.app_window),
+        app_resize=bool(args.app_resize),
+        window_id=args.window_id,
+        device_badge=args.device_badge,
+        game_mode=bool(args.game_mode),
     )
 
 
@@ -1914,6 +2617,8 @@ class LatestFrameMailbox:
             if self._frame is not None:
                 self._dropped_ui_frames += 1
             self._frame = frame
+            self._ended = False
+            self._error = None
 
     def put_telemetry(self, telemetry: TelemetrySnapshot) -> None:
         with self._lock:
@@ -2052,6 +2757,14 @@ def run_self_test() -> dict[str, Any]:
     assert parse_gst_colorimetry(None) == (1, 1, 1, False)
     assert parse_gst_colorimetry("bt601") == (6, 6, 6, False)
     assert parse_gst_colorimetry("1:3:5:1") == (1, 1, 1, True)
+    assert (
+        build_audio_playback_caps(48_000, 2)
+        == "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0"
+    )
+    assert (
+        build_audio_playback_caps(48_000, 6)
+        == "audio/x-opus,rate=48000,channels=6,channel-mapping-family=1"
+    )
     checks.append("pipe_protocol_qm2h_and_gst_selector")
 
     # 2. Input pipe encoding (QM3P + QM3I with Polish diacritics)
@@ -2100,6 +2813,8 @@ def run_self_test() -> dict[str, Any]:
     pl = Localization.for_language("pl")
     assert en.window_title == "Quickmote Viewer"
     assert pl.window_title == "Podgląd Quickmote"
+    assert en.mute_audio == "Mute Audio" and en.unmute_audio == "Unmute Audio"
+    assert pl.mute_audio == "Wycisz dźwięk" and pl.unmute_audio == "Włącz dźwięk"
     checks.append("localization_en_pl")
 
     # 6. Local shortcuts & latest-frame mailbox
@@ -2120,6 +2835,29 @@ def run_self_test() -> dict[str, Any]:
     async_writer.close(timeout=2.0)
     assert buf_out.getvalue() == ptr + btn
     checks.append("shortcuts_mailbox_and_async_input_writer")
+
+    # 7. Seamless Apps reconnect overlay, Game Mode, presentation cadence & DMA-BUF policy
+    surf = WindowSurfaceIdentity("sess-self", "win-1", generation=1, is_app_window=True)
+    rec = ReconnectOverlayState(identity=surf)
+    assert rec.on_disconnect("eof").emit_release_all
+    assert rec.is_dimmed and not rec.can_accept_input()
+    rec.expect_restored_identity("win-1", 2)
+    assert not rec.on_frame_received("win-1", 1).cleared_dimming
+    assert rec.on_frame_received("win-1", 2).cleared_dimming
+    assert not rec.is_dimmed and rec.brightness == 1.0
+    gm = GameModeState()
+    gm.enable()
+    assert not gm.allows_hover_controls()
+    assert gm.check_emergency_release(DEFAULT_SHORTCUT_MODIFIERS, EVDEV_KEY_ESC)
+    assert not gm.active
+    clock = PresentationClockTracker()
+    for idx in range(10):
+        clock.record_presentation(1_000_000 + idx * 16_667, refresh_interval_us=16_667)
+    assert clock.matches_target_hz(60.0)
+    assert DmabufPresentationPolicy.prefer_dmabuf_when_available(
+        has_dmabuf_builder=False, supports_memory_nv12=True
+    ).backend == "memory-nv12"
+    checks.append("seamless_apps_reconnect_gamemode_cadence_dmabuf")
 
     return {
         "status": "ok",

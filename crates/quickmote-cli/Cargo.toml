@@ -15,6 +15,7 @@ name = "quickmote-cli"
 path = "src/main.rs"
 
 [dependencies]
+quickmote-apps = { path = "../quickmote-apps" }
 quickmote-capture = { path = "../quickmote-capture" }
 quickmote-core = { path = "../quickmote-core" }
 quickmote-input = { path = "../quickmote-input" }
@@ -23,3 +24,6 @@ quickmote-probe = { path = "../quickmote-probe" }
 quickmote-protocol = { path = "../quickmote-protocol" }
 quickmote-transport = { path = "../quickmote-transport" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

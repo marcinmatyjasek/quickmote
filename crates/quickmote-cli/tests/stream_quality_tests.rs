@@ -19,8 +19,8 @@ use quickmote_capture::{CapturePixelFormat, SyntheticFrameSource, SyntheticSourc
 use quickmote_cli::runner::{
     resolve_host_abr_initial_bitrate_kbps, resolve_macos_capture_bounds, run_client_stream,
     run_host_stream_with_input, select_linux_passthrough_decoder_backend,
-    should_use_encoded_passthrough, FramePacingTracker, HostStreamRunParams, LiveHostAbrState,
-    FRAME_STUTTER_THRESHOLD_US,
+    should_fit_height_ultrawide_macos, should_use_encoded_passthrough, FramePacingTracker,
+    HostStreamRunParams, LiveHostAbrState, FRAME_STUTTER_THRESHOLD_US,
 };
 use quickmote_cli::{
     help_text, negotiation_offer_for_codec, parse_args, recommended_bitrate_kbps, CliAction,
@@ -980,6 +980,38 @@ fn resolve_macos_capture_bounds_respects_resolution_scale_and_client_preferences
         ),
         (2560, 1440, 100)
     );
+}
+
+#[test]
+fn should_fit_height_ultrawide_macos_only_enables_for_auto_client_viewport_narrowing() {
+    let base = default_host_cli_config();
+    let client_1920x1200 = ClientStreamPreferences {
+        preferred_width: 1920,
+        preferred_height: 1200,
+        preferred_fps: 60,
+    };
+
+    assert!(should_fit_height_ultrawide_macos(&base, client_1920x1200));
+    assert!(!should_fit_height_ultrawide_macos(
+        &base,
+        ClientStreamPreferences::default()
+    ));
+
+    let mut native_cfg = base.clone();
+    native_cfg.resolution_scale = ResolutionScaleChoice::Native;
+    assert!(!should_fit_height_ultrawide_macos(
+        &native_cfg,
+        client_1920x1200
+    ));
+
+    let mut explicit_cfg = base;
+    explicit_cfg.explicit_dimensions = true;
+    explicit_cfg.width = 1920;
+    explicit_cfg.height = 1200;
+    assert!(!should_fit_height_ultrawide_macos(
+        &explicit_cfg,
+        client_1920x1200
+    ));
 }
 
 struct CountingVideoEncoder {

@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use quickmote_capture::{
     evaluate_macos_m5_matrix, resolve_macos_capture_binary, CaptureError, CapturePixelFormat,
@@ -410,9 +410,9 @@ pub async fn run_verify_macos(config: &VerifyMacOsConfig) -> Result<M5VerifyRepo
     let capture_bin = resolve_macos_capture_binary(config.capture_bin.as_deref())?;
     let probe_bin = capture_bin.clone();
     let probe_output = tokio::task::spawn_blocking(move || {
-        Command::new(&probe_bin)
-            .args(["--probe-json", "--probe-frames", "3"])
-            .output()
+        let mut cmd = Command::new(&probe_bin);
+        cmd.args(["--probe-json", "--probe-frames", "3"]);
+        crate::m6_mvp::run_command_with_timeout(&mut cmd, Duration::from_secs(15))
     })
     .await
     .map_err(|err| {
@@ -601,10 +601,12 @@ fn run_live_macos_capture_encode(
         fps: config.fps,
         pixel_format,
         display_id: None,
+        window_id: None,
         max_frames: Some(config.frames),
         capture_bin: Some(capture_bin.to_path_buf()),
         start_timeout_secs: 10,
         show_cursor: true,
+        fit_height_ultrawide: false,
     };
 
     let mut source = MacOsScreenCaptureSource::connect(capture_cfg)?;

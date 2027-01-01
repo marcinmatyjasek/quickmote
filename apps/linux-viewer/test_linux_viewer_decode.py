@@ -739,6 +739,52 @@ class TestSingleCopyGlibBytesFrames(unittest.TestCase):
         self.assertEqual(plain_out.data, raw_nv12)
         self.assertIsNone(getattr(plain_out, "glib_bytes", None))
 
+    def test_create_blank_cursor_prefers_named_none_with_transparent_fallback(self) -> None:
+        fake_glib = _FakeGLib()
+        recorded: dict[str, Any] = {}
+
+        class _FakeMemFormat:
+            B8G8R8A8 = "bgra8"
+
+        class _FakeMemoryTexture:
+            @staticmethod
+            def new(w: int, h: int, fmt: Any, gbytes: Any, stride: int) -> dict[str, Any]:
+                return {"w": w, "h": h, "fmt": fmt, "data": gbytes.get_data(), "stride": stride}
+
+        class _FakeCursor:
+            @staticmethod
+            def new_from_texture(tex: Any, hx: int, hy: int, fb: Any) -> dict[str, Any]:
+                c = {"kind": "texture", "tex": tex, "hx": hx, "hy": hy, "fb": fb}
+                recorded["fallback"] = c
+                return c
+
+            @staticmethod
+            def new_from_name(name: str, fb: Any) -> dict[str, Any]:
+                return {"kind": "named", "name": name, "fb": fb}
+
+        class _FakeGdk:
+            MemoryFormat = _FakeMemFormat
+            MemoryTexture = _FakeMemoryTexture
+            Cursor = _FakeCursor
+
+        cursor = viewer.create_blank_cursor(_FakeGdk, fake_glib)
+        self.assertEqual(cursor["kind"], "named")
+        self.assertEqual(cursor["name"], "none")
+        self.assertIs(cursor["fb"], recorded["fallback"])
+        self.assertEqual(cursor["fb"]["tex"]["data"], b"\x00\x00\x00\x00")
+
+        # When new_from_name returns None, cleanly falls back to the 1x1 transparent texture cursor.
+        class _FakeCursorNoneName(_FakeCursor):
+            @staticmethod
+            def new_from_name(_name: str, _fb: Any) -> Any:
+                return None
+
+        class _FakeGdkNoName(_FakeGdk):
+            Cursor = _FakeCursorNoneName
+
+        fallback_cursor = viewer.create_blank_cursor(_FakeGdkNoName, fake_glib)
+        self.assertEqual(fallback_cursor["kind"], "texture")
+
 
 if __name__ == "__main__":
     unittest.main()

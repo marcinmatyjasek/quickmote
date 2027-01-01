@@ -25,6 +25,12 @@ public enum CursorMode: String, Codable, CaseIterable, Equatable, Sendable {
     case embedded
 }
 
+/// Host input routing mode for macOS Seamless Apps passed to `quickmote-cli host --app-input-mode`.
+public enum AppInputMode: String, Codable, CaseIterable, Equatable, Sendable {
+    case background
+    case foreground
+}
+
 /// Client keyboard translation mode passed to `quickmote-cli connect --input-mode`.
 public enum InputMode: String, Codable, CaseIterable, Equatable, Sendable {
     case autoTranslate = "auto-translate"
@@ -538,6 +544,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage
     public var hostPort: UInt16
     public var cursorMode: CursorMode
+    public var appInputMode: AppInputMode
     public var inputMode: InputMode
     public var captureGestures = true
     public var shareAtLogin = false
@@ -554,11 +561,20 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var qualityProfile: QualityProfileChoice
     public var resolutionScale: ResolutionScaleChoice
     public var maxBitrateKbps: UInt32?
+    public var defaultDeviceAction: DevicePrimaryAction
+    public var startupTab: AppStartupTab
+    public var enableCornerDwell: Bool
+    public var preferredScaleMode: ViewerScaleMode
+    public var gameModeEnabled: Bool
+    public var pinnedAppKeys: [String]
+    public var hiddenAppKeys: [String]
+    public var workspaces: [WorkspaceSummary]
 
     public init(
         language: AppLanguage = .en,
         hostPort: UInt16 = 4433,
         cursorMode: CursorMode = .local,
+        appInputMode: AppInputMode = .background,
         inputMode: InputMode = .autoTranslate,
         portableMode: Bool = false,
         rememberPairing: Bool = false,
@@ -567,11 +583,20 @@ public struct AppSettings: Codable, Equatable, Sendable {
         reconnectWindowSecs: UInt64 = 120,
         qualityProfile: QualityProfileChoice = .auto,
         resolutionScale: ResolutionScaleChoice = .auto,
-        maxBitrateKbps: UInt32? = nil
+        maxBitrateKbps: UInt32? = nil,
+        defaultDeviceAction: DevicePrimaryAction = .desktop,
+        startupTab: AppStartupTab = .devices,
+        enableCornerDwell: Bool = false,
+        preferredScaleMode: ViewerScaleMode = .fit,
+        gameModeEnabled: Bool = false,
+        pinnedAppKeys: [String] = [],
+        hiddenAppKeys: [String] = [],
+        workspaces: [WorkspaceSummary] = []
     ) {
         self.language = language
         self.hostPort = hostPort
         self.cursorMode = cursorMode
+        self.appInputMode = appInputMode
         self.inputMode = inputMode
         self.portableMode = portableMode
         self.rememberPairing = rememberPairing
@@ -581,12 +606,21 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.qualityProfile = qualityProfile
         self.resolutionScale = resolutionScale
         self.maxBitrateKbps = maxBitrateKbps
+        self.defaultDeviceAction = defaultDeviceAction
+        self.startupTab = startupTab
+        self.enableCornerDwell = enableCornerDwell
+        self.preferredScaleMode = preferredScaleMode
+        self.gameModeEnabled = gameModeEnabled
+        self.pinnedAppKeys = pinnedAppKeys
+        self.hiddenAppKeys = hiddenAppKeys
+        self.workspaces = workspaces
     }
 
     enum CodingKeys: String, CodingKey {
         case language
         case hostPort
         case cursorMode
+        case appInputMode
         case inputMode
         case captureGestures
         case shareAtLogin
@@ -598,6 +632,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case qualityProfile
         case resolutionScale
         case maxBitrateKbps
+        case defaultDeviceAction
+        case startupTab
+        case enableCornerDwell
+        case preferredScaleMode
+        case gameModeEnabled
+        case pinnedAppKeys
+        case hiddenAppKeys
+        case workspaces
     }
 
     public init(from decoder: Decoder) throws {
@@ -605,6 +647,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         language = try container.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .en
         hostPort = try container.decodeIfPresent(UInt16.self, forKey: .hostPort) ?? 4433
         cursorMode = try container.decodeIfPresent(CursorMode.self, forKey: .cursorMode) ?? .local
+        appInputMode = try container.decodeIfPresent(AppInputMode.self, forKey: .appInputMode) ?? .background
         inputMode = try container.decodeIfPresent(InputMode.self, forKey: .inputMode) ?? .autoTranslate
         captureGestures = try container.decodeIfPresent(Bool.self, forKey: .captureGestures) ?? true
         shareAtLogin = try container.decodeIfPresent(Bool.self, forKey: .shareAtLogin) ?? false
@@ -616,6 +659,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         qualityProfile = try container.decodeIfPresent(QualityProfileChoice.self, forKey: .qualityProfile) ?? .auto
         resolutionScale = try container.decodeIfPresent(ResolutionScaleChoice.self, forKey: .resolutionScale) ?? .auto
         maxBitrateKbps = try container.decodeIfPresent(UInt32.self, forKey: .maxBitrateKbps)
+        defaultDeviceAction = try container.decodeIfPresent(DevicePrimaryAction.self, forKey: .defaultDeviceAction) ?? .desktop
+        startupTab = try container.decodeIfPresent(AppStartupTab.self, forKey: .startupTab) ?? .devices
+        enableCornerDwell = try container.decodeIfPresent(Bool.self, forKey: .enableCornerDwell) ?? false
+        preferredScaleMode = try container.decodeIfPresent(ViewerScaleMode.self, forKey: .preferredScaleMode) ?? .fit
+        gameModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .gameModeEnabled) ?? false
+        pinnedAppKeys = try container.decodeIfPresent([String].self, forKey: .pinnedAppKeys) ?? []
+        hiddenAppKeys = try container.decodeIfPresent([String].self, forKey: .hiddenAppKeys) ?? []
+        workspaces = try container.decodeIfPresent([WorkspaceSummary].self, forKey: .workspaces) ?? []
     }
 
     private static let defaultsKey = "io.quickmote.app.settings.v1"
@@ -775,6 +826,10 @@ public enum AppLaunchMode {
         "--input-mode",
         "--touchpad-passthrough",
         "--show-local-cursor",
+        "--app-window",
+        "--device-badge",
+        "--corner-dwell",
+        "--game-mode",
     ]
 
     /// Returns `true` when `arguments` (excluding `argv[0]`) contain any viewer-specific CLI flag.

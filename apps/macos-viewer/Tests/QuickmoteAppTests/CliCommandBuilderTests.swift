@@ -217,6 +217,7 @@ final class CliCommandBuilderTests: XCTestCase {
                 "--input", "macos",
                 "--encoder", "videotoolbox",
                 "--cursor", "local",
+                "--app-input-mode", "background",
                 "--fps", "60",
             ]
         )
@@ -225,6 +226,16 @@ final class CliCommandBuilderTests: XCTestCase {
         XCTAssertFalse(tailscaleArgs.contains("--bitrate-kbps"))
         XCTAssertFalse(tailscaleArgs.contains("--quality-profile"))
         XCTAssertFalse(tailscaleArgs.contains("--resolution-scale"))
+
+        let foregroundArgs = CliCommandBuilder.hostServe(
+            bindAddress: Self.sampleTailscaleAddr,
+            cursorMode: .local,
+            appInputMode: .foreground,
+            fps: 60,
+            allowLoopback: false
+        )
+        XCTAssertTrue(foregroundArgs.contains("--app-input-mode"))
+        XCTAssertTrue(foregroundArgs.contains("foreground"))
 
         let customArgs = CliCommandBuilder.hostServe(
             bindAddress: Self.sampleTailscaleAddr,
@@ -560,6 +571,9 @@ final class CliCommandBuilderTests: XCTestCase {
             )
         )
         XCTAssertNil(ClientEventParser.parse(line: "ordinary warning line"))
+        let negotiated = "QUICKMOTE_CLIENT_EVENT negotiated input=true touchpad=false client_cursor=true"
+        XCTAssertEqual(ClientEventParser.parse(line: negotiated)?.appResizeEnabled, false)
+        XCTAssertEqual(ClientEventParser.parse(line: negotiated + " app_resize=true")?.appResizeEnabled, true)
         XCTAssertNil(ClientEventParser.parse(line: "QUICKMOTE_CLIENT_EVENT negotiated input=true"))
     }
 }

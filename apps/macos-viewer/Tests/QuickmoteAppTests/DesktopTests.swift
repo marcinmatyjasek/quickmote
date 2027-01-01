@@ -221,4 +221,247 @@ extension DesktopTests {
         settings.portableMode = true
         XCTAssertFalse(settings.shouldStartSharing(registered: true, networkReady: true))
     }
+
+    @MainActor
+    func testQuickmoteStorePersistsWorkspaceCrudAndMembershipAcrossRestarts() throws {
+        let suiteName = "io.quickmote.tests.workspaces.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let zed = CatalogAppEntry(
+            appId: "dev.zed.Zed",
+            name: "Zed",
+            hostDeviceId: "host-1",
+            hostName: "Linux Box",
+            osKind: "linux",
+            running: true
+        )
+        let firefox = CatalogAppEntry(
+            appId: "org.mozilla.firefox",
+            name: "Firefox",
+            hostDeviceId: "host-1",
+            hostName: "Linux Box",
+            osKind: "linux"
+        )
+
+        let store = QuickmoteStore(initialLanguage: .en, userDefaults: defaults)
+        XCTAssertTrue(store.workspaces.isEmpty)
+
+        let created = try XCTUnwrap(store.createWorkspace(name: "Coding", targets: [WorkspaceTarget(entry: zed)]))
+        XCTAssertEqual(store.workspaces.count, 1)
+        XCTAssertEqual(store.workspaces(containing: zed).map(\.workspaceId), [created.workspaceId])
+
+        // Toggle second app into workspace
+        XCTAssertTrue(store.toggleAppInWorkspace(firefox, workspaceId: created.workspaceId))
+        XCTAssertTrue(store.isApp(firefox, in: store.workspaces[0]))
+
+        // Reload in a fresh store instance to confirm UserDefaults persistence
+        let reloaded = QuickmoteStore(initialLanguage: .pl, userDefaults: defaults)
+        XCTAssertEqual(reloaded.workspaces.count, 1)
+        XCTAssertEqual(reloaded.workspaces[0].name, "Coding")
+        XCTAssertEqual(reloaded.workspaces[0].targets.map(\.appId), ["dev.zed.Zed", "org.mozilla.firefox"])
+
+        // Edit workspace and verify persistence
+        _ = reloaded.updateWorkspace(id: created.workspaceId, name: "Dev Suite", targets: [WorkspaceTarget(entry: firefox)])
+        let afterEdit = QuickmoteStore(initialLanguage: .en, userDefaults: defaults)
+        XCTAssertEqual(afterEdit.workspaces.first?.name, "Dev Suite")
+        XCTAssertEqual(afterEdit.workspaces.first?.targets.map(\.appId), ["org.mozilla.firefox"])
+
+        // Delete workspace and verify persistence
+        afterEdit.deleteWorkspace(id: created.workspaceId)
+        let afterDelete = QuickmoteStore(initialLanguage: .en, userDefaults: defaults)
+        XCTAssertTrue(afterDelete.workspaces.isEmpty)
+    }
+
+    @MainActor
+    func testRedesignedAppsComponentsAndWorkspaceEditorRenderCleanly() throws {
+        _ = NSApplication.shared
+        let suiteName = "io.quickmote.tests.render.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = QuickmoteStore(initialLanguage: .pl, userDefaults: defaults)
+        let zed = CatalogAppEntry(
+            appId: "dev.zed.Zed",
+            name: "Zed",
+            hostDeviceId: "host-1",
+            hostName: "Linux Box",
+            osKind: "linux",
+            pinned: true,
+            running: true
+        )
+        let blender = CatalogAppEntry(
+            appId: "org.blender.Blender",
+            name: "Blender",
+            hostDeviceId: "host-1",
+            hostName: "Linux Box",
+            osKind: "linux"
+        )
+        store.catalogApps = [zed, blender]
+        let ws = try XCTUnwrap(store.createWorkspace(name: "Programowanie", targets: [WorkspaceTarget(entry: zed)]))
+
+        let rowView = VStack(spacing: 12) {
+            CatalogAppRowView(
+                entry: zed,
+                memberWorkspaces: [ws],
+                allWorkspaces: store.workspaces,
+                s: store.strings,
+                onTogglePin: {},
+                onLaunch: {},
+                onToggleWorkspace: { _ in },
+                onNewWorkspaceWithApp: {},
+                onToggleHidden: {}
+            )
+            CatalogAppCardView(
+                entry: blender,
+                memberWorkspaces: [],
+                allWorkspaces: store.workspaces,
+                s: store.strings,
+                onTogglePin: {},
+                onLaunch: {},
+                onToggleWorkspace: { _ in },
+                onNewWorkspaceWithApp: {},
+                onToggleHidden: {}
+            )
+            .frame(width: 240)
+        }
+        .padding()
+        .frame(width: 640, height: 260)
+
+        for appearanceName in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: appearanceName))
+            let host = NSHostingView(rootView: rowView)
+            let size = NSSize(width: 640, height: 260)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.appearance = appearance
+            host.appearance = appearance
+            window.isReleasedWhenClosed = false
+        window.contentView = host
+            window.setContentSize(size)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertNotNil(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        }
+
+        let editorHost = NSHostingView(rootView: WorkspaceEditorSheet(store: store, request: .edit(ws)))
+        let editorSize = NSSize(width: 520, height: 540)
+        let editorWindow = NSWindow(contentRect: NSRect(origin: .zero, size: editorSize),
+                                    styleMask: [.borderless], backing: .buffered, defer: false)
+        editorWindow.contentView = editorHost
+        editorWindow.setContentSize(editorSize)
+        editorHost.layoutSubtreeIfNeeded()
+        XCTAssertNotNil(editorHost.bitmapImageRepForCachingDisplay(in: editorHost.bounds))
+    }
+
+    @MainActor
+    func testDesktopDropdownPopulatesAndSelectsItemsInsideSwitchToggleStyle() {
+        final class Holder: ObservableObject {
+            @Published var mode: AppInputMode = .background
+        }
+        struct Container: View {
+            @ObservedObject var holder: Holder
+            var body: some View {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("App Input Mode")
+                            Spacer()
+                            DesktopDropdown(
+                                title: "App Input Mode",
+                                selection: $holder.mode,
+                                options: [
+                                    (.background, "Background"),
+                                    (.foreground, "Foreground"),
+                                ]
+                            )
+                        }
+                    }
+                    .padding(14)
+                    .desktopPanel()
+                    .padding(20)
+                }
+                .toggleStyle(.switch)
+                .frame(width: 420, height: 160)
+            }
+        }
+
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        if !app.isRunning {
+            app.finishLaunching()
+        }
+        let holder = Holder()
+        let host = NSHostingView(rootView: Container(holder: holder))
+        let size = NSSize(width: 420, height: 160)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: 100, y: 100), size: size),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.setContentSize(size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+
+        var observedTitles: [String] = []
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: nil
+        ) { note in
+            guard let menu = note.object as? NSMenu else { return }
+            observedTitles = menu.items.filter(\.isEnabled).map(\.title)
+            let cancelTimer = Timer(timeInterval: 0.01, repeats: false) { [weak menu] _ in
+                guard let menu else { return }
+                if let targetIndex = menu.items.firstIndex(where: { $0.title == "Foreground" }) {
+                    menu.performActionForItem(at: targetIndex)
+                }
+                menu.cancelTrackingWithoutAnimation()
+            }
+            RunLoop.main.add(cancelTimer, forMode: .common)
+        }
+        defer {
+            NotificationCenter.default.removeObserver(observer)
+            window.close()
+        }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        for y in stride(from: 95.0, through: 135.0, by: 5.0) {
+            if !observedTitles.isEmpty { break }
+            let pt = NSPoint(x: 340, y: y)
+            if let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pt,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1
+            ),
+                let up = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: pt,
+                    modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                    windowNumber: window.windowNumber,
+                    context: nil,
+                    eventNumber: 2,
+                    clickCount: 1,
+                    pressure: 0
+                )
+            {
+                window.sendEvent(down)
+                window.sendEvent(up)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(observedTitles, ["Background", "Foreground"])
+        XCTAssertEqual(holder.mode, .foreground)
+    }
 }

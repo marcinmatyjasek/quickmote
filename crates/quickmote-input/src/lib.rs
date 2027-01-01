@@ -10,6 +10,7 @@ pub mod latency;
 pub mod macos_input;
 pub mod uinput_touchpad;
 pub mod wayland_input;
+pub mod x11_xtest;
 
 pub use error::InputError;
 pub use injector::{
@@ -29,7 +30,8 @@ pub use latency::{
 };
 pub use macos_input::{
     modifier_flags_to_cg_flags, normalized_to_cg_point, CgDisplayBounds, MacOsCgEventInjector,
-    MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
+    MacOsCursorRevealTracker, MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask,
+    MacOsMouseEventKind, MacOsPlannedEvent, MacOsWindowInputMode, CURSOR_REVEAL_MIN_INTERVAL_MS,
     MAX_CG_UNICODE_UTF16_UNITS,
 };
 pub use uinput_touchpad::{
@@ -40,4 +42,8 @@ pub use wayland_input::{
     format_bridge_command, normalized_to_pixel, parse_bridge_error_line, parse_bridge_ready_line,
     unicode_text_to_bridge_commands, BridgeCommand, BridgeReadyInfo, WaylandInputBackendPreference,
     WaylandInputConfig, WaylandRemoteDesktopInjector,
+};
+pub use x11_xtest::{
+    evdev_to_x11_keycode, mouse_button_to_x11, normalized_to_x11_pixel, scroll_delta_to_x11_clicks,
+    X11XTestConfig, X11XTestInjector, MAX_X11_SCROLL_CLICKS,
 };

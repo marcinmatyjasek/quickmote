@@ -89,6 +89,24 @@ struct SettingsView: View {
                         )
                     }
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(s.appInputModeLabel)
+                            Spacer()
+                            DesktopDropdown(
+                                title: s.appInputModeLabel,
+                                selection: $store.settings.appInputMode,
+                                options: [
+                                    (.background, s.appInputBackground),
+                                    (.foreground, s.appInputForeground),
+                                ]
+                            )
+                        }
+                        Text(s.appInputModeHelp)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
                     HStack {
                         Text(s.qualityProfileLabel)
                         Spacer()
@@ -155,6 +173,37 @@ struct SettingsView: View {
                     }
 
                     Toggle(store.setup.gestures, isOn: $store.settings.captureGestures)
+                    Toggle(s.cornerDwellLabel, isOn: $store.settings.enableCornerDwell)
+                    Toggle(s.gameModeLabel, isOn: $store.settings.gameModeEnabled)
+
+                    HStack {
+                        Text(s.defaultDeviceActionLabel)
+                        Spacer()
+                        DesktopDropdown(
+                            title: s.defaultDeviceActionLabel,
+                            selection: $store.settings.defaultDeviceAction,
+                            options: [
+                                (.desktop, s.desktopAction),
+                                (.apps, s.appsAction),
+                                (.details, s.detailsAction),
+                            ]
+                        )
+                    }
+
+                    HStack {
+                        Text(s.startupTabLabel)
+                        Spacer()
+                        DesktopDropdown(
+                            title: s.startupTabLabel,
+                            selection: $store.settings.startupTab,
+                            options: [
+                                (.devices, s.tabDevices),
+                                (.apps, s.tabApps),
+                                (.workspaces, s.tabWorkspaces),
+                            ]
+                        )
+                    }
+
                     Toggle(isOn: $store.settings.portableMode) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(s.portableModeLabel)

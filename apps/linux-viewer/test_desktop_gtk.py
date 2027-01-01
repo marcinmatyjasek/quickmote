@@ -1,12 +1,14 @@
 """Native desktop checks. Run under xvfb-run on Ubuntu with the GTK4 bindings installed."""
 
+import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app_core import StatusSnapshot, TailscaleSummary
 import quickmote_linux_app as desktop
@@ -289,7 +291,17 @@ exec sleep 30
             self.layout()
             reader.assert_not_called()
             self.assertIn("Wyłączone w preferencjach", session._hud_label.get_label())
-            self.assertTrue(session._on_scroll(None, 0, 1))
+            session._enqueue_decoded_frame(viewer.VideoFrame(1, 320, 200, 0, bytes(320 * 200 * 4)))
+            for _ in range(20):
+                self.layout()
+                if session._video_width and session._picture.get_width() and session._picture.get_height():
+                    break
+            self.assertEqual(session._video_width, 320)
+            with patch.object(session._window, "is_active", return_value=True):
+                session._on_pointer_enter(
+                    None, session._picture.get_width() / 2, session._picture.get_height() / 2
+                )
+                self.assertTrue(session._on_scroll(None, 0, 1))
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
             if ui._app.get_dbus_connection() is None:
                 self.skipTest("Live preference updates require a session bus")
@@ -314,7 +326,240 @@ exec sleep 30
             self.assertEqual(release[:4], b"QM3T")
             self.assertEqual(release[-1], 0)
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
-            self.assertTrue(session._on_scroll(None, 0, 1))
+            with patch.object(session._window, "is_active", return_value=True):
+                session._on_pointer_enter(None, 320, 320)
+                self.assertTrue(session._on_scroll(None, 0, 1))
+
+    def test_seamless_fits_video_once_and_discards_superseded_pointer_positions(self):
+        with patch.object(viewer, "InputPipeWriter") as writer, \
+                patch.dict(os.environ, {"QUICKMOTE_CAPTURE_GESTURES": "0"}):
+            ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl", app_window=True, enable_input=True))
+            ui._reader_started = True
+            ui._app.set_application_id("dev.quickmote.SeamlessTest")
+            ui._app.register()
+            ui._app.activate()
+            self.addCleanup(ui._window.destroy)
+            self.layout()
+            frame = viewer.VideoFrame(1, 960, 600, 0, bytes(960 * 600 * 4))
+            ui._enqueue_decoded_frame(frame)
+            self.layout()
+            picture = ui._picture
+            self.assertAlmostEqual(picture.get_width(), picture.get_height() * 1.6, delta=1)
+            self.assertEqual(ui._viewport.mode, viewer.VIEW_MODE_FIT)
+            ui._window.set_default_size(850, 520)
+            self.layout()
+            manual_size = ui._window.get_default_size()
+            ui._enqueue_decoded_frame(frame)
+            self.layout()
+            self.assertEqual(ui._window.get_default_size(), manual_size)
+            with patch.object(viewer, "monotonic_us", return_value=viewer.monotonic_us() + 100000):
+                ui._send_pointer_norm((1, 1))
+                ui._send_pointer_norm((2, 2))
+                ui._send_pointer_norm((1, 1))
+                self.assertIsNone(ui._pending_pointer_norm)
+                ui._send_pointer_norm((3, 3))
+                gesture = self.Gtk.GestureClick()
+                with patch.object(viewer, "gdk_button_to_mouse_button", return_value="left"), \
+                        patch.object(ui._window, "is_active", return_value=True):
+                    ui._emit_mouse_button(gesture, "pressed", 50, 50)
+                self.assertIsNone(ui._pending_pointer_norm)
+                self.assertIsNone(ui._pointer_flush_source_id)
+                self.assertEqual(writer.return_value.write_packet.call_args.args[0][:4], b"QM3I")
+            ui._enter_dimmed_reconnect("test")
+            self.assertTrue(ui._reconnect_box.get_visible())
+
+    def pointer_session(self, *, embedded=True):
+        with patch.object(viewer, "InputPipeWriter") as writer:
+            session = viewer._create_gtk_viewer(
+                viewer.ViewerConfig(enable_input=True, hide_local_cursor=embedded)
+            )
+        # Simulate focus explicitly because Xvfb has no window manager.
+        session._window = Mock()
+        session._window.is_active.return_value = True
+        session._picture = self.Gtk.Picture()
+        session._picture.get_width = lambda: 1280
+        session._picture.get_height = lambda: 720
+        session._video_width, session._video_height = 1920, 1200
+        self.addCleanup(session._stop_pointer_timers)
+        return session, writer.return_value.write_packet
+
+    def test_clipboard_updates_leave_pointer_captured_until_real_focus_loss(self):
+        peer, sock = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(sock.close)
+        # Keep the user's clipboard untouched even outside Xvfb.
+        clipboard = Mock()
+        clipboard.read_text_finish.side_effect = lambda result: result
+        clipboard.read_text_async.side_effect = lambda _, cb, gen: cb(clipboard, "local", gen)
+        session, send = self.pointer_session()
+        session._on_pointer_enter(None, 640, 360)
+        send.reset_mock()
+        with patch.dict(os.environ, QUICKMOTE_CLIPBOARD_FD=str(sock.detach())):
+            bridge = viewer.ViewerClipboard.from_environment(clipboard, self.GLib)
+        self.addCleanup(bridge.close)
+        session._clipboard = bridge
+        self.layout()
+        peer.settimeout(1)
+        self.assertEqual(peer.recv(9), b"\0\0\0\x05local")
+        peer.sendall(b"\0\0\0\x06remote")
+        self.layout()
+        clipboard.set.assert_called_once_with("remote")
+        self.assertTrue(session._local_cursor_hidden)
+        send.assert_not_called()
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        self.assertFalse(session._local_cursor_hidden)
+        self.assertEqual(json.loads(send.call_args.args[0][8:])["kind"], "release_all")
+        session._handle_terminal_state("revoked")
+        self.assertEqual(peer.recv(1), b"")
+
+    def test_wayland_clipboard_observes_only_real_presses_and_never_consumes(self):
+        from gi.repository import Gdk
+        session, _ = self.pointer_session()
+        session._clipboard = Mock(input_seen=False)
+        event = Mock()
+        event.get_event_type.return_value = Gdk.EventType.MOTION_NOTIFY
+        self.assertFalse(session._on_clipboard_event(None, event))
+        session._clipboard.input_serial_available.assert_not_called()
+        for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.KEY_PRESS, Gdk.EventType.TOUCH_BEGIN):
+            event.get_event_type.return_value = kind
+            self.assertFalse(session._on_clipboard_event(None, event))
+        self.assertEqual(session._clipboard.input_serial_available.call_count, 3)
+
+    def test_embedded_cursor_tracks_mouse_independently_of_keyboard(self):
+        for embedded in (False, True):
+            session, send = self.pointer_session(embedded=embedded)
+            session._on_pointer_enter(None, 640, 360)
+            self.assertEqual(session._picture.get_cursor() is not None, embedded)
+            self.assertEqual(send.call_args.args[0][:4], b"QM3P")
+            session._toggle_keyboard_capture()
+            self.assertFalse(session._keyboard_captured)
+            self.assertEqual(session._picture.get_cursor() is not None, embedded)
+            send.reset_mock()
+            session._last_pointer_ts_us = 0
+            session._on_pointer_motion(None, 660, 360)
+            self.assertEqual(send.call_args.args[0][:4], b"QM3P")
+            session._on_pointer_leave(None)
+            self.assertIsNone(session._picture.get_cursor())
+
+    def test_focus_reconnect_and_enter_resync_once_without_motion(self):
+        session, send = self.pointer_session()
+        session._video_width = 0
+        session._on_pointer_enter(None, 640, 360)
+        send.assert_not_called()
+        self.assertIsNone(session._picture.get_cursor())
+        frame = viewer.VideoFrame(1, 320, 200, 0, bytes(320 * 200 * 4))
+        session._enqueue_decoded_frame(frame)
+        self.layout()
+        send.assert_called_once()
+        self.assertIsNotNone(session._picture.get_cursor())
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        send.reset_mock()
+        session._on_pointer_motion(None, 832, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        send.assert_not_called()
+        session._window.is_active.return_value = True
+        session._on_window_active_changed(session._window, None)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0][8:12], bytes.fromhex("aaaa8000"))
+        session._enter_dimmed_reconnect("test")
+        send.reset_mock()
+        self.assertIsNone(session._picture.get_cursor())
+        session._on_pointer_motion(None, 832, 360)
+        send.assert_not_called()
+        for _ in range(2):
+            session._enqueue_decoded_frame(frame)
+            self.layout()
+        send.assert_called_once()
+        self.assertIsNotNone(session._picture.get_cursor())
+        session._handle_terminal_state("revoked")
+        self.assertIsNone(session._picture.get_cursor())
+
+    def test_black_bars_and_release_outside_image(self):
+        session, send = self.pointer_session()
+        click = Mock()
+        click.get_current_button.return_value = 1
+        session._on_pointer_enter(None, 10, 360)
+        session._on_mouse_pressed(click, 1, 10, 360)
+        session._on_mouse_released(click, 1, 80, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        self.assertFalse(session._on_scroll(None, 0, 1))
+        send.assert_not_called()
+
+        session._on_mouse_pressed(click, 1, 640, 360)
+        session._on_pointer_motion(None, 1220, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        session._on_pointer_leave(None)
+        session._on_mouse_released(click, 1, 1300, 360)
+        self.assertIsNone(session._picture.get_cursor())
+        down, up = [json.loads(c.args[0][8:]) for c in send.call_args_list]
+        self.assertEqual((down["state"], up["state"]), ("pressed", "released"))
+        self.assertEqual(up["x_norm"], 65535)
+        self.assertFalse(session._pressed_mouse_buttons)
+        session._on_mouse_pressed(click, 1, 640, 360)
+        session._on_mouse_cancelled(click, None)
+        self.assertFalse(session._pressed_mouse_buttons)
+        self.assertEqual(json.loads(send.call_args.args[0][8:])["kind"], "release_all")
+
+    def test_edge_pan_and_queued_motion_stop_on_focus_loss_and_reconnect(self):
+        session, send = self.pointer_session()
+        session._viewport.set_zone("center")
+        session._video_width = 3840
+        with patch.object(viewer, "monotonic_us", return_value=100_000):
+            session._on_pointer_enter(None, 10, 360)
+            session._on_pointer_motion(None, 11, 360)
+        self.assertIsNotNone(session._edge_pan_source_id)
+        self.assertIsNotNone(session._pointer_flush_source_id)
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertIsNone(session._pointer_flush_source_id)
+        send.reset_mock()
+        session._on_pointer_motion(None, 12, 360)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertFalse(session._on_edge_pan_tick())
+        self.assertFalse(session._flush_pending_pointer())
+        send.assert_not_called()
+        session._window.is_active.return_value = True
+        session._enter_dimmed_reconnect()
+        send.reset_mock()
+        session._on_pointer_motion(None, 13, 360)
+        self.assertIsNone(session._edge_pan_source_id)
+        self.assertFalse(session._on_edge_pan_tick())
+        send.assert_not_called()
+
+    def test_wayland_sample_uses_latest_position_until_idle_or_leave(self):
+        session, send = self.pointer_session()
+        from gi.repository import Gdk
+        display = session._window.get_display.return_value
+        display.__gtype__ = Mock()
+        display.__gtype__.name = "GdkWaylandDisplay"
+        session._window.get_surface_transform.return_value = (5, 5)
+        session._window.pick.return_value = session._picture
+        session._window.translate_coordinates.side_effect = lambda _p, x, y: (x, y - 45)
+        ctrl = Mock()
+        device = ctrl.get_current_event_device.return_value
+        device.get_source.return_value = Gdk.InputSource.MOUSE
+        surface = session._window.get_surface()
+        device.get_surface_at_position.return_value = (surface, 645, 410)
+        session._on_pointer_motion(ctrl, 620, 360)
+        self.assertEqual(session._pointer_widget_pos, (640, 360))
+        self.assertIsNotNone(session._pointer_sample_source_id)
+        send.assert_called_once()
+        device.get_surface_at_position.return_value = (surface, 665, 410)
+        self.layout()
+        self.assertEqual(session._pointer_widget_pos, (660, 360))
+        self.assertIsNone(session._pointer_sample_source_id)
+        self.assertEqual(send.call_count, 2)
+        session._on_pointer_motion(ctrl, 625, 360)
+        self.assertEqual(session._pointer_widget_pos, (660, 360))
+        self.assertEqual(send.call_count, 2)
+        device.get_surface_at_position.return_value = (None, 0, 0)
+        session._on_pointer_motion(ctrl, 625, 360)
+        self.assertIsNone(session._pointer_sample_source_id)
+        self.assertIsNone(session._picture.get_cursor())
+        self.assertEqual(send.call_count, 2)
 
     def test_session_titlebar_leaves_picture_clickable(self):
         ui = viewer._create_gtk_viewer(viewer.ViewerConfig(lang="pl"))
@@ -391,3 +636,175 @@ exec sleep 30
         ui._on_host_event(desktop.HostEvent(kind="paired", detail="Office"), "192.0.2.1:4433")
         self.assertTrue(any(isinstance(w, self.Gtk.Entry) and w.get_placeholder_text() == "Type here to test remote control"
                             for w in descendants(ui._window)))
+
+    def test_create_gtk_app_applies_default_gsk_renderer_before_loading_gtk(self):
+        events: list[str] = []
+
+        def fake_apply() -> None:
+            events.append("apply_gsk")
+
+        def fake_load() -> int:
+            events.append("load_gtk")
+            return 2
+
+        with patch.object(desktop, "apply_default_gsk_renderer", side_effect=fake_apply), \
+                patch.object(desktop, "load_gtk_or_report", side_effect=fake_load):
+            rc = desktop._create_gtk_app(desktop.AppCliConfig())
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(events, ["apply_gsk", "load_gtk"])
+
+    def test_workspaces_layout_compact_cards_and_wrapping_chips(self):
+        from app_core import CatalogAppEntry, SavedWorkspace, WorkspaceTarget
+
+        profile = tempfile.TemporaryDirectory()
+        self.addCleanup(profile.cleanup)
+        with patch.object(desktop, "resolve_quickmote_binary", return_value=Path("/bin/true")):
+            ui = desktop._create_gtk_app(desktop.AppCliConfig(config_dir=Path(profile.name), lang="pl"))
+        ui._app.set_application_id("dev.quickmote.WorkspacesLayoutTest")
+        ui._refresh_all = lambda: None
+        ui._refresh_apps_catalog = lambda target=None: None
+        ui._app.register()
+        ui._app.activate()
+        self.addCleanup(ui._window.destroy)
+        ui._window.set_default_size(960, 620)
+
+        mac_dev = desktop.DeviceEntry(
+            "mac-1", "MacBook Pro (Studio)", "192.0.2.10:4433",
+            True, True, True, "direct", "control", True, False,
+        )
+        lin_dev = desktop.DeviceEntry(
+            "lin-1", "linux-box", "192.0.2.20:4433",
+            True, False, True, "direct", "control", True, False,
+        )
+        ui._devices = [mac_dev, lin_dev]
+        ui._catalog_apps = [
+            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "lin-1", "linux-box", "linux", running=True),
+            CatalogAppEntry("dev.zed.Zed", "Zed", "lin-1", "linux-box", "linux", running=True),
+            CatalogAppEntry("app.zen_browser.zen", "Zen Browser", "lin-1", "linux-box", "linux", running=False),
+            CatalogAppEntry("com.google.antigravity", "Antigravity", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
+            CatalogAppEntry("com.nvidia.geforcenow", "GeForceNOW", "mac-1", "MacBook Pro (Studio)", "macos", running=False),
+            CatalogAppEntry("com.mitchellh.ghostty", "Ghostty", "mac-1", "MacBook Pro (Studio)", "macos", running=True),
+        ]
+
+        # 1. Single workspace with 3 compact apps (matches macOS reference layout)
+        ws_prog = SavedWorkspace(
+            workspace_id="ws-prog",
+            name="Programowanie",
+            targets=(
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "linux-box", "linux"),
+                WorkspaceTarget("lin-1", "dev.zed.Zed", "Zed", "linux-box", "linux"),
+                WorkspaceTarget("lin-1", "app.zen_browser.zen", "Zen Browser", "linux-box", "linux"),
+            ),
+        )
+        ui._settings.workspaces = (ws_prog,)
+        ui._stack.set_visible_child_name("workspaces")
+        for lang in ("pl", "en"):
+            ui._apply_language(lang)
+            self.layout()
+            self.assertEqual(ui._workspaces_content.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(ui._workspaces_content.compute_expand(self.Gtk.Orientation.VERTICAL))
+
+            card = ui._workspaces_content.get_first_child()
+            self.assertIsNotNone(card)
+            self.assertEqual(card.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(card.get_vexpand())
+            self.assertFalse(card.compute_expand(self.Gtk.Orientation.VERTICAL))
+            # Card stays compact at natural height instead of stretching to fill the viewport.
+            self.assertLess(card.get_height(), 180)
+
+            header = card.get_first_child()
+            icon_box = header.get_first_child()
+            self.assertFalse(icon_box.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+            self.assertFalse(icon_box.compute_expand(self.Gtk.Orientation.VERTICAL))
+            actions = header.get_last_child()
+            btn_heights = [w.get_height() for w in actions if isinstance(w, self.Gtk.Button)]
+            self.assertEqual(len(btn_heights), 3)
+            self.assertLessEqual(max(btn_heights) - min(btn_heights), 2)
+
+            chips = card.get_last_child()
+            self.assertEqual(chips.get_valign(), self.Gtk.Align.START)
+            self.assertFalse(chips.compute_expand(self.Gtk.Orientation.VERTICAL))
+            chip_widgets = []
+            ch = chips.get_first_child()
+            while ch is not None:
+                chip_widgets.append(ch)
+                ch = ch.get_next_sibling()
+            self.assertEqual(len(chip_widgets), 3)
+            chip_bounds = []
+            for chip in chip_widgets:
+                self.assertEqual(chip.get_halign(), self.Gtk.Align.START)
+                self.assertFalse(chip.get_hexpand())
+                self.assertFalse(chip.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+                self.assertFalse(chip.compute_expand(self.Gtk.Orientation.VERTICAL))
+                badge = chip.get_first_child()
+                self.assertFalse(badge.compute_expand(self.Gtk.Orientation.HORIZONTAL))
+                self.assertFalse(badge.compute_expand(self.Gtk.Orientation.VERTICAL))
+                ok, rect = chip.compute_bounds(chips)
+                self.assertTrue(ok)
+                chip_bounds.append(rect)
+            # All 3 short chips fit on a single row with tight 8px gaps and natural content widths.
+            self.assertEqual(len({round(r.origin.y) for r in chip_bounds}), 1)
+            self.assertLess(chip_bounds[1].origin.x - (chip_bounds[0].origin.x + chip_bounds[0].size.width), 12)
+            self.assertLess(chip_bounds[2].origin.x - (chip_bounds[1].origin.x + chip_bounds[1].size.width), 12)
+            self.assertLess(chip_bounds[0].size.width, card.get_width() * 0.45)
+
+        # 2. Multi-row wrapping with wider host names stays compact and wraps cleanly
+        ws_wrap = SavedWorkspace(
+            workspace_id="ws-wrap",
+            name="test",
+            targets=(
+                WorkspaceTarget("mac-1", "com.google.antigravity", "Antigravity", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("mac-1", "com.nvidia.geforcenow", "GeForceNOW", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("mac-1", "com.mitchellh.ghostty", "Ghostty", "MacBook Pro (Studio)", "macos"),
+                WorkspaceTarget("lin-1", "com.mitchellh.ghostty", "Ghostty", "linux-box", "linux"),
+            ),
+        )
+        ui._settings.workspaces = (ws_wrap,)
+        ui._render_workspaces_page()
+        self.layout()
+        card = ui._workspaces_content.get_first_child()
+        self.assertLess(card.get_height(), 220)
+        chips = card.get_last_child()
+        ys = []
+        ch = chips.get_first_child()
+        while ch is not None:
+            ok, rect = ch.compute_bounds(chips)
+            self.assertTrue(ok)
+            self.assertLessEqual(rect.origin.x + rect.size.width, chips.get_width() + 1)
+            ys.append(round(rect.origin.y))
+            ch = ch.get_next_sibling()
+        self.assertGreaterEqual(len(set(ys)), 2)
+
+        # 3. Empty state restores FILL vertical alignment so empty prompt stays centered
+        ui._settings.workspaces = ()
+        ui._render_workspaces_page()
+        self.layout()
+        self.assertEqual(ui._workspaces_content.get_valign(), self.Gtk.Align.FILL)
+
+    def test_system_shortcuts_inhibit_skips_windowed_focus_and_survives_focus_loss(self):
+        session, _send = self.pointer_session()
+        surface = Mock()
+        session._window.get_surface.return_value = surface
+
+        # Windowed activation must NOT invoke GNOME's system-shortcut-inhibit prompt.
+        session._window.is_active.return_value = True
+        session._on_window_active_changed(session._window, None)
+        surface.inhibit_system_shortcuts.assert_not_called()
+        surface.restore_system_shortcuts.assert_not_called()
+
+        # Entering Game Mode or Fullscreen requests inhibition once.
+        session._toggle_game_mode()
+        surface.inhibit_system_shortcuts.assert_called_once_with(None)
+        self.assertTrue(session._shortcuts_inhibited)
+
+        # Transient focus loss (e.g. GNOME's permission dialog) must NOT cancel inhibition.
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        surface.restore_system_shortcuts.assert_not_called()
+        self.assertTrue(session._shortcuts_inhibited)
+
+        # Exiting Game Mode cleanly restores system shortcuts.
+        session._toggle_game_mode()
+        surface.restore_system_shortcuts.assert_called_once_with()
+        self.assertFalse(session._shortcuts_inhibited)

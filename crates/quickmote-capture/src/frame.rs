@@ -65,6 +65,8 @@ pub enum CaptureSourceKind {
     X11Grab,
     /// Headless virtual monitor output.
     HeadlessVirtual,
+    /// Linux isolated single-app kiosk session (`Xvfb` + `weston --shell=kiosk` + `ximagesrc`).
+    LinuxIsolatedKiosk,
     /// macOS `ScreenCaptureKit` (`SCStream`) host capture bridge.
     MacOsScreenCaptureKit,
 }
@@ -77,6 +79,7 @@ impl CaptureSourceKind {
             Self::WaylandPortalPipeWire => "wayland-portal-pipewire",
             Self::X11Grab => "x11grab",
             Self::HeadlessVirtual => "headless-virtual",
+            Self::LinuxIsolatedKiosk => "linux-isolated-kiosk",
             Self::MacOsScreenCaptureKit => "macos-screencapturekit",
         }
     }

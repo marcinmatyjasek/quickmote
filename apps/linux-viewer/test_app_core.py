@@ -7,10 +7,13 @@ import json
 from unittest.mock import patch
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 import app_core
@@ -25,12 +28,14 @@ from app_core import (
     DeviceEntry,
     DiagnosticsSnapshot,
     HostEvent,
+    ManagedProcessTracker,
     PairAcceptResult,
     PairChallengeView,
     PairRemoteResult,
     QrPairingInfo,
     StatusSnapshot,
     TailscaleSummary,
+    build_child_env,
     is_loopback_address,
     load_settings,
     normalize_remote_address,
@@ -47,6 +52,7 @@ from app_core import (
     run_self_test,
     save_settings,
     split_and_filter_devices,
+    terminate_process_gracefully,
 )
 
 
@@ -1235,6 +1241,171 @@ class PortableSessionTests(unittest.TestCase):
         self.assertIn("--pair-code-stdin", cmd)
         self.assertNotIn("--remember-pairing", cmd)
         self.assertEqual(cmd[cmd.index("--fingerprint") + 1], "expected")
+
+
+class TestProcessSupervision(unittest.TestCase):
+    """Tests for build_child_env, terminate_process_gracefully, and ManagedProcessTracker."""
+
+    def test_build_child_env_injects_parent_pid_without_mutating_base(self) -> None:
+        default_env = build_child_env()
+        self.assertEqual(default_env["QUICKMOTE_PARENT_PID"], str(os.getpid()))
+        self.assertNotIn("QUICKMOTE_PARENT_PID", os.environ)
+
+        base = {"PATH": "/usr/bin", "DROP_ME": "old"}
+        env = build_child_env(
+            base_env=base,
+            extra={"CUSTOM_FLAG": "1", "DROP_ME": None},
+            parent_pid=54321,
+        )
+        self.assertEqual(
+            env,
+            {
+                "PATH": "/usr/bin",
+                "CUSTOM_FLAG": "1",
+                "QUICKMOTE_PARENT_PID": "54321",
+            },
+        )
+        # Base mapping is never mutated
+        self.assertEqual(base, {"PATH": "/usr/bin", "DROP_ME": "old"})
+
+    def test_managed_process_tracker_runs_command_and_injects_parent_pid(self) -> None:
+        tracker = ManagedProcessTracker()
+        proc = tracker.run_with_timeout(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys; print(os.environ['QUICKMOTE_PARENT_PID'] + ':' + sys.stdin.read().strip())",
+            ],
+            timeout_seconds=5.0,
+            input_text="ping\n",
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout.strip(), f"{os.getpid()}:ping")
+        self.assertEqual(tracker.active_count, 0)
+
+    def test_managed_process_tracker_run_with_timeout_kills_and_reaps_hanging_child(self) -> None:
+        tracker = ManagedProcessTracker()
+        spawned: list[subprocess.Popen[str]] = []
+        real_popen = subprocess.Popen
+
+        def tracking_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            spawned.append(p)
+            return p
+
+        start = time.monotonic()
+        with patch.object(app_core.subprocess, "Popen", side_effect=tracking_popen):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                tracker.run_with_timeout(["sleep", "30"], timeout_seconds=0.2)
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(len(spawned), 1)
+        child = spawned[0]
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(tracker.active_count, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child.pid, 0)
+
+    def test_managed_process_tracker_terminate_all_cleans_up_inflight_children(self) -> None:
+        tracker = ManagedProcessTracker()
+        spawned: list[subprocess.Popen[str]] = []
+        real_popen = subprocess.Popen
+
+        def tracking_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            spawned.append(p)
+            return p
+
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                tracker.run_with_timeout(["sleep", "30"], timeout_seconds=15.0)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with patch.object(app_core.subprocess, "Popen", side_effect=tracking_popen):
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
+            for t in threads:
+                t.start()
+
+            deadline = time.monotonic() + 3.0
+            while tracker.active_count < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(tracker.active_count, 2)
+
+            tracker.terminate_all(grace_seconds=0.3)
+
+            for t in threads:
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertEqual(tracker.active_count, 0)
+        self.assertEqual(len(spawned), 2)
+        for child in spawned:
+            self.assertIsNotNone(child.poll())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child.pid, 0)
+
+    def test_terminate_process_gracefully_escalates_past_sigint_ignoring_child(self) -> None:
+        # 1. Child ignores SIGINT -> must escalate to SIGTERM and reap cleanly
+        proc = subprocess.Popen(
+            ["sh", "-c", 'trap "" INT; echo READY; exec sleep 30'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            self.assertEqual(proc.stdout.readline().strip(), "READY")
+            proc.stdout.close()
+
+            start = time.monotonic()
+            terminate_process_gracefully(proc, initial_signal=signal.SIGINT, grace_seconds=0.15)
+            elapsed = time.monotonic() - start
+
+            self.assertIsNotNone(proc.poll())
+            self.assertNotEqual(proc.returncode, -signal.SIGINT)
+            self.assertLess(elapsed, 2.5)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(proc.pid, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+
+        # 2. Child ignores both SIGINT and SIGTERM -> must escalate to SIGKILL and reap cleanly
+        stubborn = subprocess.Popen(
+            ["sh", "-c", 'trap "" INT TERM; echo READY; exec sleep 30'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            assert stubborn.stdout is not None
+            self.assertEqual(stubborn.stdout.readline().strip(), "READY")
+            stubborn.stdout.close()
+
+            start = time.monotonic()
+            terminate_process_gracefully(stubborn, initial_signal=signal.SIGINT, grace_seconds=0.1)
+            elapsed = time.monotonic() - start
+
+            self.assertEqual(stubborn.poll(), -signal.SIGKILL)
+            self.assertLess(elapsed, 2.5)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(stubborn.pid, 0)
+        finally:
+            if stubborn.poll() is None:
+                stubborn.kill()
+                stubborn.wait(timeout=2.0)
+
+        # 3. None and already-reaped procs are safe no-ops
+        terminate_process_gracefully(None)
+        terminate_process_gracefully(stubborn)
 
 
 if __name__ == "__main__":

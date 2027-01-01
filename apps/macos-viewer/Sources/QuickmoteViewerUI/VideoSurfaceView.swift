@@ -5,17 +5,36 @@ import QuartzCore
 import QuickmoteViewerCore
 import SwiftUI
 
-/// Shared main-actor mapper assigning stable integer IDs to `NSTouch.identity` objects across
-/// both `VideoLayerNSView` (`NSTouch` responder callbacks) and `CGEventTap` (`NSEvent(cgEvent:)`).
+/// Per-window main-actor mapper assigning stable integer IDs to `NSTouch.identity` objects across
+/// both `VideoLayerNSView` (`NSTouch` responder callbacks) and `GestureEventTapCoordinator`
+/// (`NSEvent(cgEvent:)`). Keeping one instance per window guarantees closing or defocusing one
+/// remote window never resets active touches in sibling windows.
 @MainActor
 final class TrackpadTouchIdentityMapper {
-    static let shared = TrackpadTouchIdentityMapper()
-
     private var table = NSMapTable<AnyObject, NSNumber>(
         keyOptions: .strongMemory,
         valueOptions: .strongMemory
     )
     private var nextId: Int = 1
+
+    init() {}
+
+    func assignId(forIdentity identity: AnyObject) -> Int {
+        if let existing = table.object(forKey: identity) {
+            return existing.intValue
+        }
+        let assigned = nextId
+        nextId &+= 1
+        if nextId == 0 {
+            nextId = 1
+        }
+        table.setObject(NSNumber(value: assigned), forKey: identity)
+        return assigned
+    }
+
+    func existingId(forIdentity identity: AnyObject) -> Int? {
+        table.object(forKey: identity)?.intValue
+    }
 
     func mapIndirectTouches(_ touches: [NSTouch]) -> [RawTrackpadTouch] {
         let indirect = touches
@@ -95,6 +114,7 @@ final class VideoLayerNSView: NSView {
     var onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     var onMouseScroll: ((Int32, Int32) -> Void)?
     var onTouchpadTouches: (([RawTrackpadTouch]) -> Void)?
+    var touchIdentityMapper: TrackpadTouchIdentityMapper = TrackpadTouchIdentityMapper()
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -432,13 +452,13 @@ final class VideoLayerNSView: NSView {
             super.touchesCancelled(with: event)
             return
         }
-        TrackpadTouchIdentityMapper.shared.reset()
+        touchIdentityMapper.reset()
         onTouchpadTouches?([])
     }
 
     private func forwardIndirectTouches(from event: NSEvent) {
         let touching = event.touches(matching: .touching, in: self)
-        let samples = TrackpadTouchIdentityMapper.shared.mapIndirectTouches(Array(touching))
+        let samples = touchIdentityMapper.mapIndirectTouches(Array(touching))
         onTouchpadTouches?(samples)
     }
 
@@ -484,11 +504,13 @@ struct VideoSurfaceView: NSViewRepresentable {
     let onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)?
     let onMouseScroll: ((Int32, Int32) -> Void)?
     let onTouchpadTouches: (([RawTrackpadTouch]) -> Void)?
+    let touchIdentityMapper: TrackpadTouchIdentityMapper?
 
     init(
         inputEnabled: Bool = false,
         hideLocalCursor: Bool = false,
         videoResolution: (width: UInt32, height: UInt32)? = nil,
+        touchIdentityMapper: TrackpadTouchIdentityMapper? = nil,
         onAttachView: @escaping (VideoLayerNSView) -> Void,
         onPointerMove: ((UInt16, UInt16) -> Void)? = nil,
         onMouseButton: ((InputMouseButton, InputButtonState, UInt16, UInt16) -> Void)? = nil,
@@ -498,6 +520,7 @@ struct VideoSurfaceView: NSViewRepresentable {
         self.inputEnabled = inputEnabled
         self.hideLocalCursor = hideLocalCursor
         self.videoResolution = videoResolution
+        self.touchIdentityMapper = touchIdentityMapper
         self.onAttachView = onAttachView
         self.onPointerMove = onPointerMove
         self.onMouseButton = onMouseButton
@@ -520,6 +543,9 @@ struct VideoSurfaceView: NSViewRepresentable {
         view.inputEnabled = inputEnabled
         view.hideLocalCursor = hideLocalCursor
         view.videoResolution = videoResolution
+        if let touchIdentityMapper {
+            view.touchIdentityMapper = touchIdentityMapper
+        }
         view.onPointerMove = onPointerMove
         view.onMouseButton = onMouseButton
         view.onMouseScroll = onMouseScroll

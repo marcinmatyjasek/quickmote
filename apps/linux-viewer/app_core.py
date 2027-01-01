@@ -10,20 +10,23 @@ zero GTK/PyGObject imports.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ipaddress
 import json
 import locale
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import urllib.request
 import socket
 import subprocess
 import tempfile
+import threading
 import time
-from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 from urllib.parse import unquote
 
 
@@ -187,6 +190,1429 @@ def split_and_filter_devices(
             others.append(dev)
 
     return (favorites, others)
+
+
+# ---------------------------------------------------------------------------
+# Seamless Apps catalog, guided permission presets, workspaces & capabilities
+# ---------------------------------------------------------------------------
+
+VALID_CATALOG_VIEWS = ("pinned", "running", "recent", "all")
+_UNAUTHORIZED_LAUNCH_POLICIES = frozenset(
+    ("unauthorized", "denied", "revoked", "blocked", "forbidden")
+)
+
+
+def is_quickmote_self_entry(entry: CatalogAppEntry) -> bool:
+    """Returns ``True`` when a catalog entry refers to Quickmote itself."""
+    app_id_norm = entry.app_id.strip().lower()
+    name_norm = entry.name.strip().lower()
+    if app_id_norm == "quickmote" or app_id_norm.startswith("dev.quickmote"):
+        return True
+    if app_id_norm.startswith("quickmote.") or app_id_norm.startswith("quickmote-"):
+        return True
+    if name_norm in ("quickmote", "quickmote viewer", "podgląd quickmote"):
+        return True
+    return False
+
+
+def is_catalog_entry_authorized(entry: CatalogAppEntry) -> bool:
+    """Returns ``True`` when a catalog entry is authorized for launch/listing."""
+    policy = (entry.launch_policy or "allowed").strip().lower()
+    return policy not in _UNAUTHORIZED_LAUNCH_POLICIES
+
+
+@dataclass(frozen=True)
+class CatalogAppEntry:
+    """Single remote application record for the Seamless Apps catalog."""
+
+    app_id: str
+    name: str
+    host_device_id: str
+    host_name: str
+    os_kind: str
+    pinned: bool = False
+    running: bool = False
+    recent: bool = False
+    hidden: bool = False
+    manual: bool = False
+    group_ids: tuple[str, ...] = ()
+    launch_policy: str = "allowed"
+    pin_order: Optional[int] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "app_id": self.app_id,
+            "name": self.name,
+            "host_device_id": self.host_device_id,
+            "host_name": self.host_name,
+            "os_kind": self.os_kind,
+            "pinned": self.pinned,
+            "running": self.running,
+            "recent": self.recent,
+            "hidden": self.hidden,
+            "manual": self.manual,
+            "group_ids": list(self.group_ids),
+            "launch_policy": self.launch_policy,
+            "pin_order": self.pin_order,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CatalogAppEntry:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Catalog app entry must be a JSON object")
+        raw_groups = data.get("group_ids", [])
+        if not isinstance(raw_groups, list) or not all(isinstance(g, str) for g in raw_groups):
+            raise AppCoreError("catalog app field 'group_ids' must be a list of strings")
+        pin_order_raw = data.get("pin_order", None)
+        pin_order: Optional[int] = None
+        if pin_order_raw is not None:
+            if isinstance(pin_order_raw, bool) or not isinstance(pin_order_raw, int) or pin_order_raw < 0:
+                raise AppCoreError("catalog app field 'pin_order' must be a non-negative integer or null")
+            pin_order = pin_order_raw
+        return cls(
+            app_id=_req_str(data, "app_id", "catalog_app"),
+            name=_req_str(data, "name", "catalog_app"),
+            host_device_id=_req_str(data, "host_device_id", "catalog_app"),
+            host_name=_req_str(data, "host_name", "catalog_app"),
+            os_kind=_req_str(data, "os_kind", "catalog_app").strip().lower(),
+            pinned=bool(data.get("pinned", False)),
+            running=bool(data.get("running", False)),
+            recent=bool(data.get("recent", False)),
+            hidden=bool(data.get("hidden", False)),
+            manual=bool(data.get("manual", False)),
+            group_ids=tuple(g.strip() for g in raw_groups if g.strip()),
+            launch_policy=str(data.get("launch_policy", "allowed") or "allowed"),
+            pin_order=pin_order,
+        )
+
+
+def parse_catalog_apps_json(raw: Union[str, Mapping[str, Any]]) -> list[CatalogAppEntry]:
+    """Parses ``quickmote-cli apps catalog --json`` output into ``CatalogAppEntry`` items."""
+    obj = _load_json_object(raw, "apps_catalog")
+    raw_list = obj.get("apps")
+    if not isinstance(raw_list, list):
+        raise AppCoreError("apps catalog field 'apps' must be a JSON array")
+    return [CatalogAppEntry.from_dict(item) for item in raw_list]
+
+
+def _eligible_catalog_entries(
+    entries: Sequence[CatalogAppEntry], *, include_hidden: bool = False
+) -> list[CatalogAppEntry]:
+    result: list[CatalogAppEntry] = []
+    for entry in entries:
+        if is_quickmote_self_entry(entry):
+            continue
+        if not is_catalog_entry_authorized(entry):
+            continue
+        if entry.hidden and not include_hidden:
+            continue
+        result.append(entry)
+    return result
+
+
+def default_catalog_view(entries: Sequence[CatalogAppEntry]) -> str:
+    """Prefers ``'pinned'`` once any eligible visible entry is pinned, else ``'all'``."""
+    for entry in _eligible_catalog_entries(entries, include_hidden=False):
+        if entry.pinned:
+            return "pinned"
+    return "all"
+
+
+def filter_catalog_entries(
+    entries: Sequence[CatalogAppEntry],
+    *,
+    view: Optional[str] = None,
+    query: str = "",
+    host_device_id: Optional[str] = None,
+    group_id: Optional[str] = None,
+    os_kind: Optional[str] = None,
+    include_hidden: bool = False,
+) -> list[CatalogAppEntry]:
+    """Filters remote app catalog entries across views, search, host, group, and OS."""
+    eligible = _eligible_catalog_entries(entries, include_hidden=include_hidden)
+    resolved_view = view.strip().lower() if isinstance(view, str) and view.strip() else default_catalog_view(eligible)
+    if resolved_view not in VALID_CATALOG_VIEWS:
+        resolved_view = "all"
+
+    needle = query.strip().lower()
+    host_filter = host_device_id.strip() if host_device_id else None
+    group_filter = group_id.strip().lower() if group_id else None
+    os_filter = os_kind.strip().lower() if os_kind else None
+
+    matched: list[CatalogAppEntry] = []
+    for entry in eligible:
+        if resolved_view == "pinned" and not entry.pinned:
+            continue
+        if resolved_view == "running" and not entry.running:
+            continue
+        if resolved_view == "recent" and not entry.recent:
+            continue
+        if host_filter and entry.host_device_id != host_filter:
+            continue
+        if os_filter and entry.os_kind.strip().lower() != os_filter:
+            continue
+        if group_filter and not any(g.strip().lower() == group_filter for g in entry.group_ids):
+            continue
+        if needle:
+            haystack = " ".join(
+                (
+                    entry.name,
+                    entry.app_id,
+                    entry.host_name,
+                    entry.host_device_id,
+                    entry.os_kind,
+                    " ".join(entry.group_ids),
+                )
+            ).lower()
+            if needle not in haystack:
+                continue
+        matched.append(entry)
+
+    if resolved_view == "pinned":
+        matched.sort(
+            key=lambda e: (
+                0 if e.pin_order is not None else 1,
+                e.pin_order if e.pin_order is not None else 0,
+                e.name.lower(),
+                e.app_id.lower(),
+            )
+        )
+    return matched
+
+
+def set_catalog_entry_pinned(
+    entries: Sequence[CatalogAppEntry],
+    app_id: str,
+    host_device_id: str,
+    pinned: bool,
+) -> list[CatalogAppEntry]:
+    """Returns a new catalog list with the target entry's pinned state updated."""
+    next_order = (
+        max((e.pin_order for e in entries if e.pinned and e.pin_order is not None), default=-1) + 1
+    )
+    updated: list[CatalogAppEntry] = []
+    for entry in entries:
+        if entry.app_id == app_id and entry.host_device_id == host_device_id:
+            updated.append(
+                replace(
+                    entry,
+                    pinned=pinned,
+                    pin_order=(entry.pin_order if entry.pin_order is not None else next_order)
+                    if pinned
+                    else None,
+                )
+            )
+        else:
+            updated.append(entry)
+    return updated
+
+
+def reorder_pinned_entries(
+    entries: Sequence[CatalogAppEntry],
+    ordered_keys: Sequence[tuple[str, str]],
+) -> list[CatalogAppEntry]:
+    """Assigns explicit ``pin_order`` positions for ``(host_device_id, app_id)`` pairs."""
+    order_map = {key: idx for idx, key in enumerate(ordered_keys)}
+    fallback = len(order_map)
+    updated: list[CatalogAppEntry] = []
+    for entry in entries:
+        key = (entry.host_device_id, entry.app_id)
+        if key in order_map:
+            updated.append(replace(entry, pinned=True, pin_order=order_map[key]))
+        elif entry.pinned:
+            updated.append(replace(entry, pin_order=fallback))
+            fallback += 1
+        else:
+            updated.append(entry)
+    return updated
+
+
+def set_catalog_entry_hidden(
+    entries: Sequence[CatalogAppEntry],
+    app_id: str,
+    host_device_id: str,
+    hidden: bool,
+) -> list[CatalogAppEntry]:
+    """Returns a new catalog list with the target entry's hidden state updated."""
+    return [
+        replace(entry, hidden=hidden)
+        if (entry.app_id == app_id and entry.host_device_id == host_device_id)
+        else entry
+        for entry in entries
+    ]
+
+
+def merge_remote_catalog_entries(
+    existing: Sequence[CatalogAppEntry],
+    incoming: Sequence[CatalogAppEntry],
+    host_device_id: str,
+    host_name: Optional[str] = None,
+) -> list[CatalogAppEntry]:
+    """Replaces entries for ``host_device_id`` while preserving local pin and hidden state."""
+    prior_by_key: dict[tuple[str, str], CatalogAppEntry] = {}
+    retained: list[CatalogAppEntry] = []
+    for entry in existing:
+        if entry.host_device_id == host_device_id:
+            prior_by_key[(entry.host_device_id, entry.app_id)] = entry
+        else:
+            retained.append(entry)
+
+    fallback_host_name = host_name.strip() if isinstance(host_name, str) else ""
+    merged_incoming: list[CatalogAppEntry] = []
+    for item in incoming:
+        effective_host_id = (
+            host_device_id
+            if (not item.host_device_id or item.host_device_id == "local")
+            else item.host_device_id
+        )
+        raw_host_name = item.host_name.strip()
+        effective_host_name = (
+            fallback_host_name
+            if fallback_host_name
+            and (not raw_host_name or raw_host_name.lower() == "quickmote-host")
+            else item.host_name
+        )
+        if effective_host_id != item.host_device_id or effective_host_name != item.host_name:
+            normalized = replace(
+                item,
+                host_device_id=effective_host_id,
+                host_name=effective_host_name,
+            )
+        else:
+            normalized = item
+        prior = prior_by_key.get((normalized.host_device_id, normalized.app_id))
+        if prior is not None:
+            merged_incoming.append(
+                replace(
+                    normalized,
+                    pinned=prior.pinned,
+                    pin_order=prior.pin_order,
+                    hidden=prior.hidden,
+                )
+            )
+        else:
+            merged_incoming.append(normalized)
+
+    return retained + merged_incoming
+
+
+def format_catalog_error_notice(host_name: str, error_message: str, lang: str = "en") -> str:
+    """Formats a clear, localized EN/PL notice for a remote host catalog error."""
+    loc = AppLocalization.for_language(lang)
+    trimmed = (error_message or "").strip()
+    lower = trimmed.lower()
+    if "linux app exited during startup" in lower:
+        detail = loc.t("apps_notice_app_exited")
+    elif "linux app executable could not be found" in lower:
+        detail = loc.t("apps_notice_app_missing")
+    elif "isolated linux app session" in lower:
+        detail = loc.t("apps_notice_isolation_failed")
+    elif "locate the macos app window" in lower:
+        detail = loc.t("apps_notice_window_missing")
+    elif any(
+        tok in lower
+        for tok in (
+            "unauthorized",
+            "permission",
+            "denied",
+            "forbidden",
+            "preset",
+            "capability",
+            "not permitted",
+        )
+    ):
+        detail = loc.t("apps_notice_permission_denied")
+    elif any(
+        tok in lower
+        for tok in (
+            "protocol",
+            "unsupported",
+            "older",
+            "version",
+            "unimplemented",
+            "unknown request",
+            "unknown command",
+        )
+    ):
+        detail = loc.t("apps_notice_older_peer")
+    elif any(
+        tok in lower
+        for tok in ("refused", "timed out", "timeout", "unreachable", "no route", "offline")
+    ):
+        detail = loc.t("apps_notice_unreachable")
+    else:
+        detail = trimmed or loc.t("apps_notice_unreachable")
+    return f"{host_name}: {detail}"
+
+
+# ---------------------------------------------------------------------------
+# 6 Guided Permission Presets
+# ---------------------------------------------------------------------------
+
+PERMISSION_PRESET_IDS = (
+    "my_devices",
+    "desktop_only",
+    "apps_only",
+    "selected_apps",
+    "view_only",
+    "custom",
+)
+
+
+@dataclass(frozen=True)
+class PermissionPreset:
+    """Guided pairing & device permission preset definition."""
+
+    preset_id: str
+    label_key: str
+    description_key: str
+    grants: frozenset[str]
+    cli_permissions: tuple[str, ...]
+
+
+_PERMISSION_PRESETS: dict[str, PermissionPreset] = {
+    "my_devices": PermissionPreset(
+        preset_id="my_devices",
+        label_key="preset_my_devices_label",
+        description_key="preset_my_devices_desc",
+        grants=frozenset({"view", "control", "clipboard", "desktop", "apps_catalog", "apps_launch"}),
+        cli_permissions=("view", "control", "clipboard"),
+    ),
+    "desktop_only": PermissionPreset(
+        preset_id="desktop_only",
+        label_key="preset_desktop_only_label",
+        description_key="preset_desktop_only_desc",
+        grants=frozenset({"view", "control", "clipboard", "desktop"}),
+        cli_permissions=("view", "control", "clipboard"),
+    ),
+    "apps_only": PermissionPreset(
+        preset_id="apps_only",
+        label_key="preset_apps_only_label",
+        description_key="preset_apps_only_desc",
+        grants=frozenset({"apps_catalog", "apps_launch", "control", "clipboard"}),
+        cli_permissions=(),
+    ),
+    "selected_apps": PermissionPreset(
+        preset_id="selected_apps",
+        label_key="preset_selected_apps_label",
+        description_key="preset_selected_apps_desc",
+        grants=frozenset({"apps_selected", "control"}),
+        cli_permissions=(),
+    ),
+    "view_only": PermissionPreset(
+        preset_id="view_only",
+        label_key="preset_view_only_label",
+        description_key="preset_view_only_desc",
+        grants=frozenset({"view", "desktop"}),
+        cli_permissions=("view",),
+    ),
+    "custom": PermissionPreset(
+        preset_id="custom",
+        label_key="preset_custom_label",
+        description_key="preset_custom_desc",
+        grants=frozenset(),
+        cli_permissions=("view",),
+    ),
+}
+
+
+def list_permission_presets() -> tuple[PermissionPreset, ...]:
+    """Returns all 6 guided permission presets in canonical display order."""
+    return tuple(_PERMISSION_PRESETS[pid] for pid in PERMISSION_PRESET_IDS)
+
+
+def get_permission_preset(preset_id: str) -> PermissionPreset:
+    """Looks up a permission preset by ID, raising ``AppCoreError`` if unknown."""
+    key = (preset_id or "").strip().lower()
+    preset = _PERMISSION_PRESETS.get(key)
+    if preset is None:
+        raise AppCoreError(f"Unknown permission preset: {preset_id!r}")
+    return preset
+
+
+def preset_label(preset_id: str, lang: str = "en") -> str:
+    """Returns the localized EN/PL label for a guided permission preset."""
+    preset = get_permission_preset(preset_id)
+    return AppLocalization.for_language(lang).t(preset.label_key)
+
+
+def preset_description(preset_id: str, lang: str = "en") -> str:
+    """Returns the localized EN/PL description for a guided permission preset."""
+    preset = get_permission_preset(preset_id)
+    return AppLocalization.for_language(lang).t(preset.description_key)
+
+
+def _normalize_grant_tokens(granted: Union[str, Iterable[str]]) -> frozenset[str]:
+    if isinstance(granted, str):
+        tokens = granted.split(",")
+    else:
+        tokens = list(granted)
+    return frozenset(str(tok).strip().lower() for tok in tokens if str(tok).strip())
+
+
+def derive_missing_grants(
+    preset_id: str,
+    granted: Union[str, Iterable[str]],
+    *,
+    custom_required: Optional[Iterable[str]] = None,
+) -> tuple[str, ...]:
+    """Derives the sorted tuple of missing capability grants required by a preset."""
+    preset = get_permission_preset(preset_id)
+    required = (
+        _normalize_grant_tokens(custom_required)
+        if preset.preset_id == "custom" and custom_required is not None
+        else preset.grants
+    )
+    have = _normalize_grant_tokens(granted)
+    return tuple(sorted(required - have))
+
+
+# ---------------------------------------------------------------------------
+# WorkspaceSummary & HostCapabilitySummary
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkspaceSummary:
+    """Summary of a saved multi-app workspace spanning one or more hosts."""
+
+    workspace_id: str
+    name: str
+    app_count: int
+    host_device_ids: tuple[str, ...]
+    active_windows: int = 0
+    pinned: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkspaceSummary:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Workspace summary must be a JSON object")
+        hosts_raw = data.get("host_device_ids", [])
+        if not isinstance(hosts_raw, list) or not all(isinstance(h, str) for h in hosts_raw):
+            raise AppCoreError("workspace field 'host_device_ids' must be a list of strings")
+        return cls(
+            workspace_id=_req_str(data, "workspace_id", "workspace"),
+            name=_req_str(data, "name", "workspace"),
+            app_count=_req_int(data, "app_count", "workspace"),
+            host_device_ids=tuple(hosts_raw),
+            active_windows=_req_int(data, "active_windows", "workspace")
+            if "active_windows" in data
+            else 0,
+            pinned=bool(data.get("pinned", False)),
+        )
+
+
+def parse_workspaces_json(raw: Union[str, Mapping[str, Any]]) -> list[WorkspaceSummary]:
+    """Parses workspace summaries JSON."""
+    obj = _load_json_object(raw, "workspaces")
+    raw_list = obj.get("workspaces")
+    if not isinstance(raw_list, list):
+        raise AppCoreError("workspaces field 'workspaces' must be a JSON array")
+    return [WorkspaceSummary.from_dict(item) for item in raw_list]
+
+
+# ---------------------------------------------------------------------------
+# Saved Workspaces (user-persisted multi-app launch groups) & App Badges
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkspaceTarget:
+    """Single remote application target stored inside a ``SavedWorkspace``."""
+
+    host_device_id: str
+    app_id: str
+    app_name: str
+    host_name: str = ""
+    os_kind: str = ""
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.host_device_id, self.app_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_device_id": self.host_device_id,
+            "app_id": self.app_id,
+            "app_name": self.app_name,
+            "host_name": self.host_name,
+            "os_kind": self.os_kind,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> WorkspaceTarget:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Workspace target must be a JSON object")
+        host_device_id = _req_str(data, "host_device_id", "workspace_target").strip()
+        app_id = _req_str(data, "app_id", "workspace_target").strip()
+        if not host_device_id or not app_id:
+            raise AppCoreError("workspace_target requires non-empty host_device_id and app_id")
+        raw_name = data.get("app_name")
+        if raw_name is None:
+            raw_name = data.get("display_name")
+        app_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else app_id
+        )
+        raw_host = data.get("host_name", "")
+        host_name = raw_host.strip() if isinstance(raw_host, str) else ""
+        raw_os = data.get("os_kind", "")
+        os_kind = raw_os.strip().lower() if isinstance(raw_os, str) else ""
+        return cls(
+            host_device_id=host_device_id,
+            app_id=app_id,
+            app_name=app_name,
+            host_name=host_name,
+            os_kind=os_kind,
+        )
+
+    @classmethod
+    def from_catalog_entry(cls, entry: CatalogAppEntry) -> WorkspaceTarget:
+        return cls(
+            host_device_id=entry.host_device_id,
+            app_id=entry.app_id,
+            app_name=entry.name,
+            host_name=entry.host_name,
+            os_kind=entry.os_kind,
+        )
+
+
+@dataclass(frozen=True)
+class SavedWorkspace:
+    """User-defined multi-app workspace persisted inside ``AppSettings``."""
+
+    workspace_id: str
+    name: str
+    targets: tuple[WorkspaceTarget, ...] = ()
+
+    def contains_app(self, host_device_id: str, app_id: str) -> bool:
+        return any(
+            t.host_device_id == host_device_id and t.app_id == app_id
+            for t in self.targets
+        )
+
+    def host_device_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for target in self.targets:
+            if target.host_device_id not in seen:
+                seen.append(target.host_device_id)
+        return tuple(seen)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace_id": self.workspace_id,
+            "name": self.name,
+            "targets": [t.to_dict() for t in self.targets],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SavedWorkspace:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Saved workspace must be a JSON object")
+        workspace_id = _req_str(data, "workspace_id", "saved_workspace").strip()
+        name = _req_str(data, "name", "saved_workspace").strip()
+        if not workspace_id or not name:
+            raise AppCoreError("saved_workspace requires non-empty workspace_id and name")
+        raw_targets = data.get("targets", [])
+        if not isinstance(raw_targets, list):
+            raise AppCoreError("saved_workspace field 'targets' must be a list")
+        targets: list[WorkspaceTarget] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for item in raw_targets:
+            target = WorkspaceTarget.from_dict(item)
+            if target.key not in seen_keys:
+                seen_keys.add(target.key)
+                targets.append(target)
+        return cls(
+            workspace_id=workspace_id,
+            name=name,
+            targets=tuple(targets),
+        )
+
+
+def _dedupe_workspace_targets(targets: Sequence[WorkspaceTarget]) -> tuple[WorkspaceTarget, ...]:
+    deduped: list[WorkspaceTarget] = []
+    seen: set[tuple[str, str]] = set()
+    for target in targets:
+        if target.key not in seen:
+            seen.add(target.key)
+            deduped.append(target)
+    return tuple(deduped)
+
+
+def upsert_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace: SavedWorkspace,
+) -> tuple[SavedWorkspace, ...]:
+    """Inserts a new ``SavedWorkspace`` or replaces an existing one by ``workspace_id``."""
+    ws_id = workspace.workspace_id.strip()
+    ws_name = workspace.name.strip()
+    if not ws_id or not ws_name:
+        raise AppCoreError("Workspace must have non-empty workspace_id and name")
+    normalized = SavedWorkspace(
+        workspace_id=ws_id,
+        name=ws_name,
+        targets=_dedupe_workspace_targets(workspace.targets),
+    )
+    updated: list[SavedWorkspace] = []
+    replaced = False
+    for existing in workspaces:
+        if existing.workspace_id == normalized.workspace_id:
+            updated.append(normalized)
+            replaced = True
+        else:
+            updated.append(existing)
+    if not replaced:
+        updated.append(normalized)
+    return tuple(updated)
+
+
+def delete_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace_id: str,
+) -> tuple[SavedWorkspace, ...]:
+    """Removes the workspace matching ``workspace_id`` if present."""
+    return tuple(ws for ws in workspaces if ws.workspace_id != workspace_id)
+
+
+def toggle_app_in_workspace(
+    workspaces: Sequence[SavedWorkspace],
+    workspace_id: str,
+    target: WorkspaceTarget,
+) -> tuple[SavedWorkspace, ...]:
+    """Adds ``target`` to ``workspace_id`` if absent, or removes it if already present."""
+    updated: list[SavedWorkspace] = []
+    for ws in workspaces:
+        if ws.workspace_id != workspace_id:
+            updated.append(ws)
+            continue
+        if ws.contains_app(target.host_device_id, target.app_id):
+            new_targets = tuple(
+                t for t in ws.targets if t.key != target.key
+            )
+        else:
+            new_targets = ws.targets + (target,)
+        updated.append(replace(ws, targets=new_targets))
+    return tuple(updated)
+
+
+def workspaces_for_app(
+    workspaces: Sequence[SavedWorkspace],
+    host_device_id: str,
+    app_id: str,
+) -> tuple[SavedWorkspace, ...]:
+    """Returns all saved workspaces that include ``(host_device_id, app_id)``."""
+    return tuple(
+        ws for ws in workspaces if ws.contains_app(host_device_id, app_id)
+    )
+
+
+def partition_workspace_targets(
+    workspace: SavedWorkspace,
+    devices: Sequence[DeviceEntry],
+    catalog_apps: Sequence[CatalogAppEntry],
+) -> tuple[list[CatalogAppEntry], list[WorkspaceTarget]]:
+    """Splits a workspace's targets into ``(launchable_entries, unavailable_targets)``."""
+    device_by_id = {d.device_id: d for d in devices}
+    catalog_by_key = {(e.host_device_id, e.app_id): e for e in catalog_apps}
+    hosts_with_catalog = {e.host_device_id for e in catalog_apps}
+
+    launchable: list[CatalogAppEntry] = []
+    unavailable: list[WorkspaceTarget] = []
+
+    for target in workspace.targets:
+        dev = device_by_id.get(target.host_device_id)
+        if dev is None or not dev.paired or not dev.online:
+            unavailable.append(target)
+            continue
+
+        entry = catalog_by_key.get(target.key)
+        if entry is not None:
+            if is_catalog_entry_authorized(entry) and not is_quickmote_self_entry(entry):
+                launchable.append(entry)
+            else:
+                unavailable.append(target)
+        elif target.host_device_id in hosts_with_catalog:
+            # Catalog loaded for this host, but app is missing or no longer permitted.
+            unavailable.append(target)
+        else:
+            # Host is online & paired, catalog not yet fetched; synthesize entry for immediate launch.
+            launchable.append(
+                CatalogAppEntry(
+                    app_id=target.app_id,
+                    name=target.app_name,
+                    host_device_id=target.host_device_id,
+                    host_name=dev.name or target.host_name or target.host_device_id,
+                    os_kind=target.os_kind or "linux",
+                )
+            )
+
+    return (launchable, unavailable)
+
+
+class AppBadgeSpec(NamedTuple):
+    """Visual badge spec for an app row/card: uppercase monogram, symbolic icon, and CSS accent class."""
+
+    label: str
+    icon_name: str
+    accent_class: str
+
+
+_BADGE_CATEGORY_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "web-browser-symbolic",
+        "qm-badge-browser",
+        (
+            "firefox",
+            "chrome",
+            "chromium",
+            "brave",
+            "safari",
+            "msedge",
+            "edge",
+            "vivaldi",
+            "opera",
+            "epiphany",
+            "falkon",
+            "librewolf",
+            "waterfox",
+            "qutebrowser",
+            "midori",
+            "browser",
+            "arc",
+        ),
+    ),
+    (
+        "utilities-terminal-symbolic",
+        "qm-badge-terminal",
+        (
+            "terminal",
+            "alacritty",
+            "kitty",
+            "wezterm",
+            "ghostty",
+            "konsole",
+            "tilix",
+            "terminator",
+            "kgx",
+            "iterm",
+            "warp",
+            "foot",
+            "xterm",
+            "urxvt",
+            "console",
+            "shell",
+            "tmux",
+        ),
+    ),
+    (
+        "accessories-text-editor-symbolic",
+        "qm-badge-editor",
+        (
+            "vscode",
+            "visualstudio",
+            "visual studio",
+            "code",
+            "cursor",
+            "zed",
+            "neovim",
+            "nvim",
+            "gvim",
+            "vim",
+            "emacs",
+            "sublime",
+            "jetbrains",
+            "intellij",
+            "pycharm",
+            "webstorm",
+            "clion",
+            "goland",
+            "rustrover",
+            "rider",
+            "phpstorm",
+            "datagrip",
+            "xcode",
+            "android studio",
+            "android-studio",
+            "kate",
+            "gedit",
+            "text-editor",
+            "text editor",
+            "textedit",
+            "notepad",
+            "geany",
+            "kdevelop",
+            "eclipse",
+            "netbeans",
+            "windsurf",
+            "antigravity",
+            "helix",
+            "lapce",
+            "postman",
+            "insomnia",
+            "dbeaver",
+        ),
+    ),
+    (
+        "system-software-install-symbolic",
+        "qm-badge-store",
+        (
+            "snap-store",
+            "snap store",
+            "app-center",
+            "app center",
+            "appcenter",
+            "gnome-software",
+            "app store",
+            "appstore",
+            "software",
+            "discover",
+            "synaptic",
+            "pamac",
+            "flatpak",
+            "bazaar",
+            "store",
+        ),
+    ),
+    (
+        "system-file-manager-symbolic",
+        "qm-badge-files",
+        (
+            "nautilus",
+            "dolphin",
+            "thunar",
+            "nemo",
+            "pcmanfm",
+            "caja",
+            "finder",
+            "file-manager",
+            "file manager",
+            "file-roller",
+            "files",
+            "pliki",
+            "krusader",
+        ),
+    ),
+    (
+        "x-office-document-symbolic",
+        "qm-badge-docs",
+        (
+            "libreoffice",
+            "writer",
+            "impress",
+            "evince",
+            "okular",
+            "zathura",
+            "obsidian",
+            "notion",
+            "logseq",
+            "joplin",
+            "notes",
+            "pages",
+            "keynote",
+            "numbers",
+            "excel",
+            "powerpoint",
+            "word",
+            "pdf",
+            "document",
+            "calibre",
+            "anki",
+            "typora",
+        ),
+    ),
+    (
+        "accessories-calculator-symbolic",
+        "qm-badge-calc",
+        (
+            "calculator",
+            "kalkulator",
+            "kcalc",
+            "qalculate",
+            "galculator",
+            "speedcrunch",
+            "calc",
+        ),
+    ),
+    (
+        "mail-unread-symbolic",
+        "qm-badge-comms",
+        (
+            "thunderbird",
+            "geary",
+            "evolution",
+            "mailspring",
+            "mail",
+            "poczta",
+            "slack",
+            "discord",
+            "telegram",
+            "signal",
+            "whatsapp",
+            "teams",
+            "zoom",
+            "element",
+            "matrix",
+            "messages",
+            "claude",
+            "chatgpt",
+            "mattermost",
+            "webex",
+        ),
+    ),
+    (
+        "applications-graphics-symbolic",
+        "qm-badge-graphics",
+        (
+            "gimp",
+            "inkscape",
+            "krita",
+            "blender",
+            "figma",
+            "photoshop",
+            "illustrator",
+            "darktable",
+            "rawtherapee",
+            "digikam",
+            "shotwell",
+            "loupe",
+            "eog",
+            "gwenview",
+            "preview",
+            "photos",
+            "image-viewer",
+            "image viewer",
+            "aseprite",
+            "pinta",
+        ),
+    ),
+    (
+        "applications-multimedia-symbolic",
+        "qm-badge-media",
+        (
+            "vlc",
+            "mpv",
+            "spotify",
+            "rhythmbox",
+            "audacious",
+            "audacity",
+            "obs",
+            "kdenlive",
+            "handbrake",
+            "totem",
+            "celluloid",
+            "elisa",
+            "strawberry",
+            "music",
+            "videos",
+            "video",
+            "player",
+            "plex",
+            "kodi",
+            "cheese",
+            "amberol",
+            "davinci",
+        ),
+    ),
+    (
+        "preferences-system-symbolic",
+        "qm-badge-system",
+        (
+            "settings",
+            "ustawienia",
+            "control-center",
+            "control center",
+            "preferences",
+            "systemsettings",
+            "tweaks",
+            "gparted",
+            "disks",
+            "system-monitor",
+            "system monitor",
+            "activity monitor",
+            "htop",
+            "btop",
+            "dconf",
+            "seahorse",
+            "1password",
+            "bitwarden",
+            "keepass",
+        ),
+    ),
+    (
+        "applications-games-symbolic",
+        "qm-badge-games",
+        (
+            "steam",
+            "lutris",
+            "heroic",
+            "minecraft",
+            "retroarch",
+            "bottles",
+            "games",
+        ),
+    ),
+)
+
+
+def _derive_app_monogram(name: str, app_id: str) -> str:
+    source = (name or "").strip()
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", source) if w]
+    if not words:
+        tail = (app_id or "").strip().rsplit(".", 1)[-1]
+        words = [w for w in re.findall(r"[A-Za-z0-9]+", tail) if w]
+    if not words:
+        return "A"
+    if len(words) >= 2:
+        return (words[0][0] + words[1][0]).upper()
+    word = words[0]
+    return word[:2].upper() if len(word) >= 2 else word[0].upper()
+
+
+def app_badge_label_and_icon(name: str, app_id: str = "") -> AppBadgeSpec:
+    """Maps an app's display name and ID to ``(monogram, symbolic_icon_name, accent_class)``.
+
+    Categorizes common desktop apps (browsers, terminals, editors, stores, files,
+    calculators, docs, comms, graphics, media, settings, games) to crisp Freedesktop
+    symbolic icons and accent classes so catalog rows never show blank squares.
+    """
+    monogram = _derive_app_monogram(name, app_id)
+    haystack = f"{name or ''} {app_id or ''}".lower()
+    tokens = set(re.findall(r"[a-z0-9]+", haystack))
+
+    for icon_name, accent_class, keywords in _BADGE_CATEGORY_RULES:
+        for kw in keywords:
+            if " " in kw or "-" in kw:
+                if kw in haystack:
+                    return AppBadgeSpec(monogram, icon_name, accent_class)
+            elif kw in tokens:
+                return AppBadgeSpec(monogram, icon_name, accent_class)
+
+    return AppBadgeSpec(monogram, "application-x-executable-symbolic", "qm-badge-neutral")
+
+
+@dataclass(frozen=True)
+class HostCapabilitySummary:
+    """Describes Seamless Apps host capabilities and platform-accurate limitations."""
+
+    host_device_id: str
+    host_name: str
+    os_kind: str
+    desktop_environment: Optional[str] = None
+    os_version: Optional[str] = None
+    supports_desktop: bool = True
+    supports_seamless_apps: bool = True
+    supports_virtual_app_windows: bool = True
+    supports_window_isolation: bool = True
+    max_concurrent_app_windows: Optional[int] = None
+    limitation_codes: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HostCapabilitySummary:
+        if not isinstance(data, Mapping):
+            raise AppCoreError("Host capability summary must be a JSON object")
+        lims_raw = data.get("limitation_codes", [])
+        if not isinstance(lims_raw, list) or not all(isinstance(x, str) for x in lims_raw):
+            raise AppCoreError("capability field 'limitation_codes' must be a list of strings")
+        max_win = data.get("max_concurrent_app_windows", None)
+        if max_win is not None and (isinstance(max_win, bool) or not isinstance(max_win, int) or max_win < 0):
+            raise AppCoreError("capability field 'max_concurrent_app_windows' must be a non-negative integer or null")
+        return cls(
+            host_device_id=_req_str(data, "host_device_id", "capability"),
+            host_name=_req_str(data, "host_name", "capability"),
+            os_kind=_req_str(data, "os_kind", "capability").strip().lower(),
+            desktop_environment=_opt_str(data, "desktop_environment", "capability"),
+            os_version=_opt_str(data, "os_version", "capability"),
+            supports_desktop=bool(data.get("supports_desktop", True)),
+            supports_seamless_apps=bool(data.get("supports_seamless_apps", True)),
+            supports_virtual_app_windows=bool(data.get("supports_virtual_app_windows", True)),
+            supports_window_isolation=bool(data.get("supports_window_isolation", True)),
+            max_concurrent_app_windows=max_win,
+            limitation_codes=tuple(lims_raw),
+        )
+
+    def localized_notices(self, lang: str = "en") -> tuple[str, ...]:
+        """Returns accurate EN/PL platform capability notices for this host."""
+        loc = AppLocalization.for_language(lang)
+        notices: list[str] = []
+        for code in self.limitation_codes:
+            key = f"cap_notice_{code}"
+            if key in loc.strings:
+                notices.append(loc.t(key))
+        return tuple(notices)
+
+
+def _parse_version_tuple(version_str: Optional[str]) -> tuple[int, ...]:
+    if not version_str:
+        return ()
+    parts: list[int] = []
+    for match in re.findall(r"\d+", version_str):
+        parts.append(int(match))
+    return tuple(parts)
+
+
+def build_host_capability_summary(
+    host_device_id: str,
+    host_name: str,
+    os_kind: str,
+    *,
+    desktop_environment: Optional[str] = None,
+    os_version: Optional[str] = None,
+    max_concurrent_app_windows: Optional[int] = None,
+) -> HostCapabilitySummary:
+    """Derives accurate Seamless Apps host capability flags and limitation notices."""
+    os_norm = (os_kind or "").strip().lower()
+    de_norm = (desktop_environment or "").strip().lower()
+    limitations: list[str] = []
+    supports_seamless = True
+    supports_virtual = True
+    supports_isolation = True
+
+    if os_norm == "linux" and "gnome" in de_norm and "wayland" in de_norm:
+        limitations.append("gnome_wayland_physical_windows")
+    elif os_norm == "macos":
+        ver = _parse_version_tuple(os_version)
+        if ver and ver < (14, 2):
+            supports_seamless = False
+            supports_virtual = False
+            supports_isolation = False
+            limitations.append("macos_13_capture_limits")
+        else:
+            supports_virtual = False
+            supports_isolation = False
+            limitations.append("macos_14_2_picker_grants")
+
+    return HostCapabilitySummary(
+        host_device_id=host_device_id,
+        host_name=host_name,
+        os_kind=os_norm,
+        desktop_environment=desktop_environment,
+        os_version=os_version,
+        supports_desktop=True,
+        supports_seamless_apps=supports_seamless,
+        supports_virtual_app_windows=supports_virtual,
+        supports_window_isolation=supports_isolation,
+        max_concurrent_app_windows=max_concurrent_app_windows,
+        limitation_codes=tuple(limitations),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sanitized XDG .desktop launcher generator & trust-revocation cleanup
+# ---------------------------------------------------------------------------
+
+VALID_LAUNCHER_INDEXING = ("favorites", "all", "manual")
+_QUICKMOTE_MANAGED_MARKER = "X-Quickmote-Managed=true"
+_QUICKMOTE_HOST_PREFIX = "X-Quickmote-Host-Id="
+
+
+def sanitize_launcher_token(value: str, fallback: str = "item") -> str:
+    """Sanitizes an identifier into a path-safe, shell-safe XDG token."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", (value or "").strip())
+    cleaned = cleaned.replace("..", "-")
+    cleaned = cleaned.strip(".-_")
+    return cleaned[:64] if cleaned else fallback
+
+
+def _sanitize_desktop_text(value: str) -> str:
+    """Strips control characters and newlines from XDG desktop entry text fields."""
+    single_line = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", value or "")
+    return " ".join(single_line.split()).strip()
+
+
+def _sanitize_desktop_arg(value: str) -> str:
+    """Sanitizes a CLI argument embedded in an XDG Exec line."""
+    # Reject shell metacharacters, path traversal, and control characters
+    cleaned = re.sub(r"[^A-Za-z0-9._:@+-]+", "-", (value or "").strip())
+    cleaned = cleaned.replace("..", "-")
+    cleaned = cleaned.strip("-")
+    return cleaned or "unknown"
+
+
+@dataclass(frozen=True)
+class DesktopLauncherEntry:
+    """Generates a sanitized XDG ``.desktop`` launcher with zero secrets in ``Exec``."""
+
+    app_id: str
+    name: str
+    host_device_id: str
+    host_name: str
+    project_id: Optional[str] = None
+    quickmote_bin: str = "/usr/bin/quickmote-cli"
+    icon: str = "quickmote"
+    categories: tuple[str, ...] = ("Network", "RemoteAccess")
+
+    @property
+    def sanitized_host_id(self) -> str:
+        return _sanitize_desktop_arg(self.host_device_id)
+
+    @property
+    def sanitized_app_id(self) -> str:
+        return _sanitize_desktop_arg(self.app_id)
+
+    @property
+    def sanitized_project_id(self) -> Optional[str]:
+        if not self.project_id:
+            return None
+        return _sanitize_desktop_arg(self.project_id)
+
+    @property
+    def startup_wm_class(self) -> str:
+        host_slug = sanitize_launcher_token(self.host_device_id, "host")
+        app_slug = sanitize_launcher_token(self.app_id, "app")
+        base = f"quickmote-app-{host_slug}-{app_slug}"
+        if self.project_id:
+            proj_slug = sanitize_launcher_token(self.project_id, "project")
+            return f"{base}-{proj_slug}"
+        return base
+
+    @property
+    def desktop_filename(self) -> str:
+        host_slug = sanitize_launcher_token(self.host_device_id, "host")
+        app_slug = sanitize_launcher_token(self.app_id, "app")
+        if self.project_id:
+            proj_slug = sanitize_launcher_token(self.project_id, "project")
+            return f"quickmote-app-{host_slug}-{app_slug}--{proj_slug}.desktop"
+        return f"quickmote-app-{host_slug}-{app_slug}.desktop"
+
+    def exec_line(self) -> str:
+        """Builds a sanitized ``Exec=`` command containing zero secrets, tokens, or IPs."""
+        safe_bin = _sanitize_desktop_text(self.quickmote_bin) or "/usr/bin/quickmote-cli"
+        parts = [
+            shlex.quote(safe_bin),
+            "apps",
+            "launch",
+            shlex.quote(self.sanitized_host_id),
+            "--app",
+            shlex.quote(self.sanitized_app_id),
+        ]
+        if self.sanitized_project_id:
+            parts.extend(["--project", shlex.quote(self.sanitized_project_id)])
+        return " ".join(parts)
+
+    def render_desktop_file(self) -> str:
+        """Renders a complete XDG ``.desktop`` file string."""
+        first_line = (self.name or "").splitlines()[0] if (self.name or "").splitlines() else ""
+        safe_name = _sanitize_desktop_text(first_line) or self.sanitized_app_id
+        safe_host = _sanitize_desktop_text(self.host_name) or self.sanitized_host_id
+        safe_icon = sanitize_launcher_token(self.icon, "quickmote")
+        cats = ";".join(sanitize_launcher_token(c, "Network") for c in self.categories) + ";"
+
+        lines = [
+            "[Desktop Entry]",
+            "Version=1.5",
+            "Type=Application",
+            f"Name={safe_name} ({safe_host})",
+            f"Comment=Launch {safe_name} on {safe_host} via Quickmote",
+            f"Exec={self.exec_line()}",
+            f"Icon={safe_icon}",
+            "Terminal=false",
+            f"StartupWMClass={self.startup_wm_class}",
+            f"Categories={cats}",
+            _QUICKMOTE_MANAGED_MARKER,
+            f"{_QUICKMOTE_HOST_PREFIX}{self.sanitized_host_id}",
+            f"X-Quickmote-App-Id={self.sanitized_app_id}",
+        ]
+        if self.sanitized_project_id:
+            lines.append(f"X-Quickmote-Project-Id={self.sanitized_project_id}")
+        return "\n".join(lines) + "\n"
+
+
+def should_index_launcher(entry: CatalogAppEntry, indexing_mode: str = "favorites") -> bool:
+    """Determines whether a catalog entry should be indexed as an XDG ``.desktop`` launcher."""
+    if entry.hidden or is_quickmote_self_entry(entry) or not is_catalog_entry_authorized(entry):
+        return False
+    mode = (indexing_mode or "favorites").strip().lower()
+    if mode == "favorites":
+        return bool(entry.pinned)
+    if mode == "all":
+        return True
+    return False
+
+
+def _is_managed_quickmote_desktop(path: Path) -> Optional[str]:
+    """Returns the managed host ID if ``path`` is a Quickmote-generated launcher, else ``None``."""
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if _QUICKMOTE_MANAGED_MARKER not in content.splitlines():
+        return None
+    for line in content.splitlines():
+        if line.startswith(_QUICKMOTE_HOST_PREFIX):
+            return line[len(_QUICKMOTE_HOST_PREFIX) :].strip()
+    return ""
+
+
+def sync_desktop_launchers(
+    directory: Path,
+    entries: Sequence[CatalogAppEntry],
+    indexing_mode: str = "favorites",
+    quickmote_bin: str = "/usr/bin/quickmote-cli",
+    project_ids: Optional[Mapping[tuple[str, str], str]] = None,
+) -> tuple[list[Path], list[Path]]:
+    """Writes/updates Quickmote-managed ``.desktop`` launchers and removes stale managed ones."""
+    directory.mkdir(parents=True, exist_ok=True)
+    desired: dict[str, DesktopLauncherEntry] = {}
+    for entry in entries:
+        if not should_index_launcher(entry, indexing_mode):
+            continue
+        proj_id = (
+            project_ids.get((entry.host_device_id, entry.app_id))
+            if project_ids is not None
+            else None
+        )
+        launcher = DesktopLauncherEntry(
+            app_id=entry.app_id,
+            name=entry.name,
+            host_device_id=entry.host_device_id,
+            host_name=entry.host_name,
+            project_id=proj_id,
+            quickmote_bin=quickmote_bin,
+        )
+        desired[launcher.desktop_filename] = launcher
+
+    written: list[Path] = []
+    for filename, launcher in desired.items():
+        target = directory / filename
+        payload = launcher.render_desktop_file()
+        existing_host = _is_managed_quickmote_desktop(target) if target.exists() else ""
+        if target.exists() and existing_host is None:
+            # Never overwrite a user's custom non-Quickmote desktop entry
+            continue
+        target.write_text(payload, encoding="utf-8")
+        written.append(target)
+
+    removed: list[Path] = []
+    for candidate in sorted(directory.glob("*.desktop")):
+        if candidate.name in desired:
+            continue
+        if _is_managed_quickmote_desktop(candidate) is not None:
+            try:
+                candidate.unlink()
+                removed.append(candidate)
+            except OSError:
+                pass
+
+    return (written, removed)
+
+
+def cleanup_host_desktop_launchers(directory: Path, host_device_id: str) -> list[Path]:
+    """Removes only Quickmote-managed ``.desktop`` launchers for a revoked host."""
+    if not directory.is_dir():
+        return []
+    target_host = _sanitize_desktop_arg(host_device_id)
+    removed: list[Path] = []
+    for candidate in sorted(directory.glob("*.desktop")):
+        managed_host = _is_managed_quickmote_desktop(candidate)
+        if managed_host is not None and managed_host == target_host:
+            try:
+                candidate.unlink()
+                removed.append(candidate)
+            except OSError:
+                pass
+    return removed
 
 
 @dataclass(frozen=True)
@@ -558,6 +1984,8 @@ VALID_CURSOR_MODES = ("local", "embedded")
 VALID_INPUT_MODES = ("auto-translate", "physical")
 VALID_QUALITY_PROFILES = ("auto", "coding", "balanced", "ultra-low-latency", "max-quality")
 VALID_RESOLUTION_SCALES = ("auto", "native", "75", "50")
+VALID_DEFAULT_DEVICE_ACTIONS = ("desktop", "apps", "details", "remembered")
+VALID_STARTUP_TABS = ("devices", "apps", "workspaces")
 
 
 @dataclass
@@ -576,6 +2004,14 @@ class AppSettings:
     resolution_scale: str = "auto"
     max_bitrate_kbps: Optional[int] = None
     capture_gestures: bool = True
+    default_device_action: str = "desktop"
+    startup_tab: str = "devices"
+    enable_corner_dwell: bool = False
+    game_mode_enabled: bool = False
+    launcher_indexing: str = "favorites"
+    pinned_apps: tuple[str, ...] = ()
+    hidden_apps: tuple[str, ...] = ()
+    workspaces: tuple[SavedWorkspace, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -591,6 +2027,14 @@ class AppSettings:
             "quality_profile": self.quality_profile,
             "resolution_scale": self.resolution_scale,
             "max_bitrate_kbps": self.max_bitrate_kbps,
+            "default_device_action": self.default_device_action,
+            "startup_tab": self.startup_tab,
+            "enable_corner_dwell": self.enable_corner_dwell,
+            "game_mode_enabled": self.game_mode_enabled,
+            "launcher_indexing": self.launcher_indexing,
+            "pinned_apps": list(self.pinned_apps),
+            "hidden_apps": list(self.hidden_apps),
+            "workspaces": [ws.to_dict() for ws in self.workspaces],
         }
 
     @classmethod
@@ -648,6 +2092,53 @@ class AppSettings:
         ):
             max_bitrate_kbps = max_bitrate_raw
 
+        default_device_action = data.get("default_device_action", "desktop")
+        if default_device_action not in VALID_DEFAULT_DEVICE_ACTIONS:
+            default_device_action = "desktop"
+
+        startup_tab = data.get("startup_tab", "devices")
+        if startup_tab not in VALID_STARTUP_TABS:
+            startup_tab = "devices"
+
+        enable_corner_dwell = data.get("enable_corner_dwell", False)
+        if not isinstance(enable_corner_dwell, bool):
+            enable_corner_dwell = False
+
+        game_mode_enabled = data.get("game_mode_enabled", False)
+        if not isinstance(game_mode_enabled, bool):
+            game_mode_enabled = False
+
+        launcher_indexing = data.get("launcher_indexing", "favorites")
+        if launcher_indexing not in VALID_LAUNCHER_INDEXING:
+            launcher_indexing = "favorites"
+
+        raw_pinned = data.get("pinned_apps", ())
+        pinned_apps = tuple(
+            sorted({str(k) for k in raw_pinned if isinstance(k, str) and k.strip()})
+            if isinstance(raw_pinned, list)
+            else ()
+        )
+        raw_hidden = data.get("hidden_apps", ())
+        hidden_apps = tuple(
+            sorted({str(k) for k in raw_hidden if isinstance(k, str) and k.strip()})
+            if isinstance(raw_hidden, list)
+            else ()
+        )
+
+        raw_workspaces = data.get("workspaces", ())
+        parsed_workspaces: list[SavedWorkspace] = []
+        if isinstance(raw_workspaces, list):
+            seen_ws_ids: set[str] = set()
+            for item in raw_workspaces:
+                try:
+                    ws = SavedWorkspace.from_dict(item)
+                except AppCoreError:
+                    continue
+                if ws.workspace_id not in seen_ws_ids:
+                    seen_ws_ids.add(ws.workspace_id)
+                    parsed_workspaces.append(ws)
+        workspaces = tuple(parsed_workspaces)
+
         return cls(
             lang=lang,
             host_port=host_port,
@@ -661,6 +2152,14 @@ class AppSettings:
             quality_profile=quality_profile,
             resolution_scale=resolution_scale,
             max_bitrate_kbps=max_bitrate_kbps,
+            default_device_action=default_device_action,
+            startup_tab=startup_tab,
+            enable_corner_dwell=enable_corner_dwell,
+            game_mode_enabled=game_mode_enabled,
+            launcher_indexing=launcher_indexing,
+            pinned_apps=pinned_apps,
+            hidden_apps=hidden_apps,
+            workspaces=workspaces,
         )
 
 
@@ -949,6 +2448,96 @@ _EN_STRINGS: dict[str, str] = {
     "confirm_revoke_body": "Immediately revoke trust for '{name}'? Future connections will be rejected until re-paired.",
     "err_missing_fields": "Please fill in all required fields.",
     "err_no_tailscale_ip": "No local Tailscale IPv4 detected. Enable 'Allow Loopback' in Settings for local 127.0.0.1 testing or start Tailscale.",
+    "tab_apps": "Apps",
+    "tab_workspaces": "Workspaces",
+    "btn_apps": "Apps",
+    "btn_desktop": "Desktop",
+    "btn_launch_app": "Launch",
+    "btn_pin_app": "Pin",
+    "btn_unpin_app": "Unpin",
+    "btn_hide_app": "Hide",
+    "btn_unhide_app": "Show again",
+    "apps_show_hidden": "Show hidden ({count})",
+    "apps_hidden_badge": "Hidden",
+    "apps_view_pinned": "Pinned",
+    "apps_view_running": "Running",
+    "apps_view_recent": "Recent",
+    "apps_view_all": "All",
+    "apps_search_placeholder": "Search remote apps by name, ID or host",
+    "apps_filter_all_hosts": "All hosts",
+    "apps_filter_all_os": "All OS",
+    "apps_layout_list": "List",
+    "apps_layout_grid": "Grid",
+    "apps_empty_title": "No remote apps available",
+    "apps_empty_subtitle": "Connect or pair with a host that permits remote applications to browse and launch apps here.",
+    "apps_launching": "Launching {name} on {host}…",
+    "apps_notice_isolation_failed": "Could not start a separate app session. Check Xvfb, Weston and D-Bus on the Linux host. The desktop was not shared.",
+    "apps_notice_app_exited": "The application closed before opening a window in the separate session. Some Snap, single-instance, or system apps cannot run isolated. The desktop was not shared.",
+    "apps_notice_app_missing": "The application executable was not found on the Linux host. Refresh the app list or reinstall the app. The desktop was not shared.",
+    "apps_notice_window_missing": "Could not find the app window on the Mac. Check Screen Recording permission. The desktop was not shared.",
+    "apps_notice_permission_denied": "Remote apps access is not permitted on this host. Open Permissions on the host and choose the “My Devices” or “Apps Only” preset (required for devices paired on older versions).",
+    "apps_notice_older_peer": "This host is running an older Quickmote version without Seamless Apps support. Remote Desktop still works; update Quickmote on the host to browse apps.",
+    "apps_notice_unreachable": "Could not reach this host to load its app catalog. Make sure Incoming access is turned on and Tailscale is connected.",
+    "preset_title": "Access Preset",
+    "preset_my_devices_label": "My Devices (Full Access)",
+    "preset_my_devices_desc": "Full desktop, seamless apps, remote input, and clipboard for your own devices.",
+    "preset_desktop_only_label": "Desktop Only",
+    "preset_desktop_only_desc": "Full remote desktop access without exposing the remote app catalog.",
+    "preset_apps_only_label": "Apps Only",
+    "preset_apps_only_desc": "Browse and launch remote apps in native windows without full desktop access.",
+    "preset_selected_apps_label": "Selected Apps",
+    "preset_selected_apps_desc": "Allow access strictly to explicitly approved applications.",
+    "preset_view_only_label": "View Only",
+    "preset_view_only_desc": "Screen observation only without remote mouse, keyboard, or clipboard input.",
+    "preset_custom_label": "Custom",
+    "preset_custom_desc": "Choose individual capabilities manually.",
+    "cap_notice_gnome_wayland_physical_windows": "On GNOME Wayland, Seamless Apps opens a separate window with its own mouse and keyboard. It requires Xvfb, Weston and D-Bus on the host.",
+    "cap_notice_macos_13_capture_limits": "macOS 13 requires Screen Recording and Accessibility permissions and uses legacy window capture limits without the macOS 14.2+ content sharing picker.",
+    "cap_notice_macos_14_2_picker_grants": "macOS 14.2+ supports per-window ScreenCaptureKit sharing via the system picker; Screen Recording and Accessibility permissions are still required.",
+    "settings_seamless": "Seamless Apps & Experience",
+    "settings_default_device_action": "Default Device Action",
+    "settings_action_desktop": "Open Desktop",
+    "settings_action_apps": "Open Apps",
+    "settings_action_details": "Show Details",
+    "settings_action_remembered": "Remember Last Action",
+    "settings_startup_tab": "Startup View",
+    "settings_enable_corner_dwell": "Enable corner-dwell window controls",
+    "settings_game_mode_enabled": "Enable Game Mode (relative pointer & suppressed hover UI)",
+    "settings_launcher_indexing": "Desktop Launcher Indexing",
+    "settings_indexing_favorites": "Favorites (Pinned Apps)",
+    "settings_indexing_all": "All Allowed Apps",
+    "settings_indexing_manual": "Manual Only",
+    "apps_more_actions": "App actions",
+    "apps_clear_filters": "Browse all apps",
+    "workspace_new": "New Workspace",
+    "workspace_edit": "Edit",
+    "workspace_delete": "Delete",
+    "workspace_open": "Open Workspace",
+    "workspace_empty_title": "No saved workspaces",
+    "workspace_empty_subtitle": "Group remote apps across your computers to launch them together in one click.",
+    "workspace_name_label": "Workspace Name",
+    "workspace_name_placeholder": "e.g. Coding, Design, Daily Ops",
+    "workspace_select_apps": "Applications in Workspace",
+    "workspace_search_apps_placeholder": "Filter apps by name or host",
+    "workspace_add_to": "Add to Workspace",
+    "workspace_new_with_app": "New Workspace with this app…",
+    "workspace_incomplete_warning": "Some apps in this workspace are currently offline or unavailable.",
+    "workspace_save": "Save Workspace",
+    "workspace_cancel": "Cancel",
+    "workspace_dialog_new_title": "New Workspace",
+    "workspace_dialog_edit_title": "Edit Workspace",
+    "workspace_offline_targets_header": "Saved apps from offline hosts (preserved)",
+    "workspace_no_apps_available": "No remote apps loaded yet. Connect an online host in Apps to add applications.",
+    "workspace_err_name_required": "Please enter a workspace name.",
+    "workspace_err_no_apps": "Select at least one application for this workspace.",
+    "workspace_confirm_delete_title": "Delete Workspace",
+    "workspace_confirm_delete_body": "Delete workspace '{name}'? Your remote apps will not be affected.",
+    "workspace_opening": "Opening workspace {name} ({count})…",
+    "workspace_nothing_launchable": "No apps in '{name}' are currently reachable. Bring their hosts online first.",
+    "workspace_app_count_one": "1 app",
+    "workspace_app_count_many": "{count} apps",
+    "workspace_offline_badge": "Offline",
+    "workspace_saved_status": "Saved workspace {name}",
 }
 
 _PL_STRINGS: dict[str, str] = {
@@ -1144,6 +2733,96 @@ _PL_STRINGS: dict[str, str] = {
     "confirm_revoke_body": "Natychmiast cofnąć zaufanie dla '{name}'? Przyszłe połączenia będą odrzucane do ponownego sparowania.",
     "err_missing_fields": "Wypełnij wszystkie wymagane pola.",
     "err_no_tailscale_ip": "Nie wykryto lokalnego adresu IPv4 Tailscale. Włącz 'Zezwól na loopback' w Ustawieniach lub uruchom Tailscale.",
+    "tab_apps": "Aplikacje",
+    "tab_workspaces": "Przestrzenie",
+    "btn_apps": "Aplikacje",
+    "btn_desktop": "Pulpit",
+    "btn_launch_app": "Uruchom",
+    "btn_pin_app": "Przypnij",
+    "btn_unpin_app": "Odepnij",
+    "btn_hide_app": "Ukryj",
+    "btn_unhide_app": "Pokaż ponownie",
+    "apps_show_hidden": "Pokaż ukryte ({count})",
+    "apps_hidden_badge": "Ukryta",
+    "apps_view_pinned": "Przypięte",
+    "apps_view_running": "Uruchomione",
+    "apps_view_recent": "Ostatnie",
+    "apps_view_all": "Wszystkie",
+    "apps_search_placeholder": "Szukaj zdalnych aplikacji po nazwie, ID lub hoście",
+    "apps_filter_all_hosts": "Wszystkie hosty",
+    "apps_filter_all_os": "Wszystkie systemy",
+    "apps_layout_list": "Lista",
+    "apps_layout_grid": "Siatka",
+    "apps_empty_title": "Brak dostępnych zdalnych aplikacji",
+    "apps_empty_subtitle": "Połącz się lub sparuj z hostem zezwalającym na zdalne aplikacje, aby przeglądać je i uruchamiać tutaj.",
+    "apps_launching": "Uruchamianie {name} na {host}…",
+    "apps_notice_isolation_failed": "Nie udało się uruchomić osobnej sesji aplikacji. Sprawdź Xvfb, Weston i D-Bus na komputerze z Linuksem. Pulpit nie został udostępniony.",
+    "apps_notice_app_exited": "Aplikacja zamknęła się przed otwarciem okna w osobnej sesji. Część aplikacji systemowych, Snap lub jednokopiowych nie obsługuje izolacji. Pulpit nie został udostępniony.",
+    "apps_notice_app_missing": "Nie znaleziono pliku wykonywalnego aplikacji na komputerze z Linuksem. Odśwież listę aplikacji lub zainstaluj aplikację ponownie. Pulpit nie został udostępniony.",
+    "apps_notice_window_missing": "Nie znaleziono okna aplikacji na Macu. Sprawdź uprawnienia do nagrywania ekranu. Pulpit nie został udostępniony.",
+    "apps_notice_permission_denied": "Ten host nie zezwala na dostęp do Zdalnych Aplikacji. Otwórz Uprawnienia na hoście i wybierz profil „Moje urządzenia” lub „Tylko aplikacje” (wymagane dla urządzeń sparowanych w starszej wersji).",
+    "apps_notice_older_peer": "Ten host używa starszej wersji Quickmote bez obsługi Zdalnych Aplikacji. Pulpit Zdalny nadal działa; zaktualizuj Quickmote na hoście, aby przeglądać aplikacje.",
+    "apps_notice_unreachable": "Nie udało się połączyć z tym hostem, aby pobrać katalog aplikacji. Upewnij się, że Zdalny dostęp jest włączony, a Tailscale działa.",
+    "preset_title": "Profil uprawnień",
+    "preset_my_devices_label": "Moje urządzenia (pełny dostęp)",
+    "preset_my_devices_desc": "Pełny pulpit, zdalne aplikacje, sterowanie i schowek dla Twoich urządzeń.",
+    "preset_desktop_only_label": "Tylko pulpit",
+    "preset_desktop_only_desc": "Pełny zdalny pulpit bez udostępniania katalogu zdalnych aplikacji.",
+    "preset_apps_only_label": "Tylko aplikacje",
+    "preset_apps_only_desc": "Przeglądanie i uruchamianie zdalnych aplikacji w osobnych oknach bez pełnego pulpitu.",
+    "preset_selected_apps_label": "Wybrane aplikacje",
+    "preset_selected_apps_desc": "Dostęp wyłącznie do ręcznie zatwierdzonych aplikacji.",
+    "preset_view_only_label": "Tylko podgląd",
+    "preset_view_only_desc": "Wyłącznie podgląd ekranu bez sterowania myszą, klawiaturą ani schowkiem.",
+    "preset_custom_label": "Własne",
+    "preset_custom_desc": "Ręczny wybór poszczególnych uprawnień.",
+    "cap_notice_gnome_wayland_physical_windows": "W GNOME Wayland aplikacja zdalna otwiera się w osobnym oknie z niezależną myszą i klawiaturą. Na hoście są wymagane Xvfb, Weston i D-Bus.",
+    "cap_notice_macos_13_capture_limits": "macOS 13 wymaga uprawnień Nagrywania ekranu i Dostępności oraz ma starsze ograniczenia przechwytywania okien bez selektora z macOS 14.2+.",
+    "cap_notice_macos_14_2_picker_grants": "macOS 14.2+ obsługuje udostępnianie pojedynczych okien przez systemowy selektor ScreenCaptureKit; nadal wymagane są uprawnienia Nagrywania ekranu i Dostępności.",
+    "settings_seamless": "Zdalne aplikacje i zachowanie",
+    "settings_default_device_action": "Domyślna akcja urządzenia",
+    "settings_action_desktop": "Otwórz pulpit",
+    "settings_action_apps": "Otwórz aplikacje",
+    "settings_action_details": "Pokaż szczegóły",
+    "settings_action_remembered": "Zapamiętaj ostatnią akcję",
+    "settings_startup_tab": "Widok startowy",
+    "settings_enable_corner_dwell": "Włącz sterowanie oknem po najechaniu na róg",
+    "settings_game_mode_enabled": "Włącz tryb gry (względny kursor i ukryte paski najechania)",
+    "settings_launcher_indexing": "Indeksowanie skrótów pulpitu (.desktop)",
+    "settings_indexing_favorites": "Ulubione (przypięte aplikacje)",
+    "settings_indexing_all": "Wszystkie dozwolone aplikacje",
+    "settings_indexing_manual": "Tylko ręcznie",
+    "apps_more_actions": "Opcje aplikacji",
+    "apps_clear_filters": "Przeglądaj wszystkie aplikacje",
+    "workspace_new": "Nowa przestrzeń",
+    "workspace_edit": "Edytuj",
+    "workspace_delete": "Usuń",
+    "workspace_open": "Otwórz przestrzeń",
+    "workspace_empty_title": "Brak zapisanych przestrzeni",
+    "workspace_empty_subtitle": "Grupuj zdalne aplikacje z różnych komputerów, aby uruchamiać je razem jednym kliknięciem.",
+    "workspace_name_label": "Nazwa przestrzeni",
+    "workspace_name_placeholder": "np. Programowanie, Projektowanie, Praca",
+    "workspace_select_apps": "Aplikacje w przestrzeni",
+    "workspace_search_apps_placeholder": "Filtruj aplikacje po nazwie lub hoście",
+    "workspace_add_to": "Dodaj do przestrzeni",
+    "workspace_new_with_app": "Nowa przestrzeń z tą aplikacją…",
+    "workspace_incomplete_warning": "Część aplikacji w tej przestrzeni jest obecnie offline lub niedostępna.",
+    "workspace_save": "Zapisz przestrzeń",
+    "workspace_cancel": "Anuluj",
+    "workspace_dialog_new_title": "Nowa przestrzeń",
+    "workspace_dialog_edit_title": "Edytuj przestrzeń",
+    "workspace_offline_targets_header": "Zapisane aplikacje z hostów offline (zachowane)",
+    "workspace_no_apps_available": "Nie wczytano jeszcze zdalnych aplikacji. Połącz hosta online w zakładce Aplikacje, aby dodać programy.",
+    "workspace_err_name_required": "Wpisz nazwę przestrzeni.",
+    "workspace_err_no_apps": "Wybierz co najmniej jedną aplikację do tej przestrzeni.",
+    "workspace_confirm_delete_title": "Usuń przestrzeń",
+    "workspace_confirm_delete_body": "Usunąć przestrzeń „{name}”? Nie wpłynie to na aplikacje na Twoich hostach.",
+    "workspace_opening": "Otwieranie przestrzeni {name} ({count})…",
+    "workspace_nothing_launchable": "Żadna aplikacja w przestrzeni „{name}” nie jest teraz osiągalna. Najpierw uruchom ich hosty.",
+    "workspace_app_count_one": "1 aplikacja",
+    "workspace_app_count_many": "Aplikacje: {count}",
+    "workspace_offline_badge": "Offline",
+    "workspace_saved_status": "Zapisano przestrzeń {name}",
 }
 
 
@@ -1338,6 +3017,189 @@ def default_host_name() -> str:
     """Returns a sanitized local hostname suitable for pairing display."""
     name = socket.gethostname().strip()
     return name if name else "quickmote-host"
+
+
+# ---------------------------------------------------------------------------
+# Subprocess supervision helpers (orphan prevention & graceful teardown)
+# ---------------------------------------------------------------------------
+
+
+def build_child_env(
+    base_env: Optional[Mapping[str, str]] = None,
+    extra: Optional[Mapping[str, Optional[str]]] = None,
+    parent_pid: Optional[int] = None,
+) -> dict[str, str]:
+    """Builds a child environment injecting ``QUICKMOTE_PARENT_PID`` for orphan prevention."""
+    env = dict(os.environ if base_env is None else base_env)
+    if extra:
+        for key, value in extra.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    pid = parent_pid if (parent_pid is not None and parent_pid > 0) else os.getpid()
+    env["QUICKMOTE_PARENT_PID"] = str(pid)
+    return env
+
+
+def terminate_process_gracefully(
+    proc: Optional[subprocess.Popen[Any]],
+    initial_signal: int = signal.SIGINT,
+    grace_seconds: float = 1.5,
+) -> None:
+    """Gracefully terminates a subprocess, escalating SIGINT -> SIGTERM -> SIGKILL and reaping."""
+    if proc is None or proc.poll() is not None:
+        return
+
+    grace = max(0.0, float(grace_seconds))
+
+    def _signal_and_wait(sig: int, wait_secs: float) -> bool:
+        if proc.poll() is not None:
+            return True
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            proc.wait(timeout=wait_secs)
+            return True
+        except subprocess.TimeoutExpired:
+            return proc.poll() is not None
+        except OSError:
+            return proc.poll() is not None
+
+    if _signal_and_wait(initial_signal, grace):
+        return
+
+    if initial_signal not in (signal.SIGTERM, signal.SIGKILL):
+        if _signal_and_wait(signal.SIGTERM, 0.3):
+            return
+
+    if initial_signal != signal.SIGKILL:
+        if _signal_and_wait(signal.SIGKILL, 1.0):
+            return
+    else:
+        try:
+            proc.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+class ManagedProcessTracker:
+    """Thread-safe tracker of in-flight short CLI ``Popen`` calls with timeout & shutdown cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen[Any]] = set()
+
+    @property
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._procs)
+
+    def run_with_timeout(
+        self,
+        argv: Sequence[str],
+        timeout_seconds: float = 15.0,
+        input_text: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Runs a short CLI subprocess, killing and reaping it on timeout or shutdown."""
+        if env is None:
+            child_env = build_child_env()
+        else:
+            child_env = dict(env)
+            if "QUICKMOTE_PARENT_PID" not in child_env:
+                child_env = build_child_env(base_env=child_env)
+
+        cmd = list(argv)
+        with self._lock:
+            proc: subprocess.Popen[str] = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                env=child_env,
+            )
+            self._procs.add(proc)
+
+        try:
+            try:
+                stdout, stderr = proc.communicate(
+                    input=input_text, timeout=timeout_seconds
+                )
+            except subprocess.TimeoutExpired:
+                terminate_process_gracefully(
+                    proc,
+                    initial_signal=signal.SIGINT,
+                    grace_seconds=0.3,
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    stdout, stderr = "", ""
+                raise subprocess.TimeoutExpired(
+                    cmd=cmd,
+                    timeout=timeout_seconds,
+                    output=stdout,
+                    stderr=stderr,
+                )
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=proc.returncode if proc.returncode is not None else 0,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        finally:
+            if proc.poll() is None:
+                terminate_process_gracefully(
+                    proc,
+                    initial_signal=signal.SIGINT,
+                    grace_seconds=0.3,
+                )
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            with self._lock:
+                self._procs.discard(proc)
+
+    def terminate_all(self, grace_seconds: float = 0.5) -> None:
+        """Gracefully terminates and reaps all tracked in-flight subprocesses."""
+        with self._lock:
+            procs = list(self._procs)
+        if not procs:
+            return
+
+        if len(procs) == 1:
+            terminate_process_gracefully(
+                procs[0],
+                initial_signal=signal.SIGINT,
+                grace_seconds=grace_seconds,
+            )
+        else:
+            threads = [
+                threading.Thread(
+                    target=terminate_process_gracefully,
+                    args=(proc, signal.SIGINT, grace_seconds),
+                    daemon=True,
+                )
+                for proc in procs
+            ]
+            for thread in threads:
+                thread.start()
+            join_timeout = max(0.0, float(grace_seconds)) + 2.0
+            for thread in threads:
+                thread.join(timeout=join_timeout)
+
+        with self._lock:
+            for proc in procs:
+                if proc.poll() is not None:
+                    self._procs.discard(proc)
 
 
 def _format_permissions(permissions: Union[str, Sequence[str]]) -> str:
@@ -1657,6 +3519,91 @@ class CliCommandBuilder:
         cmd.append("--json")
         return cmd
 
+    def apps_catalog_cmd(
+        self,
+        target: Optional[str] = None,
+        search: Optional[str] = None,
+        include_running: bool = True,
+        allow_loopback: bool = False,
+    ) -> list[str]:
+        cmd = [self.binary, "apps", "catalog"]
+        if target:
+            cmd.append(target)
+        if search:
+            cmd.extend(["--search", search])
+        if not include_running:
+            cmd.append("--no-running")
+        if allow_loopback:
+            cmd.append("--allow-loopback")
+        self._append_config_dir(cmd)
+        cmd.append("--json")
+        return cmd
+
+    def apps_launch_cmd(
+        self,
+        target: str,
+        app_id: str,
+        lang: str = "en",
+        input_mode: str = "auto-translate",
+        project_id: Optional[str] = None,
+        allow_loopback: bool = False,
+        portable: bool = False,
+    ) -> list[str]:
+        cmd = [
+            self.binary,
+            "apps",
+            "launch",
+            target,
+            "--app",
+            app_id,
+            "--render",
+            "linux-window",
+            "--viewer-bin",
+            self.viewer_bin,
+            "--lang",
+            lang,
+            "--input-mode",
+            input_mode,
+        ]
+        if project_id:
+            cmd.extend(["--project", project_id])
+        if portable:
+            cmd.append("--portable")
+        if allow_loopback:
+            cmd.append("--allow-loopback")
+        self._append_config_dir(cmd)
+        return cmd
+
+    def apps_windows_cmd(
+        self,
+        target: Optional[str] = None,
+        allow_loopback: bool = False,
+    ) -> list[str]:
+        cmd = [self.binary, "apps", "windows"]
+        if target:
+            cmd.append(target)
+        if allow_loopback:
+            cmd.append("--allow-loopback")
+        self._append_config_dir(cmd)
+        cmd.append("--json")
+        return cmd
+
+    def access_set_preset_cmd(
+        self,
+        device_id: str,
+        preset_id: str,
+        allowed_app_ids: Sequence[str] = (),
+    ) -> list[str]:
+        token = preset_id.strip().lower().replace("_", "-")
+        cmd = [self.binary, "access", "set-preset", "--device", device_id, "--preset", token]
+        for app_id in allowed_app_ids:
+            cleaned = app_id.strip()
+            if cleaned:
+                cmd.extend(["--app", cleaned])
+        self._append_config_dir(cmd)
+        cmd.append("--json")
+        return cmd
+
 
 # ---------------------------------------------------------------------------
 # App CLI options parser
@@ -1894,8 +3841,41 @@ def run_self_test() -> str:
     assert "127.0.0.1:4433" in pair_remote_loop and "--allow-loopback" in pair_remote_loop
     pair_remote_ts = builder.pair_remote(sample_addr.split(":", 1)[0], "ABCD-EFGH")
     assert sample_addr in pair_remote_ts and "--allow-loopback" not in pair_remote_ts
+    assert builder.apps_catalog_cmd("Mac Studio")[:3] == ["quickmote-cli", "apps", "catalog"]
+    assert builder.apps_launch_cmd("Mac Studio", "com.apple.Terminal")[:3] == ["quickmote-cli", "apps", "launch"]
+    assert builder.apps_windows_cmd("Mac Studio")[:3] == ["quickmote-cli", "apps", "windows"]
+
+    # 10. Seamless Apps catalog, presets, capabilities, and sanitized .desktop generator
+    sample_catalog = [
+        CatalogAppEntry("org.gnome.Terminal", "Terminal", "qm-linux", "Linux", "linux", pinned=True),
+        CatalogAppEntry("dev.quickmote.DesktopApp", "Quickmote", "qm-linux", "Linux", "linux", pinned=True),
+    ]
+    assert [e.app_id for e in filter_catalog_entries(sample_catalog)] == ["org.gnome.Terminal"]
+    assert len(list_permission_presets()) == 6
+    assert derive_missing_grants("view_only", "view") == ("desktop",)
+    cap = build_host_capability_summary("qm-linux", "Linux", "linux", desktop_environment="gnome-wayland")
+    assert cap.localized_notices("en") and cap.localized_notices("pl")
+    desktop_entry = DesktopLauncherEntry("org.gnome.Terminal", "Terminal", "qm-linux", "Linux")
+    assert "StartupWMClass=quickmote-app-" in desktop_entry.render_desktop_file()
+    ws_target = WorkspaceTarget("qm-linux", "org.gnome.Terminal", "Terminal", "Linux", "linux")
+    ws = SavedWorkspace("ws-1", "Dev", (ws_target,))
+    ws_list = upsert_workspace((), ws)
+    assert len(ws_list) == 1 and ws_list[0].contains_app("qm-linux", "org.gnome.Terminal")
+    ws_list = toggle_app_in_workspace(ws_list, "ws-1", ws_target)
+    assert len(ws_list[0].targets) == 0
+    assert delete_workspace(ws_list, "ws-1") == ()
+    badge = app_badge_label_and_icon("Firefox", "org.mozilla.firefox")
+    assert badge.icon_name == "web-browser-symbolic"
+
+    # 11. Process supervision helpers
+    child_env = build_child_env(base_env={"PATH": "/usr/bin"}, extra={"FOO": "bar"}, parent_pid=4242)
+    assert child_env["QUICKMOTE_PARENT_PID"] == "4242" and child_env["FOO"] == "bar"
+    terminate_process_gracefully(None)
+    tracker = ManagedProcessTracker()
+    assert tracker.active_count == 0
+    tracker.terminate_all()
 
     return (
-        "SELF_TEST_OK: 9/9 checks passed "
-        "(devices, status, pair, diagnostics, qr-uri, host-events, settings, en/pl l10n, cli-builder)"
+        "SELF_TEST_OK: 11/11 checks passed "
+        "(devices, status, pair, diagnostics, qr-uri, host-events, settings, en/pl l10n, cli-builder, seamless-apps, process-supervision)"
     )

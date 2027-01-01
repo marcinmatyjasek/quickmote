@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quickmote_protocol::{
-    decode_control_payload, encode_control_message, ControlMessage, ProtocolError,
+    decode_control_payload, decode_control_payload_for_version, encode_control_message,
+    encode_control_message_for_version, ControlMessage, ProtocolError, ProtocolVersion,
     MAX_CONTROL_MESSAGE_BYTES,
 };
 
@@ -185,6 +186,27 @@ pub async fn write_control_message(
     })
 }
 
+/// Encodes and writes a single length-prefixed [`ControlMessage`] onto a Quinn [`quinn::SendStream`]
+/// only when `msg` is permitted under the negotiated [`ProtocolVersion`].
+///
+/// Prevents v1.1+ endpoints from accidentally emitting v1.1-only control frames to v1.0 peers.
+///
+/// # Errors
+///
+/// Returns [`TransportError::Protocol`] with [`ProtocolError::UnsupportedForVersion`] if
+/// `version < msg.min_version()` or if wire encoding fails, or [`TransportError::ControlStream`]
+/// if writing to the QUIC stream fails.
+pub async fn write_control_message_for_version(
+    send: &mut quinn::SendStream,
+    msg: &ControlMessage,
+    version: ProtocolVersion,
+) -> Result<(), TransportError> {
+    let encoded = encode_control_message_for_version(msg, version)?;
+    send.write_all(&encoded).await.map_err(|err| {
+        TransportError::ControlStream(format!("failed to write control frame: {err}"))
+    })
+}
+
 /// Reads and decodes a single length-prefixed [`ControlMessage`] from a Quinn [`quinn::RecvStream`].
 ///
 /// Validates the 4-byte big-endian payload length prefix before allocating, rejecting zero-length
@@ -229,7 +251,10 @@ impl ControlStreamReader {
         }
     }
 
-    pub(crate) async fn read_message(&mut self) -> Result<ControlMessage, TransportError> {
+    pub(crate) async fn read_message_for_version(
+        &mut self,
+        version: ProtocolVersion,
+    ) -> Result<ControlMessage, TransportError> {
         loop {
             if self.buf.len() >= 4 {
                 let payload_len =
@@ -239,7 +264,7 @@ impl ControlStreamReader {
 
                 let frame_len = 4 + payload_len;
                 if self.buf.len() >= frame_len {
-                    let msg = decode_control_payload(&self.buf[4..frame_len])?;
+                    let msg = decode_control_payload_for_version(&self.buf[4..frame_len], version)?;
                     self.buf.drain(..frame_len);
                     return Ok(msg);
                 }

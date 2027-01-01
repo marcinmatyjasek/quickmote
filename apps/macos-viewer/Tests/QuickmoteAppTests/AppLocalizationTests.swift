@@ -92,6 +92,27 @@ final class AppLocalizationTests: XCTestCase {
         XCTAssertNotEqual(en.resolutionScaleNative, pl.resolutionScaleNative)
         XCTAssertNotEqual(en.maxBitrateLabel, pl.maxBitrateLabel)
         XCTAssertNotEqual(en.maxBitrateHelp, pl.maxBitrateHelp)
+
+        XCTAssertEqual(en.workspaceCreate, "New Workspace")
+        XCTAssertEqual(pl.workspaceCreate, "Nowa przestrzeń")
+        XCTAssertNotEqual(en.workspaceCreateTitle, pl.workspaceCreateTitle)
+        XCTAssertNotEqual(en.workspaceEdit, pl.workspaceEdit)
+        XCTAssertNotEqual(en.workspaceEditTitle, pl.workspaceEditTitle)
+        XCTAssertNotEqual(en.workspaceDelete, pl.workspaceDelete)
+        XCTAssertNotEqual(en.workspaceDeleteConfirmTitle, pl.workspaceDeleteConfirmTitle)
+        XCTAssertNotEqual(en.workspaceDeleteConfirmMessage, pl.workspaceDeleteConfirmMessage)
+        XCTAssertNotEqual(en.workspaceNameLabel, pl.workspaceNameLabel)
+        XCTAssertNotEqual(en.workspaceNamePlaceholder, pl.workspaceNamePlaceholder)
+        XCTAssertNotEqual(en.workspaceSelectAppsLabel, pl.workspaceSelectAppsLabel)
+        XCTAssertNotEqual(en.workspaceSelectedCount, pl.workspaceSelectedCount)
+        XCTAssertNotEqual(en.workspaceAddTo, pl.workspaceAddTo)
+        XCTAssertNotEqual(en.workspaceNewWithApp, pl.workspaceNewWithApp)
+        XCTAssertNotEqual(en.workspaceNoAppsToAdd, pl.workspaceNoAppsToAdd)
+        XCTAssertNotEqual(en.workspaceHostOfflineBadge, pl.workspaceHostOfflineBadge)
+        XCTAssertNotEqual(en.workspaceTargetUnavailableBadge, pl.workspaceTargetUnavailableBadge)
+        XCTAssertNotEqual(en.workspaceSave, pl.workspaceSave)
+        XCTAssertNotEqual(en.workspaceCancel, pl.workspaceCancel)
+        XCTAssertNotEqual(en.catalogMoreActions, pl.catalogMoreActions)
     }
 
     func testAppLanguageParsing() {

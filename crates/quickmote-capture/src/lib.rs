@@ -3,6 +3,7 @@
 
 pub mod frame;
 pub mod linux;
+pub mod linux_isolated;
 pub mod macos;
 pub mod macos_matrix;
 pub mod matrix;
@@ -20,11 +21,21 @@ pub use linux::{
     build_pipewire_gstreamer_plan, build_x11grab_ffmpeg_plan, select_linux_capture_strategy,
     CaptureCommandPlan, LinuxSessionContext,
 };
+pub use linux_isolated::{
+    app_needs_user_systemd_runtime, build_app_scope_unit_name, build_pw_cli_null_sink_props,
+    build_systemd_run_scope_args, build_x11_gst_pipeline_desc, encode_qmea_packet,
+    isolated_audio_sink_name, parse_pactl_loaded_module_id, parse_pw_cli_node_id,
+    parse_x11_encoded_control_line, IsolatedKioskConfig, IsolatedKioskSession,
+    X11EncodedCaptureSource, X11EncodedReady, DEFAULT_ISOLATED_START_TIMEOUT_SECS,
+    ENCODED_AUDIO_CODEC_OPUS, ENCODED_AUDIO_HEADER_BYTES, ENCODED_AUDIO_MAGIC,
+    MAX_ENCODED_AUDIO_BYTES, MIN_ISOLATED_KIOSK_DIMENSION, X11_ENCODED_BRIDGE_SCRIPT,
+};
 pub use macos::{
-    encode_qmmc_frame, parse_macos_capture_control_line, parse_macos_encoded_ready_line,
-    read_next_qmmc_frame, resolve_macos_capture_binary, MacOsCaptureConfig, MacOsCaptureReady,
-    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsEncodedReady, MacOsScreenCaptureSource,
-    QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
+    encode_qmmc_frame, find_macos_app_window, find_macos_app_window_with_exclusions,
+    parse_macos_capture_control_line, parse_macos_encoded_ready_line, parse_macos_find_window_json,
+    read_next_qmmc_frame, resolve_macos_capture_binary, MacOsAppWindowTarget, MacOsCaptureConfig,
+    MacOsCaptureReady, MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsEncodedReady,
+    MacOsScreenCaptureSource, QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
 };
 pub use macos_matrix::{
     evaluate_macos_m5_matrix, M5ExperimentMatrix, M5ScenarioId, M5ScenarioResult,
@@ -42,10 +53,11 @@ pub use wayland_encoded::{
     build_direct_gst_pipeline_desc, build_direct_gst_pipeline_desc_for_codec,
     classify_unexpected_bridge_eof, encode_qmeh_frame, parse_encoded_bridge_control_line,
     read_next_qmeh_frame, BitrateTrigger, DirectEncoderKind, DirectEncoderPreference,
-    DirectVideoCodec, EncodedCaptureFrame, EncodedFrameSource, WaylandEncodedConfig,
-    WaylandEncodedH264Source, WaylandEncodedReady, DIRECT_H264_MAX_HARDWARE_DIMENSION,
-    ENCODED_FRAME_FLAG_HEVC, ENCODED_FRAME_FLAG_KEYFRAME, ENCODED_FRAME_HEADER_BYTES,
-    ENCODED_FRAME_MAGIC, MAX_ENCODED_FRAME_BYTES, WAYLAND_ENCODED_BRIDGE_SCRIPT,
+    DirectVideoCodec, EncodedAudioPacket, EncodedCaptureFrame, EncodedFrameSource, ResizeTrigger,
+    WaylandEncodedConfig, WaylandEncodedH264Source, WaylandEncodedReady,
+    DIRECT_H264_MAX_HARDWARE_DIMENSION, ENCODED_FRAME_FLAG_HEVC, ENCODED_FRAME_FLAG_KEYFRAME,
+    ENCODED_FRAME_HEADER_BYTES, ENCODED_FRAME_MAGIC, MAX_ENCODED_FRAME_BYTES,
+    WAYLAND_ENCODED_BRIDGE_SCRIPT,
 };
 pub use wayland_live::{
     build_wayland_gstreamer_caps, default_restore_token_dir, has_persisted_restore_token,

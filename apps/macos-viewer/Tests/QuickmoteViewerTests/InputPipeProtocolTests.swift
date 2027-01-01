@@ -80,6 +80,7 @@ final class InputPipeProtocolTests: XCTestCase {
                 clientTsUs: 402
             ),
             .unicodeText(text: polishText, clientTsUs: 500),
+            .appResize(width: 1918, height: 1080, clientTsUs: 550),
             .releaseAll(clientTsUs: 600),
         ]
 

@@ -10,7 +10,19 @@ base="$stage/usr/share/quickmote"
 mkdir -p "$stage"/{DEBIAN,usr/bin,usr/share/applications,usr/share/icons/hicolor/scalable/apps} \
     "$base"/{linux-viewer,desktop/Artwork} dist
 install -m755 target/release/quickmote-cli "$stage/usr/bin/"
-install -m644 apps/linux-viewer/{app_core,evdev_touchpad,quickmote_linux_app,quickmote_linux_viewer,viewer_core}.py \
+
+# Weston loads modules into its own process. Build one per installed SDK and
+# resolve its symbols from the running compositor, never a second libweston.
+if command -v pkg-config >/dev/null; then
+    while read -r sdk; do
+        cflags="$(pkg-config --cflags "$sdk")"
+        read -r -a flags <<< "$cflags"
+        mkdir -p "$stage/usr/lib/quickmote"
+        cc -shared -fPIC -O2 "${flags[@]}" crates/quickmote-capture/src/weston_local_cursor.c \
+            -o "$stage/usr/lib/quickmote/local-cursor-${sdk#libweston-}.so"
+    done < <(pkg-config --list-all | awk '$1 ~ /^libweston-[0-9]+$/ {print $1}')
+fi
+install -m644 apps/linux-viewer/{app_core,evdev_touchpad,quickmote_linux_app,quickmote_linux_viewer,viewer_clipboard,viewer_core}.py \
     apps/linux-viewer/desktop.css "$base/linux-viewer/"
 install -m644 apps/desktop/Artwork/* "$base/desktop/Artwork/"
 install -m644 apps/desktop/Artwork/Quickmote.svg "$stage/usr/share/icons/hicolor/scalable/apps/quickmote.svg"
@@ -46,6 +58,7 @@ Maintainer: $maintainer
 Homepage: https://github.com/marcinmatyjasek/quickmote
 Description: Remote desktop for your computers over Tailscale
 Depends: ca-certificates, pkexec, libc6 (>= 2.36), libgcc-s1, python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, librsvg2-common, python3-qrcode, gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, ffmpeg, wl-clipboard, xdg-desktop-portal
+Recommends: xvfb, weston, xwayland, libxtst6, dbus-daemon
 Suggests: tailscale
 EOF
 chmod 755 "$stage" "$stage/DEBIAN"

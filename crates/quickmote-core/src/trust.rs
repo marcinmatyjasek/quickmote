@@ -9,7 +9,7 @@ use quickmote_probe::sanitize::{parse_json, JsonValue};
 use quickmote_protocol::FeatureFlags;
 
 use crate::error::MvpError;
-use crate::identity::{json_escape, write_file_atomic_secure, DeviceFingerprint};
+use crate::identity::{json_escape, write_file_atomic_secure, DeviceFingerprint, FileLockGuard};
 
 const TRUST_STORE_SCHEMA_VERSION: u32 = 1;
 
@@ -484,17 +484,28 @@ impl FileTrustStore {
     /// [`MvpError::Identity`] / [`MvpError::InvalidInput`] if stored records are malformed.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, MvpError> {
         let path = path.into();
-        let mut inner = InMemoryTrustStore::new();
-        if path.exists() {
-            let raw = fs::read_to_string(&path).map_err(|err| {
-                MvpError::Storage(format!("failed to read trust store file: {err}"))
-            })?;
-            let devices = parse_trust_store_json(&raw)?;
-            for device in devices {
-                inner.upsert_device(device)?;
-            }
-        }
+        let inner = if path.exists() {
+            let _lock = FileLockGuard::acquire_shared(&path)?;
+            Self::load_from_disk(&path)?
+        } else {
+            InMemoryTrustStore::new()
+        };
         Ok(Self { path, inner })
+    }
+
+    /// Reloads the in-memory view of the trust store from disk under a shared advisory lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MvpError::Storage`] if the file cannot be read or parsed.
+    pub fn reload(&mut self) -> Result<(), MvpError> {
+        if self.path.exists() {
+            let _lock = FileLockGuard::acquire_shared(&self.path)?;
+            self.inner = Self::load_from_disk(&self.path)?;
+        } else {
+            self.inner = InMemoryTrustStore::new();
+        }
+        Ok(())
     }
 
     /// Returns the filesystem path where this trust store is persisted.
@@ -503,21 +514,41 @@ impl FileTrustStore {
         &self.path
     }
 
-    fn persist(&self) -> Result<(), MvpError> {
-        let json = serialize_trust_store_json(&self.inner.devices);
-        write_file_atomic_secure(&self.path, json.as_bytes())
+    fn load_from_disk(path: &Path) -> Result<InMemoryTrustStore, MvpError> {
+        let mut inner = InMemoryTrustStore::new();
+        if path.exists() {
+            let raw = fs::read_to_string(path).map_err(|err| {
+                MvpError::Storage(format!("failed to read trust store file: {err}"))
+            })?;
+            let devices = parse_trust_store_json(&raw)?;
+            for device in devices {
+                inner.upsert_device(device)?;
+            }
+        }
+        Ok(inner)
+    }
+
+    fn persist_store(path: &Path, store: &InMemoryTrustStore) -> Result<(), MvpError> {
+        let json = serialize_trust_store_json(&store.devices);
+        write_file_atomic_secure(path, json.as_bytes())
+    }
+
+    fn mutate_locked<T>(
+        &mut self,
+        f: impl FnOnce(&mut InMemoryTrustStore) -> Result<T, MvpError>,
+    ) -> Result<T, MvpError> {
+        let _lock = FileLockGuard::acquire_exclusive(&self.path)?;
+        let mut working = Self::load_from_disk(&self.path)?;
+        let result = f(&mut working)?;
+        Self::persist_store(&self.path, &working)?;
+        self.inner = working;
+        Ok(result)
     }
 }
 
 impl TrustStore for FileTrustStore {
     fn upsert_device(&mut self, device: PairedDevice) -> Result<(), MvpError> {
-        let snapshot = self.inner.clone();
-        self.inner.upsert_device(device)?;
-        if let Err(err) = self.persist() {
-            self.inner = snapshot;
-            return Err(err);
-        }
-        Ok(())
+        self.mutate_locked(|store| store.upsert_device(device))
     }
 
     fn get_by_id(&self, device_id: &str) -> Option<&PairedDevice> {
@@ -545,33 +576,15 @@ impl TrustStore for FileTrustStore {
         device_id: &str,
         perms: DevicePermissions,
     ) -> Result<PairedDevice, MvpError> {
-        let snapshot = self.inner.clone();
-        let updated = self.inner.set_permissions(device_id, perms)?;
-        if let Err(err) = self.persist() {
-            self.inner = snapshot;
-            return Err(err);
-        }
-        Ok(updated)
+        self.mutate_locked(|store| store.set_permissions(device_id, perms))
     }
 
     fn set_favorite(&mut self, device_id: &str, favorite: bool) -> Result<PairedDevice, MvpError> {
-        let snapshot = self.inner.clone();
-        let updated = self.inner.set_favorite(device_id, favorite)?;
-        if let Err(err) = self.persist() {
-            self.inner = snapshot;
-            return Err(err);
-        }
-        Ok(updated)
+        self.mutate_locked(|store| store.set_favorite(device_id, favorite))
     }
 
     fn revoke(&mut self, device_id: &str) -> Result<PairedDevice, MvpError> {
-        let snapshot = self.inner.clone();
-        let updated = self.inner.revoke(device_id)?;
-        if let Err(err) = self.persist() {
-            self.inner = snapshot;
-            return Err(err);
-        }
-        Ok(updated)
+        self.mutate_locked(|store| store.revoke(device_id))
     }
 
     fn authorize_connection(
@@ -654,6 +667,25 @@ fn serialize_trust_store_json(devices: &BTreeMap<String, PairedDevice>) -> Strin
 fn parse_trust_store_json(raw: &str) -> Result<Vec<PairedDevice>, MvpError> {
     let root = parse_json(raw)
         .map_err(|err| MvpError::Storage(format!("invalid trust store JSON: {err}")))?;
+    if let Some(version_val) = root.get("schema_version") {
+        let version = match version_val {
+            JsonValue::Number(num) => num.parse::<u32>().map_err(|_| {
+                MvpError::Storage(format!(
+                    "trust store JSON has invalid `schema_version`: {num}"
+                ))
+            })?,
+            _ => {
+                return Err(MvpError::Storage(
+                    "trust store JSON `schema_version` must be an integer".to_string(),
+                ));
+            }
+        };
+        if version != TRUST_STORE_SCHEMA_VERSION {
+            return Err(MvpError::Storage(format!(
+                "unsupported trust store schema_version {version}; expected {TRUST_STORE_SCHEMA_VERSION}"
+            )));
+        }
+    }
     let devices_arr = root
         .get("devices")
         .and_then(|v| v.as_array())

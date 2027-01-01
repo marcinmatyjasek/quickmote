@@ -2,6 +2,7 @@
 //! remote input pipe & injector integration, frame sinks, loopback video benchmark, and
 //! click-to-display latency benchmark.
 
+pub mod apps_cli;
 pub mod cli;
 pub mod error;
 pub mod format;
@@ -11,10 +12,21 @@ pub mod m5_verify;
 pub mod m6_mvp;
 pub mod runner;
 pub mod sink;
+mod viewer_clipboard;
 
+pub use apps_cli::{
+    bump_policy_generation, capability_matrix_for_macos_version, detect_host_capability_matrix,
+    detect_live_host_lock_state, load_workspace_store, lock_state_as_str,
+    normalize_macos_ioreg_console_users, parse_macos_product_version, read_policy_generation,
+    run_access_cli, run_apps_cli, run_apps_cli_async, save_workspace_store,
+    scan_app_catalog_in_dirs, scan_local_app_catalog, validate_launch_arguments,
+    ACCESS_POLICY_FILE, POLICY_GENERATION_FILE, TLV_APPS_REQ_CATALOG, TLV_APPS_REQ_LAUNCH,
+    TLV_APPS_REQ_WINDOWS, TLV_APPS_RESP_ERROR, WORKSPACES_FILE,
+};
 pub use cli::{
-    help_text, parse_args, recommended_bitrate_kbps, version_text, CliAction,
-    ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
+    help_text, parse_args, recommended_bitrate_kbps, version_text, AccessAction, AccessCheckKind,
+    AccessCliConfig, AppInputModeChoice, AppsAction, AppsCliConfig, AppsLaunchPolicyChoice,
+    CliAction, ClickLatencyBenchConfig, ClientCliConfig, CompareRustDeskConfig, ConnectCliConfig,
     CursorModeChoice, DecoderChoice, DevicesAction, DevicesCliConfig, DiagnosticsCliConfig,
     DisconnectCliConfig, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
     InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, M4MatrixBenchConfig, OutputFormat,
@@ -62,20 +74,23 @@ pub use m6_mvp::{
 };
 pub use runner::{
     build_decoder, build_decoder_with_format, build_decoder_with_format_and_codec, build_encoder,
-    current_platform_id, default_negotiation_offer, host_keyframe_interval, negotiation_offer,
+    current_platform_id, default_negotiation_offer, direct_encoded_gop_size,
+    host_keyframe_interval, negotiation_offer, negotiation_offer_for_apps,
     negotiation_offer_for_codec, negotiation_offer_with_touchpad, parse_macos_source_display_id,
     parse_tailscale_peer_direct, preferred_wayland_capture_format, resolve_macos_capture_bounds,
     resolve_network_path_label, run_click_latency_bench, run_client_cli,
     run_client_passthrough_stream, run_client_stream, run_host_cli,
     run_host_encoded_stream_with_input, run_host_stream, run_host_stream_with_input,
-    run_loopback_bench, should_use_native_h264_passthrough, BuiltEncoder, ClickLatencyBenchReport,
-    HostRunReport, HostStreamRunParams, M2SessionReport, M3FunctionalChecks,
-    ReactiveClickFrameSource, SCHEMA_VERSION,
+    run_loopback_bench, should_fit_height_ultrawide_macos, should_use_native_h264_passthrough,
+    BuiltEncoder, ClickLatencyBenchReport, HostRunReport, HostStreamRunParams, M2SessionReport,
+    M3FunctionalChecks, ReactiveClickFrameSource, SCHEMA_VERSION,
 };
 pub use sink::{
-    resolve_linux_viewer_script, resolve_viewer_binary, FrameSink, HeadlessBenchSink,
-    LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry, PIPE_FRAME_SUBHEADER_BYTES,
-    PIPE_H264_FLAG_HEVC, PIPE_H264_FLAG_KEYFRAME, PIPE_H264_SUBHEADER_BYTES,
+    preferred_linux_gsk_renderer, resolve_linux_viewer_script, resolve_viewer_binary, FrameSink,
+    HeadlessBenchSink, LinuxWindowSink, MacOsWindowSink, PipeViewerSink, ViewerTelemetry,
+    PIPE_AUDIO_CODEC_OPUS, PIPE_AUDIO_HEADER_BYTES, PIPE_FRAME_SUBHEADER_BYTES,
+    PIPE_H264_FLAG_HEVC, PIPE_H264_FLAG_KEYFRAME, PIPE_H264_SUBHEADER_BYTES, PIPE_MAGIC_AUDIO,
     PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME, PIPE_MAGIC_H264, PIPE_MAGIC_TELEMETRY,
-    PIPE_MAX_FRAME_PAYLOAD_BYTES, PIPE_MAX_H264_PAYLOAD_BYTES, PIPE_MAX_JSON_PAYLOAD_BYTES,
+    PIPE_MAX_AUDIO_PAYLOAD_BYTES, PIPE_MAX_FRAME_PAYLOAD_BYTES, PIPE_MAX_H264_PAYLOAD_BYTES,
+    PIPE_MAX_JSON_PAYLOAD_BYTES,
 };

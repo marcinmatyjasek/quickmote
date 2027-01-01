@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::version::ProtocolVersion;
+
 /// Errors returned while encoding, decoding, fragmenting, or reassembling Quickmote wire units.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -101,6 +103,44 @@ pub enum ProtocolError {
         /// Repeated slot index.
         slot: u8,
     },
+    /// An `AppsEnvelope` contained an unrecognized TLV field with `TLV_FLAG_CRITICAL` set.
+    UnknownCriticalTlv {
+        /// Unrecognized critical TLV tag.
+        tag: u16,
+    },
+    /// Attempted to encode a wire message or feature that requires a newer negotiated version.
+    UnsupportedForVersion {
+        /// Description of the version-gated feature or message.
+        feature: &'static str,
+        /// Negotiated session protocol version.
+        negotiated: ProtocolVersion,
+        /// Minimum protocol version required by the feature.
+        required: ProtocolVersion,
+    },
+    /// A 4-byte QUIC stream preamble did not match any known Quickmote stream kind.
+    InvalidStreamPreamble {
+        /// Raw 4-byte preamble observed on the wire.
+        bytes: [u8; 4],
+    },
+    /// Window video datagram declared zero dimensions or a content rectangle exceeding the
+    /// encoded surface.
+    InvalidWindowDimensions {
+        /// Declared encoded surface width in pixels.
+        encoded_w: u16,
+        /// Declared encoded surface height in pixels.
+        encoded_h: u16,
+        /// Declared visible content width in pixels.
+        content_w: u16,
+        /// Declared visible content height in pixels.
+        content_h: u16,
+    },
+    /// Audio datagram declared an invalid sample rate or channel count.
+    InvalidAudioConfig {
+        /// Declared audio sample rate in Hz.
+        sample_rate_hz: u32,
+        /// Declared audio channel count.
+        channels: u8,
+    },
 }
 
 impl fmt::Display for ProtocolError {
@@ -177,6 +217,36 @@ impl fmt::Display for ProtocolError {
             Self::DuplicateTouchpadSlot { slot } => {
                 write!(f, "duplicate touchpad slot {slot} in the same frame")
             }
+            Self::UnknownCriticalTlv { tag } => {
+                write!(f, "unrecognized critical TLV tag: 0x{tag:04X}")
+            }
+            Self::UnsupportedForVersion {
+                feature,
+                negotiated,
+                required,
+            } => write!(
+                f,
+                "{feature} requires protocol version {required}, but session negotiated {negotiated}"
+            ),
+            Self::InvalidStreamPreamble { bytes } => {
+                write!(f, "invalid QUIC stream preamble: {bytes:?}")
+            }
+            Self::InvalidWindowDimensions {
+                encoded_w,
+                encoded_h,
+                content_w,
+                content_h,
+            } => write!(
+                f,
+                "invalid window dimensions: encoded {encoded_w}x{encoded_h}, content {content_w}x{content_h}"
+            ),
+            Self::InvalidAudioConfig {
+                sample_rate_hz,
+                channels,
+            } => write!(
+                f,
+                "invalid audio datagram configuration: sample_rate_hz={sample_rate_hz}, channels={channels}"
+            ),
         }
     }
 }

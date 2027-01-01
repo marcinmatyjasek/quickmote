@@ -67,13 +67,20 @@ public enum DisplaySelectionError: Error, Equatable, CustomStringConvertible {
 /// Deterministic display picker and output-dimension normalizer.
 public enum DisplaySelection {
     /// Selects a display from `displays` and computes output dimensions compatible with `pixelFormat`.
+    ///
+    /// When `fitHeightUltrawide` is `true` and the selected display is ultrawide (`>= 2.1:1` and
+    /// at least `1.25x` wider in aspect ratio than the requested viewport), scaling is bound to
+    /// `requestedHeight` instead of `requestedWidth` (capped at `3840` px width) so 32:9 monitors
+    /// keep crisp vertical resolution (`3840x1080`) for Fit-Height panning instead of collapsing
+    /// to `1920x540`.
     public static func select(
         displays: [DisplayDescriptor],
         requestedDisplayId: UInt32?,
         requestedWidth: UInt32,
         requestedHeight: UInt32,
         pixelFormat: MacCapturePixelFormat,
-        scalePercent: UInt32 = 100
+        scalePercent: UInt32 = 100,
+        fitHeightUltrawide: Bool = false
     ) throws -> SelectedDisplayPlan {
         guard !displays.isEmpty else {
             throw DisplaySelectionError.noDisplay
@@ -102,10 +109,17 @@ public enum DisplaySelection {
             // upscaling above native) and apply `scalePercent` to the display's actual native
             // resolution so ScreenCaptureKit (`scalesToFit = true`) never bakes black bars into
             // the frame and normalized mouse coordinates remain 1:1 aligned.
-            let boundScale = min(
-                Double(requestedWidth) / Double(target.width),
-                Double(requestedHeight) / Double(target.height)
-            )
+            let targetAspect = Double(target.width) / Double(target.height)
+            let requestedAspect = Double(requestedWidth) / Double(requestedHeight)
+            let widthScale = Double(requestedWidth) / Double(target.width)
+            let heightScale = Double(requestedHeight) / Double(target.height)
+            let boundScale: Double
+            if fitHeightUltrawide && targetAspect >= 2.1 && targetAspect > requestedAspect * 1.25 {
+                let maxUltrawideWidthScale = 3840.0 / Double(target.width)
+                boundScale = min(heightScale, maxUltrawideWidthScale)
+            } else {
+                boundScale = min(widthScale, heightScale)
+            }
             let scale = min(scaleFactorFromPercent, min(1.0, boundScale))
             rawWidthDouble = Double(target.width) * scale
             rawHeightDouble = Double(target.height) * scale

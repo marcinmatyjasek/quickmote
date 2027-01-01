@@ -211,4 +211,64 @@ final class DisplaySelectionTests: XCTestCase {
         XCTAssertEqual(uw50.outputWidth, 2560)
         XCTAssertEqual(uw50.outputHeight, 720)
     }
+
+    func testFitHeightUltrawidePreservesVerticalSharpnessForUltrawideDisplays() throws {
+        // 32:9 5120x1440 monitor with 1920x1200 client viewport:
+        // Without fitHeightUltrawide -> crushed to 1920x540;
+        // With fitHeightUltrawide -> 3840x1080 (capped at 3840w) for crisp Fit-Height panning.
+        let superUltrawide = [
+            DisplayDescriptor(displayId: 60, width: 5120, height: 1440, scaleFactor: 1.0, isPrimary: true),
+        ]
+        let crushed = try DisplaySelection.select(
+            displays: superUltrawide,
+            requestedDisplayId: nil,
+            requestedWidth: 1920,
+            requestedHeight: 1200,
+            pixelFormat: .nv12,
+            fitHeightUltrawide: false
+        )
+        XCTAssertEqual(crushed.outputWidth, 1920)
+        XCTAssertEqual(crushed.outputHeight, 540)
+
+        let crisp = try DisplaySelection.select(
+            displays: superUltrawide,
+            requestedDisplayId: nil,
+            requestedWidth: 1920,
+            requestedHeight: 1200,
+            pixelFormat: .nv12,
+            fitHeightUltrawide: true
+        )
+        XCTAssertEqual(crisp.outputWidth, 3840)
+        XCTAssertEqual(crisp.outputHeight, 1080)
+
+        // 21:9 3440x1440 monitor with 1920x1200 client viewport -> height-fitted 2866x1200.
+        let ultrawide21x9 = [
+            DisplayDescriptor(displayId: 61, width: 3440, height: 1440, scaleFactor: 1.0, isPrimary: true),
+        ]
+        let plan21x9 = try DisplaySelection.select(
+            displays: ultrawide21x9,
+            requestedDisplayId: nil,
+            requestedWidth: 1920,
+            requestedHeight: 1200,
+            pixelFormat: .nv12,
+            fitHeightUltrawide: true
+        )
+        XCTAssertEqual(plan21x9.outputWidth, 2866)
+        XCTAssertEqual(plan21x9.outputHeight, 1200)
+
+        // Standard 16:10 Retina display (3456x2234) is not ultrawide and keeps exact 1856x1200 fit.
+        let retina16x10 = [
+            DisplayDescriptor(displayId: 62, width: 3456, height: 2234, scaleFactor: 2.0, isPrimary: true),
+        ]
+        let retinaPlan = try DisplaySelection.select(
+            displays: retina16x10,
+            requestedDisplayId: nil,
+            requestedWidth: 1920,
+            requestedHeight: 1200,
+            pixelFormat: .nv12,
+            fitHeightUltrawide: true
+        )
+        XCTAssertEqual(retinaPlan.outputWidth, 1856)
+        XCTAssertEqual(retinaPlan.outputHeight, 1200)
+    }
 }

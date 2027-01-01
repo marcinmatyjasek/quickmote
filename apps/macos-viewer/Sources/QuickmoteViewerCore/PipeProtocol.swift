@@ -5,12 +5,22 @@ public enum PipeProtocolConstants {
     public static let headerByteCount = 8
     public static let frameHeaderByteCount = 24
     public static let h264HeaderByteCount = 36
+    public static let audioHeaderByteCount = 24
+    public static let audioMetadataByteCount = 16
     public static let maxFramePayloadBytes: UInt32 = 64 * 1024 * 1024
     public static let maxH264PayloadBytes: UInt32 = 16 * 1024 * 1024
+    public static let maxAudioPayloadBytes: UInt32 = 4096
     public static let maxJsonPayloadBytes: UInt32 = 1 * 1024 * 1024
+
+    public static let minAudioSampleRateHz: UInt32 = 8_000
+    public static let maxAudioSampleRateHz: UInt32 = 192_000
+    public static let minAudioChannels: UInt8 = 1
+    public static let maxAudioChannels: UInt8 = 8
+    public static let audioCodecOpus: UInt8 = 1
 
     public static let frameMagic = "QM2F"
     public static let h264FrameMagic = "QM2H"
+    public static let audioMagic = "QM2A"
     public static let telemetryMagic = "QM2M"
     public static let endOfStreamMagic = "QM2E"
 
@@ -18,10 +28,34 @@ public enum PipeProtocolConstants {
     public static let h264FlagHevc: UInt32 = 0x02
 }
 
+/// Compressed audio packet received over `"QM2A"` pipe packets (e.g. raw Opus frames).
+public struct AudioPacket: Equatable, Sendable {
+    public let sequence: UInt64
+    public let sampleRateHz: UInt32
+    public let channels: UInt8
+    public let codec: UInt8
+    public let payload: Data
+
+    public init(
+        sequence: UInt64,
+        sampleRateHz: UInt32,
+        channels: UInt8,
+        codec: UInt8 = PipeProtocolConstants.audioCodecOpus,
+        payload: Data
+    ) {
+        self.sequence = sequence
+        self.sampleRateHz = sampleRateHz
+        self.channels = channels
+        self.codec = codec
+        self.payload = payload
+    }
+}
+
 /// Decoded messages produced by `PipeFrameDecoder`.
 public enum PipeMessage: Equatable, Sendable {
     case frame(VideoFramePacket)
     case h264Frame(H264FramePacket)
+    case audio(AudioPacket)
     case telemetry(TelemetrySnapshot)
     case endOfStream
 }
@@ -34,6 +68,9 @@ public enum PipeProtocolError: Error, Equatable, CustomStringConvertible, Sendab
     case frameHeaderTooShort(length: UInt32)
     case h264HeaderTooShort(length: UInt32)
     case emptyH264Payload
+    case emptyAudioPayload
+    case invalidAudioSampleRate(UInt32)
+    case invalidAudioChannelCount(UInt8)
     case invalidFrameDimensions(width: UInt32, height: UInt32)
     case pixelByteCountMismatch(expected: UInt64, actual: UInt64)
     case invalidTelemetryJson(String)
@@ -52,6 +89,12 @@ public enum PipeProtocolError: Error, Equatable, CustomStringConvertible, Sendab
             return "H.264 frame packet 'QM2H' payload (\(length) bytes) is shorter than 36-byte H.264 header"
         case .emptyH264Payload:
             return "H.264 frame packet 'QM2H' must include at least 1 byte of Annex-B data"
+        case .emptyAudioPayload:
+            return "Audio packet 'QM2A' must include at least 1 byte of audio payload"
+        case .invalidAudioSampleRate(let sampleRateHz):
+            return "Invalid audio sample rate: \(sampleRateHz) Hz (expected \(PipeProtocolConstants.minAudioSampleRateHz)...\(PipeProtocolConstants.maxAudioSampleRateHz))"
+        case .invalidAudioChannelCount(let channels):
+            return "Invalid audio channel count: \(channels) (expected \(PipeProtocolConstants.minAudioChannels)...\(PipeProtocolConstants.maxAudioChannels))"
         case .invalidFrameDimensions(let width, let height):
             return "Invalid frame dimensions: \(width)x\(height)"
         case .pixelByteCountMismatch(let expected, let actual):
@@ -99,6 +142,9 @@ public enum PipeMessageEncoder {
 
         case .h264Frame(let packet):
             return try encodeH264Frame(packet)
+
+        case .audio(let packet):
+            return try encodeAudio(packet)
 
         case .telemetry(let snapshot):
             let jsonData: Data
@@ -166,6 +212,48 @@ public enum PipeMessageEncoder {
         return out
     }
 
+    public static func encodeAudio(_ packet: AudioPacket) throws -> Data {
+        guard !packet.payload.isEmpty else {
+            throw PipeProtocolError.emptyAudioPayload
+        }
+        guard packet.payload.count <= Int(PipeProtocolConstants.maxAudioPayloadBytes) else {
+            let clamped = UInt32(min(packet.payload.count, Int(UInt32.max)))
+            throw PipeProtocolError.payloadTooLarge(
+                magic: PipeProtocolConstants.audioMagic,
+                length: clamped,
+                limit: PipeProtocolConstants.maxAudioPayloadBytes
+            )
+        }
+        guard (PipeProtocolConstants.minAudioSampleRateHz...PipeProtocolConstants.maxAudioSampleRateHz)
+            .contains(packet.sampleRateHz)
+        else {
+            throw PipeProtocolError.invalidAudioSampleRate(packet.sampleRateHz)
+        }
+        guard (PipeProtocolConstants.minAudioChannels...PipeProtocolConstants.maxAudioChannels)
+            .contains(packet.channels)
+        else {
+            throw PipeProtocolError.invalidAudioChannelCount(packet.channels)
+        }
+
+        let payloadLen = UInt32(packet.payload.count)
+        var out = Data()
+        out.reserveCapacity(PipeProtocolConstants.audioHeaderByteCount + packet.payload.count)
+        out.append(contentsOf: PipeProtocolConstants.audioMagic.utf8)
+        appendBigEndian(payloadLen, to: &out)
+        appendBigEndian(packet.sequence, to: &out)
+        appendBigEndian(packet.sampleRateHz, to: &out)
+        out.append(packet.channels)
+        out.append(packet.codec)
+        appendBigEndian(UInt16(0), to: &out)
+        out.append(packet.payload)
+        return out
+    }
+
+    private static func appendBigEndian(_ value: UInt16, to data: inout Data) {
+        var be = value.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
     private static func appendBigEndian(_ value: UInt32, to data: inout Data) {
         var be = value.bigEndian
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
@@ -182,6 +270,7 @@ public struct PipeFrameDecoder: Sendable {
     private enum PacketKind {
         case frame
         case h264Frame
+        case audio
         case telemetry
         case endOfStream
     }
@@ -225,12 +314,23 @@ public struct PipeFrameDecoder: Sendable {
             // Validate header constraints immediately before waiting for payload bytes.
             try validateHeader(kind: kind, payloadLength: payloadLen)
 
-            let totalMessageBytes = PipeProtocolConstants.headerByteCount + Int(payloadLen)
+            let headerBytes: Int
+            if kind == .audio {
+                headerBytes = PipeProtocolConstants.audioHeaderByteCount
+                if bufferedByteCount < headerBytes {
+                    break
+                }
+                try validateAudioHeaderMetadata(at: headerStart)
+            } else {
+                headerBytes = PipeProtocolConstants.headerByteCount
+            }
+
+            let totalMessageBytes = headerBytes + Int(payloadLen)
             if bufferedByteCount < totalMessageBytes {
                 break
             }
 
-            let payloadStart = headerStart + PipeProtocolConstants.headerByteCount
+            let payloadStart = headerStart + headerBytes
             let payloadEnd = payloadStart + Int(payloadLen)
 
             let message: PipeMessage
@@ -239,6 +339,12 @@ public struct PipeFrameDecoder: Sendable {
                 message = try decodeFramePayload(start: payloadStart, length: Int(payloadLen))
             case .h264Frame:
                 message = try decodeH264FramePayload(start: payloadStart, length: Int(payloadLen))
+            case .audio:
+                message = decodeAudioPacket(
+                    headerStart: headerStart,
+                    payloadStart: payloadStart,
+                    payloadEnd: payloadEnd
+                )
             case .telemetry:
                 let jsonSlice = buffer.subdata(in: payloadStart..<payloadEnd)
                 message = try decodeTelemetryPayload(jsonSlice)
@@ -267,6 +373,8 @@ public struct PipeFrameDecoder: Sendable {
                 return .frame
             case 0x48: // 'H'
                 return .h264Frame
+            case 0x41: // 'A'
+                return .audio
             case 0x4D: // 'M'
                 return .telemetry
             case 0x45: // 'E'
@@ -309,6 +417,18 @@ public struct PipeFrameDecoder: Sendable {
             }
             if payloadLength == UInt32(PipeProtocolConstants.h264HeaderByteCount) {
                 throw PipeProtocolError.emptyH264Payload
+            }
+
+        case .audio:
+            if payloadLength == 0 {
+                throw PipeProtocolError.emptyAudioPayload
+            }
+            if payloadLength > PipeProtocolConstants.maxAudioPayloadBytes {
+                throw PipeProtocolError.payloadTooLarge(
+                    magic: PipeProtocolConstants.audioMagic,
+                    length: payloadLength,
+                    limit: PipeProtocolConstants.maxAudioPayloadBytes
+                )
             }
 
         case .telemetry:
@@ -390,6 +510,39 @@ public struct PipeFrameDecoder: Sendable {
                 encodeUs: encodeUs,
                 annexBData: annexBData,
                 isHevc: isHevc
+            )
+        )
+    }
+
+    private func validateAudioHeaderMetadata(at headerStart: Int) throws {
+        let sampleRateHz = readBigEndianUInt32(at: headerStart + 16)
+        guard (PipeProtocolConstants.minAudioSampleRateHz...PipeProtocolConstants.maxAudioSampleRateHz)
+            .contains(sampleRateHz)
+        else {
+            throw PipeProtocolError.invalidAudioSampleRate(sampleRateHz)
+        }
+        let channels = buffer[headerStart + 20]
+        guard (PipeProtocolConstants.minAudioChannels...PipeProtocolConstants.maxAudioChannels)
+            .contains(channels)
+        else {
+            throw PipeProtocolError.invalidAudioChannelCount(channels)
+        }
+    }
+
+    private func decodeAudioPacket(headerStart: Int, payloadStart: Int, payloadEnd: Int) -> PipeMessage {
+        let sequence = readBigEndianUInt64(at: headerStart + 8)
+        let sampleRateHz = readBigEndianUInt32(at: headerStart + 16)
+        let channels = buffer[headerStart + 20]
+        let codec = buffer[headerStart + 21]
+        // bytes 22..24 are reserved (u16 big-endian)
+        let payload = buffer.subdata(in: payloadStart..<payloadEnd)
+        return .audio(
+            AudioPacket(
+                sequence: sequence,
+                sampleRateHz: sampleRateHz,
+                channels: channels,
+                codec: codec,
+                payload: payload
             )
         )
     }

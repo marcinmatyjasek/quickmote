@@ -1,7 +1,8 @@
 use quickmote_input::{
     evdev, mac, modifier_flags_to_cg_flags, normalized_to_cg_point, CgDisplayBounds,
-    InputBackendKind, InputError, InputInjector, MacOsCgEventInjector, MacOsEventPlanner,
-    MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
+    InputBackendKind, InputError, InputInjector, MacOsCgEventInjector, MacOsCursorRevealTracker,
+    MacOsEventPlanner, MacOsInputConfig, MacOsModifierMask, MacOsMouseEventKind, MacOsPlannedEvent,
+    MacOsWindowInputMode, CURSOR_REVEAL_MIN_INTERVAL_MS,
 };
 use quickmote_protocol::{ButtonState, KeyState, ModifierFlags, MouseButton, TouchpadContact};
 
@@ -647,6 +648,17 @@ fn planner_translates_two_finger_pinch_to_cmd_zoom_steps() {
 }
 
 #[test]
+fn app_input_rejects_missing_window_or_process_instead_of_targeting_the_desktop() {
+    let bounds = CgDisplayBounds::new(0.0, 0.0, 640.0, 480.0).unwrap();
+    for (window, owner) in [(0, 123), (1, 0), (1, -1)] {
+        assert!(matches!(
+            MacOsCgEventInjector::connect_window(window, owner, bounds),
+            Err(InputError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
 fn macos_input_config_defaults_to_main_display_without_override() {
     let config = MacOsInputConfig::default();
     assert_eq!(config.display_id, None);
@@ -721,4 +733,67 @@ fn macos_cgevent_injector_connect_and_stop_lifecycle_is_safe_and_honest() {
             }
         }
     }
+}
+
+#[test]
+fn macos_cgevent_injector_connect_window_with_mode_validates_identity_and_bounds() {
+    let valid_bounds = CgDisplayBounds::new(100.0, 120.0, 800.0, 600.0).unwrap();
+    assert_eq!(
+        MacOsWindowInputMode::default(),
+        MacOsWindowInputMode::Background
+    );
+
+    for mode in [
+        MacOsWindowInputMode::Background,
+        MacOsWindowInputMode::Foreground,
+    ] {
+        assert!(matches!(
+            MacOsCgEventInjector::connect_window_with_mode(0, 1234, valid_bounds, mode),
+            Err(InputError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            MacOsCgEventInjector::connect_window_with_mode(42, 0, valid_bounds, mode),
+            Err(InputError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            MacOsCgEventInjector::connect_window_with_mode(
+                42,
+                1234,
+                CgDisplayBounds {
+                    origin_x: 0.0,
+                    origin_y: 0.0,
+                    width: 0.0,
+                    height: 100.0,
+                },
+                mode,
+            ),
+            Err(InputError::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn cursor_reveal_tracker_reveals_on_start_after_typing_and_when_hidden_with_cooldown() {
+    let mut tracker = MacOsCursorRevealTracker::new();
+
+    // First pointer event of a desktop session always reveals once.
+    assert!(tracker.should_reveal(10, Some(true)));
+    // Steady-state motion while visible must not emit redundant reveal calls.
+    assert!(!tracker.should_reveal(18, Some(true)));
+    assert!(!tracker.should_reveal(200, Some(true)));
+    assert!(!tracker.should_reveal(400, None));
+
+    // Typing marks the cursor as potentially obscured and reveals immediately on next motion
+    // without waiting for the cooldown window.
+    tracker.mark_keyboard_activity();
+    assert!(tracker.should_reveal(405, Some(true)));
+    assert!(!tracker.should_reveal(412, Some(true)));
+
+    // Explicitly hidden cursor (`Some(false)`, e.g. ref-counted CGDisplayHideCursor) respects
+    // cooldown to avoid IPC bursts, then retries cleanly until WindowServer reports visible.
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS - 1, Some(false)));
+    assert!(tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS, Some(false)));
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS + 10, Some(false)));
+    assert!(tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS * 2, Some(false)));
+    assert!(!tracker.should_reveal(405 + CURSOR_REVEAL_MIN_INTERVAL_MS * 3, Some(true)));
 }

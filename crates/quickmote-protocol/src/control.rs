@@ -8,8 +8,17 @@ use crate::version::{FeatureFlags, NegotiatedSession, NegotiationOffer, Protocol
 /// Maximum permitted byte length of a single control message payload (excluding the 4-byte length prefix).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
 
-/// Maximum number of missing fragment indices carried in a single [`ControlMessage::Nack`].
+/// Maximum number of missing fragment indices carried in a single [`ControlMessage::Nack`] or
+/// [`ControlMessage::WindowNack`].
 pub const MAX_NACK_FRAGMENTS: usize = 64;
+
+/// TLV flag bit indicating that a receiver must understand the TLV tag and reject the envelope if
+/// the tag is unrecognized.
+pub const TLV_FLAG_CRITICAL: u8 = 0x01;
+
+/// Maximum number of [`TlvField`] entries permitted inside a single
+/// [`ControlMessage::AppsEnvelope`].
+pub const MAX_APPS_ENVELOPE_TLVS: usize = 64;
 
 const TAG_HELLO: u8 = 1;
 const TAG_WELCOME: u8 = 2;
@@ -24,6 +33,54 @@ const TAG_PERMISSION_UPDATE: u8 = 10;
 const TAG_PAIR_REQUEST: u8 = 11;
 const TAG_PAIR_RESPONSE: u8 = 12;
 const TAG_NACK: u8 = 13;
+const TAG_APPS_ENVELOPE: u8 = 14;
+const TAG_WINDOW_NACK: u8 = 15;
+const TAG_WINDOW_KEYFRAME_REQUEST: u8 = 16;
+
+/// Versioned type-length-value extension field carried inside [`ControlMessage::AppsEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlvField {
+    /// Application-layer TLV type tag.
+    pub tag: u16,
+    /// TLV attribute bitmask (bit 0 = [`TLV_FLAG_CRITICAL`]).
+    pub flags: u8,
+    /// Opaque TLV payload bytes (at most `u16::MAX` bytes).
+    pub value: Vec<u8>,
+}
+
+impl TlvField {
+    /// Returns `true` when [`TLV_FLAG_CRITICAL`] is set on this TLV field.
+    #[must_use]
+    pub const fn is_critical(&self) -> bool {
+        (self.flags & TLV_FLAG_CRITICAL) != 0
+    }
+}
+
+/// Filters an [`ControlMessage::AppsEnvelope`] TLV slice against a caller-supplied predicate of
+/// recognized TLV tags.
+///
+/// Recognized TLVs are retained in wire order. Unrecognized TLVs without [`TLV_FLAG_CRITICAL`]
+/// are silently skipped for forward compatibility. Unrecognized TLVs with [`TLV_FLAG_CRITICAL`]
+/// set fail with [`ProtocolError::UnknownCriticalTlv`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::UnknownCriticalTlv`] if any TLV fails `is_known_tag` while
+/// [`TlvField::is_critical`] is `true`.
+pub fn filter_envelope_tlvs(
+    tlvs: &[TlvField],
+    is_known_tag: impl Fn(u16) -> bool,
+) -> Result<Vec<&TlvField>, ProtocolError> {
+    let mut recognized = Vec::with_capacity(tlvs.len());
+    for tlv in tlvs {
+        if is_known_tag(tlv.tag) {
+            recognized.push(tlv);
+        } else if tlv.is_critical() {
+            return Err(ProtocolError::UnknownCriticalTlv { tag: tlv.tag });
+        }
+    }
+    Ok(recognized)
+}
 
 /// Reason a receiver is requesting an immediate IDR keyframe from the host encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,6 +208,69 @@ pub enum ControlMessage {
         /// Zero-based missing data fragment indices (non-empty, at most [`MAX_NACK_FRAGMENTS`]).
         missing_fragments: Vec<u16>,
     },
+    /// Negotiated v1.1+ versioned envelope carrying forward-compatible TLV extension fields.
+    AppsEnvelope {
+        /// Envelope schema version number.
+        version: u16,
+        /// Ordered list of TLV fields (at most [`MAX_APPS_ENVELOPE_TLVS`]).
+        tlvs: Vec<TlvField>,
+    },
+    /// Negotiated v1.1+ per-window selective retransmission request.
+    WindowNack {
+        /// Target seamless window identifier.
+        window_id: u32,
+        /// Monotonic frame sequence number with missing fragments.
+        frame_seq: u64,
+        /// Zero-based missing data fragment indices (non-empty, at most [`MAX_NACK_FRAGMENTS`]).
+        missing_fragments: Vec<u16>,
+    },
+    /// Negotiated v1.1+ per-window IDR keyframe recovery request.
+    WindowKeyframeRequest {
+        /// Target seamless window identifier.
+        window_id: u32,
+        /// Target window capture/encoder generation.
+        generation: u32,
+        /// Cause of the keyframe request.
+        reason: KeyframeRequestReason,
+        /// Last frame sequence successfully reassembled/decoded before recovery, if any.
+        last_good_sequence: Option<u64>,
+    },
+}
+
+impl ControlMessage {
+    /// Returns the minimum [`ProtocolVersion`] required to transmit or receive this message.
+    #[must_use]
+    pub const fn min_version(&self) -> ProtocolVersion {
+        match self {
+            Self::AppsEnvelope { .. }
+            | Self::WindowNack { .. }
+            | Self::WindowKeyframeRequest { .. } => ProtocolVersion::V1_1,
+            _ => ProtocolVersion::V1_0,
+        }
+    }
+}
+
+/// Encodes a [`ControlMessage`] only if it is permitted on the negotiated `version`.
+///
+/// Prevents v1.1+ endpoints from accidentally emitting v1.1-only control messages to v1.0 peers.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::UnsupportedForVersion`] when `version < msg.min_version()`, or any
+/// wire encoding error returned by [`encode_control_message`].
+pub fn encode_control_message_for_version(
+    msg: &ControlMessage,
+    version: ProtocolVersion,
+) -> Result<Vec<u8>, ProtocolError> {
+    let required = msg.min_version();
+    if version < required {
+        return Err(ProtocolError::UnsupportedForVersion {
+            feature: "control_message",
+            negotiated: version,
+            required,
+        });
+    }
+    encode_control_message(msg)
 }
 
 /// Encodes a [`ControlMessage`] into a deterministic big-endian length-prefixed wire frame.
@@ -301,6 +421,65 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
                 payload.extend_from_slice(&frag_idx.to_be_bytes());
             }
         }
+        ControlMessage::AppsEnvelope { version, tlvs } => {
+            if tlvs.len() > MAX_APPS_ENVELOPE_TLVS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "tlvs",
+                    len: tlvs.len(),
+                    max_len: MAX_APPS_ENVELOPE_TLVS,
+                });
+            }
+            payload.push(TAG_APPS_ENVELOPE);
+            payload.extend_from_slice(&version.to_be_bytes());
+            write_u16_len(&mut payload, "tlvs", tlvs.len())?;
+            for tlv in tlvs {
+                payload.extend_from_slice(&tlv.tag.to_be_bytes());
+                payload.push(tlv.flags);
+                write_u16_len(&mut payload, "tlv_value", tlv.value.len())?;
+                payload.extend_from_slice(&tlv.value);
+            }
+        }
+        ControlMessage::WindowNack {
+            window_id,
+            frame_seq,
+            missing_fragments,
+        } => {
+            if missing_fragments.is_empty() {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if missing_fragments.len() > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: missing_fragments.len(),
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            payload.push(TAG_WINDOW_NACK);
+            payload.extend_from_slice(&window_id.to_be_bytes());
+            payload.extend_from_slice(&frame_seq.to_be_bytes());
+            write_u16_len(&mut payload, "missing_fragments", missing_fragments.len())?;
+            for &frag_idx in missing_fragments {
+                payload.extend_from_slice(&frag_idx.to_be_bytes());
+            }
+        }
+        ControlMessage::WindowKeyframeRequest {
+            window_id,
+            generation,
+            reason,
+            last_good_sequence,
+        } => {
+            payload.push(TAG_WINDOW_KEYFRAME_REQUEST);
+            payload.extend_from_slice(&window_id.to_be_bytes());
+            payload.extend_from_slice(&generation.to_be_bytes());
+            payload.push(encode_keyframe_reason(*reason));
+            match last_good_sequence {
+                None => payload.push(0),
+                Some(seq) => {
+                    payload.push(1);
+                    payload.extend_from_slice(&seq.to_be_bytes());
+                }
+            }
+        }
     }
 
     if payload.len() > MAX_CONTROL_MESSAGE_BYTES {
@@ -331,6 +510,22 @@ pub fn encode_control_message(msg: &ControlMessage) -> Result<Vec<u8>, ProtocolE
 /// Returns [`ProtocolError`] when the frame is truncated, empty, oversized, has trailing bytes, or
 /// contains invalid tags or UTF-8.
 pub fn decode_control_message(frame_bytes: &[u8]) -> Result<ControlMessage, ProtocolError> {
+    decode_control_message_for_version(frame_bytes, ProtocolVersion::V1_1)
+}
+
+/// Decodes a single length-prefixed control frame under the rules of the negotiated `version`.
+///
+/// When `version < ProtocolVersion::V1_1`, v1.1-only wire tags (`14..=16`) are rejected with
+/// [`ProtocolError::InvalidTag`], matching the behavior of a v1.0 peer.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError`] when the frame is truncated, empty, oversized, has trailing bytes, or
+/// contains invalid tags or UTF-8.
+pub fn decode_control_message_for_version(
+    frame_bytes: &[u8],
+    version: ProtocolVersion,
+) -> Result<ControlMessage, ProtocolError> {
     if frame_bytes.len() < 4 {
         return Err(ProtocolError::TruncatedFrame {
             expected_at_least: 4,
@@ -368,7 +563,7 @@ pub fn decode_control_message(frame_bytes: &[u8]) -> Result<ControlMessage, Prot
         });
     }
 
-    decode_control_payload(&frame_bytes[4..expected_total])
+    decode_control_payload_for_version(&frame_bytes[4..expected_total], version)
 }
 
 /// Decodes a single control message payload (without the 4-byte length prefix).
@@ -381,6 +576,23 @@ pub fn decode_control_message(frame_bytes: &[u8]) -> Result<ControlMessage, Prot
 /// Returns [`ProtocolError`] when the payload is empty, oversized, truncated, has trailing bytes,
 /// or contains invalid tags or UTF-8.
 pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, ProtocolError> {
+    decode_control_payload_for_version(payload, ProtocolVersion::V1_1)
+}
+
+/// Decodes a single control message payload (without the 4-byte length prefix) under the rules of
+/// the negotiated `version`.
+///
+/// When `version < ProtocolVersion::V1_1`, v1.1-only wire tags (`14..=16`) are rejected with
+/// [`ProtocolError::InvalidTag`].
+///
+/// # Errors
+///
+/// Returns [`ProtocolError`] when the payload is empty, oversized, truncated, has trailing bytes,
+/// or contains invalid tags or UTF-8.
+pub fn decode_control_payload_for_version(
+    payload: &[u8],
+    version: ProtocolVersion,
+) -> Result<ControlMessage, ProtocolError> {
     if payload.is_empty() {
         return Err(ProtocolError::EmptyPayload);
     }
@@ -540,6 +752,74 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, Protocol
             ControlMessage::Nack {
                 frame_seq,
                 missing_fragments,
+            }
+        }
+        TAG_APPS_ENVELOPE if version.supports_apps() => {
+            let envelope_version = reader.read_u16()?;
+            let count = usize::from(reader.read_u16()?);
+            if count > MAX_APPS_ENVELOPE_TLVS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "tlvs",
+                    len: count,
+                    max_len: MAX_APPS_ENVELOPE_TLVS,
+                });
+            }
+            let mut tlvs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tlv_tag = reader.read_u16()?;
+                let flags = reader.read_u8()?;
+                let len = usize::from(reader.read_u16()?);
+                let value = reader.read_slice(len)?.to_vec();
+                tlvs.push(TlvField {
+                    tag: tlv_tag,
+                    flags,
+                    value,
+                });
+            }
+            ControlMessage::AppsEnvelope {
+                version: envelope_version,
+                tlvs,
+            }
+        }
+        TAG_WINDOW_NACK if version.supports_apps() => {
+            let window_id = reader.read_u32()?;
+            let frame_seq = reader.read_u64()?;
+            let count = usize::from(reader.read_u16()?);
+            if count == 0 {
+                return Err(ProtocolError::EmptyPayload);
+            }
+            if count > MAX_NACK_FRAGMENTS {
+                return Err(ProtocolError::FieldTooLarge {
+                    field: "missing_fragments",
+                    len: count,
+                    max_len: MAX_NACK_FRAGMENTS,
+                });
+            }
+            let mut missing_fragments = Vec::with_capacity(count);
+            for _ in 0..count {
+                missing_fragments.push(reader.read_u16()?);
+            }
+            ControlMessage::WindowNack {
+                window_id,
+                frame_seq,
+                missing_fragments,
+            }
+        }
+        TAG_WINDOW_KEYFRAME_REQUEST if version.supports_apps() => {
+            let window_id = reader.read_u32()?;
+            let generation = reader.read_u32()?;
+            let reason = decode_keyframe_reason(reader.read_u8()?)?;
+            let has_seq = reader.read_bool("last_good_sequence")?;
+            let last_good_sequence = if has_seq {
+                Some(reader.read_u64()?)
+            } else {
+                None
+            };
+            ControlMessage::WindowKeyframeRequest {
+                window_id,
+                generation,
+                reason,
+                last_good_sequence,
             }
         }
         other => {

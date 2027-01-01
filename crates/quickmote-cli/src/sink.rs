@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use quickmote_media::{Codec, DecodedFrame, EncodedPacket, PixelFormat, VideoDimensions};
 use quickmote_probe::sanitize::json_quote;
+use quickmote_protocol::AudioDatagram;
 
 use crate::error::M2Error;
 
@@ -18,6 +19,8 @@ use crate::error::M2Error;
 pub const PIPE_MAGIC_FRAME: &[u8; 4] = b"QM2F";
 /// Wire magic bytes for a compressed H.264 Annex-B Access Unit packet (`"QM2H"`).
 pub const PIPE_MAGIC_H264: &[u8; 4] = b"QM2H";
+/// Wire magic bytes for a compressed application audio packet (`"QM2A"`).
+pub const PIPE_MAGIC_AUDIO: &[u8; 4] = b"QM2A";
 /// Wire magic bytes for a UTF-8 JSON telemetry snapshot packet (`"QM2M"`).
 pub const PIPE_MAGIC_TELEMETRY: &[u8; 4] = b"QM2M";
 /// Wire magic bytes for a zero-length end-of-stream packet (`"QM2E"`).
@@ -27,6 +30,11 @@ pub const PIPE_MAGIC_END_OF_STREAM: &[u8; 4] = b"QM2E";
 pub const PIPE_FRAME_SUBHEADER_BYTES: usize = 24;
 /// Fixed byte length of the `QM2H` subheader (`sequence` + `width` + `height` + `flags` + `capture_us` + `encode_us`).
 pub const PIPE_H264_SUBHEADER_BYTES: usize = 36;
+/// Fixed byte length of the `QM2A` header including the 4-byte magic and 4-byte payload length
+/// (`4B magic + 4B payload_len + 8B sequence + 4B sample_rate_hz + 1B channels + 1B codec + 2B reserved`).
+pub const PIPE_AUDIO_HEADER_BYTES: usize = 24;
+/// Audio codec identifier for Opus inside `QM2A` packets.
+pub const PIPE_AUDIO_CODEC_OPUS: u8 = 1;
 /// Flag bit in `QM2H` subheader `flags` indicating an IDR/IRAP keyframe Access Unit.
 pub const PIPE_H264_FLAG_KEYFRAME: u32 = 0x01;
 /// Flag bit in `QM2H` subheader `flags` indicating an HEVC (H.265) Annex-B Access Unit instead of H.264.
@@ -35,6 +43,8 @@ pub const PIPE_H264_FLAG_HEVC: u32 = 0x02;
 pub const PIPE_MAX_FRAME_PAYLOAD_BYTES: u32 = 64 * 1024 * 1024;
 /// Maximum permitted `QM2H` payload size (16 MiB), matching `PipeProtocol.swift`.
 pub const PIPE_MAX_H264_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum permitted `QM2A` raw audio payload size in bytes (4 KiB), matching `PipeProtocol.swift`.
+pub const PIPE_MAX_AUDIO_PAYLOAD_BYTES: u32 = 4096;
 /// Maximum permitted `QM2M` JSON payload size (1 MiB), matching `PipeProtocol.swift`.
 pub const PIPE_MAX_JSON_PAYLOAD_BYTES: u32 = 1024 * 1024;
 
@@ -292,6 +302,17 @@ pub trait FrameSink: Send {
         )))
     }
 
+    /// Presents a compressed application audio packet (e.g. Opus) to the sink.
+    ///
+    /// Default implementation is a no-op so headless/video-only sinks ignore audio cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`M2Error`] if packet validation or I/O fails.
+    fn present_audio(&mut self, _datagram: &AudioDatagram) -> Result<(), M2Error> {
+        Ok(())
+    }
+
     /// Publishes a periodic telemetry snapshot to the sink (e.g. for HUD display).
     ///
     /// # Errors
@@ -407,12 +428,13 @@ impl FrameSink for HeadlessBenchSink {
     }
 }
 
-/// Binary pipe frame sink writing big-endian `QM2F` / `QM2H` / `QM2M` / `QM2E` packets
+/// Binary pipe frame sink writing big-endian `QM2F` / `QM2H` / `QM2A` / `QM2M` / `QM2E` packets
 /// compatible with `apps/macos-viewer/Sources/QuickmoteViewerCore/PipeProtocol.swift`.
 pub struct PipeViewerSink<W: Write + Send> {
     writer: W,
     scratch: Vec<u8>,
     frames_written: u64,
+    audio_written: u64,
     telemetry_written: u64,
     finished: bool,
 }
@@ -421,6 +443,7 @@ impl<W: Write + Send> fmt::Debug for PipeViewerSink<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PipeViewerSink")
             .field("frames_written", &self.frames_written)
+            .field("audio_written", &self.audio_written)
             .field("telemetry_written", &self.telemetry_written)
             .field("finished", &self.finished)
             .finish_non_exhaustive()
@@ -435,6 +458,7 @@ impl<W: Write + Send> PipeViewerSink<W> {
             writer,
             scratch: Vec::new(),
             frames_written: 0,
+            audio_written: 0,
             telemetry_written: 0,
             finished: false,
         }
@@ -444,6 +468,12 @@ impl<W: Write + Send> PipeViewerSink<W> {
     #[must_use]
     pub const fn frames_written(&self) -> u64 {
         self.frames_written
+    }
+
+    /// Returns the number of `QM2A` audio packets written so far.
+    #[must_use]
+    pub const fn audio_written(&self) -> u64 {
+        self.audio_written
     }
 
     /// Returns the number of `QM2M` telemetry packets written so far.
@@ -593,6 +623,49 @@ impl<W: Write + Send> FrameSink for PipeViewerSink<W> {
         dimensions: VideoDimensions,
     ) -> Result<Duration, M2Error> {
         self.present_h264(packet, dimensions)
+    }
+
+    fn present_audio(&mut self, datagram: &AudioDatagram) -> Result<(), M2Error> {
+        if datagram.sample_rate_hz == 0 || datagram.channels == 0 {
+            return Err(M2Error::Sink(format!(
+                "QM2A audio packet has invalid config (sample_rate_hz={}, channels={})",
+                datagram.sample_rate_hz, datagram.channels
+            )));
+        }
+        if datagram.payload.is_empty() {
+            return Err(M2Error::Sink(
+                "QM2A audio payload must not be empty".to_string(),
+            ));
+        }
+        let payload_len = u32::try_from(datagram.payload.len())
+            .map_err(|_| M2Error::Sink("QM2A audio payload exceeds u32 length".to_string()))?;
+        if payload_len > PIPE_MAX_AUDIO_PAYLOAD_BYTES {
+            return Err(M2Error::Sink(format!(
+                "QM2A audio payload size ({payload_len} bytes) exceeds limit ({PIPE_MAX_AUDIO_PAYLOAD_BYTES} bytes)"
+            )));
+        }
+
+        let total_len = PIPE_AUDIO_HEADER_BYTES + datagram.payload.len();
+        self.scratch.clear();
+        if self.scratch.capacity() < total_len {
+            self.scratch.reserve(total_len - self.scratch.capacity());
+        }
+        self.scratch.extend_from_slice(PIPE_MAGIC_AUDIO);
+        self.scratch.extend_from_slice(&payload_len.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&datagram.sequence.to_be_bytes());
+        self.scratch
+            .extend_from_slice(&datagram.sample_rate_hz.to_be_bytes());
+        self.scratch.push(datagram.channels);
+        self.scratch.push(PIPE_AUDIO_CODEC_OPUS);
+        self.scratch.extend_from_slice(&0u16.to_be_bytes());
+        self.scratch.extend_from_slice(&datagram.payload);
+
+        self.writer.write_all(&self.scratch)?;
+        self.writer.flush()?;
+
+        self.audio_written = self.audio_written.saturating_add(1);
+        Ok(())
     }
 
     fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
@@ -797,9 +870,40 @@ impl MacOsWindowSink {
         touchpad_passthrough: bool,
         hide_local_cursor: bool,
     ) -> Result<Self, M2Error> {
+        Self::spawn_viewer(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            touchpad_passthrough,
+            hide_local_cursor,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_viewer(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        touchpad_passthrough: bool,
+        hide_local_cursor: bool,
+        app_window: bool,
+        app_resize: bool,
+    ) -> Result<Self, M2Error> {
         let binary = resolve_viewer_binary(viewer_bin)?;
         let mut cmd = Command::new(&binary);
         cmd.args(["--lang", lang]);
+        if app_window {
+            cmd.arg("--app-window");
+            if app_resize {
+                cmd.arg("--resize-app");
+            }
+        }
         if let Some(title) = window_title {
             if !title.is_empty() {
                 cmd.args(["--title", title]);
@@ -892,6 +996,14 @@ impl FrameSink for MacOsWindowSink {
         self.present_h264(packet, dimensions)
     }
 
+    fn present_audio(&mut self, datagram: &AudioDatagram) -> Result<(), M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("QuickmoteViewer pipe is already closed".to_string()))?;
+        pipe.present_audio(datagram)
+    }
+
     fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
         let pipe = self
             .pipe
@@ -981,6 +1093,34 @@ pub fn resolve_linux_viewer_script(explicit: Option<&Path>) -> Result<PathBuf, M
     ))
 }
 
+/// Selects a default `GSK_RENDERER` for the Linux GTK4 viewer child process.
+///
+/// On Linux systems with NVIDIA GPUs, GTK4's default Vulkan renderer combined with 60 Hz
+/// `Gdk.MemoryTexture` uploads can stall the GTK main thread in `nvidia_drm` /
+/// `synchronize_rcu_normal`. Defaulting to `"gl"` avoids those kernel stalls while keeping
+/// NVDEC decoding and GPU NV12/CICP presentation active. Explicit user overrides are preserved.
+#[must_use]
+pub fn preferred_linux_gsk_renderer(
+    existing: Option<&str>,
+    nvidia_present: bool,
+) -> Option<&'static str> {
+    if existing.is_some_and(|val| !val.trim().is_empty()) {
+        return None;
+    }
+    nvidia_present.then_some("gl")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_nvidia_gpu_present() -> bool {
+    const PROBE_PATHS: [&str; 3] = ["/dev/nvidia0", "/dev/nvidiactl", "/sys/module/nvidia_drm"];
+    PROBE_PATHS.iter().any(|path| Path::new(path).exists())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_nvidia_gpu_present() -> bool {
+    false
+}
+
 /// Frame sink that spawns the native Linux GTK4 viewer (`apps/linux-viewer/quickmote_linux_viewer.py`)
 /// and streams `QM2F` / `QM2M` / `QM2E` packets into its standard input via [`PipeViewerSink`],
 /// optionally reading `QM3P` / `QM3I` remote input events from its standard output.
@@ -1043,9 +1183,44 @@ impl LinuxWindowSink {
         input_mode: &str,
         hide_local_cursor: bool,
     ) -> Result<Self, M2Error> {
+        Self::spawn_viewer(
+            lang,
+            window_title,
+            viewer_bin,
+            enable_input,
+            input_mode,
+            hide_local_cursor,
+            false,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_viewer(
+        lang: &str,
+        window_title: Option<&str>,
+        viewer_bin: Option<&Path>,
+        enable_input: bool,
+        input_mode: &str,
+        hide_local_cursor: bool,
+        app_window: bool,
+        app_resize: bool,
+        clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
+    ) -> Result<Self, M2Error> {
         let script = resolve_linux_viewer_script(viewer_bin)?;
         let mut cmd = Command::new("python3");
+        cmd.env_remove("QUICKMOTE_CLIPBOARD_FD");
+        if let Some(bridge) = clipboard {
+            bridge.attach(&mut cmd);
+        }
         cmd.arg(&script).args(["--lang", lang]);
+        if app_window {
+            cmd.arg("--app-window");
+            if app_resize {
+                cmd.arg("--app-resize");
+            }
+        }
         if let Some(title) = window_title {
             if !title.is_empty() {
                 cmd.args(["--title", title]);
@@ -1062,6 +1237,12 @@ impl LinuxWindowSink {
             cmd.stdout(Stdio::inherit());
         }
         cmd.stdin(Stdio::piped()).stderr(Stdio::inherit());
+        let existing_renderer = std::env::var("GSK_RENDERER").ok();
+        if let Some(renderer) =
+            preferred_linux_gsk_renderer(existing_renderer.as_deref(), linux_nvidia_gpu_present())
+        {
+            cmd.env("GSK_RENDERER", renderer);
+        }
 
         let mut child = cmd
             .spawn()
@@ -1133,6 +1314,14 @@ impl FrameSink for LinuxWindowSink {
         dimensions: VideoDimensions,
     ) -> Result<Duration, M2Error> {
         self.present_h264(packet, dimensions)
+    }
+
+    fn present_audio(&mut self, datagram: &AudioDatagram) -> Result<(), M2Error> {
+        let pipe = self
+            .pipe
+            .as_mut()
+            .ok_or_else(|| M2Error::Sink("Linux GTK4 viewer pipe is already closed".to_string()))?;
+        pipe.present_audio(datagram)
     }
 
     fn publish_telemetry(&mut self, telemetry: &ViewerTelemetry) -> Result<(), M2Error> {
@@ -1334,7 +1523,11 @@ for name in ('appsrc', 'appsink', 'capsfilter', 'videoconvert', 'h264parse', 'h2
 ";
             // Only probe through Python PyGObject (`gi.repository.Gst`): if Python cannot load
             // GStreamer bindings, the Linux GTK4 viewer cannot use GStreamer passthrough either.
-            if let Ok(output) = Command::new("python3").args(["-c", PY_PROBE]).output() {
+            let mut cmd = Command::new("python3");
+            cmd.args(["-c", PY_PROBE]);
+            if let Ok(output) =
+                crate::m6_mvp::run_command_with_timeout(&mut cmd, Duration::from_secs(5))
+            {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
                     return parse_gst_inspect_elements(&stdout);

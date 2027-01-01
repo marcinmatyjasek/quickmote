@@ -3,31 +3,38 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use quickmote_apps::catalog::CatalogQuery;
+use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
-    default_restore_token_dir, has_persisted_restore_token, CaptureError, CapturePixelFormat,
-    CaptureSourceInfo, CaptureSourceKind, CapturedFrame, DirectEncoderKind,
-    DirectEncoderPreference, DirectVideoCodec, EncodedFrameSource, FrameSource, MacOsCaptureConfig,
-    MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsScreenCaptureSource, PortalCursorMode,
-    PortalSourceType, SyntheticFrameSource, SyntheticSourceConfig, WaylandBackendPreference,
-    WaylandEncodedConfig, WaylandEncodedH264Source, WaylandPortalCaptureConfig,
-    WaylandPortalFrameSource,
+    default_restore_token_dir, find_macos_app_window, find_macos_app_window_with_exclusions,
+    has_persisted_restore_token, CaptureError, CapturePixelFormat, CaptureSourceInfo,
+    CaptureSourceKind, CapturedFrame, DirectEncoderKind, DirectEncoderPreference, DirectVideoCodec,
+    EncodedFrameSource, FrameSource, IsolatedKioskConfig, IsolatedKioskSession,
+    MacOsAppWindowTarget, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
+    MacOsScreenCaptureSource, PortalCursorMode, PortalSourceType, SyntheticFrameSource,
+    SyntheticSourceConfig, WaylandBackendPreference, WaylandEncodedConfig,
+    WaylandEncodedH264Source, WaylandPortalCaptureConfig, WaylandPortalFrameSource,
+    X11EncodedCaptureSource,
 };
 use quickmote_core::{
-    default_config_dir, load_or_create_identity, ClipboardSyncEngine, DeviceFingerprint,
-    DisplayLayoutSnapshot, DisplayMode, FileTrustStore, HostLifecycleManager, HostRestoreSettings,
-    HostStateBackend, MvpError, PreSessionState, StorageMode, SystemClipboardBackend, TrustStore,
+    default_config_dir, load_existing_identity, load_or_create_identity, ClipboardSyncEngine,
+    DeviceFingerprint, DisplayLayoutSnapshot, DisplayMode, HostLifecycleManager,
+    HostRestoreSettings, HostStateBackend, MvpError, PermissionPreset, PreSessionState,
+    StorageMode, SystemClipboardBackend,
 };
 use quickmote_input::{
-    evdev, mac, sample_bgra_region, ClickLatencyCollector, ClickLatencySummary, FakeInputInjector,
-    InputBackendKind, InputError, InputInjector, InputTranslator, KeyMappingMode,
-    LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput, MacOsCgEventInjector,
-    MacOsInputConfig, NoopInputInjector, PixelRegion, RecordedInputAction, RegionColorDetector,
-    RgbColor, WaylandInputBackendPreference, WaylandInputConfig, WaylandRemoteDesktopInjector,
+    evdev, mac, sample_bgra_region, CgDisplayBounds, ClickLatencyCollector, ClickLatencySummary,
+    FakeInputInjector, InputBackendKind, InputError, InputInjector, InputTranslator,
+    KeyMappingMode, LinuxKeyMappingMode, LinuxToMacInputTranslator, MacKeyInput,
+    MacOsCgEventInjector, MacOsInputConfig, MacOsWindowInputMode, NoopInputInjector, PixelRegion,
+    RecordedInputAction, RegionColorDetector, RgbColor, WaylandInputBackendPreference,
+    WaylandInputConfig, WaylandRemoteDesktopInjector, X11XTestConfig, X11XTestInjector,
 };
 use quickmote_media::{
     probe_ffmpeg_backend_usable, probe_ffmpeg_encoders, AdaptiveQualityController,
@@ -41,11 +48,12 @@ use quickmote_media::{
 #[cfg(target_os = "macos")]
 use quickmote_media::{NativeVideoToolboxDecoder, NativeVideoToolboxEncoder};
 use quickmote_probe::model::Platform;
-use quickmote_probe::sanitize::{parse_json, sanitize_text};
+use quickmote_probe::sanitize::{parse_json, sanitize_text, JsonValue};
 use quickmote_protocol::{
-    ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
+    AudioDatagram, ButtonState, ClipboardMessage, ControlMessage, DropReason, FeatureFlags,
     FrameReassemblerConfig, InputEvent, InputEventPayload, KeyState, KeyframeRequestReason,
     ModifierFlags, MouseButton, NegotiationOffer, PointerPositionDatagram, ProtocolVersion,
+    StreamPreamble, TlvField, AUDIO_DATAGRAM_HEADER_LEN,
 };
 use quickmote_transport::{
     classify_network_path, is_tailscale_ip, ClientAuthPolicy, ClientConnectConfig,
@@ -53,15 +61,15 @@ use quickmote_transport::{
     ClipboardChannel, EphemeralIdentity, HostControlEvent, HostInputEvent, HostInputReceiver,
     HostStreamConfig, HostTransportStats, HostVideoSession, IncomingPeerConnectionWithState,
     NetworkPathKind, NetworkPolicy, QuicVideoServer, TransportError, TransportTimeouts,
-    TrustPolicy, VideoStreamParams,
+    TrustPolicy, VideoStreamParams, TAILSCALE_SAFE_DATAGRAM_BYTES,
 };
 use tokio::sync::{mpsc, watch, Notify};
 
 use crate::cli::{
-    recommended_bitrate_kbps, ClickLatencyBenchConfig, ClientCliConfig, CursorModeChoice,
-    DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice, InputBackendChoice,
-    InputInjectorChoice, InputModeChoice, LoopbackBenchConfig, PortalSourceChoice,
-    RenderSinkChoice, ResolutionScaleChoice, WaylandBackendChoice,
+    recommended_bitrate_kbps, AppInputModeChoice, ClickLatencyBenchConfig, ClientCliConfig,
+    CursorModeChoice, DecoderChoice, EncoderChoice, HostCliConfig, HostSourceChoice,
+    InputBackendChoice, InputInjectorChoice, InputModeChoice, LoopbackBenchConfig,
+    PortalSourceChoice, RenderSinkChoice, ResolutionScaleChoice, WaylandBackendChoice,
 };
 use crate::error::M2Error;
 use crate::input_pipe::{
@@ -79,6 +87,7 @@ const HOST_PACKET_CHANNEL_CAPACITY: usize = 4;
 const HOST_LIVE_PACKET_CHANNEL_CAPACITY: usize = 2;
 const HOST_PRE_END_DRAIN_MS: u64 = 30;
 const HOST_POST_END_CLOSE_WAIT_MS: u64 = 150;
+const BG_APPS_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const CLIENT_CONSUMER_CHANNEL_CAPACITY: usize = 16;
 const CLIENT_LIVE_CONSUMER_CHANNEL_CAPACITY: usize = 6;
 // Cold decoder and window setup can outlast the opening burst. Share one deadline
@@ -88,7 +97,12 @@ const CLIENT_CONSUMER_STARTUP_BUDGET: Duration = Duration::from_millis(200);
 // consumer a fraction of a 60 Hz frame to free a slot before breaking the chain.
 const CLIENT_DELTA_SEND_TIMEOUT: Duration = Duration::from_millis(4);
 const CLIENT_KEYFRAME_SEND_TIMEOUT: Duration = Duration::from_millis(20);
+const CLIENT_INITIAL_SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(400);
 const CLIENT_DECODER_DRAIN_POLL: Duration = Duration::from_millis(10);
+const MACOS_APP_LAUNCH_DEADLINE: Duration = Duration::from_millis(6_500);
+const MACOS_APP_COLD_OFFSCREEN_TITLED_GRACE: Duration = Duration::from_millis(750);
+const MACOS_APP_COLD_OFFSCREEN_UNTITLED_GRACE: Duration = Duration::from_millis(2_000);
+const MACOS_APP_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const TAILSCALE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MACOS_TAILSCALE_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 const TELEMETRY_FRAME_INTERVAL: u64 = 10;
@@ -300,12 +314,42 @@ pub fn negotiation_offer_for_codec(
         Codec::Av1 => vec![Codec::Av1, Codec::Hevc, Codec::H264],
     };
     NegotiationOffer {
-        min_version: ProtocolVersion::CURRENT,
+        min_version: ProtocolVersion::V1_0,
         max_version: ProtocolVersion::CURRENT,
         features,
         codecs,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     }
+}
+
+/// Builds a protocol negotiation offer for v1.1 Seamless Apps sessions while keeping `v1.0` as
+/// `min_version` so v0.1.5 desktop peers continue negotiating `v1.0` cleanly.
+#[must_use]
+pub fn negotiation_offer_for_apps(
+    enable_input: bool,
+    enable_touchpad_multitouch: bool,
+    preferred_codec: Codec,
+) -> NegotiationOffer {
+    let mut offer =
+        negotiation_offer_for_codec(enable_input, enable_touchpad_multitouch, preferred_codec);
+    offer.max_version = ProtocolVersion::V1_1;
+    offer.features = offer
+        .features
+        .union(FeatureFlags::APPS_SESSION)
+        .union(FeatureFlags::WINDOW_MULTIPLEX)
+        .union(FeatureFlags::APP_AUDIO);
+    offer
+}
+
+// A kiosk without a matching Weston module already has a pointer in the
+// framebuffer. Keep input active, but tell the viewer to hide its own cursor.
+async fn app_client_cursor_available(source: HostSourceChoice) -> bool {
+    if !cfg!(target_os = "linux") || source == HostSourceChoice::Synthetic {
+        return true;
+    }
+    tokio::task::spawn_blocking(IsolatedKioskSession::supports_local_cursor)
+        .await
+        .unwrap_or(false)
 }
 
 /// Builds the default protocol negotiation offer supporting H.264, keyframe requests,
@@ -618,6 +662,20 @@ pub fn resolve_macos_capture_bounds(
     }
 }
 
+/// Returns `true` when `QuickmoteMacCapture` should pass `--fit-height-ultrawide` so ultrawide
+/// displays (`>= 2.1:1`) bound capture height to `preferred_height` and preserve horizontal resolution
+/// for client Fit-Height panning instead of shrinking height to fit `preferred_width`.
+#[must_use]
+pub fn should_fit_height_ultrawide_macos(
+    config: &HostCliConfig,
+    client_prefs: ClientStreamPreferences,
+) -> bool {
+    !config.explicit_dimensions
+        && config.resolution_scale == ResolutionScaleChoice::Auto
+        && client_prefs.preferred_width >= MIN_CLIENT_PREFERRED_WIDTH
+        && client_prefs.preferred_height >= MIN_CLIENT_PREFERRED_HEIGHT
+}
+
 fn effective_host_dimensions(config: &HostCliConfig) -> (u32, u32) {
     if config.explicit_dimensions {
         (config.width, config.height)
@@ -649,8 +707,15 @@ fn build_macos_capture_config(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> MacOsCaptureConfig {
-    let (width, height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let (width, height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
+    let fit_height_ultrawide =
+        app_window.is_none() && should_fit_height_ultrawide_macos(config, client_prefs);
     MacOsCaptureConfig {
         width,
         height,
@@ -658,10 +723,12 @@ fn build_macos_capture_config(
         fps: config.fps,
         pixel_format: preferred_wayland_capture_format(width, height),
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
         show_cursor: config.cursor == CursorModeChoice::Embedded,
+        fit_height_ultrawide,
     }
 }
 
@@ -680,6 +747,7 @@ pub fn parse_macos_source_display_id(source_display_id: &str) -> Option<u32> {
 fn build_host_source(
     config: &HostCliConfig,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn FrameSource + Send>, Vec<String>), M2Error> {
     let platform = Platform::current();
     let max_frames = (config.frames > 0).then_some(config.frames);
@@ -716,13 +784,15 @@ fn build_host_source(
                         .to_string(),
                 ));
             }
-            let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+            let capture_cfg =
+                build_macos_capture_config(config, max_frames, client_prefs, app_window);
             let live = MacOsScreenCaptureSource::connect(capture_cfg)?;
             Ok((Box::new(live), warnings))
         }
         HostSourceChoice::Auto => {
             if platform == Platform::MacOs {
-                let capture_cfg = build_macos_capture_config(config, max_frames, client_prefs);
+                let capture_cfg =
+                    build_macos_capture_config(config, max_frames, client_prefs, app_window);
                 match MacOsScreenCaptureSource::connect(capture_cfg) {
                     Ok(live) => Ok((Box::new(live), warnings)),
                     Err(err) => {
@@ -855,10 +925,52 @@ async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+#[derive(Default)]
 struct HostInputMailbox {
     latest_pointer: Option<PointerPositionDatagram>,
+    last_button_ts_us: u64,
     events: std::collections::VecDeque<InputEvent>,
     closed: bool,
+}
+
+impl HostInputMailbox {
+    fn push_pointer(&mut self, pos: PointerPositionDatagram) {
+        if pos.client_ts_us == 0 || pos.client_ts_us > self.last_button_ts_us {
+            self.latest_pointer = Some(pos);
+        }
+    }
+
+    fn push_event(&mut self, event: InputEvent) {
+        // Button coordinates are authoritative. An older datagram can still be
+        // pending here, or arrive later on a different QUIC channel.
+        if matches!(
+            event.payload,
+            InputEventPayload::MouseButton { .. } | InputEventPayload::ReleaseAll
+        ) {
+            self.last_button_ts_us = self.last_button_ts_us.max(event.client_ts_us);
+            if self
+                .latest_pointer
+                .is_some_and(|p| p.client_ts_us <= self.last_button_ts_us)
+            {
+                self.latest_pointer = None;
+            }
+        }
+        self.events.push_back(event);
+    }
+}
+
+struct CloseMailboxOnDrop(Arc<(Mutex<HostInputMailbox>, Condvar)>);
+
+impl Drop for CloseMailboxOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        drop(guard);
+        cvar.notify_all();
+    }
 }
 
 fn spawn_host_input_pipeline(
@@ -868,15 +980,9 @@ fn spawn_host_input_pipeline(
     event_counter: Arc<AtomicU64>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<Vec<String>> {
-    let mailbox = Arc::new((
-        Mutex::new(HostInputMailbox {
-            latest_pointer: None,
-            events: std::collections::VecDeque::new(),
-            closed: false,
-        }),
-        std::sync::Condvar::new(),
-    ));
+    let mailbox = Arc::new((Mutex::new(HostInputMailbox::default()), Condvar::new()));
     let worker_mailbox = Arc::clone(&mailbox);
+    let close_guard = CloseMailboxOnDrop(Arc::clone(&mailbox));
 
     let injector_worker = tokio::task::spawn_blocking(move || {
         let mut warnings = Vec::new();
@@ -932,6 +1038,7 @@ fn spawn_host_input_pipeline(
     });
 
     tokio::spawn(async move {
+        let close_guard = close_guard;
         let mut warnings = Vec::new();
         let (lock, cvar) = &*mailbox;
         loop {
@@ -943,7 +1050,7 @@ fn spawn_host_input_pipeline(
                             let mut guard = lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.latest_pointer = Some(pos);
+                            guard.push_pointer(pos);
                             drop(guard);
                             cvar.notify_one();
                         }
@@ -951,7 +1058,7 @@ fn spawn_host_input_pipeline(
                             let mut guard = lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.events.push_back(ev);
+                            guard.push_event(ev);
                             drop(guard);
                             cvar.notify_one();
                         }
@@ -971,13 +1078,7 @@ fn spawn_host_input_pipeline(
                 }
             }
         }
-        {
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.closed = true;
-        }
-        cvar.notify_one();
+        drop(close_guard);
         if let Ok(worker_warnings) = injector_worker.await {
             warnings.extend(worker_warnings);
         }
@@ -1064,6 +1165,48 @@ struct LiveCaptureSlot {
     latest: Option<CapturedFrame>,
     closed: bool,
     error: Option<M2Error>,
+}
+
+struct RawStreamShutdownGuard {
+    stop_flag: Arc<AtomicBool>,
+    live_capture_slot: Option<Arc<(Mutex<LiveCaptureSlot>, Condvar)>>,
+    disarmed: bool,
+}
+
+impl Drop for RawStreamShutdownGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(slot_pair) = &self.live_capture_slot {
+                let (lock, cvar) = &**slot_pair;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.closed = true;
+                drop(guard);
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+struct EncodedStreamShutdownGuard {
+    stop_flag: Arc<AtomicBool>,
+    direct_stop_trigger: Option<Arc<dyn Fn() + Send + Sync>>,
+    disarmed: bool,
+}
+
+impl Drop for EncodedStreamShutdownGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(stop) = self.direct_stop_trigger.take() {
+                let _ = std::thread::Builder::new()
+                    .name("qm-host-stop".to_string())
+                    .spawn(move || stop());
+            }
+        }
+    }
 }
 
 const MAX_RUNTIME_WARNINGS: usize = 8;
@@ -1221,15 +1364,28 @@ fn maybe_apply_keyframe_request(
 ///
 /// Returns [`M2Error`] if capture, encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn FrameSource + Send>,
+    encoder: Box<dyn VideoEncoder + Send>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_stream_with_input_codec(session, source, encoder, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_stream_with_input_codec(
     mut session: HostVideoSession,
     mut source: Box<dyn FrameSource + Send>,
     mut encoder: Box<dyn VideoEncoder + Send>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
-    let initial_abr_kbps =
-        resolve_host_abr_initial_bitrate_kbps(&params, session.negotiated().codec);
+    let active_codec = codec_override.unwrap_or(session.negotiated().codec);
+    let initial_abr_kbps = resolve_host_abr_initial_bitrate_kbps(&params, active_codec);
     let HostStreamRunParams {
         video,
         max_frames,
@@ -1238,7 +1394,7 @@ pub async fn run_host_stream_with_input(
         initial_bitrate_kbps: _,
     } = params;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = active_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -1505,6 +1661,12 @@ pub async fn run_host_stream_with_input(
         (None, None, worker)
     };
 
+    let mut raw_shutdown_guard = RawStreamShutdownGuard {
+        stop_flag: Arc::clone(&stop_flag),
+        live_capture_slot: live_capture_slot.as_ref().map(Arc::clone),
+        disarmed: false,
+    };
+
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
     let keyframe_requests_handled = Arc::new(AtomicU64::new(0));
@@ -1671,6 +1833,7 @@ pub async fn run_host_stream_with_input(
         }
     }
 
+    raw_shutdown_guard.disarmed = true;
     stop_flag.store(true, Ordering::Relaxed);
     if let Some(slot_pair) = &live_capture_slot {
         let (lock, cvar) = &**slot_pair;
@@ -1789,6 +1952,22 @@ pub async fn run_host_stream_with_input(
 #[must_use]
 pub fn host_keyframe_interval(fps: u32) -> u32 {
     fps.clamp(1, 60)
+}
+
+/// Computes the GOP size (frames between periodic IDR keyframes) for live direct-encoded
+/// capture pipelines (macOS VideoToolbox, Wayland PipeWire, and isolated X11 kiosk).
+///
+/// Live interactive sessions use a 10-second periodic GOP (`300..=600` frames) because
+/// Quickmote recovers packet loss reactively via NACK, XOR FEC, and on-demand
+/// `KeyframeRequest` PLIs; avoiding forced 2-second IDR bursts eliminates periodic 40-50 ms
+/// frame hitches over Wi-Fi. Bounded test/benchmark runs keep a shorter 2-second GOP.
+#[must_use]
+pub fn direct_encoded_gop_size(fps: u32, bounded_capture: bool) -> u32 {
+    if bounded_capture {
+        fps.saturating_mul(2).clamp(60, 180)
+    } else {
+        fps.saturating_mul(10).clamp(300, 600)
+    }
 }
 
 /// Returns `true` when the client should stream compressed `QM2H` H.264 Access Units directly to
@@ -1917,13 +2096,9 @@ pub fn resolve_network_path_label(remote: SocketAddr, tailscale_direct: Option<b
 
 fn run_tailscale_status_json() -> Option<String> {
     let run_cmd = |program: &str| {
-        Command::new(program)
-            .env("TAILSCALE_BE_CLI", "1")
-            .args(["status", "--json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
+        let mut cmd = Command::new(program);
+        cmd.env("TAILSCALE_BE_CLI", "1").args(["status", "--json"]);
+        crate::m6_mvp::run_command_with_timeout(&mut cmd, TAILSCALE_STATUS_PROBE_TIMEOUT)
     };
 
     match run_cmd("tailscale") {
@@ -1956,7 +2131,7 @@ async fn detect_network_path_label(remote: SocketAddr) -> String {
 
     let remote_ip = remote.ip();
     let probe_res = tokio::time::timeout(
-        TAILSCALE_STATUS_PROBE_TIMEOUT,
+        TAILSCALE_STATUS_PROBE_TIMEOUT + Duration::from_millis(250),
         tokio::task::spawn_blocking(move || probe_tailscale_peer_direct(remote_ip)),
     )
     .await;
@@ -2001,37 +2176,138 @@ impl ClientDecodeStage {
     }
 }
 
-/// Runs a live client QUIC receive -> H.264 decode -> presentation sink loop, flushing trailing
-/// decoded frames at stream end and returning an aggregated [`M2SessionReport`].
-///
-/// Decoding and sink presentation run on a dedicated blocking thread (`tokio::task::spawn_blocking`)
-/// connected via a bounded channel so the async QUIC datagram receive loop never stalls behind
-/// blocking decoder or viewer pipe I/O.
-///
-/// # Errors
-///
-/// Returns [`M2Error`] if QUIC transport, decoding, or frame sink presentation fails.
+/// Poll only an unbuffered descriptor. A buffered Stdin below poll can prefetch
+/// the body of a resize or click and leave it waiting for the next event.
+#[cfg(unix)]
+struct StoppableFdReader {
+    inner: std::fs::File,
+    stop: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl StoppableFdReader {
+    fn new(input: impl Into<std::os::fd::OwnedFd>, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: std::fs::File::from(input.into()),
+            stop,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[repr(C)]
+struct PosixPollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(all(unix, target_os = "macos"))]
+type PosixNfds = u32;
+#[cfg(all(unix, not(target_os = "macos")))]
+type PosixNfds = usize;
+
+#[cfg(unix)]
+extern "C" {
+    fn poll(fds: *mut PosixPollFd, nfds: PosixNfds, timeout: i32) -> i32;
+}
+
+#[cfg(unix)]
+impl Read for StoppableFdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        const POLLIN: i16 = 0x0001;
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let mut pfd = PosixPollFd {
+                fd: self.inner.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `PosixPollFd` for the duration of `poll(2)`.
+            let rc = unsafe { poll(&mut pfd, 1, 25) };
+            if rc > 0 {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(0);
+                }
+                return self.inner.read(buf);
+            }
+            if rc == 0 {
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
 struct ClientInputBridge {
+    resize_rx: Option<watch::Receiver<Option<(u16, u16)>>>,
     stop_tx: watch::Sender<bool>,
+    reader_stop: Arc<AtomicBool>,
     events_sent: Arc<AtomicU64>,
     warnings: Arc<Mutex<Vec<String>>>,
     sender_task: tokio::task::JoinHandle<()>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientInputDirection {
-    MacToLinux,
-    LinuxToMac,
+    MacToLinux { app_resize: bool },
+    LinuxToMac { app_resize: bool },
 }
 
 impl ClientInputBridge {
-    fn start<R: Read + Send + 'static>(
+    #[cfg(unix)]
+    fn start_fd(
+        input_reader: impl Into<std::os::fd::OwnedFd>,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let wrapped = StoppableFdReader::new(input_reader, Arc::clone(&reader_stop));
+        // Buffer above poll, so bytes already read with the header are immediately
+        // available even if no more pointer or keyboard events follow.
+        Self::start_with_stop(
+            std::io::BufReader::new(wrapped),
+            reader_stop,
+            input_sender,
+            mode,
+            direction,
+        )
+    }
+
+    #[cfg(not(unix))]
+    fn start_fd<R: Read + Send + 'static>(
+        input_reader: R,
+        input_sender: ClientInputSender,
+        mode: InputModeChoice,
+        direction: ClientInputDirection,
+    ) -> Self {
+        Self::start_with_stop(
+            input_reader,
+            Arc::new(AtomicBool::new(false)),
+            input_sender,
+            mode,
+            direction,
+        )
+    }
+
+    fn start_with_stop<R: Read + Send + 'static>(
         mut input_reader: R,
+        reader_stop: Arc<AtomicBool>,
         mut input_sender: ClientInputSender,
         mode: InputModeChoice,
         direction: ClientInputDirection,
     ) -> Self {
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, Vec<InputEventPayload>)>(256);
+        let (resize_tx, resize_rx) = watch::channel(None);
         let pointer_sender = input_sender.pointer_sender();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let events_sent = Arc::new(AtomicU64::new(0));
@@ -2039,6 +2315,7 @@ impl ClientInputBridge {
         let sent_counter = Arc::clone(&events_sent);
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let reader_warnings = Arc::clone(&warnings);
+        let thread_stop = Arc::clone(&reader_stop);
 
         let key_mode = match mode {
             InputModeChoice::AutoTranslate => KeyMappingMode::AutoTranslate,
@@ -2049,21 +2326,27 @@ impl ClientInputBridge {
             InputModeChoice::Physical => LinuxKeyMappingMode::Physical,
         };
 
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut mac_translator = InputTranslator::new(key_mode);
             let mut linux_translator = LinuxToMacInputTranslator::new(linux_key_mode);
-            loop {
+            while !thread_stop.load(Ordering::Acquire) {
                 match read_next_viewer_input(&mut input_reader) {
                     Ok(Some(msg)) => {
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         let translated = match direction {
-                            ClientInputDirection::MacToLinux => {
+                            ClientInputDirection::MacToLinux { .. } => {
                                 translate_viewer_input(msg, &mut mac_translator)
                             }
-                            ClientInputDirection::LinuxToMac => {
+                            ClientInputDirection::LinuxToMac { .. } => {
                                 translate_linux_viewer_input(msg, &mut linux_translator)
                             }
                         };
                         match translated {
+                            TranslatedViewerInput::AppResize(w, h) => {
+                                let _ = resize_tx.send(Some((w, h)));
+                            }
                             TranslatedViewerInput::Pointer(pos) => {
                                 // Zero-hop fast path: send pointer datagrams directly on Quinn without
                                 // routing through a mutex or Tokio task wakeup.
@@ -2078,7 +2361,9 @@ impl ClientInputBridge {
                                 client_ts_us,
                                 payloads,
                             } => {
-                                if event_tx.blocking_send((client_ts_us, payloads)).is_err() {
+                                if thread_stop.load(Ordering::Acquire)
+                                    || event_tx.blocking_send((client_ts_us, payloads)).is_err()
+                                {
                                     break;
                                 }
                             }
@@ -2086,12 +2371,14 @@ impl ClientInputBridge {
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        let mut guard = reader_warnings
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.push(sanitize_text(&format!(
-                            "Viewer input pipe reader stopped on protocol error: {err}"
-                        )));
+                        if !thread_stop.load(Ordering::Acquire) {
+                            let mut guard = reader_warnings
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.push(sanitize_text(&format!(
+                                "Viewer input pipe reader stopped on protocol error: {err}"
+                            )));
+                        }
                         break;
                     }
                 }
@@ -2140,10 +2427,18 @@ impl ClientInputBridge {
         });
 
         Self {
+            resize_rx: matches!(
+                direction,
+                ClientInputDirection::MacToLinux { app_resize: true }
+                    | ClientInputDirection::LinuxToMac { app_resize: true }
+            )
+            .then_some(resize_rx),
             stop_tx,
+            reader_stop,
             events_sent,
             warnings,
             sender_task,
+            reader_handle: Some(reader_handle),
         }
     }
 
@@ -2151,9 +2446,23 @@ impl ClientInputBridge {
         Arc::clone(&self.events_sent)
     }
 
-    async fn stop(self) -> Vec<String> {
+    fn signal_stop(&self) {
+        self.reader_stop.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
+    }
+
+    async fn stop(mut self) -> Vec<String> {
+        self.signal_stop();
         let _ = tokio::time::timeout(Duration::from_millis(200), self.sender_task).await;
+        if let Some(handle) = self.reader_handle.take() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::task::spawn_blocking(move || {
+                    let _ = handle.join();
+                }),
+            )
+            .await;
+        }
         self.warnings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2166,6 +2475,7 @@ fn spawn_macos_window_with_input(
     window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
+    app_resize: bool,
 ) -> Result<(MacOsWindowSink, Option<ClientInputBridge>), M2Error> {
     let touchpad_passthrough = input_active
         && session
@@ -2173,7 +2483,7 @@ fn spawn_macos_window_with_input(
             .active_features
             .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
     let hide_local_cursor = !session.client_cursor_enabled();
-    let mut mac_sink = MacOsWindowSink::spawn_with_full_options(
+    let mut mac_sink = MacOsWindowSink::spawn_viewer(
         config.lang.as_str(),
         window_title,
         config.viewer_bin.as_deref(),
@@ -2181,15 +2491,20 @@ fn spawn_macos_window_with_input(
         config.input_mode.as_str(),
         touchpad_passthrough,
         hide_local_cursor,
+        session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::APPS_SESSION),
+        app_resize,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = mac_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
-                ClientInputDirection::MacToLinux,
+                ClientInputDirection::MacToLinux { app_resize },
             ))
         } else {
             None
@@ -2204,6 +2519,7 @@ fn spawn_stdio_pipe_with_input(
     config: &ClientCliConfig,
     session: &mut ClientVideoSession,
     input_active: bool,
+    app_resize: bool,
 ) -> Result<(PipeViewerSink<std::io::Stdout>, Option<ClientInputBridge>), M2Error> {
     let touchpad_passthrough = input_active
         && session
@@ -2212,17 +2528,24 @@ fn spawn_stdio_pipe_with_input(
             .contains(FeatureFlags::TOUCHPAD_MULTITOUCH);
     let client_cursor = session.client_cursor_enabled();
     eprintln!(
-        "QUICKMOTE_CLIENT_EVENT negotiated input={} touchpad={} client_cursor={}",
+        "QUICKMOTE_CLIENT_EVENT negotiated input={} touchpad={} client_cursor={} app_resize={app_resize}",
         input_active, touchpad_passthrough, client_cursor
     );
     let sink = PipeViewerSink::new(std::io::stdout());
     let input_bridge = if input_active {
         let sender = session.take_input_sender()?;
-        Some(ClientInputBridge::start(
-            std::io::stdin(),
+        #[cfg(unix)]
+        let reader = {
+            use std::os::fd::AsFd;
+            std::io::stdin().as_fd().try_clone_to_owned()?
+        };
+        #[cfg(not(unix))]
+        let reader = std::io::stdin();
+        Some(ClientInputBridge::start_fd(
+            reader,
             sender,
             config.input_mode,
-            ClientInputDirection::MacToLinux,
+            ClientInputDirection::MacToLinux { app_resize },
         ))
     } else {
         None
@@ -2235,25 +2558,33 @@ fn spawn_linux_window_with_input(
     window_title: Option<&str>,
     session: &mut ClientVideoSession,
     input_active: bool,
+    app_resize: bool,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
     eprintln!("QUICKMOTE_CLIENT_EVENT ready input={input_active}");
     let hide_local_cursor = !session.client_cursor_enabled();
-    let mut linux_sink = LinuxWindowSink::spawn_with_input_options(
+    let mut linux_sink = LinuxWindowSink::spawn_viewer(
         config.lang.as_str(),
         window_title,
         config.viewer_bin.as_deref(),
         input_active,
         config.input_mode.as_str(),
         hide_local_cursor,
+        session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::APPS_SESSION),
+        app_resize,
+        clipboard,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = linux_sink.take_input_stdout() {
             let sender = session.take_input_sender()?;
-            Some(ClientInputBridge::start(
+            Some(ClientInputBridge::start_fd(
                 stdout,
                 sender,
                 config.input_mode,
-                ClientInputDirection::LinuxToMac,
+                ClientInputDirection::LinuxToMac { app_resize },
             ))
         } else {
             None
@@ -2270,6 +2601,8 @@ struct ClientStreamOptions<'a> {
     warnings: Vec<String>,
     shutdown: Option<watch::Receiver<bool>>,
     input_bridge: Option<ClientInputBridge>,
+    override_codec: Option<Codec>,
+    override_video_params: Option<VideoStreamParams>,
 }
 
 pub async fn run_client_stream(
@@ -2291,6 +2624,8 @@ pub async fn run_client_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -2337,6 +2672,8 @@ pub async fn run_client_passthrough_stream(
             warnings,
             shutdown,
             input_bridge: None,
+            override_codec: None,
+            override_video_params: None,
         },
     )
     .await
@@ -2609,6 +2946,7 @@ fn estimate_packet_motion_score(
 
 fn run_client_consumer_worker(
     mut rx: mpsc::Receiver<QueuedClientPacket>,
+    mut audio_rx: Option<mpsc::Receiver<AudioDatagram>>,
     mut ctx: ConsumerWorkerContext,
 ) -> Result<(), M2Error> {
     let mut rendered_count = 0u64;
@@ -2671,6 +3009,14 @@ fn run_client_consumer_worker(
         Ok(())
     };
 
+    enum NextConsumerItem {
+        Video(QueuedClientPacket),
+        Audio(AudioDatagram),
+        DrainDecoder,
+        VideoClosed,
+        AudioClosed,
+    }
+
     let rt_handle = tokio::runtime::Handle::current();
     let mut pending_async_bytes = 0u64;
     let mut pending_async_keyframe = false;
@@ -2689,22 +3035,58 @@ fn run_client_consumer_worker(
             ClientDecodeStage::Decode(decoder) if decoder.has_pending_frames()
         );
 
-        let next_queued = if has_pending_decode {
-            match rt_handle.block_on(tokio::time::timeout(CLIENT_DECODER_DRAIN_POLL, rx.recv())) {
-                Ok(Some(queued)) => Some(queued),
-                Ok(None) => break,
-                Err(_) => None,
+        let next_item = if audio_rx.is_none() && !has_pending_decode {
+            match rx.blocking_recv() {
+                Some(queued) => NextConsumerItem::Video(queued),
+                None => NextConsumerItem::VideoClosed,
             }
         } else {
-            match rx.blocking_recv() {
-                Some(queued) => Some(queued),
-                None => break,
-            }
+            rt_handle.block_on(async {
+                tokio::select! {
+                    maybe_audio = async {
+                        match audio_rx.as_mut() {
+                            Some(arx) => arx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if audio_rx.is_some() => {
+                        match maybe_audio {
+                            Some(audio) => NextConsumerItem::Audio(audio),
+                            None => NextConsumerItem::AudioClosed,
+                        }
+                    }
+                    maybe_video = rx.recv() => {
+                        match maybe_video {
+                            Some(queued) => NextConsumerItem::Video(queued),
+                            None => NextConsumerItem::VideoClosed,
+                        }
+                    }
+                    () = tokio::time::sleep(CLIENT_DECODER_DRAIN_POLL), if has_pending_decode => {
+                        NextConsumerItem::DrainDecoder
+                    }
+                }
+            })
         };
 
         if ctx.cancel.load(Ordering::Acquire) {
             break;
         }
+
+        let next_queued = match next_item {
+            NextConsumerItem::Video(queued) => Some(queued),
+            NextConsumerItem::DrainDecoder => None,
+            NextConsumerItem::VideoClosed => break,
+            NextConsumerItem::AudioClosed => {
+                audio_rx = None;
+                continue;
+            }
+            NextConsumerItem::Audio(audio) => {
+                if let Err(err) = ctx.sink.present_audio(&audio) {
+                    run_error = Some(err);
+                    break;
+                }
+                continue;
+            }
+        };
 
         let mut decoded_batch: Option<(Vec<DecodedFrame>, u64, bool)> = None;
 
@@ -2728,7 +3110,8 @@ fn run_client_consumer_worker(
                 let queue_wait_us =
                     u64::try_from(queued.enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 queue_wait_tracker.record_us(queue_wait_us);
-                let packet = queued.packet;
+                let mut packet = queued.packet;
+                packet.codec = ctx.codec;
 
                 match &mut ctx.decode_stage {
                     ClientDecodeStage::Decode(decoder) => match decoder.decode(&packet) {
@@ -2975,11 +3358,13 @@ async fn run_client_stream_inner(
         max_frames,
         mut warnings,
         mut shutdown,
-        input_bridge,
+        mut input_bridge,
+        override_codec,
+        override_video_params,
     } = options;
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec;
-    let video_params = session.video_params().clone();
+    let codec = override_codec.unwrap_or(session.negotiated().codec);
+    let video_params = override_video_params.unwrap_or_else(|| session.video_params().clone());
     let remote_addr = session.remote_addr();
     let decoder_backend = decode_stage.backend();
     let decoder_hardware_accelerated = decode_stage.is_hardware();
@@ -3018,6 +3403,13 @@ async fn run_client_stream_inner(
         CLIENT_CONSUMER_CHANNEL_CAPACITY
     };
     let (tx, rx) = mpsc::channel::<QueuedClientPacket>(consumer_capacity);
+    let audio_rx = if session.app_audio_enabled() {
+        let (audio_tx, audio_rx) = mpsc::channel::<AudioDatagram>(64);
+        session.set_audio_sender(audio_tx);
+        Some(audio_rx)
+    } else {
+        None
+    };
     let cancel_consumer = Arc::new(AtomicBool::new(false));
     let consumer_hit_limit = Arc::new(AtomicBool::new(false));
     let consumer_done = Arc::new(Notify::new());
@@ -3046,14 +3438,35 @@ async fn run_client_stream_inner(
         fec_recovered_frames: Arc::clone(&fec_recovered_frames),
         end_reason: Arc::clone(&end_reason),
     };
-    let worker = tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, worker_ctx));
+    let worker =
+        tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, audio_rx, worker_ctx));
 
     let mut first_packet_at = None;
-    let mut awaiting_consumer_keyframe = false;
     let mut last_forwarded_seq: Option<u64> = None;
     let mut recv_error: Option<M2Error> = None;
+    let mut resize_rx = input_bridge
+        .as_mut()
+        .and_then(|bridge| bridge.resize_rx.take());
+
+    if max_frames == 0 && mode != "loopback-bench" {
+        session.set_initial_sync_retry_interval(Some(CLIENT_INITIAL_SYNC_RETRY_INTERVAL));
+    }
 
     loop {
+        // Send between complete frames so dragging never cancels a partial QUIC read.
+        let resize = resize_rx
+            .as_mut()
+            .filter(|rx| rx.has_changed().unwrap_or(false))
+            .and_then(|rx| *rx.borrow_and_update());
+        if let Some((w, h)) = resize {
+            if let Err(err) = session
+                .send_apps_envelope(vec![crate::apps_cli::resize_request(w, h)])
+                .await
+            {
+                recv_error = Some(err.into());
+                break;
+            }
+        }
         tokio::select! {
             event_res = session.recv_next_frame() => {
                 match event_res {
@@ -3105,7 +3518,7 @@ async fn run_client_stream_inner(
                             let opening = first_packet_at.get_or_insert_with(Instant::now);
                             let pkt_seq = packet.sequence;
                             let pkt_is_keyframe = packet.is_keyframe;
-                            if awaiting_consumer_keyframe && !pkt_is_keyframe {
+                            if session.awaiting_consumer_keyframe() && !pkt_is_keyframe {
                                 lock_metrics(&metrics)
                                     .record_frame_dropped(FrameDropKind::DependencySkip);
                             } else {
@@ -3115,7 +3528,7 @@ async fn run_client_stream_inner(
                                 };
                                 match tx.try_send(queued) {
                                     Ok(()) => {
-                                        awaiting_consumer_keyframe = false;
+                                        session.consumer_keyframe_queued();
                                         last_forwarded_seq = Some(pkt_seq);
                                     }
                                     Err(mpsc::error::TrySendError::Full(queued)) => {
@@ -3133,7 +3546,7 @@ async fn run_client_stream_inner(
                                             .saturating_sub(opening.elapsed());
                                         match tx.send_timeout(queued, timeout.max(startup_remaining)).await {
                                             Ok(()) => {
-                                                awaiting_consumer_keyframe = false;
+                                                session.consumer_keyframe_queued();
                                                 last_forwarded_seq = Some(pkt_seq);
                                             }
                                             Err(mpsc::error::SendTimeoutError::Closed(_)) => {
@@ -3143,18 +3556,15 @@ async fn run_client_stream_inner(
                                                 break;
                                             }
                                             Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
-                                                awaiting_consumer_keyframe = true;
                                                 {
                                                     let mut guard = lock_metrics(&metrics);
                                                     guard.record_frame_dropped(FrameDropKind::RenderSkip);
                                                     guard.record_keyframe_request();
                                                 }
-                                                let _ = session
-                                                    .send_keyframe_request(
-                                                        KeyframeRequestReason::ClientBackpressure,
-                                                        last_forwarded_seq,
-                                                    )
-                                                    .await;
+                                                if let Err(err) = session.request_consumer_keyframe(last_forwarded_seq).await {
+                                                    recv_error = Some(err.into());
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -3221,12 +3631,16 @@ async fn run_client_stream_inner(
     fec_recovered_frames.store(session.fec_recovered_frames(), Ordering::Relaxed);
 
     drop(tx);
-    if let Some(bridge) = input_bridge {
-        warnings.extend(bridge.stop().await);
+    session.clear_audio_sender();
+    if let Some(ref bridge) = input_bridge {
+        bridge.signal_stop();
     }
     let worker_res = worker
         .await
         .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
+    if let Some(bridge) = input_bridge {
+        warnings.extend(bridge.stop().await);
+    }
     session.close();
 
     if let Some(err) = recv_error {
@@ -3430,6 +3844,7 @@ fn build_host_input_injector(
     resolved_width: u32,
     resolved_height: u32,
     captured_macos_display_id: Option<u32>,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Result<(Box<dyn InputInjector>, Vec<String>), M2Error> {
     let mut warnings = Vec::new();
     let platform = Platform::current();
@@ -3447,10 +3862,28 @@ fn build_host_input_injector(
         cfg
     };
 
-    let build_macos_input_cfg = || -> MacOsInputConfig {
-        let mut cfg = MacOsInputConfig::new();
-        cfg.display_id = captured_macos_display_id.or(config.display_id);
-        cfg
+    if let Some(win) = app_window {
+        if !matches!(
+            config.input,
+            InputInjectorChoice::None | InputInjectorChoice::Fake
+        ) {
+            let bounds = CgDisplayBounds::new(win.x, win.y, win.width, win.height)?;
+            let window_mode = match config.app_input_mode {
+                AppInputModeChoice::Background => MacOsWindowInputMode::Background,
+                AppInputModeChoice::Foreground => MacOsWindowInputMode::Foreground,
+            };
+            let injector = MacOsCgEventInjector::connect_window_with_mode(
+                win.window_id,
+                win.owner_pid,
+                bounds,
+                window_mode,
+            )?;
+            return Ok((Box::new(injector), warnings));
+        }
+    }
+    let build_macos_input_cfg = || MacOsInputConfig {
+        display_id: captured_macos_display_id.or(config.display_id),
+        bounds_override: None,
     };
 
     match config.input {
@@ -3575,13 +4008,7 @@ fn try_connect_direct_wayland_encoded(
     };
     let allow_interactive =
         !config.unattended && matches!(config.source, HostSourceChoice::Wayland);
-    let gop_size = if max_frames.is_none() {
-        // Bounded 2-second GOP balances steady-state bitrate efficiency with fast client decoder
-        // recovery if a WAN burst drop interrupts a reference chain on large 5120x1440 displays.
-        config.fps.saturating_mul(2).clamp(60, 120)
-    } else {
-        config.fps.saturating_mul(2).clamp(60, 180)
-    };
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
     let (req_width, req_height, scale_percent) = if config.explicit_dimensions {
         (config.width, config.height, 100)
     } else {
@@ -3653,6 +4080,7 @@ fn try_connect_direct_macos_encoded(
     config: &HostCliConfig,
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
 ) -> Option<Result<MacOsEncodedCaptureSource, CaptureError>> {
     if Platform::current() != Platform::MacOs {
         return None;
@@ -3670,8 +4098,12 @@ fn try_connect_direct_macos_encoded(
         return None;
     }
 
-    let gop_size = config.fps.saturating_mul(2).clamp(60, 120);
-    let (req_width, req_height, scale_percent) = resolve_macos_capture_bounds(config, client_prefs);
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
+    let (req_width, req_height, scale_percent) = if app_window.is_some() {
+        (0, 0, 100)
+    } else {
+        resolve_macos_capture_bounds(config, client_prefs)
+    };
     let prefer_hevc = std::env::var("QUICKMOTE_PREFER_HEVC").map_or(true, |v| v.trim() != "0");
     let (requested_codec, initial_codec) =
         select_macos_encoded_codec_request(prefer_hevc, req_width, req_height);
@@ -3687,6 +4119,8 @@ fn try_connect_direct_macos_encoded(
         effective_host_bitrate_kbps(config, 2560, 1440, config.fps, initial_codec)
     };
 
+    let fit_height_ultrawide =
+        app_window.is_none() && should_fit_height_ultrawide_macos(config, client_prefs);
     let encoded_cfg = MacOsEncodedConfig {
         width: req_width,
         height: req_height,
@@ -3696,10 +4130,13 @@ fn try_connect_direct_macos_encoded(
         bitrate_kbps: initial_bitrate_kbps,
         gop_size,
         display_id: config.display_id,
+        window_id: app_window.map(|w| w.window_id),
         max_frames,
         capture_bin: None,
         start_timeout_secs: 10,
         show_cursor: config.cursor == CursorModeChoice::Embedded,
+        capture_audio: app_window.is_some(),
+        fit_height_ultrawide,
     };
 
     Some(
@@ -3924,10 +4361,22 @@ impl LiveHostAbrState {
 ///
 /// Returns [`M2Error`] if capture/encoding, input receiver setup, or QUIC transport fails.
 pub async fn run_host_encoded_stream_with_input(
+    session: HostVideoSession,
+    source: Box<dyn EncodedFrameSource>,
+    params: HostStreamRunParams,
+    injector: Box<dyn InputInjector>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<HostRunReport, M2Error> {
+    run_host_encoded_stream_with_input_codec(session, source, params, injector, None, shutdown)
+        .await
+}
+
+async fn run_host_encoded_stream_with_input_codec(
     mut session: HostVideoSession,
     source: Box<dyn EncodedFrameSource>,
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
+    codec_override: Option<Codec>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let HostStreamRunParams {
@@ -3937,8 +4386,9 @@ pub async fn run_host_encoded_stream_with_input(
         quality_profile: _,
         initial_bitrate_kbps: param_initial_bitrate_kbps,
     } = params;
+    let effective_codec = codec_override.unwrap_or(session.negotiated().codec);
     let protocol_version = session.negotiated().version.to_string();
-    let codec = session.negotiated().codec.as_str().to_string();
+    let codec = effective_codec.as_str().to_string();
     let input_control_negotiated = session.input_enabled();
     let input_backend = injector.backend_kind().as_str().to_string();
     let pointer_events_received = Arc::new(AtomicU64::new(0));
@@ -3977,16 +4427,76 @@ pub async fn run_host_encoded_stream_with_input(
         .filter(|&kbps| kbps > 0)
         .or_else(|| source.initial_bitrate_kbps());
     let direct_stop_trigger = source.stop_trigger();
+    let direct_resize_trigger = source.resize_trigger();
+    let allow_resize = input_control_negotiated
+        && session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::APPS_SESSION)
+        && (source.info().kind == CaptureSourceKind::LinuxIsolatedKiosk
+            || direct_resize_trigger.is_some());
+    let (resize_tx, mut resize_rx) = watch::channel(None);
     let mut source = source;
 
-    let negotiated_codec = session.negotiated().codec;
+    let audio_task = if session.app_audio_enabled() {
+        source.take_audio_rx().map(|audio_rx| {
+            let audio_sender = session.audio_sender();
+            let audio_stop = Arc::clone(&stop_flag);
+            std::thread::spawn(move || {
+                const MAX_WIRE_AUDIO_PAYLOAD: usize =
+                    TAILSCALE_SAFE_DATAGRAM_BYTES - AUDIO_DATAGRAM_HEADER_LEN;
+                let mut sequence = 0u64;
+                while !audio_stop.load(Ordering::Relaxed) {
+                    match audio_rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok(pkt) => {
+                            if pkt.payload.is_empty() || pkt.payload.len() > MAX_WIRE_AUDIO_PAYLOAD
+                            {
+                                continue;
+                            }
+                            let datagram = AudioDatagram {
+                                stream_id: 1,
+                                window_id: 1,
+                                sequence,
+                                sample_rate_hz: pkt.sample_rate_hz,
+                                channels: pkt.channels,
+                                payload: pkt.payload,
+                            };
+                            sequence = sequence.saturating_add(1);
+                            if let Err(err) = audio_sender.send_audio_datagram(&datagram) {
+                                if err.is_connection_lost() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+        })
+    } else {
+        None
+    };
+
+    let negotiated_codec = effective_codec;
     let worker = tokio::task::spawn_blocking(move || {
         let mut emitted_count = 0u64;
         let mut keyframe_throttle = KeyframeThrottle::new();
+        let mut last_resize = None::<Instant>;
 
         while !worker_stop.load(Ordering::Relaxed)
             && (max_frames == 0 || emitted_count < max_frames)
         {
+            if allow_resize
+                && resize_rx.has_changed().unwrap_or(false)
+                && last_resize.is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
+            {
+                let pending = *resize_rx.borrow_and_update();
+                if let Some((w, h)) = pending {
+                    last_resize = Some(Instant::now());
+                    let _ = source.request_resize(w, h);
+                }
+            }
             if worker_keyframe.swap(false, Ordering::AcqRel)
                 && keyframe_throttle.allow_and_record(Instant::now())
             {
@@ -4022,6 +4532,12 @@ pub async fn run_host_encoded_stream_with_input(
         source.stop();
     });
 
+    let mut encoded_shutdown_guard = EncodedStreamShutdownGuard {
+        stop_flag: Arc::clone(&stop_flag),
+        direct_stop_trigger: direct_stop_trigger.as_ref().map(Arc::clone),
+        disarmed: false,
+    };
+
     let mut frames_sent = 0u64;
     let mut datagrams_sent = 0u64;
     let keyframe_requests_handled = Arc::new(AtomicU64::new(0));
@@ -4039,6 +4555,7 @@ pub async fn run_host_encoded_stream_with_input(
         let ctrl_ended_notify = Arc::clone(&control_ended_notify);
         let ctrl_warnings = Arc::clone(&control_warnings);
         let ctrl_kf_trigger = direct_keyframe_trigger.clone();
+        let ctrl_resize_trigger = direct_resize_trigger.clone();
         let ctrl_kf_flag = Arc::clone(&keyframe_requested);
         tokio::spawn(async move {
             let mut keyframe_throttle = KeyframeThrottle::new();
@@ -4066,6 +4583,18 @@ pub async fn run_host_encoded_stream_with_input(
                                     }
                                 } else {
                                     ctrl_kf_flag.store(true, Ordering::Release);
+                                }
+                            }
+                            Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope { version: 1, tlvs })) if allow_resize => {
+                                if let Some((w, h)) = tlvs.iter().rev().find_map(crate::apps_cli::parse_resize_request) {
+                                    if let Some(trigger) = ctrl_resize_trigger.as_ref() {
+                                        let trigger_fn = Arc::clone(trigger);
+                                        drop(tokio::task::spawn_blocking(move || {
+                                            let _ = trigger_fn(w, h);
+                                        }));
+                                    } else {
+                                        let _ = resize_tx.send(Some((w, h)));
+                                    }
                                 }
                             }
                             Ok(HostControlEvent::SessionEnded { reason })
@@ -4217,6 +4746,7 @@ pub async fn run_host_encoded_stream_with_input(
         }
     }
 
+    encoded_shutdown_guard.disarmed = true;
     stop_flag.store(true, Ordering::Relaxed);
     if let Some(stop) = direct_stop_trigger.as_ref() {
         let stop_fn = Arc::clone(stop);
@@ -4227,6 +4757,12 @@ pub async fn run_host_encoded_stream_with_input(
     }
     drop(rx);
     let _ = worker.await;
+    if let Some(handle) = audio_task {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
 
     if let Some(err) = worker_error {
         let _ = control_stop_tx.send(true);
@@ -4356,6 +4892,16 @@ struct PreparedHostPipeline {
     warnings: Vec<String>,
 }
 
+struct AppsHostSessionContext {
+    peer_fp: Option<DeviceFingerprint>,
+    client_prefs: ClientStreamPreferences,
+}
+
+enum ResolvedHostSession {
+    Desktop(Box<PreparedHostPipeline>),
+    Apps(AppsHostSessionContext),
+}
+
 fn build_host_offer_for_config(
     config: &HostCliConfig,
     offer_touchpad: bool,
@@ -4390,6 +4936,15 @@ fn build_host_pipeline_for_session(
     max_frames: Option<u64>,
     client_prefs: ClientStreamPreferences,
 ) -> Result<PreparedHostPipeline, M2Error> {
+    build_host_pipeline_for_session_with_window(config, max_frames, client_prefs, None)
+}
+
+fn build_host_pipeline_for_session_with_window(
+    config: &HostCliConfig,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+    app_window: Option<MacOsAppWindowTarget>,
+) -> Result<PreparedHostPipeline, M2Error> {
     let mut warnings = Vec::new();
     let direct_attempt = if let Some(res) = try_connect_direct_wayland_encoded(config, max_frames) {
         match res {
@@ -4417,7 +4972,9 @@ fn build_host_pipeline_for_session(
                 wayland_fallback: true,
             },
         }
-    } else if let Some(res) = try_connect_direct_macos_encoded(config, max_frames, client_prefs) {
+    } else if let Some(res) =
+        try_connect_direct_macos_encoded(config, max_frames, client_prefs, app_window)
+    {
         match res {
             Ok(direct_source) => {
                 let actual_info = direct_source.info();
@@ -4435,12 +4992,20 @@ fn build_host_pipeline_for_session(
                     label: "direct-vt:videotoolbox".to_string(),
                 }
             }
-            Err(err) => DirectEncodedAttempt::Unavailable {
-                warning: format!(
-                    "Direct macOS VideoToolbox capture-encode pipeline unavailable ({err}); falling back to raw ScreenCaptureKit + encoder."
-                ),
-                wayland_fallback: false,
-            },
+            Err(err) => {
+                if app_window.is_some()
+                    && (matches!(err, CaptureError::HeadlessNoVirtualOutput(_))
+                        || matches!(&err, CaptureError::BackendUnavailable(detail) if detail.contains("ScreenCaptureKit")))
+                {
+                    return Err(M2Error::Capture(err));
+                }
+                DirectEncodedAttempt::Unavailable {
+                    warning: format!(
+                        "Direct macOS VideoToolbox capture-encode pipeline unavailable ({err}); falling back to raw ScreenCaptureKit + encoder."
+                    ),
+                    wayland_fallback: false,
+                }
+            }
         }
     } else {
         DirectEncodedAttempt::Skipped
@@ -4470,7 +5035,7 @@ fn build_host_pipeline_for_session(
                 warnings.push(sanitize_text(&warning));
                 wayland_fallback = is_wayland;
             }
-            let (source, src_warnings) = build_host_source(config, client_prefs)?;
+            let (source, src_warnings) = build_host_source(config, client_prefs, app_window)?;
             warnings.extend(src_warnings);
             let actual_info = source.source_info().clone();
             let actual_dimensions = VideoDimensions::new(actual_info.width, actual_info.height)?;
@@ -4541,6 +5106,7 @@ fn build_host_pipeline_for_session(
         video_params.width,
         video_params.height,
         captured_macos_display_id,
+        app_window,
     )?;
     warnings.extend(input_warnings);
 
@@ -4723,7 +5289,19 @@ pub async fn run_host_cli(
 
     let mut last_report: Option<HostRunReport> = None;
 
+    let (bg_shutdown_tx, bg_shutdown_rx) = watch::channel(false);
+    let bg_shutdown_forwarder = shutdown.clone().map(|outer| {
+        let tx = bg_shutdown_tx.clone();
+        tokio::spawn(async move {
+            let mut opt = Some(outer);
+            wait_for_shutdown(&mut opt).await;
+            let _ = tx.send(true);
+        })
+    });
+    let mut bg_apps_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
     loop {
+        bg_apps_tasks.retain(|h| !h.is_finished());
         if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
@@ -4731,28 +5309,64 @@ pub async fn run_host_cli(
         let prebuilt_for_accept = pending_pipeline.take();
         let cfg_for_accept = config.clone();
         let resolve_stream =
-            move |_peer_fp,
-                  _client_offer: &NegotiationOffer,
-                  client_prefs: ClientStreamPreferences| async move {
-                let prepared = if let Some(prebuilt) = prebuilt_for_accept {
-                    prebuilt
-                } else {
-                    tokio::task::spawn_blocking(move || {
-                        build_host_pipeline_for_session(&cfg_for_accept, max_frames, client_prefs)
-                    })
-                    .await
-                    .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
-                    .map_err(|err| sanitize_text(&err.to_string()))?
-                };
-                Ok((
-                    prepared.host_offer.clone(),
-                    prepared.video_params.clone(),
-                    prepared,
-                ))
+            move |peer_fp: Option<quickmote_transport::CertificateFingerprint>,
+                  client_offer: &NegotiationOffer,
+                  client_prefs: ClientStreamPreferences| {
+                let is_apps_session = client_offer.max_version >= ProtocolVersion::V1_1
+                    && client_offer.features.contains(FeatureFlags::APPS_SESSION);
+                let dev_fp =
+                    peer_fp.and_then(|fp| DeviceFingerprint::parse_hex(&fp.to_hex_colon()).ok());
+                async move {
+                    if is_apps_session {
+                        // Never sync the physical desktop clipboard into a private kiosk.
+                        let mut apps_offer =
+                            negotiation_offer_for_apps(offer_input, false, active_codec);
+                        if !app_client_cursor_available(cfg_for_accept.source).await {
+                            apps_offer.features = FeatureFlags::from_bits(
+                                apps_offer.features.bits() & !FeatureFlags::CLIENT_CURSOR.bits(),
+                            );
+                        }
+                        let minimal_video = VideoStreamParams {
+                            width: 64,
+                            height: 64,
+                            fps: 1,
+                            encoder_backend: EncoderBackendKind::Fake,
+                            hardware_accelerated: false,
+                        };
+                        return Ok((
+                            apps_offer,
+                            minimal_video,
+                            ResolvedHostSession::Apps(AppsHostSessionContext {
+                                peer_fp: dev_fp,
+                                client_prefs,
+                            }),
+                        ));
+                    }
+
+                    let prepared = if let Some(prebuilt) = prebuilt_for_accept {
+                        prebuilt
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            build_host_pipeline_for_session(
+                                &cfg_for_accept,
+                                max_frames,
+                                client_prefs,
+                            )
+                        })
+                        .await
+                        .map_err(|err| format!("host capture/encoder setup task failed: {err}"))?
+                        .map_err(|err| sanitize_text(&err.to_string()))?
+                    };
+                    Ok((
+                        prepared.host_offer.clone(),
+                        prepared.video_params.clone(),
+                        ResolvedHostSession::Desktop(Box::new(prepared)),
+                    ))
+                }
             };
 
         let accept_res = if let Some(ref cfg_dir) = trust_store_dir {
-            let trust_path = cfg_dir.join("trust-store.json");
+            let auth_dir = cfg_dir.clone();
             let pair_dir = cfg_dir.clone();
             tokio::select! {
                 res = server.accept_session_or_pair_with_stream_resolver(
@@ -4760,14 +5374,34 @@ pub async fn run_host_cli(
                         let Some(fp) = peer_fp else {
                             return Err("client did not present a mutual-TLS device certificate".to_string());
                         };
-                        let store = FileTrustStore::open(&trust_path)
-                            .map_err(|err| format!("failed to open host trust store: {err}"))?;
                         let dev_fp = DeviceFingerprint::parse_hex(&fp.to_hex_colon())
                             .map_err(|err| format!("invalid client certificate fingerprint: {err}"))?;
-                        let authorized = store
-                            .authorize_connection(&dev_fp, offer.features)
-                            .map_err(|err| err.to_string())?;
-                        Ok(authorized.effective_features)
+                        if offer.max_version >= ProtocolVersion::V1_1
+                            && offer.features.contains(FeatureFlags::APPS_SESSION)
+                        {
+                            let (effective_features, _, _) =
+                                crate::apps_cli::authorize_live_apps_peer(
+                                    &auth_dir,
+                                    &dev_fp,
+                                    offer.features,
+                                )?;
+                            Ok(effective_features
+                                .union(FeatureFlags::APPS_SESSION)
+                                .union(FeatureFlags::WINDOW_MULTIPLEX)
+                                .union(FeatureFlags::APP_AUDIO)
+                                .union(FeatureFlags::VIDEO_H264)
+                                .union(FeatureFlags::VIDEO_HEVC)
+                                .union(FeatureFlags::KEYFRAME_REQUEST)
+                                .union(FeatureFlags::DIAGNOSTICS)
+                                .union(FeatureFlags::VIDEO_FEC)
+                                .union(FeatureFlags::CLIENT_CURSOR))
+                        } else {
+                            crate::apps_cli::authorize_live_desktop_peer(
+                                &auth_dir,
+                                &dev_fp,
+                                offer.features,
+                            )
+                        }
                     },
                     move |peer_fp, peer_remote_addr, code, client_name| {
                         let Some(fp) = peer_fp else {
@@ -4804,13 +5438,14 @@ pub async fn run_host_cli(
             if config.serve {
                 break;
             }
+            shutdown_bg_apps_tasks(&bg_shutdown_tx, bg_apps_tasks, bg_shutdown_forwarder).await;
             server.close();
             return Err(M2Error::Transport(TransportError::SessionEnded(
                 "host interrupted before a client connected".to_string(),
             )));
         };
 
-        let (session, prepared_pipeline) = match incoming_res {
+        let (session, resolved_session) = match incoming_res {
             Ok(IncomingPeerConnectionWithState::Session { session, state }) => (session, state),
             Ok(IncomingPeerConnectionWithState::Paired { client_name, .. }) => {
                 let clean = sanitize_text(&client_name);
@@ -4823,9 +5458,43 @@ pub async fn run_host_cli(
                 if config.serve {
                     continue;
                 }
+                shutdown_bg_apps_tasks(&bg_shutdown_tx, bg_apps_tasks, bg_shutdown_forwarder).await;
                 server.close();
                 return Err(M2Error::Transport(err));
             }
+        };
+
+        let prepared_pipeline = match resolved_session {
+            ResolvedHostSession::Apps(ctx) => {
+                if config.serve {
+                    let task_cfg = config.clone();
+                    let task_dir = trust_store_dir.clone();
+                    let mut task_shutdown = Some(bg_shutdown_rx.clone());
+                    bg_apps_tasks.push(tokio::spawn(async move {
+                        handle_live_apps_host_session(
+                            session,
+                            ctx,
+                            &task_cfg,
+                            task_dir.as_deref(),
+                            max_frames,
+                            &mut task_shutdown,
+                        )
+                        .await;
+                    }));
+                    continue;
+                }
+                handle_live_apps_host_session(
+                    session,
+                    ctx,
+                    config,
+                    trust_store_dir.as_deref(),
+                    max_frames,
+                    &mut shutdown,
+                )
+                .await;
+                break;
+            }
+            ResolvedHostSession::Desktop(prepared) => *prepared,
         };
 
         eprintln!(
@@ -4863,6 +5532,51 @@ pub async fn run_host_cli(
             None
         };
 
+        let (session_shutdown, revocation_watcher) = if let (Some(ref cfg_dir), Some(peer_fp)) =
+            (&trust_store_dir, session.peer_fingerprint())
+        {
+            let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+            let mut outer_shutdown = shutdown.clone();
+            let watch_dir = cfg_dir.clone();
+            let peer_hex = peer_fp.to_hex_colon();
+            let watcher = tokio::spawn(async move {
+                let Ok(dev_fp) = DeviceFingerprint::parse_hex(&peer_hex) else {
+                    return;
+                };
+                let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                let mut interval = tokio::time::interval(Duration::from_millis(20));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut outer_shutdown) => {
+                            let _ = sess_stop_tx.send(true);
+                            break;
+                        }
+                        _ = interval.tick() => {
+                            let current_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                            if current_gen != last_gen {
+                                last_gen = current_gen;
+                                if crate::apps_cli::authorize_live_desktop_peer(
+                                    &watch_dir,
+                                    &dev_fp,
+                                    FeatureFlags::VIDEO_H264,
+                                )
+                                .is_err()
+                                {
+                                    eprintln!("QUICKMOTE_HOST_EVENT revoked peer={}", sanitize_text(&peer_hex));
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            (Some(sess_stop_rx), Some(watcher))
+        } else {
+            (shutdown.clone(), None)
+        };
+
         let run_params = HostStreamRunParams {
             video: active_video_params,
             max_frames: config.frames,
@@ -4880,7 +5594,7 @@ pub async fn run_host_cli(
                     direct_source,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
@@ -4891,12 +5605,15 @@ pub async fn run_host_cli(
                     encoder,
                     run_params,
                     active_injector,
-                    shutdown.clone(),
+                    session_shutdown,
                 )
                 .await
             }
         };
 
+        if let Some(watcher) = revocation_watcher {
+            watcher.abort();
+        }
         if let Some(task) = clipboard_task {
             task.abort();
         }
@@ -4912,6 +5629,8 @@ pub async fn run_host_cli(
             }
             Err(err) => {
                 if !config.serve {
+                    shutdown_bg_apps_tasks(&bg_shutdown_tx, bg_apps_tasks, bg_shutdown_forwarder)
+                        .await;
                     server.close();
                     return Err(err);
                 }
@@ -4919,6 +5638,7 @@ pub async fn run_host_cli(
         }
     }
 
+    shutdown_bg_apps_tasks(&bg_shutdown_tx, bg_apps_tasks, bg_shutdown_forwarder).await;
     server.close();
     Ok(last_report.unwrap_or(HostRunReport {
         schema_version: SCHEMA_VERSION,
@@ -4942,6 +5662,796 @@ pub async fn run_host_cli(
     }))
 }
 
+async fn shutdown_bg_apps_tasks(
+    bg_shutdown_tx: &watch::Sender<bool>,
+    bg_apps_tasks: Vec<tokio::task::JoinHandle<()>>,
+    bg_shutdown_forwarder: Option<tokio::task::JoinHandle<()>>,
+) {
+    shutdown_bg_apps_tasks_with_timeout(
+        bg_shutdown_tx,
+        bg_apps_tasks,
+        bg_shutdown_forwarder,
+        BG_APPS_SHUTDOWN_TIMEOUT,
+    )
+    .await;
+}
+
+async fn shutdown_bg_apps_tasks_with_timeout(
+    bg_shutdown_tx: &watch::Sender<bool>,
+    bg_apps_tasks: Vec<tokio::task::JoinHandle<()>>,
+    bg_shutdown_forwarder: Option<tokio::task::JoinHandle<()>>,
+    timeout: Duration,
+) {
+    let _ = bg_shutdown_tx.send(true);
+    if let Some(forwarder) = bg_shutdown_forwarder {
+        forwarder.abort();
+    }
+    if bg_apps_tasks.is_empty() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    for mut handle in bg_apps_tasks {
+        if handle.is_finished() {
+            let _ = handle.await;
+        } else if tokio::time::timeout_at(deadline, &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        }
+    }
+}
+
+fn resolve_host_identity_for_apps(trust_store_dir: Option<&Path>) -> (String, String) {
+    let os_hostname = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if let Some(dir) = trust_store_dir {
+        if let Ok(Some(identity)) = load_existing_identity(dir) {
+            let name = if identity.device_name.eq_ignore_ascii_case("quickmote-host")
+                || identity.device_name.trim().is_empty()
+            {
+                os_hostname.unwrap_or(identity.device_name)
+            } else {
+                identity.device_name
+            };
+            return (identity.device_id, name);
+        }
+    }
+    let host_name = os_hostname.unwrap_or_else(|| "local-host".to_string());
+    ("local".to_string(), host_name)
+}
+
+/// Decides whether a discovered macOS application window candidate is settled enough to attach
+/// `QuickmoteMacCapture` during `prepare_app_stream`.
+///
+/// - On-screen windows are accepted immediately.
+/// - Already-existing titled windows on another macOS Space (e.g. Desktop 2) are accepted
+///   immediately so off-Space Seamless Apps sessions incur zero startup delay.
+/// - On cold launches (or apps previously running with zero real open windows), off-screen
+///   candidates wait a brief settlement grace so transient AppKit `500x500` phantom windows or
+///   unordered pre-mapped windows do not beat the app's real on-screen window.
+#[must_use]
+fn macos_window_candidate_ready(
+    win: &MacOsAppWindowTarget,
+    elapsed: Duration,
+    had_usable_preexisting: bool,
+) -> bool {
+    if win.on_screen {
+        return true;
+    }
+    if win.has_title {
+        return had_usable_preexisting || elapsed >= MACOS_APP_COLD_OFFSCREEN_TITLED_GRACE;
+    }
+    elapsed >= MACOS_APP_COLD_OFFSCREEN_UNTITLED_GRACE
+}
+
+/// Returns `true` when a macOS single-window pipeline startup failure reflects a transient or
+/// non-producing window (such as an unordered AppKit phantom window or a splash screen that closed
+/// during startup) and `prepare_app_stream` should re-query `--find-window`.
+#[must_use]
+fn is_retryable_macos_app_window_error(err: &M2Error) -> bool {
+    match err {
+        M2Error::Capture(CaptureError::HeadlessNoVirtualOutput(_)) => true,
+        M2Error::Capture(CaptureError::BackendUnavailable(detail)) => {
+            detail.contains("ScreenCaptureKit")
+        }
+        _ => false,
+    }
+}
+
+/// A failed app launch must never fall through to desktop capture or global input.
+fn prepare_app_stream(
+    mut config: HostCliConfig,
+    entry: Option<quickmote_apps::catalog::AppEntry>,
+    max_frames: Option<u64>,
+    prefs: ClientStreamPreferences,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<PreparedHostPipeline, String> {
+    if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err("host shutting down".into());
+    }
+    if config.source == HostSourceChoice::Synthetic {
+        if config.input != InputInjectorChoice::None {
+            config.input = InputInjectorChoice::Fake;
+        }
+        return build_host_pipeline_for_session(&config, max_frames, prefs)
+            .map_err(|err| err.to_string());
+    }
+    let entry = entry.ok_or("Application not found in host catalog")?;
+    if cfg!(target_os = "linux") {
+        return try_build_linux_isolated_app_pipeline(&config, &entry, max_frames, prefs).map_err(
+            |failure| {
+                let (reason, user_message) = match failure {
+                    LinuxIsolationFailure::Infrastructure(reason) => (
+                        reason,
+                        "Could not start the isolated Linux app session. The desktop was not shared.",
+                    ),
+                    LinuxIsolationFailure::AppExecutableMissing(reason) => (
+                        reason,
+                        "The Linux app executable could not be found on the host. The desktop was not shared.",
+                    ),
+                    LinuxIsolationFailure::AppExitedDuringStartup(reason) => (
+                        reason,
+                        "The Linux app exited during startup in the isolated session. The desktop was not shared.",
+                    ),
+                };
+                eprintln!(
+                    "QUICKMOTE_HOST_EVENT apps_isolation_failed reason={}",
+                    sanitize_text(&reason)
+                );
+                user_message.into()
+            },
+        );
+    }
+    if !cfg!(target_os = "macos") {
+        return Err("Seamless Apps hosting is unavailable on this platform".into());
+    }
+    let query = if entry.app_id.starts_with("macos.bundle.") {
+        &entry.name
+    } else {
+        &entry.app_id
+    };
+    let had_usable_preexisting =
+        find_macos_app_window(query, None).is_some_and(|win| win.on_screen || win.has_title);
+
+    crate::apps_cli::spawn_catalog_app_safely(&entry)?;
+    config.source = HostSourceChoice::MacOs;
+
+    let started = Instant::now();
+    let deadline = started + MACOS_APP_LAUNCH_DEADLINE;
+    let mut failed_offscreen_ids: Vec<u32> = Vec::new();
+    let mut failed_onscreen_ids: Vec<u32> = Vec::new();
+    let mut last_connect_error: Option<String> = None;
+
+    loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err("host shutting down".into());
+        }
+        // First query without exclusions so a window ID that previously failed while off-screen
+        // becomes immediately eligible again if the app subsequently orders it on-screen.
+        let mut candidate = find_macos_app_window(query, None);
+        if let Some(win) = candidate {
+            let blocked = if win.on_screen {
+                failed_onscreen_ids.contains(&win.window_id)
+            } else {
+                failed_offscreen_ids.contains(&win.window_id)
+            };
+            if blocked {
+                let mut excluded = failed_offscreen_ids.clone();
+                excluded.extend_from_slice(&failed_onscreen_ids);
+                candidate = find_macos_app_window_with_exclusions(query, &excluded, None);
+            }
+        }
+
+        if let Some(window) = candidate {
+            if macos_window_candidate_ready(&window, started.elapsed(), had_usable_preexisting) {
+                match build_host_pipeline_for_session_with_window(
+                    &config,
+                    max_frames,
+                    prefs,
+                    Some(window),
+                ) {
+                    Ok(prepared) => return Ok(prepared),
+                    Err(err) if is_retryable_macos_app_window_error(&err) => {
+                        last_connect_error = Some(err.to_string());
+                        if window.on_screen {
+                            if !failed_onscreen_ids.contains(&window.window_id) {
+                                failed_onscreen_ids.push(window.window_id);
+                            }
+                        } else if !failed_offscreen_ids.contains(&window.window_id) {
+                            failed_offscreen_ids.push(window.window_id);
+                        }
+                    }
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(last_connect_error.unwrap_or_else(|| {
+                "Could not locate the macOS app window. The desktop was not shared.".into()
+            }));
+        }
+        std::thread::sleep(MACOS_APP_POLL_INTERVAL);
+    }
+}
+
+enum LinuxIsolationFailure {
+    Infrastructure(String),
+    AppExecutableMissing(String),
+    AppExitedDuringStartup(String),
+}
+
+fn try_build_linux_isolated_app_pipeline(
+    config: &HostCliConfig,
+    entry: &quickmote_apps::catalog::AppEntry,
+    max_frames: Option<u64>,
+    client_prefs: ClientStreamPreferences,
+) -> Result<PreparedHostPipeline, LinuxIsolationFailure> {
+    if !IsolatedKioskSession::is_available() {
+        return Err(LinuxIsolationFailure::Infrastructure(
+            "Missing Linux kiosk dependencies (Xvfb, weston, dbus-run-session, python3)"
+                .to_string(),
+        ));
+    }
+    let argv = crate::apps_cli::parse_desktop_exec_argv(&entry.launch_command);
+    let Some((program, args)) = argv.split_first() else {
+        return Err(LinuxIsolationFailure::AppExecutableMissing(format!(
+            "application `{}` has an empty Linux Exec entry",
+            sanitize_text(&entry.app_id)
+        )));
+    };
+
+    let raw_w = if client_prefs.preferred_width >= 640 {
+        client_prefs
+            .preferred_width
+            .clamp(640, quickmote_capture::linux_isolated::MAX_KIOSK_VIEWPORT.0)
+    } else {
+        1280
+    };
+    let raw_h = if client_prefs.preferred_height >= 480 {
+        client_prefs
+            .preferred_height
+            .clamp(480, quickmote_capture::linux_isolated::MAX_KIOSK_VIEWPORT.1)
+    } else {
+        800
+    };
+    let kiosk_w = (raw_w & !1).max(64);
+    let kiosk_h = (raw_h & !1).max(64);
+
+    let mut kiosk = IsolatedKioskSession::start_with_client_cursor(
+        kiosk_w,
+        kiosk_h,
+        config.cursor == CursorModeChoice::Local,
+    )
+    .map_err(|e| LinuxIsolationFailure::Infrastructure(e.to_string()))?;
+    kiosk.spawn_app(program, args).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("isolated app executable is unavailable") {
+            LinuxIsolationFailure::AppExecutableMissing(msg)
+        } else {
+            LinuxIsolationFailure::Infrastructure(msg)
+        }
+    })?;
+
+    let encoder_preference = match config.encoder {
+        EncoderChoice::Auto => DirectEncoderPreference::Auto,
+        EncoderChoice::Nvenc => DirectEncoderPreference::Nvenc,
+        EncoderChoice::VaApi => DirectEncoderPreference::VaApi,
+        EncoderChoice::X264 => DirectEncoderPreference::X264,
+        EncoderChoice::VideoToolbox | EncoderChoice::Fake => DirectEncoderPreference::Auto,
+    };
+    let initial_bitrate_kbps =
+        effective_host_bitrate_kbps(config, kiosk_w, kiosk_h, config.fps, Codec::Hevc);
+    let gop_size = direct_encoded_gop_size(config.fps, max_frames.is_some());
+
+    let injector: Box<dyn InputInjector> = match config.input {
+        InputInjectorChoice::None => Box::new(NoopInputInjector::new()),
+        InputInjectorChoice::Fake => Box::new(FakeInputInjector::new()),
+        _ => Box::new(
+            X11XTestInjector::connect(X11XTestConfig::new(
+                kiosk.x11_display().to_string(),
+                kiosk_w,
+                kiosk_h,
+            ))
+            .map_err(|e| LinuxIsolationFailure::Infrastructure(e.to_string()))?
+            .with_viewport(kiosk.viewport())
+            .with_display_guard(kiosk.display_guard()),
+        ),
+    };
+
+    let kiosk_cfg = IsolatedKioskConfig {
+        width: kiosk_w,
+        height: kiosk_h,
+        fps: config.fps,
+        encoder_preference,
+        bitrate_kbps: initial_bitrate_kbps,
+        gop_size,
+        // Weston already composites the Wayland cursor in embedded mode.
+        // Never add the outer X11 pointer on top of it.
+        show_cursor: false,
+        max_frames,
+        start_timeout_secs: 15,
+    };
+
+    let source = X11EncodedCaptureSource::connect_with_kiosk(kiosk_cfg, kiosk).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("isolated app exited during startup") {
+            LinuxIsolationFailure::AppExitedDuringStartup(msg)
+        } else {
+            LinuxIsolationFailure::Infrastructure(msg)
+        }
+    })?;
+    let kind = source.encoder_kind();
+    let backend = direct_encoder_backend_kind(kind);
+    let actual_info = source.info();
+    let active_codec = match source.codec() {
+        DirectVideoCodec::H264 => Codec::H264,
+        DirectVideoCodec::Hevc => Codec::Hevc,
+    };
+    let video_params = VideoStreamParams {
+        width: actual_info.width,
+        height: actual_info.height,
+        fps: actual_info.fps.max(1),
+        encoder_backend: backend,
+        hardware_accelerated: kind.is_hardware(),
+    };
+    let host_offer = build_host_offer_for_config(config, false, active_codec);
+    let direct_bitrate = source.initial_bitrate_kbps().or(Some(initial_bitrate_kbps));
+
+    Ok(PreparedHostPipeline {
+        pipeline: HostPipelineChoice::DirectEncoded(Box::new(source)),
+        injector,
+        video_params,
+        host_offer,
+        pipeline_label: format!("isolated-kiosk:{}", kind.as_str()),
+        offer_touchpad: false,
+        active_codec,
+        initial_bitrate_kbps: direct_bitrate,
+        warnings: Vec::new(),
+    })
+}
+
+async fn send_apps_host_error(session: &mut HostVideoSession, msg: &str) {
+    let clean = sanitize_text(msg);
+    let _ = session
+        .send_apps_envelope(vec![TlvField {
+            tag: crate::apps_cli::TLV_APPS_RESP_ERROR,
+            flags: 0,
+            value: clean.as_bytes().to_vec(),
+        }])
+        .await;
+    let _ = session.send_session_end(clean).await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed()).await;
+}
+
+async fn handle_live_apps_host_session(
+    mut session: HostVideoSession,
+    ctx: AppsHostSessionContext,
+    config: &HostCliConfig,
+    trust_store_dir: Option<&Path>,
+    max_frames: Option<u64>,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+) {
+    let incoming_tlvs = {
+        let mut received = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let event = tokio::select! {
+                res = tokio::time::timeout(remaining, session.handle_control_once()) => res,
+                () = wait_for_shutdown(shutdown) => break,
+            };
+            match event {
+                Ok(Ok(HostControlEvent::PingReplied { .. })) => continue,
+                Ok(Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope { tlvs, .. }))) => {
+                    received = Some(tlvs);
+                    break;
+                }
+                Ok(Ok(HostControlEvent::SessionEnded { .. })) | Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    break
+                }
+            }
+        }
+        received
+    };
+
+    let Some(tlvs) = incoming_tlvs else {
+        return;
+    };
+    let Some(first_tlv) = tlvs.first() else {
+        send_apps_host_error(&mut session, "empty Seamless Apps request envelope").await;
+        return;
+    };
+
+    let (host_device_id, host_name) = resolve_host_identity_for_apps(trust_store_dir);
+    let matrix = crate::apps_cli::detect_host_capability_matrix();
+
+    match first_tlv.tag {
+        crate::apps_cli::TLV_APPS_REQ_CATALOG => {
+            let peer_policy = if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref())
+            {
+                match crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    Ok((_feats, _dev_id, policy)) => policy,
+                    Err(reason) => {
+                        send_apps_host_error(&mut session, &reason).await;
+                        eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog_denied");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let search = std::str::from_utf8(&first_tlv.value)
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let query = CatalogQuery {
+                search,
+                ..CatalogQuery::default()
+            };
+            let mut entries = catalog.query(&query);
+            if let Some(ref policy) = peer_policy {
+                if policy.preset == PermissionPreset::SelectedApps
+                    || !policy.allowed_app_ids.is_empty()
+                {
+                    entries.retain(|entry| {
+                        policy
+                            .allowed_app_ids
+                            .iter()
+                            .any(|allowed| allowed == &entry.app_id)
+                    });
+                }
+            }
+
+            let payload = crate::apps_cli::render_catalog_json(&entries, &host_name, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("catalog delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=catalog");
+        }
+        crate::apps_cli::TLV_APPS_REQ_WINDOWS => {
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) =
+                    crate::apps_cli::authorize_live_apps_peer(dir, fp, FeatureFlags::APPS_SESSION)
+                {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows_denied");
+                    return;
+                }
+            }
+
+            let payload = crate::apps_cli::render_windows_json(&host_device_id, &matrix);
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::CatalogLowPriority)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(payload.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            let _ = session.send_session_end("windows delivered").await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=windows");
+        }
+        crate::apps_cli::TLV_APPS_REQ_LAUNCH => {
+            let Ok(req_str) = std::str::from_utf8(&first_tlv.value) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid UTF-8")
+                    .await;
+                return;
+            };
+            let Ok(req_json) = parse_json(req_str) else {
+                send_apps_host_error(&mut session, "launch request payload is not valid JSON")
+                    .await;
+                return;
+            };
+            let Some(app_id) = req_json
+                .get("app_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string)
+            else {
+                send_apps_host_error(&mut session, "launch request is missing `app_id`").await;
+                return;
+            };
+            let project_id = req_json
+                .get("project_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let policy_label = req_json
+                .get("policy")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("reuse-or-launch")
+                .to_string();
+            let stream_requested = req_json
+                .get("stream")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            if let Err(err) =
+                crate::apps_cli::validate_launch_arguments(&app_id, project_id.as_deref())
+            {
+                send_apps_host_error(&mut session, &err.to_string()).await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if let (Some(dir), Some(fp)) = (trust_store_dir, ctx.peer_fp.as_ref()) {
+                if let Err(reason) = crate::apps_cli::authorize_live_apps_launch_on_host(
+                    dir,
+                    fp,
+                    &app_id,
+                    project_id.as_deref(),
+                    &matrix,
+                ) {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                    return;
+                }
+            }
+
+            let catalog = crate::apps_cli::scan_local_app_catalog(&host_device_id);
+            let found_entry = catalog
+                .query(&CatalogQuery::default())
+                .into_iter()
+                .find(|entry| entry.app_id == app_id)
+                .cloned();
+            if found_entry.is_none() && config.source != HostSourceChoice::Synthetic {
+                send_apps_host_error(
+                    &mut session,
+                    &format!(
+                        "application `{}` was not found in host catalog",
+                        sanitize_text(&app_id)
+                    ),
+                )
+                .await;
+                eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_denied");
+                return;
+            }
+
+            if !stream_requested {
+                let ack = crate::apps_cli::render_launch_ack_json(
+                    &app_id,
+                    &host_device_id,
+                    &host_name,
+                    &policy_label,
+                    project_id.as_deref(),
+                    false,
+                    None,
+                );
+                match session
+                    .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                    .await
+                {
+                    Ok(mut send) => {
+                        if send.write_all(ack.as_bytes()).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    }
+                    Err(_) => return,
+                }
+                let _ = session.send_session_end("launch resolved").await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), session.connection().closed())
+                        .await;
+                eprintln!(
+                    "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=false",
+                    sanitize_text(&app_id)
+                );
+                return;
+            }
+
+            let mut app_config = config.clone();
+            app_config.cursor = if cfg!(target_os = "linux") && !session.client_cursor_enabled() {
+                CursorModeChoice::Embedded
+            } else {
+                CursorModeChoice::Local
+            };
+            let prepare_shutdown = shutdown.clone();
+            let prepared = match tokio::task::spawn_blocking(move || {
+                prepare_app_stream(
+                    app_config,
+                    found_entry,
+                    max_frames,
+                    ctx.client_prefs,
+                    prepare_shutdown,
+                )
+            })
+            .await
+            {
+                Ok(Ok(prepared)) => {
+                    if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        drop(prepared);
+                        return;
+                    }
+                    prepared
+                }
+                Ok(Err(reason)) => {
+                    send_apps_host_error(&mut session, &reason).await;
+                    eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=launch_failed");
+                    return;
+                }
+                Err(_) => {
+                    send_apps_host_error(&mut session, "Seamless Apps setup failed").await;
+                    return;
+                }
+            };
+
+            let ack = crate::apps_cli::render_launch_ack_json(
+                &app_id,
+                &host_device_id,
+                &host_name,
+                &policy_label,
+                project_id.as_deref(),
+                session.input_enabled()
+                    && matches!(&prepared.pipeline,
+                    HostPipelineChoice::DirectEncoded(source)
+                    if source.info().kind == CaptureSourceKind::LinuxIsolatedKiosk
+                        || source.resize_trigger().is_some()),
+                Some((
+                    prepared.video_params.width,
+                    prepared.video_params.height,
+                    prepared.video_params.fps,
+                    prepared.active_codec,
+                )),
+            );
+            match session
+                .open_prefixed_uni_stream(StreamPreamble::AppsControl)
+                .await
+            {
+                Ok(mut send) => {
+                    if send.write_all(ack.as_bytes()).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                }
+                Err(_) => return,
+            }
+            eprintln!(
+                "QUICKMOTE_HOST_EVENT apps_served kind=launch app_id={} streaming=true",
+                sanitize_text(&app_id)
+            );
+
+            let (session_shutdown, revocation_watcher) =
+                if let (Some(cfg_dir), Some(peer_fp)) = (trust_store_dir, ctx.peer_fp) {
+                    let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
+                    let mut outer_shutdown = shutdown.clone();
+                    let watch_dir = cfg_dir.to_path_buf();
+                    let watch_app_id = app_id.clone();
+                    let watch_project_id = project_id.clone();
+                    let watch_matrix = matrix.clone();
+                    let peer_hex = peer_fp.to_hex_colon();
+                    let watcher = tokio::spawn(async move {
+                        let mut last_gen = crate::apps_cli::read_policy_generation(&watch_dir);
+                        let mut interval = tokio::time::interval(Duration::from_millis(20));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                () = wait_for_shutdown(&mut outer_shutdown) => {
+                                    let _ = sess_stop_tx.send(true);
+                                    break;
+                                }
+                                _ = interval.tick() => {
+                                    let current_gen =
+                                        crate::apps_cli::read_policy_generation(&watch_dir);
+                                    if current_gen != last_gen {
+                                        last_gen = current_gen;
+                                        if crate::apps_cli::authorize_live_apps_launch_on_host(
+                                            &watch_dir,
+                                            &peer_fp,
+                                            &watch_app_id,
+                                            watch_project_id.as_deref(),
+                                            &watch_matrix,
+                                        )
+                                        .is_err()
+                                        {
+                                            eprintln!(
+                                                "QUICKMOTE_HOST_EVENT revoked peer={}",
+                                                sanitize_text(&peer_hex)
+                                            );
+                                            let _ = sess_stop_tx.send(true);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    (Some(sess_stop_rx), Some(watcher))
+                } else {
+                    (shutdown.clone(), None)
+                };
+
+            let PreparedHostPipeline {
+                pipeline: active_pipeline,
+                injector: active_injector,
+                video_params: active_video_params,
+                active_codec: stream_codec,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+                warnings: active_warnings,
+                ..
+            } = prepared;
+
+            let run_params = HostStreamRunParams {
+                video: active_video_params,
+                max_frames: config.frames,
+                warnings: active_warnings,
+                quality_profile: config.quality_profile,
+                initial_bitrate_kbps: active_initial_bitrate_kbps,
+            };
+
+            let _ = match active_pipeline {
+                HostPipelineChoice::DirectEncoded(mut direct_source) => {
+                    if config.frames == 0 {
+                        let _ = direct_source.request_keyframe();
+                    }
+                    run_host_encoded_stream_with_input_codec(
+                        session,
+                        direct_source,
+                        run_params,
+                        active_injector,
+                        Some(stream_codec),
+                        session_shutdown,
+                    )
+                    .await
+                }
+                HostPipelineChoice::RawAndEncoder { source, encoder } => {
+                    run_host_stream_with_input_codec(
+                        session,
+                        source,
+                        encoder,
+                        run_params,
+                        active_injector,
+                        Some(stream_codec),
+                        session_shutdown,
+                    )
+                    .await
+                }
+            };
+
+            if let Some(watcher) = revocation_watcher {
+                watcher.abort();
+            }
+            eprintln!("QUICKMOTE_HOST_EVENT disconnected");
+        }
+        other => {
+            send_apps_host_error(
+                &mut session,
+                &format!("unsupported Seamless Apps request TLV tag 0x{other:04x}"),
+            )
+            .await;
+            eprintln!("QUICKMOTE_HOST_EVENT apps_served kind=unsupported");
+        }
+    }
+}
+
 /// Safe, non-destructive [`HostStateBackend`] for live host sessions that snapshots the active
 /// stream dimensions and guarantees open applications and user sign-in are always preserved.
 struct SafeLiveHostStateBackend {
@@ -4958,8 +6468,15 @@ impl SafeLiveHostStateBackend {
 
 impl HostStateBackend for SafeLiveHostStateBackend {
     fn capture_pre_session_state(&self) -> Result<PreSessionState, MvpError> {
+        let lock_state = crate::apps_cli::detect_live_host_lock_state();
+        let was_locked = matches!(
+            lock_state,
+            HostLockState::LockedDesktop
+                | HostLockState::NoSession
+                | HostLockState::PrebootUnavailable
+        );
         Ok(PreSessionState {
-            was_locked: false,
+            was_locked,
             display_layout: DisplayLayoutSnapshot {
                 displays: vec![DisplayMode {
                     display_id: "active-display".to_string(),
@@ -5079,7 +6596,7 @@ pub async fn run_client_cli(
     )
     .await?;
 
-    run_connected_client_session(session, config, None, "client", shutdown).await
+    run_connected_client_session(session, config, None, "client", None, shutdown).await
 }
 
 /// Runs an already-connected [`ClientVideoSession`] using the full native viewer presentation
@@ -5087,17 +6604,68 @@ pub async fn run_client_cli(
 /// [`ClientInputBridge`] forwarding (pointer datagrams, clicks, scroll, keyboard, and touchpad
 /// gestures). Shared by both `client` and `connect`.
 pub(crate) async fn run_connected_client_session(
+    session: ClientVideoSession,
+    config: &ClientCliConfig,
+    window_title: Option<&str>,
+    mode: &str,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
+    shutdown: Option<watch::Receiver<bool>>,
+) -> Result<M2SessionReport, M2Error> {
+    run_connected_client_session_with_video(
+        session,
+        config,
+        window_title,
+        mode,
+        None,
+        None,
+        None,
+        false,
+        clipboard,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs a connected client session with optional video dimension, FPS, and codec overrides
+/// (used by Seamless Apps launch streams where the host builds its encoder after `Welcome`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_connected_client_session_with_video(
     mut session: ClientVideoSession,
     config: &ClientCliConfig,
     window_title: Option<&str>,
     mode: &str,
+    override_dimensions: Option<VideoDimensions>,
+    override_fps: Option<u32>,
+    override_codec: Option<Codec>,
+    app_resize: bool,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
+    let app_resize = app_resize
+        && input_active
+        && session
+            .negotiated()
+            .active_features
+            .contains(FeatureFlags::APPS_SESSION);
 
-    let negotiated_codec = session.negotiated().codec;
+    let effective_codec = override_codec.unwrap_or(session.negotiated().codec);
+    let override_video_params = if override_dimensions.is_some() || override_fps.is_some() {
+        let mut vp = session.video_params().clone();
+        if let Some(dims) = override_dimensions {
+            vp.width = dims.width;
+            vp.height = dims.height;
+        }
+        if let Some(fps) = override_fps.filter(|&f| f > 0) {
+            vp.fps = fps;
+        }
+        Some(vp)
+    } else {
+        None
+    };
+
     let linux_gst_available = cfg!(target_os = "linux")
-        && crate::sink::is_linux_gst_decoder_available_for_codec(negotiated_codec);
+        && crate::sink::is_linux_gst_decoder_available_for_codec(effective_codec);
     if should_use_encoded_passthrough(
         config.render,
         config.decoder,
@@ -5111,7 +6679,7 @@ pub(crate) async fn run_connected_client_session(
         ) = match config.render {
             RenderSinkChoice::StdioPipe => {
                 let (pipe_sink, bridge) =
-                    spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+                    spawn_stdio_pipe_with_input(config, &mut session, input_active, app_resize)?;
                 (
                     Box::new(pipe_sink),
                     bridge,
@@ -5124,9 +6692,11 @@ pub(crate) async fn run_connected_client_session(
                     window_title,
                     &mut session,
                     input_active,
+                    app_resize,
+                    clipboard,
                 )?;
                 let hw_decoders =
-                    crate::sink::probe_linux_gst_hw_decoders_for_codec(negotiated_codec);
+                    crate::sink::probe_linux_gst_hw_decoders_for_codec(effective_codec);
                 let backend = select_linux_passthrough_decoder_backend(&hw_decoders);
                 (Box::new(linux_sink), bridge, backend)
             }
@@ -5136,12 +6706,17 @@ pub(crate) async fn run_connected_client_session(
                     window_title,
                     &mut session,
                     input_active,
+                    app_resize,
                 )?;
                 (Box::new(mac_sink), bridge, DecoderBackendKind::VideoToolbox)
             }
         };
-        let dimensions =
-            VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+        let dimensions = match override_dimensions {
+            Some(dims) => dims,
+            None => {
+                VideoDimensions::new(session.video_params().width, session.video_params().height)?
+            }
+        };
         return run_client_stream_inner(
             session,
             ClientDecodeStage::EncodedPassthrough {
@@ -5155,34 +6730,50 @@ pub(crate) async fn run_connected_client_session(
                 warnings: Vec::new(),
                 shutdown,
                 input_bridge,
+                override_codec: Some(effective_codec),
+                override_video_params,
             },
         )
         .await;
     }
 
-    let dims = VideoDimensions::new(session.video_params().width, session.video_params().height)?;
+    let dims = match override_dimensions {
+        Some(dims) => dims,
+        None => VideoDimensions::new(session.video_params().width, session.video_params().height)?,
+    };
     let decoder = build_decoder_with_format_and_codec(
         config.decoder,
         dims,
         PixelFormat::Bgra8,
-        session.negotiated().codec,
+        effective_codec,
     )?;
     let (sink, input_bridge): (Box<dyn FrameSink>, Option<ClientInputBridge>) = match config.render
     {
         RenderSinkChoice::Headless => (Box::new(HeadlessBenchSink::new()), None),
         RenderSinkChoice::MacOsWindow => {
-            let (mac_sink, bridge) =
-                spawn_macos_window_with_input(config, window_title, &mut session, input_active)?;
+            let (mac_sink, bridge) = spawn_macos_window_with_input(
+                config,
+                window_title,
+                &mut session,
+                input_active,
+                app_resize,
+            )?;
             (Box::new(mac_sink), bridge)
         }
         RenderSinkChoice::LinuxWindow => {
-            let (linux_sink, bridge) =
-                spawn_linux_window_with_input(config, window_title, &mut session, input_active)?;
+            let (linux_sink, bridge) = spawn_linux_window_with_input(
+                config,
+                window_title,
+                &mut session,
+                input_active,
+                app_resize,
+                clipboard,
+            )?;
             (Box::new(linux_sink), bridge)
         }
         RenderSinkChoice::StdioPipe => {
             let (pipe_sink, bridge) =
-                spawn_stdio_pipe_with_input(config, &mut session, input_active)?;
+                spawn_stdio_pipe_with_input(config, &mut session, input_active, app_resize)?;
             (Box::new(pipe_sink), bridge)
         }
     };
@@ -5197,6 +6788,8 @@ pub(crate) async fn run_connected_client_session(
             warnings: Vec::new(),
             shutdown,
             input_bridge,
+            override_codec: Some(effective_codec),
+            override_video_params,
         },
     )
     .await
@@ -6632,6 +8225,198 @@ mod tests {
     use super::*;
 
     #[test]
+    fn macos_window_candidate_ready_respects_cold_launch_and_off_space_windows() {
+        let make_win = |on_screen: bool, has_title: bool| MacOsAppWindowTarget {
+            window_id: 100,
+            owner_pid: 42,
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+            on_screen,
+            has_title,
+        };
+
+        // On-screen windows are accepted immediately on cold or warm launches.
+        assert!(macos_window_candidate_ready(
+            &make_win(true, true),
+            Duration::ZERO,
+            false
+        ));
+        assert!(macos_window_candidate_ready(
+            &make_win(true, false),
+            Duration::ZERO,
+            false
+        ));
+
+        // Existing titled off-Space windows (e.g. Desktop 2) are accepted with zero delay.
+        assert!(macos_window_candidate_ready(
+            &make_win(false, true),
+            Duration::ZERO,
+            true
+        ));
+
+        // Cold-launched titled off-screen windows wait briefly in case an on-screen window opens,
+        // then proceed so apps assigned to Desktop 2 still stream cleanly.
+        assert!(!macos_window_candidate_ready(
+            &make_win(false, true),
+            Duration::from_millis(200),
+            false
+        ));
+        assert!(macos_window_candidate_ready(
+            &make_win(false, true),
+            MACOS_APP_COLD_OFFSCREEN_TITLED_GRACE,
+            false
+        ));
+
+        // Untitled off-screen windows (such as AppKit's 500x500 phantom window) are deferred
+        // whether or not the app was already running, preventing instant attachment to phantom
+        // surfaces when an app is open with zero real windows.
+        assert!(!macos_window_candidate_ready(
+            &make_win(false, false),
+            Duration::from_millis(500),
+            false
+        ));
+        assert!(!macos_window_candidate_ready(
+            &make_win(false, false),
+            Duration::from_millis(500),
+            true
+        ));
+        assert!(macos_window_candidate_ready(
+            &make_win(false, false),
+            MACOS_APP_COLD_OFFSCREEN_UNTITLED_GRACE,
+            false
+        ));
+    }
+
+    #[test]
+    fn is_retryable_macos_app_window_error_filters_transient_from_fatal() {
+        assert!(is_retryable_macos_app_window_error(&M2Error::Capture(
+            CaptureError::HeadlessNoVirtualOutput("window 42 produced no video frames".into())
+        )));
+        assert!(is_retryable_macos_app_window_error(&M2Error::Capture(
+            CaptureError::BackendUnavailable(
+                "failed to start ScreenCaptureKit encoded stream: -3811".into()
+            )
+        )));
+        assert!(!is_retryable_macos_app_window_error(&M2Error::Capture(
+            CaptureError::PermissionDenied("Screen Recording permission denied".into())
+        )));
+        assert!(!is_retryable_macos_app_window_error(&M2Error::Capture(
+            CaptureError::SessionLocked("screen is locked".into())
+        )));
+        assert!(!is_retryable_macos_app_window_error(&M2Error::Capture(
+            CaptureError::BackendUnavailable("QuickmoteMacCapture binary not found".into())
+        )));
+    }
+
+    #[test]
+    fn app_resize_requests_fit_the_private_display_and_ignore_invalid_messages() {
+        use crate::apps_cli::{parse_resize_request, resize_request};
+        for (size, expected) in [
+            ((1991, 1245), Some((1990, 1244))),
+            ((3840, 2160), Some((2560, 1440))),
+            ((1200, 2400), Some((800, 1600))),
+            ((1, 1), Some((360, 180))),
+            ((0, 1080), None),
+        ] {
+            assert_eq!(
+                parse_resize_request(&resize_request(size.0, size.1)),
+                expected
+            );
+        }
+        let mut request = resize_request(1600, 720);
+        assert_eq!(request.value, [6, 64, 2, 208]);
+        request.value.pop();
+        assert_eq!(parse_resize_request(&request), None);
+        request = resize_request(1600, 720);
+        request.tag = crate::apps_cli::TLV_APPS_REQ_LAUNCH;
+        assert_eq!(parse_resize_request(&request), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_app_setup_does_not_fall_back_to_the_physical_desktop() {
+        use crate::cli::{parse_args, CliAction};
+        let CliAction::Host(config) = parse_args(
+            &[
+                "host",
+                "--serve",
+                "--bind",
+                "127.0.0.1:0",
+                "--allow-loopback",
+                "--source",
+                "auto",
+            ]
+            .map(String::from),
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let entry = quickmote_apps::catalog::AppEntry {
+            host_device_id: "test".into(),
+            app_id: "test-app".into(),
+            name: "Test".into(),
+            launch_command: String::new(),
+            icon_hash: String::new(),
+            hidden: false,
+            manual: false,
+            pinned: false,
+            allowed_profiles: vec![],
+            os_kind: quickmote_apps::contracts::HostOsFamily::LinuxWayland,
+            group: None,
+            sort_order: 0,
+        };
+        let result = prepare_app_stream(
+            config,
+            Some(entry),
+            None,
+            ClientStreamPreferences::default(),
+            None,
+        );
+        assert!(matches!(result, Err(reason) if reason.contains("desktop was not shared")));
+    }
+
+    #[test]
+    fn stale_motion_cannot_undo_a_click_or_an_input_release() {
+        let mut mailbox = HostInputMailbox::default();
+        let pointer = |ts| PointerPositionDatagram {
+            sequence: ts,
+            x_norm: 1,
+            y_norm: 2,
+            client_ts_us: ts,
+        };
+        let click = InputEvent {
+            sequence: 1,
+            client_ts_us: 100,
+            payload: InputEventPayload::MouseButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+                x_norm: 3,
+                y_norm: 4,
+            },
+        };
+        mailbox.push_pointer(pointer(90));
+        mailbox.push_event(click.clone());
+        mailbox.push_pointer(pointer(99));
+        assert!(mailbox.latest_pointer.is_none());
+        mailbox.push_pointer(pointer(110));
+        mailbox.push_event(InputEvent {
+            sequence: 2,
+            client_ts_us: 105,
+            ..click
+        });
+        assert_eq!(mailbox.latest_pointer, Some(pointer(110)));
+        mailbox.push_event(InputEvent {
+            sequence: 3,
+            client_ts_us: 111,
+            payload: InputEventPayload::ReleaseAll,
+        });
+        assert_eq!(mailbox.events.len(), 3);
+        assert!(mailbox.latest_pointer.is_none());
+    }
+
+    #[test]
     fn rolling_rate_window_tracks_live_fps_and_bitrate_over_sliding_window() {
         let t0 = Instant::now();
         let mut window = RollingRateWindow::new(t0, Duration::from_secs(2));
@@ -6882,6 +8667,229 @@ mod tests {
         assert_eq!(
             direct_encoder_backend_kind(DirectEncoderKind::VideoToolbox),
             EncoderBackendKind::VideoToolbox
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_resize_does_not_wait_for_another_input_event() {
+        use crate::input_pipe::{encode_viewer_input, ViewerInputMessage};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut reader = std::io::BufReader::new(StoppableFdReader::new(reader, stop.clone()));
+        let resize = ViewerInputMessage::AppResize {
+            width: 1920,
+            height: 800,
+            client_ts_us: 17,
+        };
+        writer
+            .write_all(&encode_viewer_input(&resize).unwrap())
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_next_viewer_input(&mut reader));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(1));
+        stop.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert_eq!(result.unwrap().unwrap(), Some(resize));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stoppable_fd_reader_unblocks_and_joins_when_pipe_remains_open() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader_end, _writer_end) = UnixStream::pair().expect("create unix stream pair");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mut reader = StoppableFdReader::new(reader_end, Arc::clone(&stop_flag));
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        stop_flag.store(true, Ordering::Release);
+        let res = handle.join().expect("reader thread must join cleanly");
+        assert_eq!(res.expect("EOF on stop"), 0);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "expected fast stop unblock, got {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_host_input_pipeline_exits_blocking_worker_when_aborted() {
+        struct SignalOnStopInjector {
+            released: Arc<AtomicBool>,
+            stopped_tx: Option<std::sync::mpsc::Sender<()>>,
+        }
+
+        impl InputInjector for SignalOnStopInjector {
+            fn backend_kind(&self) -> InputBackendKind {
+                InputBackendKind::Fake
+            }
+            fn move_pointer_absolute(
+                &mut self,
+                _x_norm: u16,
+                _y_norm: u16,
+            ) -> Result<(), InputError> {
+                Ok(())
+            }
+            fn mouse_button(
+                &mut self,
+                _button: MouseButton,
+                _state: ButtonState,
+                _x_norm: u16,
+                _y_norm: u16,
+            ) -> Result<(), InputError> {
+                Ok(())
+            }
+            fn scroll(&mut self, _dx_120: i32, _dy_120: i32) -> Result<(), InputError> {
+                Ok(())
+            }
+            fn key_event(
+                &mut self,
+                _evdev_code: u16,
+                _state: KeyState,
+                _modifiers: ModifierFlags,
+            ) -> Result<(), InputError> {
+                Ok(())
+            }
+            fn unicode_text(&mut self, _text: &str) -> Result<(), InputError> {
+                Ok(())
+            }
+            fn release_all(&mut self) -> Result<(), InputError> {
+                self.released.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stop(&mut self) {
+                if let Some(tx) = self.stopped_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let offer = default_negotiation_offer();
+        let video = VideoStreamParams {
+            width: 320,
+            height: 180,
+            fps: 30,
+            encoder_backend: EncoderBackendKind::Fake,
+            hardware_accelerated: false,
+        };
+        let server = QuicVideoServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            HostStreamConfig {
+                offer: offer.clone(),
+                video,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+            },
+        )
+        .expect("bind loopback server");
+        let addr = server.local_addr().expect("server local_addr");
+        let fp = server.fingerprint();
+
+        let connect_fut = ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 320,
+                preferred_height: 180,
+                preferred_fps: 30,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler: FrameReassemblerConfig::default(),
+            },
+        );
+        let (host_res, client_res) = tokio::join!(server.accept_session(), connect_fut);
+        let mut host = host_res.expect("accept loopback host session");
+        let client = client_res.expect("connect loopback client session");
+        let input_rx = host
+            .take_input_receiver()
+            .expect("host session must expose input receiver");
+
+        let released = Arc::new(AtomicBool::new(false));
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let injector = SignalOnStopInjector {
+            released: Arc::clone(&released),
+            stopped_tx: Some(stopped_tx),
+        };
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let handle = spawn_host_input_pipeline(
+            input_rx,
+            Box::new(injector),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            stop_rx,
+        );
+
+        // Give the blocking injector worker time to park inside `cvar.wait(...)`.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let start = Instant::now();
+        handle.abort();
+        let _ = handle.await;
+
+        // With `_stop_tx` and `client` still open, ONLY `CloseMailboxOnDrop` can wake
+        // `injector_worker` promptly so `release_all()` and `stop()` execute.
+        stopped_rx.recv_timeout(Duration::from_millis(500)).expect(
+            "aborting input pipeline must wake and stop blocking injector worker within 500ms",
+        );
+        assert!(released.load(Ordering::SeqCst));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "blocking worker shutdown took too long: {:?}",
+            start.elapsed()
+        );
+
+        client.close();
+        host.close();
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn shutdown_bg_apps_tasks_waits_for_graceful_cleanup_and_aborts_stragglers() {
+        let (tx, rx) = watch::channel(false);
+        let cleaned_up = Arc::new(AtomicBool::new(false));
+        let cleaned_flag = Arc::clone(&cleaned_up);
+
+        let mut graceful_rx = rx.clone();
+        let graceful_task = tokio::spawn(async move {
+            let mut opt = Some(graceful_rx);
+            wait_for_shutdown(&mut opt).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            cleaned_flag.store(true, Ordering::SeqCst);
+            graceful_rx = opt.expect("shutdown receiver preserved");
+            let _ = *graceful_rx.borrow();
+        });
+
+        let straggler_task = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+        });
+
+        let start = Instant::now();
+        shutdown_bg_apps_tasks_with_timeout(
+            &tx,
+            vec![graceful_task, straggler_task],
+            None,
+            Duration::from_millis(120),
+        )
+        .await;
+
+        assert!(
+            cleaned_up.load(Ordering::SeqCst),
+            "graceful task must finish cleanup before abort timeout"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown helper must remain bounded on stragglers: {:?}",
+            start.elapsed()
         );
     }
 }

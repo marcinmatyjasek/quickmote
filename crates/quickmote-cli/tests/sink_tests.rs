@@ -809,3 +809,295 @@ Total count: 6 plugins
     assert!(!is_linux_gst_decoder_available_for_codec(Codec::Av1));
     assert!(probe_linux_gst_hw_decoders_for_codec(Codec::Av1).is_empty());
 }
+
+#[test]
+fn pipe_viewer_sink_encodes_exact_qm2a_binary_layout_and_rejects_invalid_audio() {
+    use quickmote_cli::{
+        PIPE_AUDIO_CODEC_OPUS, PIPE_AUDIO_HEADER_BYTES, PIPE_MAGIC_AUDIO,
+        PIPE_MAX_AUDIO_PAYLOAD_BYTES,
+    };
+    use quickmote_protocol::AudioDatagram;
+
+    let mut sink = PipeViewerSink::new(Vec::<u8>::new());
+    let opus_payload = vec![0xFC, 0x10, 0x20, 0x30, 0x40, 0x50];
+    let dgram = AudioDatagram {
+        stream_id: 1,
+        window_id: 1,
+        sequence: 0x0102_0304_0506_0708,
+        sample_rate_hz: 48_000,
+        channels: 2,
+        payload: opus_payload.clone(),
+    };
+
+    sink.present_audio(&dgram).expect("present QM2A audio");
+    assert_eq!(sink.audio_written(), 1);
+    sink.finish().expect("finish QM2E");
+
+    let bytes = sink.into_inner();
+    assert_eq!(
+        bytes.len(),
+        PIPE_AUDIO_HEADER_BYTES + opus_payload.len() + 8
+    );
+
+    // Verify exact QM2A wire layout shared with macOS Swift and Linux Python viewers:
+    // bytes  0..4  : b"QM2A"
+    // bytes  4..8  : payload_len (u32 BE)
+    // bytes  8..16 : sequence (u64 BE)
+    // bytes 16..20 : sample_rate_hz (u32 BE)
+    // bytes 20..21 : channels (u8)
+    // bytes 21..22 : codec (u8, 1 = Opus)
+    // bytes 22..24 : reserved (u16 BE, 0)
+    // bytes 24..24+payload_len : raw Opus bytes
+    assert_eq!(&bytes[0..4], PIPE_MAGIC_AUDIO);
+    assert_eq!(
+        u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize,
+        opus_payload.len()
+    );
+    assert_eq!(
+        u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+        0x0102_0304_0506_0708
+    );
+    assert_eq!(
+        u32::from_be_bytes(bytes[16..20].try_into().unwrap()),
+        48_000
+    );
+    assert_eq!(bytes[20], 2);
+    assert_eq!(bytes[21], PIPE_AUDIO_CODEC_OPUS);
+    assert_eq!(u16::from_be_bytes(bytes[22..24].try_into().unwrap()), 0);
+    assert_eq!(&bytes[24..24 + opus_payload.len()], opus_payload.as_slice());
+    assert_eq!(
+        &bytes[24 + opus_payload.len()..28 + opus_payload.len()],
+        b"QM2E"
+    );
+
+    // Validation rejections
+    let mut bad_sink = PipeViewerSink::new(Vec::<u8>::new());
+    assert!(matches!(
+        bad_sink.present_audio(&AudioDatagram {
+            payload: vec![],
+            ..dgram.clone()
+        }),
+        Err(M2Error::Sink(_))
+    ));
+    assert!(matches!(
+        bad_sink.present_audio(&AudioDatagram {
+            sample_rate_hz: 0,
+            ..dgram.clone()
+        }),
+        Err(M2Error::Sink(_))
+    ));
+    assert!(matches!(
+        bad_sink.present_audio(&AudioDatagram {
+            channels: 0,
+            ..dgram.clone()
+        }),
+        Err(M2Error::Sink(_))
+    ));
+    assert!(matches!(
+        bad_sink.present_audio(&AudioDatagram {
+            payload: vec![0xAA; PIPE_MAX_AUDIO_PAYLOAD_BYTES as usize + 1],
+            ..dgram.clone()
+        }),
+        Err(M2Error::Sink(_))
+    ));
+
+    // HeadlessBenchSink ignores audio via default no-op implementation.
+    let mut headless = HeadlessBenchSink::new();
+    headless
+        .present_audio(&dgram)
+        .expect("headless present_audio no-op");
+}
+
+#[tokio::test]
+async fn end_to_end_qmea_host_to_client_qm2a_loopback_streams_audio_independently() {
+    use std::io::{self, Cursor, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+
+    use quickmote_capture::{
+        encode_qmea_packet, encode_qmeh_frame, CapturePixelFormat, CaptureSourceInfo,
+        CaptureSourceKind, DirectEncoderKind, DirectVideoCodec, X11EncodedCaptureSource,
+        ENCODED_AUDIO_CODEC_OPUS,
+    };
+    use quickmote_cli::{
+        negotiation_offer_for_apps, run_client_passthrough_stream,
+        run_host_encoded_stream_with_input, HostStreamRunParams, PIPE_AUDIO_CODEC_OPUS,
+        PIPE_MAGIC_AUDIO, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_H264, PIPE_MAGIC_TELEMETRY,
+    };
+    use quickmote_input::NoopInputInjector;
+    use quickmote_media::{DecoderBackendKind, EncoderBackendKind, QualityProfile};
+    use quickmote_protocol::FrameReassemblerConfig;
+    use quickmote_transport::{
+        ClientConnectConfig, ClientVideoSession, HostStreamConfig, NetworkPolicy, QuicVideoServer,
+        TrustPolicy, VideoStreamParams,
+    };
+
+    #[derive(Clone, Default)]
+    struct SharedSinkBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedSinkBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let opus_0 = vec![0xFC, 0x01, 0x02, 0x03, 0x04];
+    let opus_1 = vec![0xFC, 0x05, 0x06, 0x07, 0x08, 0x09];
+    let h264_kf = vec![
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e, // SPS
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80, // PPS
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR
+    ];
+
+    let mut bridge_bytes = Vec::new();
+    bridge_bytes.extend_from_slice(
+        &encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, &opus_0).unwrap(),
+    );
+    bridge_bytes.extend_from_slice(&encode_qmeh_frame(true, 100, 200, &h264_kf).unwrap());
+    bridge_bytes.extend_from_slice(
+        &encode_qmea_packet(48_000, 2, ENCODED_AUDIO_CODEC_OPUS, &opus_1).unwrap(),
+    );
+    bridge_bytes
+        .extend_from_slice(&encode_qmeh_frame(false, 100, 200, &[0, 0, 0, 1, 0x41, 0x9a]).unwrap());
+
+    let source_info = CaptureSourceInfo {
+        kind: CaptureSourceKind::LinuxIsolatedKiosk,
+        width: 1280,
+        height: 720,
+        fps: 60,
+        pixel_format: CapturePixelFormat::Nv12,
+        display_id: "isolated-kiosk::97:x264-h264 (1280x720)".to_string(),
+        used_restore_token: false,
+        display_picker_shown: false,
+    };
+    let source = X11EncodedCaptureSource::from_reader(
+        source_info,
+        DirectEncoderKind::X264,
+        DirectVideoCodec::H264,
+        8_000,
+        Box::new(Cursor::new(bridge_bytes)),
+        None,
+    );
+
+    let offer = negotiation_offer_for_apps(false, false, Codec::H264);
+    let video = VideoStreamParams {
+        width: 1280,
+        height: 720,
+        fps: 60,
+        encoder_backend: EncoderBackendKind::SoftwareX264,
+        hardware_accelerated: false,
+    };
+    let server = QuicVideoServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: video.clone(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind loopback server");
+    let addr = server.local_addr().unwrap();
+    let fp = server.fingerprint();
+
+    let (host_session, client_session) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 1280,
+                preferred_height: 720,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler: FrameReassemblerConfig::default(),
+            }
+        )
+    )
+    .expect("connect host and client");
+
+    let shared_buf = SharedSinkBuf::default();
+    let sink = PipeViewerSink::new(shared_buf.clone());
+
+    let (_host_rep, _client_rep) = tokio::try_join!(
+        run_host_encoded_stream_with_input(
+            host_session,
+            Box::new(source),
+            HostStreamRunParams {
+                video,
+                max_frames: 2,
+                warnings: Vec::new(),
+                quality_profile: QualityProfile::Auto,
+                initial_bitrate_kbps: Some(8_000),
+            },
+            Box::new(NoopInputInjector::new()),
+            None,
+        ),
+        run_client_passthrough_stream(
+            client_session,
+            Box::new(sink),
+            DecoderBackendKind::VideoToolbox,
+            "apps-launch",
+            0,
+            Vec::new(),
+            None,
+        )
+    )
+    .expect("run host and client streams");
+    server.close();
+
+    // Parse the combined QM2H / QM2A / QM2M / QM2E pipe stream to confirm zero framing corruption
+    // and that our Opus packets arrived intact as QM2A frames.
+    let bytes = shared_buf.0.lock().unwrap().clone();
+    let mut off = 0usize;
+    let mut qm2h_count = 0usize;
+    let mut qm2a_payloads: Vec<Vec<u8>> = Vec::new();
+    let mut saw_eos = false;
+    while off < bytes.len() {
+        let magic = &bytes[off..off + 4];
+        let len = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        off += 8;
+        if magic == PIPE_MAGIC_AUDIO {
+            let _seq = u64::from_be_bytes(bytes[off..off + 8].try_into().unwrap());
+            let rate = u32::from_be_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+            let channels = bytes[off + 12];
+            let codec = bytes[off + 13];
+            let reserved = u16::from_be_bytes(bytes[off + 14..off + 16].try_into().unwrap());
+            assert_eq!(rate, 48_000);
+            assert_eq!(channels, 2);
+            assert_eq!(codec, PIPE_AUDIO_CODEC_OPUS);
+            assert_eq!(reserved, 0);
+            qm2a_payloads.push(bytes[off + 16..off + 16 + len].to_vec());
+            off += 16 + len;
+        } else if magic == PIPE_MAGIC_H264 {
+            qm2h_count += 1;
+            off += len;
+        } else if magic == PIPE_MAGIC_TELEMETRY {
+            off += len;
+        } else if magic == PIPE_MAGIC_END_OF_STREAM {
+            assert_eq!(len, 0);
+            saw_eos = true;
+        } else {
+            panic!("unexpected pipe magic: {magic:?}");
+        }
+    }
+    assert_eq!(off, bytes.len());
+    assert_eq!(qm2h_count, 2);
+    assert!(saw_eos);
+    assert_eq!(qm2a_payloads, vec![opus_0, opus_1]);
+}
+
+#[test]
+fn preferred_linux_gsk_renderer_defaults_to_gl_on_nvidia_without_overriding_user() {
+    use quickmote_cli::preferred_linux_gsk_renderer;
+
+    assert_eq!(preferred_linux_gsk_renderer(None, true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(Some(""), true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(Some("   "), true), Some("gl"));
+    assert_eq!(preferred_linux_gsk_renderer(None, false), None);
+    assert_eq!(preferred_linux_gsk_renderer(Some("vulkan"), true), None);
+    assert_eq!(preferred_linux_gsk_renderer(Some("ngl"), false), None);
+}

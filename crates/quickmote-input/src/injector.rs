@@ -18,6 +18,8 @@ pub enum InputBackendKind {
     XdgRemoteDesktopPortal,
     /// Native macOS CoreGraphics (`CGEvent`) host input backend.
     MacOsCgEvent,
+    /// Direct Linux X11 XTest (`libX11` + `libXtst`) host input backend for isolated X11 displays.
+    X11XTest,
     /// Deterministic in-memory recording injector used for benchmarks and automated tests.
     Fake,
     /// Disabled no-op injector (`--input none`).
@@ -32,6 +34,7 @@ impl InputBackendKind {
             Self::MutterRemoteDesktop => "mutter-remote-desktop",
             Self::XdgRemoteDesktopPortal => "xdg-remote-desktop-portal",
             Self::MacOsCgEvent => "macos-cgevent",
+            Self::X11XTest => "x11-xtest",
             Self::Fake => "fake",
             Self::Disabled => "disabled",
         }
