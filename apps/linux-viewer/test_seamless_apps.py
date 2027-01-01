@@ -810,6 +810,15 @@ class TestReconnectOverlayGameModeAndPresentation(unittest.TestCase):
             {"kind": "app_resize", "width": 1440, "height": 900, "client_ts_us": 123456},
         )
 
+        close_pkt = viewer_core.InputPipeEncoder.encode_app_close(789012)
+        self.assertTrue(close_pkt.startswith(b"QM3I"))
+        close_len = int.from_bytes(close_pkt[4:8], "big")
+        parsed_close = json.loads(close_pkt[8 : 8 + close_len].decode("utf-8"))
+        self.assertEqual(
+            parsed_close,
+            {"kind": "app_close", "client_ts_us": 789012},
+        )
+
         en = viewer_core.Localization.for_language("en")
         pl = viewer_core.Localization.for_language("pl")
         for attr in (

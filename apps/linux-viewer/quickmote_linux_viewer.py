@@ -1674,6 +1674,8 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
             self._drain_lock = threading.Lock()
             self._reader_started = False
             self._reader_thread: Optional[threading.Thread] = None
+            self._explicit_detach = False
+            self._stream_ended = False
             self._clipboard: Optional[ViewerClipboard] = None
 
         def run(self) -> int:
@@ -2411,12 +2413,14 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                 if config.app_window:
                     self._enter_dimmed_reconnect(reason=f"{loc.stream_error}: {error}")
                     return False
+                self._stream_ended = True
                 self._app.quit()
                 return False
 
             if ended:
                 # Clean QM2E / stdin EOF closes the pipe permanently; exit cleanly so
                 # LinuxWindowSink::finish() never deadlocks waiting for the viewer process.
+                self._stream_ended = True
                 self._app.quit()
                 return False
 
@@ -3137,6 +3141,14 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                 self._evdev_touchpad.stop()
                 self._evdev_touchpad = None
             self._emit_release_all()
+            if (
+                config.app_window
+                and not self._explicit_detach
+                and not self._stream_ended
+                and input_writer is not None
+            ):
+                input_writer.write_packet(InputPipeEncoder.encode_app_close(monotonic_us()))
+                input_writer.flush(timeout=0.5)
             return False
 
         def _toggle_view_mode(self) -> None:
@@ -3218,6 +3230,7 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                 self._refresh_hud()
 
         def _disconnect(self) -> None:
+            self._explicit_detach = True
             self._audio_player.stop()
             self._emit_release_all()
             self._app.quit()

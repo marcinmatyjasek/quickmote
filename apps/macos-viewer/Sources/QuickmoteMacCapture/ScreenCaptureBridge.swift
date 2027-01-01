@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreMedia
@@ -2272,5 +2273,112 @@ func runFindWindowJson(query: String, excludedWindowIds: Set<UInt32> = []) async
     } else {
         writeStdoutLine("{\"found\":false}")
     }
+    return 0
+}
+
+func runCheckAppJson(query: String) -> Int32 {
+    let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let queryBase = normalizedQuery.hasSuffix(".app")
+        ? String(normalizedQuery.dropLast(4))
+        : normalizedQuery
+    guard !queryBase.isEmpty else {
+        writeStdoutLine("{\"pids\":[],\"running\":false,\"window_count\":0}")
+        return 0
+    }
+
+    let ownBundle = Bundle.main.bundleIdentifier
+    let matchingApps = NSWorkspace.shared.runningApplications.filter { app in
+        guard !app.isTerminated, app.processIdentifier > 0 else { return false }
+        let bundle = (app.bundleIdentifier ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let name = (app.localizedName ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !bundle.isEmpty,
+           MacOsHostCapabilities.shouldExcludeWindow(
+               bundleIdentifier: bundle,
+               ownBundleIdentifier: ownBundle
+           )
+        {
+            return false
+        }
+        return (!bundle.isEmpty && bundle == normalizedQuery) || (!name.isEmpty && name == queryBase)
+    }
+
+    let matchingPids = Set(matchingApps.map(\.processIdentifier))
+    var eligibleWindowCount = 0
+    if !matchingPids.isEmpty,
+       let cgList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]]
+    {
+        for info in cgList {
+            let pid = (info[kCGWindowOwnerPID as String] as? Int32)
+                ?? (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+                ?? 0
+            guard matchingPids.contains(pid) else { continue }
+            let layer = (info[kCGWindowLayer as String] as? Int)
+                ?? (info[kCGWindowLayer as String] as? NSNumber)?.intValue
+                ?? -1
+            guard layer == 0 else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? Double)
+                ?? (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue
+                ?? 1.0
+            guard alpha.isFinite, alpha > 0.0 else { continue }
+            let sharingState = (info[kCGWindowSharingState as String] as? Int)
+                ?? (info[kCGWindowSharingState as String] as? NSNumber)?.intValue
+                ?? 1
+            guard sharingState != 0 else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= AppWindowSelection.minimumWidth,
+                  bounds.height >= AppWindowSelection.minimumHeight
+            else {
+                continue
+            }
+            let isOnScreen = (info[kCGWindowIsOnscreen as String] as? Bool)
+                ?? ((info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false)
+            let title = (info[kCGWindowName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if isOnScreen || !title.isEmpty {
+                eligibleWindowCount += 1
+            }
+        }
+    }
+
+    let payload: [String: Any] = [
+        "running": !matchingPids.isEmpty,
+        "pids": matchingPids.sorted(),
+        "window_count": eligibleWindowCount,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+       let text = String(data: data, encoding: .utf8)
+    {
+        writeStdoutLine(text)
+    } else {
+        writeStdoutLine("{\"pids\":[],\"running\":false,\"window_count\":0}")
+    }
+    return 0
+}
+
+func runTerminateAppPidJson(pid: Int32) -> Int32 {
+    guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+          let app = NSRunningApplication(processIdentifier: pid),
+          !app.isTerminated
+    else {
+        writeStdoutLine("{\"terminated\":false}")
+        return 0
+    }
+    let bundle = (app.bundleIdentifier ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+    if bundle == "com.apple.finder"
+        || bundle.hasPrefix("io.quickmote.")
+        || bundle.hasPrefix("dev.quickmote.")
+    {
+        writeStdoutLine("{\"terminated\":false}")
+        return 0
+    }
+    let accepted = app.terminate()
+    writeStdoutLine(accepted ? "{\"terminated\":true}" : "{\"terminated\":false}")
     return 0
 }

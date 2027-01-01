@@ -443,4 +443,12 @@ final class InputPipeProtocolTests: XCTestCase {
             XCTAssertEqual(error as? InputPipeProtocolError, .duplicateTouchpadSlot(slot: 1))
         }
     }
+
+    func testAppCloseRoundTrip() throws {
+        let encoded = try InputPipeEncoder.encode(.appClose(clientTsUs: 987_654))
+        var decoder = InputPipeDecoder()
+        let decoded = try decoder.append(encoded)
+        XCTAssertEqual(decoded, [.appClose(clientTsUs: 987_654)])
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+    }
 }

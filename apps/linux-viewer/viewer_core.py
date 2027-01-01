@@ -739,6 +739,17 @@ class InputPipeEncoder:
         )
 
     @staticmethod
+    def encode_app_close(client_ts_us: int) -> bytes:
+        """Encodes a ``QM3I`` ``app_close`` explicit Seamless App close packet."""
+        ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
+        return _frame_qm3i_json(
+            {
+                "kind": "app_close",
+                "client_ts_us": ts,
+            }
+        )
+
+    @staticmethod
     def encode_release_all(client_ts_us: int) -> bytes:
         """Encodes a ``QM3I`` ``release_all`` focus-loss safety release packet."""
         ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)

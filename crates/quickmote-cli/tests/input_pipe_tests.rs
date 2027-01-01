@@ -64,6 +64,9 @@ fn qm3p_and_qm3i_messages_round_trip_byte_for_byte() {
             height: 768,
             client_ts_us: 7_000,
         },
+        ViewerInputMessage::AppClose {
+            client_ts_us: 8_000,
+        },
     ];
 
     let mut wire = Vec::new();

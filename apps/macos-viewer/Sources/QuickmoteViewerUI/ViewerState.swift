@@ -339,6 +339,11 @@ final class ViewerState: ObservableObject {
         writer.enqueueDiscrete(.appResize(width: width, height: height, clientTsUs: Self.monotonicTimestampUs()))
     }
 
+    func emitAppClose() {
+        guard isAppWindow, inputEnabled, let writer = inputWriter else { return }
+        writer.enqueueDiscrete(.appClose(clientTsUs: Self.monotonicTimestampUs()))
+    }
+
     func emitReleaseAll() {
         guard inputEnabled, let writer = inputWriter else { return }
         let ts = Self.monotonicTimestampUs()

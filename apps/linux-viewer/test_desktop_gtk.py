@@ -866,3 +866,49 @@ exec sleep 30
                 )
                 self.assertNotIn("_enter_buffered_busy", stderr)
                 self.assertIn(b"QM3I", stdout)
+                if app_window:
+                    self.assertIn(b'"kind":"app_close"', stdout)
+                else:
+                    self.assertNotIn(b'"kind":"app_close"', stdout)
+
+        # Explicit Disconnect in seamless mode detaches without emitting app_close.
+        detach_script = (
+            "import sys\n"
+            f"sys.path.insert(0, {viewer_dir!r})\n"
+            "import quickmote_linux_viewer as v\n"
+            "from gi.repository import GLib\n"
+            "stream = v.EarlyPipeReader(sys.stdin.fileno())\n"
+            "try:\n"
+            "    cfg = v.ViewerConfig(lang='pl', app_window=True, app_resize=True, enable_input=True)\n"
+            "    app = v._create_gtk_viewer(cfg, stream)\n"
+            "    def detach_when_ready():\n"
+            "        if app._window is None:\n"
+            "            return True\n"
+            "        app._disconnect()\n"
+            "        return False\n"
+            "    GLib.timeout_add(60, detach_when_ready)\n"
+            "    rc = app.run()\n"
+            "finally:\n"
+            "    stream.close()\n"
+            "raise SystemExit(rc)\n"
+        )
+        env = dict(os.environ)
+        env["QUICKMOTE_CAPTURE_GESTURES"] = "0"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", detach_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            proc.wait(timeout=10.0)
+            stdout = proc.stdout.read()
+            stderr = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        self.assertEqual(proc.returncode, 0, f"detach exited {proc.returncode}: {stderr}")
+        self.assertIn(b'"kind":"release_all"', stdout)
+        self.assertNotIn(b'"kind":"app_close"', stdout)

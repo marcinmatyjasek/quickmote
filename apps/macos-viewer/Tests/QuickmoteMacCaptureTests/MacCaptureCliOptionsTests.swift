@@ -185,4 +185,23 @@ final class MacCaptureCliOptionsTests: XCTestCase {
             XCTAssertEqual(error as? MacCaptureCliParseError, .unknownOption("--fit-height-ultrawide=true"))
         }
     }
+
+    func testParsesCheckAppAndTerminateAppPidFlags() throws {
+        let check = try MacCaptureCliOptions.parse(["--check-app", "net.ankiweb.anki"])
+        XCTAssertEqual(check.checkApp, "net.ankiweb.anki")
+        XCTAssertNil(check.terminateAppPid)
+
+        let term = try MacCaptureCliOptions.parse(["--terminate-app-pid", "4242"])
+        XCTAssertEqual(term.terminateAppPid, 4242)
+        XCTAssertNil(term.checkApp)
+
+        for invalid in ["0", "-5", "abc"] {
+            XCTAssertThrowsError(try MacCaptureCliOptions.parse(["--terminate-app-pid", invalid])) { error in
+                XCTAssertEqual(
+                    error as? MacCaptureCliParseError,
+                    .invalidValue(option: "--terminate-app-pid", value: invalid)
+                )
+            }
+        }
+    }
 }
