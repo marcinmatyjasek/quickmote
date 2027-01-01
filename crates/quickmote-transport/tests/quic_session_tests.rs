@@ -2671,3 +2671,82 @@ async fn initial_sync_retry_recovers_when_first_frame_is_completely_lost() {
     host.close();
     server.close();
 }
+
+#[tokio::test]
+async fn consumer_retry_survives_deltas_and_a_static_desktop_until_idr_enqueued() {
+    let features = FeatureFlags::VIDEO_HEVC.union(FeatureFlags::KEYFRAME_REQUEST);
+    let mut offer = default_offer(ProtocolVersion::CURRENT, ProtocolVersion::CURRENT, features);
+    offer.codecs = vec![Codec::Hevc];
+
+    let server = QuicVideoServer::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        HostStreamConfig {
+            offer: offer.clone(),
+            video: default_video_params(),
+            network_policy: NetworkPolicy::TailscaleOrLoopback,
+        },
+    )
+    .expect("bind server");
+    let (mut host, mut client) = tokio::try_join!(
+        server.accept_session(),
+        ClientVideoSession::connect(
+            server.local_addr().expect("local addr"),
+            ClientConnectConfig {
+                offer,
+                preferred_width: 1280,
+                preferred_height: 720,
+                preferred_fps: 60,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(server.fingerprint()),
+                reassembler: FrameReassemblerConfig::low_latency(),
+            }
+        )
+    )
+    .expect("connect");
+
+    host.send_video_packet_paced(&sample_hevc_packet(0, 1000))
+        .await
+        .unwrap();
+    client.recv_next_frame().await.unwrap();
+    client.request_consumer_keyframe(Some(0)).await.unwrap();
+    let expected = HostControlEvent::KeyframeRequested {
+        reason: KeyframeRequestReason::ClientBackpressure,
+        last_good_sequence: Some(0),
+    };
+    assert_eq!(host.handle_control_once().await.unwrap(), expected);
+    // Ignore the immediate request. Receiving another frame must not disarm the retry.
+    host.send_video_packet_paced(&sample_hevc_packet(1, 1000))
+        .await
+        .unwrap();
+    client.recv_next_frame().await.unwrap();
+    assert!(client.awaiting_consumer_keyframe());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let respond = async {
+            assert_eq!(host.handle_control_once().await.unwrap(), expected);
+            let mut idr = sample_hevc_packet(0, 1000);
+            idr.sequence = 2;
+            host.send_video_packet_paced(&idr).await.unwrap();
+        };
+        let ((), event) = tokio::join!(respond, client.recv_next_frame());
+        let ClientRecvEvent::Frame {
+            frame,
+            keyframe_requested,
+            ..
+        } = event.unwrap()
+        else {
+            panic!("expected replacement keyframe");
+        };
+        assert!(keyframe_requested && frame.is_keyframe);
+    })
+    .await
+    .unwrap();
+    assert!(client.awaiting_consumer_keyframe());
+    client.consumer_keyframe_queued();
+    assert!(!client.awaiting_consumer_keyframe());
+    let idle = Duration::from_millis(400);
+    let (control, video) = tokio::join!(
+        tokio::time::timeout(idle, host.handle_control_once()),
+        tokio::time::timeout(idle, client.recv_next_frame())
+    );
+    assert!(control.is_err() && video.is_err());
+}

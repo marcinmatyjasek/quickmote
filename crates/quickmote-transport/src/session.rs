@@ -1825,6 +1825,8 @@ pub struct ClientVideoSession {
     nack_requests_sent: u64,
     audio_tx: Option<tokio::sync::mpsc::Sender<AudioDatagram>>,
     initial_sync_retry_interval: Option<Duration>,
+    // Absolute deadline survives each received delta while the consumer lacks an IDR.
+    consumer_retry: Option<(tokio::time::Instant, Option<u64>)>,
 }
 
 impl fmt::Debug for ClientVideoSession {
@@ -1968,6 +1970,7 @@ impl ClientVideoSession {
                 nack_requests_sent: 0,
                 audio_tx: None,
                 initial_sync_retry_interval: None,
+                consumer_retry: None,
             }),
             ControlMessage::VersionMismatch {
                 client_needs_update,
@@ -2353,6 +2356,49 @@ impl ClientVideoSession {
             .map_err(map_connection_error)
     }
 
+    /// Requests a new decode chain after a render queue timeout. A throttled or
+    /// lost request must not leave the consumer waiting for a full periodic GOP.
+    ///
+    /// # Errors
+    ///
+    /// Returns the control stream error if the request cannot be sent.
+    pub async fn request_consumer_keyframe(
+        &mut self,
+        last_good_sequence: Option<u64>,
+    ) -> Result<(), TransportError> {
+        self.consumer_retry = Some((
+            tokio::time::Instant::now() + Duration::from_millis(300),
+            last_good_sequence,
+        ));
+        // Finite streams can already be draining queued frames after SessionEnd.
+        // Leave end/error reporting to the receive loop if QUIC closed concurrently.
+        if self.pending_end_reason.is_some() {
+            return Ok(());
+        }
+        match self
+            .send_keyframe_request(
+                KeyframeRequestReason::ClientBackpressure,
+                last_good_sequence,
+            )
+            .await
+        {
+            Err(TransportError::ControlStream(_)) if self.connection.close_reason().is_some() => {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// True until the consumer has successfully queued a replacement keyframe.
+    pub fn awaiting_consumer_keyframe(&self) -> bool {
+        self.consumer_retry.is_some()
+    }
+
+    /// Stops retries only after enqueue, since recovery frames can also be dropped.
+    pub fn consumer_keyframe_queued(&mut self) {
+        self.consumer_retry = None;
+    }
+
     /// Sends an out-of-band [`ControlMessage::KeyframeRequest`] to the host over `SessionControl`.
     ///
     /// # Errors
@@ -2506,10 +2552,14 @@ impl ClientVideoSession {
         let initial_sync_interval = self.initial_sync_retry_interval.filter(|_| {
             self.reassembler.last_delivered_sequence().is_none() && self.ready_frames.is_empty()
         });
-        let initial_sync_timer =
-            tokio::time::sleep(initial_sync_interval.unwrap_or_else(|| Duration::from_secs(3600)));
-        tokio::pin!(initial_sync_timer);
-        let mut initial_sync_armed = initial_sync_interval.is_some();
+        // Retry inside the receive loop so a static desktop can recover without
+        // cancelling a partial control read or waiting for the next video packet.
+        let sync_timer = match self.consumer_retry {
+            Some((deadline, _)) => tokio::time::sleep_until(deadline),
+            None => tokio::time::sleep(initial_sync_interval.unwrap_or(Duration::from_secs(3600))),
+        };
+        tokio::pin!(sync_timer);
+        let mut sync_armed = initial_sync_interval.is_some() || self.awaiting_consumer_keyframe();
 
         loop {
             let now_us = self.elapsed_us();
@@ -2615,7 +2665,7 @@ impl ClientVideoSession {
                                 .await?;
                                 if let Some(interval) = initial_sync_interval {
                                     let next_delay = interval.max(Duration::from_millis(500));
-                                    initial_sync_timer
+                                    sync_timer
                                         .as_mut()
                                         .reset(tokio::time::Instant::now() + next_delay);
                                 }
@@ -2807,18 +2857,24 @@ impl ClientVideoSession {
                         .await?;
                         if let Some(interval) = initial_sync_interval {
                             let next_delay = interval.max(Duration::from_millis(500));
-                            initial_sync_timer
+                            sync_timer
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + next_delay);
                         }
                     }
                 }
 
-                () = &mut initial_sync_timer, if initial_sync_armed => {
-                    if self.reassembler.last_delivered_sequence().is_some()
+                () = &mut sync_timer, if sync_armed => {
+                    if let Some((_, last_good)) = self.consumer_retry {
+                        self.request_consumer_keyframe(last_good).await?;
+                        keyframe_requested = true;
+                        if let Some((deadline, _)) = self.consumer_retry {
+                            sync_timer.as_mut().reset(deadline);
+                        }
+                    } else if self.reassembler.last_delivered_sequence().is_some()
                         || !self.ready_frames.is_empty()
                     {
-                        initial_sync_armed = false;
+                        sync_armed = false;
                     } else if let Some(interval) = initial_sync_interval {
                         keyframe_requested = true;
                         self.send_keyframe_request(
@@ -2827,11 +2883,11 @@ impl ClientVideoSession {
                         )
                         .await?;
                         let next_delay = interval.max(Duration::from_millis(500));
-                        initial_sync_timer
+                        sync_timer
                             .as_mut()
                             .reset(tokio::time::Instant::now() + next_delay);
                     } else {
-                        initial_sync_armed = false;
+                        sync_armed = false;
                     }
                 }
             }

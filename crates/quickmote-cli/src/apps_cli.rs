@@ -1632,6 +1632,7 @@ async fn run_remote_apps_launch(
         ack_fps,
         ack_codec,
         app_resize,
+        None,
         shutdown,
     )
     .await?;

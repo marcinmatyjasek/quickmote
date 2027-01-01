@@ -1192,6 +1192,7 @@ impl LinuxWindowSink {
             hide_local_cursor,
             false,
             false,
+            None,
         )
     }
 
@@ -1205,9 +1206,14 @@ impl LinuxWindowSink {
         hide_local_cursor: bool,
         app_window: bool,
         app_resize: bool,
+        clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
     ) -> Result<Self, M2Error> {
         let script = resolve_linux_viewer_script(viewer_bin)?;
         let mut cmd = Command::new("python3");
+        cmd.env_remove("QUICKMOTE_CLIPBOARD_FD");
+        if let Some(bridge) = clipboard {
+            bridge.attach(&mut cmd);
+        }
         cmd.arg(&script).args(["--lang", lang]);
         if app_window {
             cmd.arg("--app-window");

@@ -12,6 +12,7 @@ pub mod m5_verify;
 pub mod m6_mvp;
 pub mod runner;
 pub mod sink;
+mod viewer_clipboard;
 
 pub use apps_cli::{
     bump_policy_generation, capability_matrix_for_macos_version, detect_host_capability_matrix,

@@ -1365,19 +1365,30 @@ pub async fn run_connect_cli(
             registered_session = true;
         }
 
-        let clipboard_task = if session.clipboard_enabled() {
+        let (viewer_clipboard, clipboard_task) = if session.clipboard_enabled() {
             match session.open_clipboard_channel().await {
                 Ok(channel) => {
-                    let client_origin_id =
+                    let origin_id =
                         u64::from(std::process::id()).wrapping_mul(0x9E37_79B9) ^ 0x434C_4E54;
-                    Some(tokio::spawn(async move {
-                        run_clipboard_sync_loop(channel, client_origin_id).await;
-                    }))
+                    match config.render {
+                        #[cfg(target_os = "linux")]
+                        crate::cli::RenderSinkChoice::LinuxWindow => {
+                            // A Wayland helper can take focus on every poll. Never fall
+                            // back to polling if the private viewer pipe is unavailable.
+                            crate::viewer_clipboard::ViewerClipboard::start(channel, origin_id)
+                                .map(|(bridge, task)| (Some(bridge), Some(task)))
+                                .unwrap_or_default()
+                        }
+                        _ => (
+                            None,
+                            Some(tokio::spawn(run_clipboard_sync_loop(channel, origin_id))),
+                        ),
+                    }
                 }
-                Err(_) => None,
+                Err(_) => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
 
         let client_cli_cfg = ClientCliConfig {
@@ -1401,6 +1412,7 @@ pub async fn run_connect_cli(
             &client_cli_cfg,
             Some(&resolved.display_name),
             "connect",
+            viewer_clipboard,
             shutdown.clone(),
         )
         .await;

@@ -20,6 +20,8 @@ import importlib
 import json
 import os
 from pathlib import Path
+import queue
+import select
 import sys
 import threading
 import time
@@ -36,6 +38,7 @@ from evdev_touchpad import (  # noqa: E402
     TouchpadCaptureStatus,
     get_shared_touchpad_broker,
 )
+from viewer_clipboard import ViewerClipboard  # noqa: E402
 from viewer_core import (  # noqa: E402
     AudioPacket,
     DecodedNv12Frame,
@@ -1466,7 +1469,68 @@ def create_blank_cursor(gdk_module: Any, glib_module: Any) -> Any:
     return fallback
 
 
-def _create_gtk_viewer(config: ViewerConfig) -> Any:
+class EarlyPipeReader:
+    """Drain stdin while GTK and the first GStreamer pipeline are starting.
+
+    Preserve the compressed stream in order, including delta frames, audio and
+    telemetry. Backpressure resumes at 128 chunks (at most 8 MiB queued).
+    """
+
+    def __init__(self, fd: int) -> None:
+        self._chunks: queue.Queue[Union[bytes, OSError]] = queue.Queue(maxsize=128)
+        self._remaining = b""
+        self._eof = False
+        self._closed = threading.Event()
+        self._thread = threading.Thread(
+            target=self._pump, args=(fd,), name="quickmote-pipe-pump", daemon=True
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._closed.set()
+        try:
+            self._chunks.put_nowait(b"")
+        except queue.Full:
+            pass
+        self._thread.join(timeout=1)
+
+    def _pump(self, fd: int) -> None:
+        # Bound shutdown time even if the CLI keeps stdin open or the decoder
+        # has already stopped consuming. Never hold a BufferedReader lock.
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        while not self._closed.is_set():
+            try:
+                if not poller.poll(100):
+                    continue
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                chunk = exc
+            while not self._closed.is_set():
+                try:
+                    self._chunks.put(chunk, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            if not chunk or isinstance(chunk, OSError):
+                return
+
+    def read(self, count: int) -> bytes:
+        """Return at most count bytes. PipeProtocolDecoder handles short reads."""
+        if self._closed.is_set() or self._eof or count == 0:
+            return b""
+        if not self._remaining:
+            chunk = self._chunks.get()
+            if isinstance(chunk, OSError):
+                self._eof = True
+                raise chunk
+            self._remaining = chunk
+            self._eof = not chunk
+        data, self._remaining = self._remaining[:count], self._remaining[count:]
+        return data
+
+
+def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] = None) -> Any:
     apply_default_gsk_renderer()
     loaded = load_gtk_or_report()
     if isinstance(loaded, int):
@@ -1585,11 +1649,14 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
             self._reader_started = False
+            self._clipboard: Optional[ViewerClipboard] = None
 
         def run(self) -> int:
             try:
                 return int(self._app.run([]))
             finally:
+                if self._clipboard is not None:
+                    self._clipboard.close()
                 self._stop_pointer_timers()
                 if self._touchpad_registered:
                     self._touchpad_broker.unregister_window(self._identity.window_id)
@@ -1773,6 +1840,17 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._attach_controllers(picture, window)
 
             window.present()
+            if not config.app_window and self._clipboard is None:
+                wayland = window.get_display().__gtype__.name == "GdkWaylandDisplay"
+                self._clipboard = ViewerClipboard.from_environment(
+                    window.get_clipboard(), GLib, wayland=wayland
+                )
+                if wayland and self._clipboard is not None:
+                    self._clipboard.window_active(window.is_active())
+                    observer = Gtk.EventControllerLegacy()
+                    observer.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                    observer.connect("event", self._on_clipboard_event)
+                    window.add_controller(observer)
             if config.enable_input:
                 self._watch_gesture_preference()
             if not self._reader_started:
@@ -2103,11 +2181,11 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             self._schedule_drain()
 
         def _stdin_reader_loop(self) -> None:
-            stream = sys.stdin.buffer
+            source = stream if stream is not None else sys.stdin.buffer
             gst_decoder: Optional[GstHardwareDecoder] = None
             try:
                 while True:
-                    packet = PipeProtocolDecoder.read_next_packet(stream)
+                    packet = PipeProtocolDecoder.read_next_packet(source)
                     if packet is None or isinstance(packet, EndOfStream):
                         self._audio_player.stop()
                         mailbox.mark_ended()
@@ -2348,6 +2426,8 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 self._stream_dot.remove_css_class("streaming")
 
         def _handle_terminal_state(self, kind: str) -> None:
+            if self._clipboard is not None:
+                self._clipboard.close()
             if kind == "host_locked":
                 tr = self._reconnect.on_host_locked()
                 msg = loc.host_locked_notice
@@ -2486,10 +2566,15 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             surface = self._window.get_surface()
             if surface is None:
                 return
+            # Wayland's keyboard-shortcuts-inhibit protocol already scopes inhibition to
+            # when the surface has focus. Never toggle on `is_active`: GNOME Shell's
+            # permission prompt briefly deactivates the window, so restoring on focus loss
+            # cancels the prompt and traps the viewer in an inactive cursor-blinking state.
+            # Request inhibition only while fullscreen or in Game Mode.
             want_inhibit = (
                 config.enable_input
                 and self._keyboard_captured
-                and bool(self._window.is_active())
+                and (self._is_fullscreen or self._game_mode.active)
             )
             if want_inhibit == self._shortcuts_inhibited:
                 return
@@ -2873,6 +2958,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
             if self._game_mode_hint_label is not None:
                 self._game_mode_hint_label.set_visible(active)
             self._sync_pointer()
+            self._sync_system_shortcuts_inhibit()
 
         def _release_game_mode(self) -> None:
             if self._game_mode.active:
@@ -2881,6 +2967,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 if self._game_mode_hint_label is not None:
                     self._game_mode_hint_label.set_visible(False)
                 self._sync_pointer()
+                self._sync_system_shortcuts_inhibit()
 
         def _on_key_pressed(
             self, _ctrl: Any, keyval: int, keycode: int, state: Any
@@ -2965,13 +3052,24 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                     InputPipeEncoder.encode_release_all(now_us)
                 )
 
+        def _on_clipboard_event(self, ctrl: Any, event: Any) -> bool:
+            if self._clipboard is None or self._clipboard.input_seen:
+                return False
+            ev = event if event is not None else ctrl.get_current_event()
+            if ev is not None and ev.get_event_type() in (
+                Gdk.EventType.BUTTON_PRESS, Gdk.EventType.KEY_PRESS, Gdk.EventType.TOUCH_BEGIN,
+            ):
+                self._clipboard.input_serial_available()
+            return False
+
         def _on_window_active_changed(self, window: Any, _pspec: Any) -> None:
             is_active = bool(window.is_active())
+            if self._clipboard is not None:
+                self._clipboard.window_active(is_active)
             if not is_active:
                 self._emit_release_all()
             self._sync_evdev_touchpad()
             self._sync_pointer()
-            self._sync_system_shortcuts_inhibit()
 
         def _on_window_fullscreened_changed(self, window: Any, _pspec: Any) -> None:
             is_fs = bool(window.is_fullscreen())
@@ -2982,12 +3080,22 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                         loc.exit_fullscreen if is_fs else loc.fullscreen
                     )
             self._sync_evdev_touchpad()
+            self._sync_system_shortcuts_inhibit()
             self._schedule_app_resize()
 
         def _on_close_request(self, _window: Any) -> bool:
             self._stop_app_resize_timer()
             self._gesture_group = None
             self._audio_player.stop()
+            if self._shortcuts_inhibited and self._window is not None:
+                surface = self._window.get_surface()
+                restore = getattr(surface, "restore_system_shortcuts", None) if surface else None
+                if callable(restore):
+                    try:
+                        restore()
+                    except Exception:
+                        pass
+                self._shortcuts_inhibited = False
             if self._touchpad_registered:
                 self._touchpad_broker.unregister_window(self._identity.window_id)
                 self._touchpad_registered = False
@@ -3027,6 +3135,7 @@ def _create_gtk_viewer(config: ViewerConfig) -> Any:
                 if self._fullscreen_btn is not None:
                     self._fullscreen_btn.set_label(loc.exit_fullscreen)
             self._sync_evdev_touchpad()
+            self._sync_system_shortcuts_inhibit()
 
         def _toggle_audio_mute(self) -> None:
             muted = self._audio_player.set_muted(not self._audio_player.is_muted)
@@ -3090,8 +3199,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("SELF_TEST_OK")
         print(json.dumps(summary, separators=(",", ":")))
         return 0
-    app = _create_gtk_viewer(config)
-    return app if isinstance(app, int) else app.run()
+    stream = EarlyPipeReader(sys.stdin.fileno())
+    try:
+        app = _create_gtk_viewer(config, stream)
+        return app if isinstance(app, int) else app.run()
+    finally:
+        stream.close()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import threading
@@ -291,9 +292,15 @@ exec sleep 30
             reader.assert_not_called()
             self.assertIn("Wyłączone w preferencjach", session._hud_label.get_label())
             session._enqueue_decoded_frame(viewer.VideoFrame(1, 320, 200, 0, bytes(320 * 200 * 4)))
-            self.layout()
+            for _ in range(20):
+                self.layout()
+                if session._video_width and session._picture.get_width() and session._picture.get_height():
+                    break
+            self.assertEqual(session._video_width, 320)
             with patch.object(session._window, "is_active", return_value=True):
-                session._on_pointer_enter(None, 320, 320)
+                session._on_pointer_enter(
+                    None, session._picture.get_width() / 2, session._picture.get_height() / 2
+                )
                 self.assertTrue(session._on_scroll(None, 0, 1))
             self.assertFalse(session._emit_touchpad_contacts([(0, 100, 100)]))
             if ui._app.get_dbus_connection() is None:
@@ -375,6 +382,49 @@ exec sleep 30
         session._video_width, session._video_height = 1920, 1200
         self.addCleanup(session._stop_pointer_timers)
         return session, writer.return_value.write_packet
+
+    def test_clipboard_updates_leave_pointer_captured_until_real_focus_loss(self):
+        peer, sock = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(sock.close)
+        # Keep the user's clipboard untouched even outside Xvfb.
+        clipboard = Mock()
+        clipboard.read_text_finish.side_effect = lambda result: result
+        clipboard.read_text_async.side_effect = lambda _, cb, gen: cb(clipboard, "local", gen)
+        session, send = self.pointer_session()
+        session._on_pointer_enter(None, 640, 360)
+        send.reset_mock()
+        with patch.dict(os.environ, QUICKMOTE_CLIPBOARD_FD=str(sock.detach())):
+            bridge = viewer.ViewerClipboard.from_environment(clipboard, self.GLib)
+        self.addCleanup(bridge.close)
+        session._clipboard = bridge
+        self.layout()
+        peer.settimeout(1)
+        self.assertEqual(peer.recv(9), b"\0\0\0\x05local")
+        peer.sendall(b"\0\0\0\x06remote")
+        self.layout()
+        clipboard.set.assert_called_once_with("remote")
+        self.assertTrue(session._local_cursor_hidden)
+        send.assert_not_called()
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        self.assertFalse(session._local_cursor_hidden)
+        self.assertEqual(json.loads(send.call_args.args[0][8:])["kind"], "release_all")
+        session._handle_terminal_state("revoked")
+        self.assertEqual(peer.recv(1), b"")
+
+    def test_wayland_clipboard_observes_only_real_presses_and_never_consumes(self):
+        from gi.repository import Gdk
+        session, _ = self.pointer_session()
+        session._clipboard = Mock(input_seen=False)
+        event = Mock()
+        event.get_event_type.return_value = Gdk.EventType.MOTION_NOTIFY
+        self.assertFalse(session._on_clipboard_event(None, event))
+        session._clipboard.input_serial_available.assert_not_called()
+        for kind in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.KEY_PRESS, Gdk.EventType.TOUCH_BEGIN):
+            event.get_event_type.return_value = kind
+            self.assertFalse(session._on_clipboard_event(None, event))
+        self.assertEqual(session._clipboard.input_serial_available.call_count, 3)
 
     def test_embedded_cursor_tracks_mouse_independently_of_keyboard(self):
         for embedded in (False, True):
@@ -731,3 +781,30 @@ exec sleep 30
         ui._render_workspaces_page()
         self.layout()
         self.assertEqual(ui._workspaces_content.get_valign(), self.Gtk.Align.FILL)
+
+    def test_system_shortcuts_inhibit_skips_windowed_focus_and_survives_focus_loss(self):
+        session, _send = self.pointer_session()
+        surface = Mock()
+        session._window.get_surface.return_value = surface
+
+        # Windowed activation must NOT invoke GNOME's system-shortcut-inhibit prompt.
+        session._window.is_active.return_value = True
+        session._on_window_active_changed(session._window, None)
+        surface.inhibit_system_shortcuts.assert_not_called()
+        surface.restore_system_shortcuts.assert_not_called()
+
+        # Entering Game Mode or Fullscreen requests inhibition once.
+        session._toggle_game_mode()
+        surface.inhibit_system_shortcuts.assert_called_once_with(None)
+        self.assertTrue(session._shortcuts_inhibited)
+
+        # Transient focus loss (e.g. GNOME's permission dialog) must NOT cancel inhibition.
+        session._window.is_active.return_value = False
+        session._on_window_active_changed(session._window, None)
+        surface.restore_system_shortcuts.assert_not_called()
+        self.assertTrue(session._shortcuts_inhibited)
+
+        # Exiting Game Mode cleanly restores system shortcuts.
+        session._toggle_game_mode()
+        surface.restore_system_shortcuts.assert_called_once_with()
+        self.assertFalse(session._shortcuts_inhibited)

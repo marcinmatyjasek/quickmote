@@ -22,7 +22,7 @@ if command -v pkg-config >/dev/null; then
             -o "$stage/usr/lib/quickmote/local-cursor-${sdk#libweston-}.so"
     done < <(pkg-config --list-all | awk '$1 ~ /^libweston-[0-9]+$/ {print $1}')
 fi
-install -m644 apps/linux-viewer/{app_core,evdev_touchpad,quickmote_linux_app,quickmote_linux_viewer,viewer_core}.py \
+install -m644 apps/linux-viewer/{app_core,evdev_touchpad,quickmote_linux_app,quickmote_linux_viewer,viewer_clipboard,viewer_core}.py \
     apps/linux-viewer/desktop.css "$base/linux-viewer/"
 install -m644 apps/desktop/Artwork/* "$base/desktop/Artwork/"
 install -m644 apps/desktop/Artwork/Quickmote.svg "$stage/usr/share/icons/hicolor/scalable/apps/quickmote.svg"

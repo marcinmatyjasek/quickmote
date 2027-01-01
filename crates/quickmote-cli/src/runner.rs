@@ -2559,6 +2559,7 @@ fn spawn_linux_window_with_input(
     session: &mut ClientVideoSession,
     input_active: bool,
     app_resize: bool,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
 ) -> Result<(LinuxWindowSink, Option<ClientInputBridge>), M2Error> {
     eprintln!("QUICKMOTE_CLIENT_EVENT ready input={input_active}");
     let hide_local_cursor = !session.client_cursor_enabled();
@@ -2574,6 +2575,7 @@ fn spawn_linux_window_with_input(
             .active_features
             .contains(FeatureFlags::APPS_SESSION),
         app_resize,
+        clipboard,
     )?;
     let input_bridge = if input_active {
         if let Some(stdout) = linux_sink.take_input_stdout() {
@@ -3440,7 +3442,6 @@ async fn run_client_stream_inner(
         tokio::task::spawn_blocking(move || run_client_consumer_worker(rx, audio_rx, worker_ctx));
 
     let mut first_packet_at = None;
-    let mut awaiting_consumer_keyframe = false;
     let mut last_forwarded_seq: Option<u64> = None;
     let mut recv_error: Option<M2Error> = None;
     let mut resize_rx = input_bridge
@@ -3517,7 +3518,7 @@ async fn run_client_stream_inner(
                             let opening = first_packet_at.get_or_insert_with(Instant::now);
                             let pkt_seq = packet.sequence;
                             let pkt_is_keyframe = packet.is_keyframe;
-                            if awaiting_consumer_keyframe && !pkt_is_keyframe {
+                            if session.awaiting_consumer_keyframe() && !pkt_is_keyframe {
                                 lock_metrics(&metrics)
                                     .record_frame_dropped(FrameDropKind::DependencySkip);
                             } else {
@@ -3527,7 +3528,7 @@ async fn run_client_stream_inner(
                                 };
                                 match tx.try_send(queued) {
                                     Ok(()) => {
-                                        awaiting_consumer_keyframe = false;
+                                        session.consumer_keyframe_queued();
                                         last_forwarded_seq = Some(pkt_seq);
                                     }
                                     Err(mpsc::error::TrySendError::Full(queued)) => {
@@ -3545,7 +3546,7 @@ async fn run_client_stream_inner(
                                             .saturating_sub(opening.elapsed());
                                         match tx.send_timeout(queued, timeout.max(startup_remaining)).await {
                                             Ok(()) => {
-                                                awaiting_consumer_keyframe = false;
+                                                session.consumer_keyframe_queued();
                                                 last_forwarded_seq = Some(pkt_seq);
                                             }
                                             Err(mpsc::error::SendTimeoutError::Closed(_)) => {
@@ -3555,18 +3556,15 @@ async fn run_client_stream_inner(
                                                 break;
                                             }
                                             Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
-                                                awaiting_consumer_keyframe = true;
                                                 {
                                                     let mut guard = lock_metrics(&metrics);
                                                     guard.record_frame_dropped(FrameDropKind::RenderSkip);
                                                     guard.record_keyframe_request();
                                                 }
-                                                let _ = session
-                                                    .send_keyframe_request(
-                                                        KeyframeRequestReason::ClientBackpressure,
-                                                        last_forwarded_seq,
-                                                    )
-                                                    .await;
+                                                if let Err(err) = session.request_consumer_keyframe(last_forwarded_seq).await {
+                                                    recv_error = Some(err.into());
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -6598,7 +6596,7 @@ pub async fn run_client_cli(
     )
     .await?;
 
-    run_connected_client_session(session, config, None, "client", shutdown).await
+    run_connected_client_session(session, config, None, "client", None, shutdown).await
 }
 
 /// Runs an already-connected [`ClientVideoSession`] using the full native viewer presentation
@@ -6610,6 +6608,7 @@ pub(crate) async fn run_connected_client_session(
     config: &ClientCliConfig,
     window_title: Option<&str>,
     mode: &str,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
     run_connected_client_session_with_video(
@@ -6621,6 +6620,7 @@ pub(crate) async fn run_connected_client_session(
         None,
         None,
         false,
+        clipboard,
         shutdown,
     )
     .await
@@ -6638,6 +6638,7 @@ pub(crate) async fn run_connected_client_session_with_video(
     override_fps: Option<u32>,
     override_codec: Option<Codec>,
     app_resize: bool,
+    clipboard: Option<crate::viewer_clipboard::ViewerClipboard>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<M2SessionReport, M2Error> {
     let input_active = config.enable_input && session.input_enabled();
@@ -6692,6 +6693,7 @@ pub(crate) async fn run_connected_client_session_with_video(
                     &mut session,
                     input_active,
                     app_resize,
+                    clipboard,
                 )?;
                 let hw_decoders =
                     crate::sink::probe_linux_gst_hw_decoders_for_codec(effective_codec);
@@ -6765,6 +6767,7 @@ pub(crate) async fn run_connected_client_session_with_video(
                 &mut session,
                 input_active,
                 app_resize,
+                clipboard,
             )?;
             (Box::new(linux_sink), bridge)
         }

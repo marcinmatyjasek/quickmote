@@ -407,6 +407,7 @@ version = "0.1.6"
 name = "quickmote-cli"
 version = "0.1.6"
 dependencies = [
+ "libc",
  "quickmote-apps",
  "quickmote-capture",
  "quickmote-core",
