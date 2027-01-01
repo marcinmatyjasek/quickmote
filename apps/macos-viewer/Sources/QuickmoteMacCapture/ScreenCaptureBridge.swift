@@ -2337,9 +2337,9 @@ func runCheckAppJson(query: String) -> Int32 {
             }
             let isOnScreen = (info[kCGWindowIsOnscreen as String] as? Bool)
                 ?? ((info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false)
-            let title = (info[kCGWindowName as String] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if isOnScreen || !title.isEmpty {
+            // Ignore hidden/ordered-out helper windows (e.g. Qt/Anki profile pickers or splash
+            // windows) that remain titled off-screen while only one visible app window exists.
+            if isOnScreen {
                 eligibleWindowCount += 1
             }
         }
