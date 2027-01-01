@@ -17,6 +17,7 @@ import ctypes
 import ctypes.util
 from dataclasses import dataclass
 import importlib
+import io
 import json
 import os
 from pathlib import Path
@@ -57,6 +58,7 @@ from viewer_core import (  # noqa: E402
     PipeProtocolDecoder,
     PipeProtocolError,
     PresentationClockTracker,
+    RawFdPipeWriter,
     ReconnectOverlayState,
     RenderableFrame,
     TelemetrySnapshot,
@@ -1492,7 +1494,7 @@ class EarlyPipeReader:
             self._chunks.put_nowait(b"")
         except queue.Full:
             pass
-        self._thread.join(timeout=1)
+        self._thread.join(timeout=1.0)
 
     def _pump(self, fd: int) -> None:
         # Bound shutdown time even if the CLI keeps stdin open or the decoder
@@ -1520,7 +1522,18 @@ class EarlyPipeReader:
         if self._closed.is_set() or self._eof or count == 0:
             return b""
         if not self._remaining:
-            chunk = self._chunks.get()
+            while not self._closed.is_set():
+                try:
+                    chunk = self._chunks.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    continue
+            else:
+                self._eof = True
+                return b""
+            if self._closed.is_set():
+                self._eof = True
+                return b""
             if isinstance(chunk, OSError):
                 self._eof = True
                 raise chunk
@@ -1528,6 +1541,15 @@ class EarlyPipeReader:
             self._eof = not chunk
         data, self._remaining = self._remaining[:count], self._remaining[count:]
         return data
+
+
+def _create_input_output_stream() -> Any:
+    """Returns a raw-fd writer for stdout so daemon threads skip BufferedWriter."""
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        return sys.stdout.buffer
+    return RawFdPipeWriter(fd)
 
 
 def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] = None) -> Any:
@@ -1541,7 +1563,9 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
     shortcuts = LocalShortcutMatcher()
     mailbox = LatestFrameMailbox()
     touchpad_synth = TouchpadGestureSynthesizer()
-    input_writer = InputPipeWriter(sys.stdout.buffer) if config.enable_input else None
+    input_writer = (
+        InputPipeWriter(_create_input_output_stream()) if config.enable_input else None
+    )
     nv12_supported = gdk_supports_nv12(Gdk)
 
     class QuickmoteLinuxViewerApp:
@@ -1649,6 +1673,7 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
             self._drain_scheduled = False
             self._drain_lock = threading.Lock()
             self._reader_started = False
+            self._reader_thread: Optional[threading.Thread] = None
             self._clipboard: Optional[ViewerClipboard] = None
 
         def run(self) -> int:
@@ -1667,6 +1692,10 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                 with self._gst_decoder_lock:
                     self._shutdown_requested = True
                     decoder = self._gst_decoder
+                if stream is not None:
+                    stream.close()
+                if self._reader_thread is not None and self._reader_thread.is_alive():
+                    self._reader_thread.join(timeout=1.5)
                 self._audio_player.stop()
                 if decoder is not None:
                     decoder.close()
@@ -1860,6 +1889,7 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                     name="quickmote-stdin-reader",
                     daemon=True,
                 )
+                self._reader_thread = reader
                 reader.start()
 
         def _fit_app_window(self, picture: Any, _clock: Any) -> bool:
@@ -2184,8 +2214,10 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
             source = stream if stream is not None else sys.stdin.buffer
             gst_decoder: Optional[GstHardwareDecoder] = None
             try:
-                while True:
+                while not self._shutdown_requested:
                     packet = PipeProtocolDecoder.read_next_packet(source)
+                    if self._shutdown_requested:
+                        return
                     if packet is None or isinstance(packet, EndOfStream):
                         self._audio_player.stop()
                         mailbox.mark_ended()
@@ -2213,6 +2245,8 @@ def _create_gtk_viewer(config: ViewerConfig, stream: Optional[EarlyPipeReader] =
                         mailbox.put_telemetry(packet)
                         self._schedule_drain()
             except (PipeProtocolError, OSError) as exc:
+                if self._shutdown_requested:
+                    return
                 self._audio_player.stop()
                 mailbox.mark_error(str(exc))
                 self._schedule_drain()

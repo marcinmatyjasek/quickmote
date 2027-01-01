@@ -1,14 +1,19 @@
 """Regression tests for the Linux startup path and private GTK clipboard pipe."""
 
 import os
+from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 import quickmote_linux_viewer as viewer
 from viewer_clipboard import MAX_TEXT_BYTES, ViewerClipboard
+from viewer_core import InputPipeEncoder, InputPipeWriter, RawFdPipeWriter
 
 
 class StartupTests(unittest.TestCase):
@@ -51,6 +56,120 @@ class StartupTests(unittest.TestCase):
         source.close()
         self.assertFalse(source._thread.is_alive())
         self.assertEqual(source.read(8), b"")
+
+    def test_early_pipe_reader_unblocks_waiting_decoder_on_close(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        source = viewer.EarlyPipeReader(read_fd)
+        result: list[object] = []
+
+        def consume():
+            result.append(viewer.PipeProtocolDecoder.read_next_packet(source))
+
+        reader = threading.Thread(target=consume, daemon=True)
+        reader.start()
+        time.sleep(0.05)
+        source.close()
+        reader.join(timeout=1.0)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(result, [None])
+        self.assertFalse(source._thread.is_alive())
+
+    def test_early_pipe_reader_close_with_full_queue(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        source = viewer.EarlyPipeReader(read_fd)
+        for _ in range(128):
+            source._chunks.put(b"x" * 16)
+        source.close()
+        self.assertFalse(source._thread.is_alive())
+        self.assertEqual(source.read(16), b"")
+
+    def test_raw_fd_pipe_writer_roundtrip_and_broken_pipe(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, write_fd)
+        writer = InputPipeWriter(RawFdPipeWriter(write_fd, poll_timeout_ms=20))
+        large_packet = b"QM3I" + struct.pack("!I", 12000) + (b"a" * 12000)
+        release_packet = InputPipeEncoder.encode_release_all(123456)
+        self.assertTrue(writer.write_packet(large_packet))
+        self.assertTrue(writer.write_packet(release_packet))
+
+        received = bytearray()
+        expected = large_packet + release_packet
+        while len(received) < len(expected):
+            chunk = os.read(read_fd, len(expected) - len(received))
+            self.assertTrue(chunk)
+            received.extend(chunk)
+        self.assertEqual(bytes(received), expected)
+        self.assertTrue(writer.flush(timeout=1.0))
+
+        os.close(read_fd)
+        writer.write_packet(InputPipeEncoder.encode_release_all(234567))
+        writer.close(timeout=1.0)
+        self.assertTrue(writer.is_closed)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_raw_fd_pipe_writer_unblocks_on_stalled_full_pipe_close(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        writer = InputPipeWriter(RawFdPipeWriter(write_fd, poll_timeout_ms=20))
+        # Exceed the default 64 KiB Linux pipe buffer without reading from read_fd.
+        big_packet = b"QM3I" + struct.pack("!I", 16384) + (b"z" * 16384)
+        for _ in range(16):
+            writer.write_packet(big_packet)
+        time.sleep(0.05)
+
+        started = time.monotonic()
+        writer.close(timeout=0.1)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.8)
+        self.assertTrue(writer.is_closed)
+        self.assertFalse(writer._thread.is_alive())
+
+    def test_subprocess_shutdown_avoids_buffered_io_fatal_abort(self):
+        viewer_dir = str(Path(__file__).resolve().parent)
+        script = (
+            "import sys, threading, time\n"
+            f"sys.path.insert(0, {viewer_dir!r})\n"
+            "import quickmote_linux_viewer as v\n"
+            "from viewer_core import InputPipeWriter, RawFdPipeWriter\n"
+            "reader = v.EarlyPipeReader(sys.stdin.fileno())\n"
+            "t = threading.Thread(\n"
+            "    target=v.PipeProtocolDecoder.read_next_packet,\n"
+            "    args=(reader,),\n"
+            "    daemon=True,\n"
+            ")\n"
+            "t.start()\n"
+            "writer = InputPipeWriter(RawFdPipeWriter(sys.stdout.fileno(), poll_timeout_ms=20))\n"
+            "packet = b'QM3I' + (16384).to_bytes(4, 'big') + b'x' * 16384\n"
+            "for _ in range(16):\n"
+            "    writer.write_packet(packet)\n"
+            "time.sleep(0.05)\n"
+            "reader.close()\n"
+            "t.join(timeout=1.0)\n"
+            "writer.close(timeout=0.1)\n"
+            "assert not t.is_alive()\n"
+            "assert not writer._thread.is_alive()\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # Deliberately keep stdin open and leave stdout unread until exit.
+            proc.wait(timeout=5.0)
+            stderr = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        self.assertEqual(proc.returncode, 0, f"unexpected exit {proc.returncode}: {stderr}")
+        self.assertNotIn("_enter_buffered_busy", stderr)
 
 
 class ClipboardTests(unittest.TestCase):
