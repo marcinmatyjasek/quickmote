@@ -26,10 +26,9 @@ use quickmote_cli::cli::{
 use quickmote_cli::error::M2Error;
 use quickmote_cli::runner::{
     direct_encoded_gop_size, host_keyframe_interval, parse_tailscale_peer_direct,
-    preferred_wayland_capture_format,
-    resolve_network_path_label, run_click_latency_bench, run_client_passthrough_stream,
-    run_client_stream, run_host_stream, run_loopback_bench, should_use_native_h264_passthrough,
-    ReactiveClickFrameSource, SCHEMA_VERSION,
+    preferred_wayland_capture_format, resolve_network_path_label, run_click_latency_bench,
+    run_client_passthrough_stream, run_client_stream, run_host_stream, run_loopback_bench,
+    should_use_native_h264_passthrough, ReactiveClickFrameSource, SCHEMA_VERSION,
 };
 use quickmote_cli::sink::{
     FrameSink, PipeViewerSink, ViewerTelemetry, PIPE_MAGIC_END_OF_STREAM, PIPE_MAGIC_FRAME,

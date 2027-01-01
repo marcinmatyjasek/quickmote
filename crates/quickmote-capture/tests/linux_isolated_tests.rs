@@ -520,8 +520,12 @@ fn snap_invocations_and_env_wrappers_are_detected_and_configured_safely() {
     assert_eq!(zed_args[zed_args.len() - 2].as_str(), "dev.zed.Zed");
 
     // Re-running command builder with flags already present does not duplicate ZED_ALLOW_EMULATED_GPU.
-    let (_, zed_dedup_args, _) =
-        IsolatedKioskSession::build_isolated_app_command("/usr/bin/flatpak", &zed_args, "wayland-109", xdg);
+    let (_, zed_dedup_args, _) = IsolatedKioskSession::build_isolated_app_command(
+        "/usr/bin/flatpak",
+        &zed_args,
+        "wayland-109",
+        xdg,
+    );
     assert_eq!(
         zed_dedup_args
             .iter()
@@ -551,7 +555,9 @@ fn snap_invocations_and_env_wrappers_are_detected_and_configured_safely() {
         ptyxis_args,
         vec!["GTK_THEME=Adwaita", "/usr/bin/ptyxis", "--standalone"]
     );
-    assert!(!ptyxis_env.iter().any(|(k, _)| k == "ZED_ALLOW_EMULATED_GPU"));
+    assert!(!ptyxis_env
+        .iter()
+        .any(|(k, _)| k == "ZED_ALLOW_EMULATED_GPU"));
 }
 
 #[test]

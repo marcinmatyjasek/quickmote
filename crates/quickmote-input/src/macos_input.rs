@@ -860,8 +860,7 @@ mod ffi {
     // SkyLight symbols.
     pub fn enable_background_cursor_control() -> bool {
         type CgsMainConnectionId = unsafe extern "C" fn() -> i32;
-        type CgsSetConnectionProperty =
-            unsafe extern "C" fn(i32, i32, CFTypeRef, CFTypeRef) -> i32;
+        type CgsSetConnectionProperty = unsafe extern "C" fn(i32, i32, CFTypeRef, CFTypeRef) -> i32;
         // SAFETY: Dynamically resolved CoreGraphics/SkyLight C functions are checked for null,
         // CFString key is checked and released via `CFRelease`, and CoreGraphics stays linked.
         unsafe {
