@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use quickmote_apps::catalog::CatalogQuery;
 use quickmote_apps::unattended_peripherals::HostLockState;
 use quickmote_capture::{
-    default_restore_token_dir, find_macos_app_window, find_macos_app_window_with_exclusions,
-    has_persisted_restore_token, CaptureError, CapturePixelFormat, CaptureSourceInfo,
+    check_macos_app_state, default_restore_token_dir, find_macos_app_window,
+    find_macos_app_window_with_exclusions, has_persisted_restore_token,
+    terminate_macos_app_gracefully, CaptureError, CapturePixelFormat, CaptureSourceInfo,
     CaptureSourceKind, CapturedFrame, DirectEncoderKind, DirectEncoderPreference, DirectVideoCodec,
     EncodedFrameSource, FrameSource, IsolatedKioskConfig, IsolatedKioskSession,
     MacOsAppWindowTarget, MacOsCaptureConfig, MacOsEncodedCaptureSource, MacOsEncodedConfig,
@@ -1221,7 +1222,11 @@ fn is_expected_session_end_reason(reason: &str) -> bool {
     let lower = reason.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "" | "stream complete" | "max frames reached" | "client interrupted" | "client closed"
+        "" | "stream complete"
+            | "max frames reached"
+            | "client interrupted"
+            | "client closed"
+            | "app window closed"
     )
 }
 
@@ -1371,10 +1376,13 @@ pub async fn run_host_stream_with_input(
     injector: Box<dyn InputInjector>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
-    run_host_stream_with_input_codec(session, source, encoder, params, injector, None, shutdown)
-        .await
+    run_host_stream_with_input_codec(
+        session, source, encoder, params, injector, None, None, shutdown,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_host_stream_with_input_codec(
     mut session: HostVideoSession,
     mut source: Box<dyn FrameSource + Send>,
@@ -1382,6 +1390,7 @@ async fn run_host_stream_with_input_codec(
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
     codec_override: Option<Codec>,
+    close_app_flag: Option<Arc<AtomicBool>>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let active_codec = codec_override.unwrap_or(session.negotiated().codec);
@@ -1683,6 +1692,7 @@ async fn run_host_stream_with_input_codec(
         let ctrl_ended_notify = Arc::clone(&control_ended_notify);
         let ctrl_warnings = Arc::clone(&control_warnings);
         let ctrl_kf_flag = Arc::clone(&keyframe_requested);
+        let ctrl_close_app_flag = close_app_flag.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1700,6 +1710,20 @@ async fn run_host_stream_with_input_codec(
                                     net_kf_reqs.fetch_add(1, Ordering::Relaxed);
                                 }
                                 ctrl_kf_flag.store(true, Ordering::Release);
+                            }
+                            Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope {
+                                version: 1,
+                                tlvs,
+                            })) => {
+                                if tlvs.iter().any(crate::apps_cli::is_close_app_request) {
+                                    if let Some(flag) = ctrl_close_app_flag.as_ref() {
+                                        flag.store(true, Ordering::Release);
+                                        ctrl_client_ended.store(true, Ordering::Release);
+                                        ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                        ctrl_ended_notify.notify_one();
+                                        break;
+                                    }
+                                }
                             }
                             Ok(HostControlEvent::SessionEnded { reason })
                             | Ok(HostControlEvent::Other(ControlMessage::SessionCancel {
@@ -2248,6 +2272,10 @@ impl Read for StoppableFdReader {
 
 struct ClientInputBridge {
     resize_rx: Option<watch::Receiver<Option<(u16, u16)>>>,
+    close_rx: Option<watch::Receiver<bool>>,
+    close_requested: Arc<AtomicBool>,
+    reader_done: Arc<Notify>,
+    reader_finished: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
     reader_stop: Arc<AtomicBool>,
     events_sent: Arc<AtomicU64>,
@@ -2308,6 +2336,13 @@ impl ClientInputBridge {
     ) -> Self {
         let (event_tx, mut event_rx) = mpsc::channel::<(u64, Vec<InputEventPayload>)>(256);
         let (resize_tx, resize_rx) = watch::channel(None);
+        let (close_tx, close_rx) = watch::channel(false);
+        let close_requested = Arc::new(AtomicBool::new(false));
+        let reader_close_requested = Arc::clone(&close_requested);
+        let reader_done = Arc::new(Notify::new());
+        let reader_done_signal = Arc::clone(&reader_done);
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let reader_finished_signal = Arc::clone(&reader_finished);
         let pointer_sender = input_sender.pointer_sender();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let events_sent = Arc::new(AtomicU64::new(0));
@@ -2347,6 +2382,10 @@ impl ClientInputBridge {
                             TranslatedViewerInput::AppResize(w, h) => {
                                 let _ = resize_tx.send(Some((w, h)));
                             }
+                            TranslatedViewerInput::AppClose => {
+                                reader_close_requested.store(true, Ordering::Release);
+                                let _ = close_tx.send(true);
+                            }
                             TranslatedViewerInput::Pointer(pos) => {
                                 // Zero-hop fast path: send pointer datagrams directly on Quinn without
                                 // routing through a mutex or Tokio task wakeup.
@@ -2383,6 +2422,8 @@ impl ClientInputBridge {
                     }
                 }
             }
+            reader_finished_signal.store(true, Ordering::Release);
+            reader_done_signal.notify_waiters();
         });
 
         let sender_task = tokio::spawn(async move {
@@ -2433,6 +2474,10 @@ impl ClientInputBridge {
                     | ClientInputDirection::LinuxToMac { app_resize: true }
             )
             .then_some(resize_rx),
+            close_rx: Some(close_rx),
+            close_requested,
+            reader_done,
+            reader_finished,
             stop_tx,
             reader_stop,
             events_sent,
@@ -2444,6 +2489,19 @@ impl ClientInputBridge {
 
     fn events_sent_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.events_sent)
+    }
+
+    async fn wait_for_close_drain(&self, timeout: Duration) -> bool {
+        if self.close_requested.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.reader_finished.load(Ordering::Acquire) {
+            let notified = self.reader_done.notified();
+            if !self.reader_finished.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(timeout, notified).await;
+            }
+        }
+        self.close_requested.load(Ordering::Acquire)
     }
 
     fn signal_stop(&self) {
@@ -3447,6 +3505,9 @@ async fn run_client_stream_inner(
     let mut resize_rx = input_bridge
         .as_mut()
         .and_then(|bridge| bridge.resize_rx.take());
+    let mut close_rx = input_bridge
+        .as_mut()
+        .and_then(|bridge| bridge.close_rx.take());
 
     if max_frames == 0 && mode != "loopback-bench" {
         session.set_initial_sync_retry_interval(Some(CLIENT_INITIAL_SYNC_RETRY_INTERVAL));
@@ -3618,6 +3679,22 @@ async fn run_client_stream_inner(
                 }
                 break;
             }
+            changed = async {
+                match close_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if close_rx.is_some() => {
+                if changed.is_ok()
+                    && close_rx
+                        .as_mut()
+                        .is_some_and(|rx| *rx.borrow_and_update())
+                {
+                    cancel_consumer.store(true, Ordering::Release);
+                    break;
+                }
+                close_rx = None;
+            }
             () = wait_for_shutdown(&mut shutdown) => {
                 cancel_consumer.store(true, Ordering::Release);
                 let _ = session.send_session_cancel("client cancelled").await;
@@ -3632,12 +3709,35 @@ async fn run_client_stream_inner(
 
     drop(tx);
     session.clear_audio_sender();
-    if let Some(ref bridge) = input_bridge {
-        bridge.signal_stop();
-    }
     let worker_res = worker
         .await
         .map_err(|err| M2Error::Sink(format!("client render worker panicked: {err}")))?;
+    let host_ended = end_reason
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    let app_close_requested = if let Some(ref bridge) = input_bridge {
+        if recv_error.is_none() && !consumer_hit_limit.load(Ordering::Acquire) && !host_ended {
+            bridge
+                .wait_for_close_drain(Duration::from_millis(250))
+                .await
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if app_close_requested {
+        let _ = session
+            .send_apps_envelope(vec![crate::apps_cli::close_app_request()])
+            .await;
+        let _ = session.send_session_end("app window closed").await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(250), session.connection().closed()).await;
+    }
+    if let Some(ref bridge) = input_bridge {
+        bridge.signal_stop();
+    }
     if let Some(bridge) = input_bridge {
         warnings.extend(bridge.stop().await);
     }
@@ -3646,7 +3746,12 @@ async fn run_client_stream_inner(
     if let Some(err) = recv_error {
         return Err(err);
     }
-    worker_res?;
+    match worker_res {
+        Ok(()) => {}
+        Err(M2Error::Io(ref err))
+            if app_close_requested && err.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(err) => return Err(err),
+    }
 
     let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let summary = lock_metrics(&metrics).summarize(elapsed_us);
@@ -4367,8 +4472,10 @@ pub async fn run_host_encoded_stream_with_input(
     injector: Box<dyn InputInjector>,
     shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
-    run_host_encoded_stream_with_input_codec(session, source, params, injector, None, shutdown)
-        .await
+    run_host_encoded_stream_with_input_codec(
+        session, source, params, injector, None, None, shutdown,
+    )
+    .await
 }
 
 async fn run_host_encoded_stream_with_input_codec(
@@ -4377,6 +4484,7 @@ async fn run_host_encoded_stream_with_input_codec(
     params: HostStreamRunParams,
     mut injector: Box<dyn InputInjector>,
     codec_override: Option<Codec>,
+    close_app_flag: Option<Arc<AtomicBool>>,
     mut shutdown: Option<watch::Receiver<bool>>,
 ) -> Result<HostRunReport, M2Error> {
     let HostStreamRunParams {
@@ -4557,6 +4665,7 @@ async fn run_host_encoded_stream_with_input_codec(
         let ctrl_kf_trigger = direct_keyframe_trigger.clone();
         let ctrl_resize_trigger = direct_resize_trigger.clone();
         let ctrl_kf_flag = Arc::clone(&keyframe_requested);
+        let ctrl_close_app_flag = close_app_flag.clone();
         tokio::spawn(async move {
             let mut keyframe_throttle = KeyframeThrottle::new();
             loop {
@@ -4585,15 +4694,31 @@ async fn run_host_encoded_stream_with_input_codec(
                                     ctrl_kf_flag.store(true, Ordering::Release);
                                 }
                             }
-                            Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope { version: 1, tlvs })) if allow_resize => {
-                                if let Some((w, h)) = tlvs.iter().rev().find_map(crate::apps_cli::parse_resize_request) {
-                                    if let Some(trigger) = ctrl_resize_trigger.as_ref() {
-                                        let trigger_fn = Arc::clone(trigger);
-                                        drop(tokio::task::spawn_blocking(move || {
-                                            let _ = trigger_fn(w, h);
-                                        }));
-                                    } else {
-                                        let _ = resize_tx.send(Some((w, h)));
+                            Ok(HostControlEvent::Other(ControlMessage::AppsEnvelope {
+                                version: 1,
+                                tlvs,
+                            })) => {
+                                if allow_resize {
+                                    if let Some((w, h)) =
+                                        tlvs.iter().rev().find_map(crate::apps_cli::parse_resize_request)
+                                    {
+                                        if let Some(trigger) = ctrl_resize_trigger.as_ref() {
+                                            let trigger_fn = Arc::clone(trigger);
+                                            drop(tokio::task::spawn_blocking(move || {
+                                                let _ = trigger_fn(w, h);
+                                            }));
+                                        } else {
+                                            let _ = resize_tx.send(Some((w, h)));
+                                        }
+                                    }
+                                }
+                                if tlvs.iter().any(crate::apps_cli::is_close_app_request) {
+                                    if let Some(flag) = ctrl_close_app_flag.as_ref() {
+                                        flag.store(true, Ordering::Release);
+                                        ctrl_client_ended.store(true, Ordering::Release);
+                                        ctrl_stop_flag.store(true, Ordering::Relaxed);
+                                        ctrl_ended_notify.notify_one();
+                                        break;
                                     }
                                 }
                             }
@@ -4880,6 +5005,70 @@ enum HostPipelineChoice {
     },
 }
 
+#[derive(Debug, Clone)]
+struct MacOsAppCloseContext {
+    owner_pid: i32,
+    query: String,
+    bundle_id: String,
+    launched_by_session: bool,
+}
+
+#[derive(Default, Clone)]
+struct MacOsAppSessionRegistry {
+    counts: Arc<Mutex<std::collections::HashMap<i32, usize>>>,
+}
+
+impl MacOsAppSessionRegistry {
+    fn register(&self, pid: i32) {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard.entry(pid).or_insert(0) += 1;
+    }
+
+    fn unregister_and_remaining(&self, pid: i32) -> usize {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.get_mut(&pid) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                *count
+            }
+            Some(_) => {
+                guard.remove(&pid);
+                0
+            }
+            None => 0,
+        }
+    }
+}
+
+/// Decides whether a macOS Seamless App should be politely terminated via
+/// `NSRunningApplication.terminate()` after the client closes its viewer window.
+#[must_use]
+pub(crate) fn should_terminate_macos_app_on_close(
+    close_requested: bool,
+    launched_by_session: bool,
+    remaining_active_sessions: usize,
+    live_window_count: usize,
+    bundle_id: &str,
+) -> bool {
+    if !close_requested || !launched_by_session || remaining_active_sessions > 0 {
+        return false;
+    }
+    if live_window_count > 1 {
+        return false;
+    }
+    let lower = bundle_id.trim().to_ascii_lowercase();
+    !(lower.is_empty()
+        || lower == "com.apple.finder"
+        || lower.starts_with("io.quickmote.")
+        || lower.starts_with("dev.quickmote."))
+}
+
 struct PreparedHostPipeline {
     pipeline: HostPipelineChoice,
     injector: Box<dyn InputInjector>,
@@ -4890,6 +5079,7 @@ struct PreparedHostPipeline {
     pipeline_label: String,
     offer_touchpad: bool,
     warnings: Vec<String>,
+    macos_app_close: Option<MacOsAppCloseContext>,
 }
 
 struct AppsHostSessionContext {
@@ -5131,6 +5321,7 @@ fn build_host_pipeline_for_session_with_window(
         pipeline_label,
         offer_touchpad,
         warnings,
+        macos_app_close: None,
     })
 }
 
@@ -5299,6 +5490,7 @@ pub async fn run_host_cli(
         })
     });
     let mut bg_apps_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let active_macos_apps = MacOsAppSessionRegistry::default();
 
     loop {
         bg_apps_tasks.retain(|h| !h.is_finished());
@@ -5469,6 +5661,7 @@ pub async fn run_host_cli(
                 if config.serve {
                     let task_cfg = config.clone();
                     let task_dir = trust_store_dir.clone();
+                    let task_macos_apps = active_macos_apps.clone();
                     let mut task_shutdown = Some(bg_shutdown_rx.clone());
                     bg_apps_tasks.push(tokio::spawn(async move {
                         handle_live_apps_host_session(
@@ -5477,6 +5670,7 @@ pub async fn run_host_cli(
                             &task_cfg,
                             task_dir.as_deref(),
                             max_frames,
+                            task_macos_apps,
                             &mut task_shutdown,
                         )
                         .await;
@@ -5489,6 +5683,7 @@ pub async fn run_host_cli(
                     config,
                     trust_store_dir.as_deref(),
                     max_frames,
+                    active_macos_apps.clone(),
                     &mut shutdown,
                 )
                 .await;
@@ -5817,6 +6012,9 @@ fn prepare_app_stream(
     } else {
         &entry.app_id
     };
+    // Fail-safe to `true` when app state cannot be queried so pre-existing user apps are never closed.
+    let was_running_before_launch =
+        check_macos_app_state(query, None).is_none_or(|state| state.running);
     let had_usable_preexisting =
         find_macos_app_window(query, None).is_some_and(|win| win.on_screen || win.has_title);
 
@@ -5857,7 +6055,15 @@ fn prepare_app_stream(
                     prefs,
                     Some(window),
                 ) {
-                    Ok(prepared) => return Ok(prepared),
+                    Ok(mut prepared) => {
+                        prepared.macos_app_close = Some(MacOsAppCloseContext {
+                            owner_pid: window.owner_pid,
+                            query: query.to_string(),
+                            bundle_id: entry.app_id.clone(),
+                            launched_by_session: !was_running_before_launch,
+                        });
+                        return Ok(prepared);
+                    }
                     Err(err) if is_retryable_macos_app_window_error(&err) => {
                         last_connect_error = Some(err.to_string());
                         if window.on_screen {
@@ -6015,6 +6221,7 @@ fn try_build_linux_isolated_app_pipeline(
         active_codec,
         initial_bitrate_kbps: direct_bitrate,
         warnings: Vec::new(),
+        macos_app_close: None,
     })
 }
 
@@ -6037,6 +6244,7 @@ async fn handle_live_apps_host_session(
     config: &HostCliConfig,
     trust_store_dir: Option<&Path>,
     max_frames: Option<u64>,
+    active_macos_apps: MacOsAppSessionRegistry,
     shutdown: &mut Option<watch::Receiver<bool>>,
 ) {
     let incoming_tlvs = {
@@ -6396,8 +6604,14 @@ async fn handle_live_apps_host_session(
                 active_codec: stream_codec,
                 initial_bitrate_kbps: active_initial_bitrate_kbps,
                 warnings: active_warnings,
+                macos_app_close,
                 ..
             } = prepared;
+
+            if let Some(ref close_ctx) = macos_app_close {
+                active_macos_apps.register(close_ctx.owner_pid);
+            }
+            let close_app_requested = Arc::new(AtomicBool::new(false));
 
             let run_params = HostStreamRunParams {
                 video: active_video_params,
@@ -6418,6 +6632,7 @@ async fn handle_live_apps_host_session(
                         run_params,
                         active_injector,
                         Some(stream_codec),
+                        Some(Arc::clone(&close_app_requested)),
                         session_shutdown,
                     )
                     .await
@@ -6430,6 +6645,7 @@ async fn handle_live_apps_host_session(
                         run_params,
                         active_injector,
                         Some(stream_codec),
+                        Some(Arc::clone(&close_app_requested)),
                         session_shutdown,
                     )
                     .await
@@ -6438,6 +6654,37 @@ async fn handle_live_apps_host_session(
 
             if let Some(watcher) = revocation_watcher {
                 watcher.abort();
+            }
+
+            if let Some(close_ctx) = macos_app_close {
+                let remaining = active_macos_apps.unregister_and_remaining(close_ctx.owner_pid);
+                let explicit_close = close_app_requested.load(Ordering::Acquire);
+                if explicit_close && close_ctx.launched_by_session && remaining == 0 {
+                    let query = close_ctx.query.clone();
+                    let live_window_count = tokio::task::spawn_blocking(move || {
+                        check_macos_app_state(&query, None).map_or(0, |state| state.window_count)
+                    })
+                    .await
+                    .unwrap_or(0);
+                    if should_terminate_macos_app_on_close(
+                        explicit_close,
+                        close_ctx.launched_by_session,
+                        remaining,
+                        live_window_count,
+                        &close_ctx.bundle_id,
+                    ) {
+                        let pid = close_ctx.owner_pid;
+                        let terminated = tokio::task::spawn_blocking(move || {
+                            terminate_macos_app_gracefully(pid, None)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        eprintln!(
+                            "QUICKMOTE_HOST_EVENT apps_closed app_id={} terminated={terminated}",
+                            sanitize_text(&close_ctx.bundle_id)
+                        );
+                    }
+                }
             }
             eprintln!("QUICKMOTE_HOST_EVENT disconnected");
         }
@@ -8891,5 +9138,202 @@ mod tests {
             "shutdown helper must remain bounded on stragglers: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn macos_app_close_policy_respects_launch_ownership_sessions_windows_and_protected_apps() {
+        use crate::apps_cli::{close_app_request, is_close_app_request, TLV_APPS_REQ_CLOSE};
+
+        let tlv = close_app_request();
+        assert_eq!(tlv.tag, TLV_APPS_REQ_CLOSE);
+        assert!(is_close_app_request(&tlv));
+        assert!(!is_close_app_request(&TlvField {
+            tag: TLV_APPS_REQ_CLOSE,
+            flags: 1,
+            value: Vec::new(),
+        }));
+
+        // Remotely launched single-window app with explicit X close -> terminate politely.
+        assert!(should_terminate_macos_app_on_close(
+            true,
+            true,
+            0,
+            1,
+            "net.ankiweb.anki"
+        ));
+        assert!(should_terminate_macos_app_on_close(
+            true,
+            true,
+            0,
+            0,
+            "net.ankiweb.anki"
+        ));
+
+        // Disconnect / network drop (no explicit close) -> never terminate.
+        assert!(!should_terminate_macos_app_on_close(
+            false,
+            true,
+            0,
+            1,
+            "net.ankiweb.anki"
+        ));
+        // App was already running before remote launch -> never terminate.
+        assert!(!should_terminate_macos_app_on_close(
+            true,
+            false,
+            0,
+            1,
+            "net.ankiweb.anki"
+        ));
+        // Another Seamless App session still attached to the same PID -> never terminate.
+        assert!(!should_terminate_macos_app_on_close(
+            true,
+            true,
+            1,
+            1,
+            "net.ankiweb.anki"
+        ));
+        // User opened a sibling document window -> preserve sibling window.
+        assert!(!should_terminate_macos_app_on_close(
+            true,
+            true,
+            0,
+            2,
+            "com.apple.TextEdit"
+        ));
+        // Protected system / Quickmote apps -> never terminate.
+        assert!(!should_terminate_macos_app_on_close(
+            true,
+            true,
+            0,
+            1,
+            "com.apple.finder"
+        ));
+        assert!(!should_terminate_macos_app_on_close(
+            true,
+            true,
+            0,
+            1,
+            "io.quickmote.app"
+        ));
+        assert!(!should_terminate_macos_app_on_close(true, true, 0, 1, ""));
+
+        let registry = MacOsAppSessionRegistry::default();
+        registry.register(555);
+        registry.register(555);
+        assert_eq!(registry.unregister_and_remaining(555), 1);
+        assert_eq!(registry.unregister_and_remaining(555), 0);
+        assert_eq!(registry.unregister_and_remaining(555), 0);
+    }
+
+    #[tokio::test]
+    async fn app_close_envelope_sets_host_close_flag_and_ends_stream_cleanly() {
+        let mut offer = default_negotiation_offer();
+        offer.max_version = ProtocolVersion::V1_1;
+        offer.features = offer.features.union(FeatureFlags::APPS_SESSION);
+        let video = VideoStreamParams {
+            width: 320,
+            height: 180,
+            fps: 30,
+            encoder_backend: EncoderBackendKind::Fake,
+            hardware_accelerated: false,
+        };
+        let server = QuicVideoServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            HostStreamConfig {
+                offer: offer.clone(),
+                video: video.clone(),
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+            },
+        )
+        .expect("bind loopback server");
+        let addr = server.local_addr().expect("server local_addr");
+        let fp = server.fingerprint();
+
+        let connect_fut = ClientVideoSession::connect(
+            addr,
+            ClientConnectConfig {
+                offer,
+                preferred_width: 320,
+                preferred_height: 180,
+                preferred_fps: 30,
+                network_policy: NetworkPolicy::TailscaleOrLoopback,
+                trust_policy: TrustPolicy::PinnedFingerprint(fp),
+                reassembler: FrameReassemblerConfig::default(),
+            },
+        );
+        let (host_res, client_res) = tokio::join!(server.accept_session(), connect_fut);
+        let host_session = host_res.expect("accept host session");
+        let mut client_session = client_res.expect("connect client session");
+
+        let close_flag = Arc::new(AtomicBool::new(false));
+        let host_close_flag = Arc::clone(&close_flag);
+        let host_task = tokio::spawn(async move {
+            let source = Box::new(
+                SyntheticFrameSource::new(SyntheticSourceConfig {
+                    width: 320,
+                    height: 180,
+                    fps: 30,
+                    pixel_format: CapturePixelFormat::Bgra8,
+                    max_frames: Some(1_000),
+                    pace_realtime: true,
+                })
+                .expect("build synthetic source"),
+            );
+            let enc_cfg = EncoderConfig {
+                dimensions: VideoDimensions::new(320, 180).unwrap(),
+                fps: 30,
+                bitrate_kbps: 1000,
+                keyframe_interval: 30,
+                input_format: quickmote_media::PixelFormat::Bgra8,
+                vaapi_device: None,
+            };
+            let encoder = build_encoder(EncoderChoice::Fake, enc_cfg).unwrap();
+            run_host_stream_with_input_codec(
+                host_session,
+                source,
+                encoder.encoder,
+                HostStreamRunParams {
+                    video,
+                    max_frames: 1_000,
+                    warnings: Vec::new(),
+                    quality_profile: QualityProfile::Balanced,
+                    initial_bitrate_kbps: Some(1000),
+                },
+                Box::new(FakeInputInjector::new()),
+                None,
+                Some(host_close_flag),
+                None,
+            )
+            .await
+            .unwrap()
+        });
+
+        // Receive one frame, then send explicit TLV_APPS_REQ_CLOSE (as X-button does).
+        let _ = client_session.recv_next_frame().await.unwrap();
+        client_session
+            .send_apps_envelope(vec![crate::apps_cli::close_app_request()])
+            .await
+            .unwrap();
+        client_session
+            .send_session_end("app window closed")
+            .await
+            .unwrap();
+
+        let report = tokio::time::timeout(Duration::from_secs(5), host_task)
+            .await
+            .expect("host must end promptly after TLV_APPS_REQ_CLOSE")
+            .unwrap();
+        assert!(
+            close_flag.load(Ordering::Acquire),
+            "explicit TLV_APPS_REQ_CLOSE must set close_app_flag"
+        );
+        assert!(
+            report.warnings.is_empty(),
+            "expected zero warnings on clean app window close, got: {:?}",
+            report.warnings
+        );
+        client_session.close();
+        server.close();
     }
 }

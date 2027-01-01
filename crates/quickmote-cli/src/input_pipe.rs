@@ -50,6 +50,11 @@ pub enum ViewerInputMessage {
         /// Client monotonic timestamp in microseconds.
         client_ts_us: u64,
     },
+    /// Explicit Seamless App window close (`X` button; `QM3I` with `"kind": "app_close"`).
+    AppClose {
+        /// Client monotonic timestamp in microseconds.
+        client_ts_us: u64,
+    },
     /// Absolute normalized pointer position update (`QM3P`).
     Pointer {
         /// Normalized horizontal coordinate (`0..=u16::MAX`).
@@ -133,6 +138,8 @@ pub enum ViewerInputMessage {
 pub enum TranslatedViewerInput {
     /// Layout request for the app control stream, never a desktop input event.
     AppResize(u16, u16),
+    /// Explicit Seamless App window close for the app control stream, never a desktop input event.
+    AppClose,
     /// Unreliable pointer position datagram (`sequence` is initialized to `0` for the sender to stamp).
     Pointer(PointerPositionDatagram),
     /// Zero or more reliable discrete input payloads with the originating client timestamp.
@@ -163,6 +170,7 @@ pub fn translate_viewer_input(
         ViewerInputMessage::AppResize { width, height, .. } => {
             TranslatedViewerInput::AppResize(width, height)
         }
+        ViewerInputMessage::AppClose { .. } => TranslatedViewerInput::AppClose,
         ViewerInputMessage::Pointer {
             x_norm,
             y_norm,
@@ -269,6 +277,7 @@ pub fn translate_linux_viewer_input(
         ViewerInputMessage::AppResize { width, height, .. } => {
             TranslatedViewerInput::AppResize(width, height)
         }
+        ViewerInputMessage::AppClose { .. } => TranslatedViewerInput::AppClose,
         ViewerInputMessage::Pointer {
             x_norm,
             y_norm,
@@ -402,6 +411,9 @@ pub fn encode_viewer_input(msg: &ViewerInputMessage) -> Result<Vec<u8>, M2Error>
     match msg {
         ViewerInputMessage::AppResize { width, height, client_ts_us } => frame_event_json(&format!(
             "{{\"kind\":\"app_resize\",\"width\":{width},\"height\":{height},\"client_ts_us\":{client_ts_us}}}"
+        )),
+        ViewerInputMessage::AppClose { client_ts_us } => frame_event_json(&format!(
+            "{{\"kind\":\"app_close\",\"client_ts_us\":{client_ts_us}}}"
         )),
         ViewerInputMessage::Pointer {
             x_norm,
@@ -758,6 +770,7 @@ fn decode_event_payload(payload: &[u8]) -> Result<ViewerInputMessage, M2Error> {
             height: required_u16(&root, "height")?,
             client_ts_us,
         }),
+        "app_close" => Ok(ViewerInputMessage::AppClose { client_ts_us }),
         "mouse_button" => {
             let button = parse_mouse_button(required_str(&root, "button")?)?;
             let state = parse_button_state(required_str(&root, "state")?)?;

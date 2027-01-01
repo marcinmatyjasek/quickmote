@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import struct
 import sys
 import threading
@@ -738,6 +739,17 @@ class InputPipeEncoder:
         )
 
     @staticmethod
+    def encode_app_close(client_ts_us: int) -> bytes:
+        """Encodes a ``QM3I`` ``app_close`` explicit Seamless App close packet."""
+        ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
+        return _frame_qm3i_json(
+            {
+                "kind": "app_close",
+                "client_ts_us": ts,
+            }
+        )
+
+    @staticmethod
     def encode_release_all(client_ts_us: int) -> bytes:
         """Encodes a ``QM3I`` ``release_all`` focus-loss safety release packet."""
         ts = _validate_int_range(client_ts_us, "client_ts_us", 0, _U64_MAX)
@@ -1395,6 +1407,58 @@ def select_gst_decoder_spec(
 # ---------------------------------------------------------------------------
 
 
+class RawFdPipeWriter:
+    """Unbuffered polling writer over a raw file descriptor.
+
+    Avoids acquiring CPython's ``_io.BufferedWriter`` lock from background
+    daemon threads, which otherwise triggers ``_enter_buffered_busy``
+    ``SIGABRT`` during interpreter shutdown if the pipe stalls.
+    """
+
+    def __init__(self, fd: int, *, poll_timeout_ms: int = 100) -> None:
+        self._fd = fd
+        self._poll_timeout_ms = max(1, int(poll_timeout_ms))
+        self._closed = threading.Event()
+        self._chunk_limit = max(1, getattr(select, "PIPE_BUF", 4096))
+
+    def interrupt(self) -> None:
+        """Signals any in-progress ``write()`` call to abort promptly."""
+        self._closed.set()
+
+    def write(self, data: Union[bytes, bytearray, memoryview]) -> int:
+        view = memoryview(data)
+        total = len(view)
+        if total == 0:
+            return 0
+        poller = select.poll()
+        poller.register(self._fd, select.POLLOUT)
+        offset = 0
+        while offset < total:
+            if self._closed.is_set():
+                raise BrokenPipeError("input pipe writer closed")
+            events = poller.poll(self._poll_timeout_ms)
+            if not events:
+                continue
+            _, mask = events[0]
+            if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                raise BrokenPipeError("input pipe closed by peer")
+            chunk = view[offset : offset + self._chunk_limit]
+            try:
+                written = os.write(self._fd, chunk)
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                continue
+            if written <= 0:
+                raise BrokenPipeError("input pipe closed during write")
+            offset += written
+        return offset
+
+    def flush(self) -> None:
+        """No-op because ``os.write`` writes directly to the OS file descriptor."""
+        return None
+
+
 class InputPipeWriter:
     """Async background-thread writer for stdout ``QM3P``/``QM3I``/``QM3T`` packets.
 
@@ -1468,6 +1532,11 @@ class InputPipeWriter:
             self._stop_requested = True
             self._cond.notify_all()
         self._thread.join(timeout=max(0.0, timeout))
+        if self._thread.is_alive():
+            interrupt = getattr(self._stream, "interrupt", None)
+            if callable(interrupt):
+                interrupt()
+                self._thread.join(timeout=0.5)
         with self._cond:
             self._closed = True
             self._cond.notify_all()

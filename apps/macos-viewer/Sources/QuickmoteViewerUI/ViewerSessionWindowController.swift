@@ -320,6 +320,9 @@ public final class ViewerSessionWindowController: NSObject, NSWindowDelegate {
     }
 
     public func windowWillClose(_ notification: Notification) {
+        if !didCleanup && state.isAppWindow && state.streamPhase != .ended {
+            state.emitAppClose()
+        }
         cleanup()
         let callback = onWindowClosed
         onWindowClosed = nil

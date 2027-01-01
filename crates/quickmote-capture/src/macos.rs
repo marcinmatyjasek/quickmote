@@ -210,6 +210,132 @@ pub fn find_macos_app_window_with_exclusions(
     }
 }
 
+/// Snapshot of whether a macOS application is running and how many eligible windows it owns,
+/// returned by `QuickmoteMacCapture --check-app <query>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacOsAppState {
+    /// Whether at least one non-terminated process matching the query is running.
+    pub running: bool,
+    /// Process IDs of matching running applications.
+    pub pids: Vec<i32>,
+    /// Number of eligible normal windows currently owned by matching processes.
+    pub window_count: usize,
+}
+
+/// Parses the JSON line emitted by `QuickmoteMacCapture --check-app <query>`.
+#[must_use]
+pub fn parse_macos_check_app_json(raw: &str) -> Option<MacOsAppState> {
+    let trimmed = raw.trim();
+    let running = if trimmed.contains("\"running\":true") || trimmed.contains("\"running\": true") {
+        true
+    } else if trimmed.contains("\"running\":false") || trimmed.contains("\"running\": false") {
+        false
+    } else {
+        return None;
+    };
+
+    let mut pids = Vec::new();
+    if let Some(idx) = trimmed.find("\"pids\":") {
+        let rest = trimmed[idx + "\"pids\":".len()..].trim_start();
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close) = after_open.find(']') {
+                for part in after_open[..close].split(',') {
+                    let piece = part.trim();
+                    if let Ok(pid) = piece.parse::<i32>() {
+                        if pid > 0 {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let window_count = trimmed
+        .find("\"window_count\":")
+        .and_then(|idx| {
+            let rest = trimmed[idx + "\"window_count\":".len()..].trim_start();
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse::<usize>().ok()
+        })
+        .unwrap_or(0);
+
+    Some(MacOsAppState {
+        running,
+        pids,
+        window_count,
+    })
+}
+
+/// Queries `QuickmoteMacCapture --check-app <query>` on macOS to determine whether an application
+/// is already running and how many eligible windows it owns.
+#[must_use]
+pub fn check_macos_app_state(query: &str, capture_bin: Option<&Path>) -> Option<MacOsAppState> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (query, capture_bin);
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let bin_path = resolve_macos_capture_binary(capture_bin).ok()?;
+        let output = Command::new(bin_path)
+            .args(["--check-app", query])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_macos_check_app_json(&text)
+    }
+}
+
+/// Parses the JSON line emitted by `QuickmoteMacCapture --terminate-app-pid <pid>`.
+#[must_use]
+pub fn parse_macos_terminate_app_json(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.contains("\"terminated\":true") || trimmed.contains("\"terminated\": true")
+}
+
+/// Politely asks macOS to quit the specified application PID via `NSRunningApplication.terminate()`
+/// (equivalent to `Cmd+Q`, never `SIGKILL`).
+#[must_use]
+pub fn terminate_macos_app_gracefully(owner_pid: i32, capture_bin: Option<&Path>) -> bool {
+    if owner_pid <= 0 {
+        return false;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (owner_pid, capture_bin);
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(bin_path) = resolve_macos_capture_binary(capture_bin) else {
+            return false;
+        };
+        let Ok(output) = Command::new(bin_path)
+            .args(["--terminate-app-pid", &owner_pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        String::from_utf8(output.stdout)
+            .map(|text| parse_macos_terminate_app_json(&text))
+            .unwrap_or(false)
+    }
+}
+
 /// Configuration for connecting a [`MacOsScreenCaptureSource`] to `QuickmoteMacCapture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsCaptureConfig {
@@ -1971,5 +2097,26 @@ mod tests {
             app_args.iter().any(|arg| arg == "--audio"),
             "capture_audio=true must include --audio: {app_args:?}"
         );
+    }
+
+    #[test]
+    fn parse_macos_check_app_and_terminate_json_handles_all_cases() {
+        let running =
+            parse_macos_check_app_json(r#"{"pids":[4242,4243],"running":true,"window_count":2}"#)
+                .expect("parse running app state");
+        assert!(running.running);
+        assert_eq!(running.pids, vec![4242, 4243]);
+        assert_eq!(running.window_count, 2);
+
+        let stopped = parse_macos_check_app_json(r#"{"pids":[],"running":false,"window_count":0}"#)
+            .expect("parse stopped app state");
+        assert!(!stopped.running);
+        assert!(stopped.pids.is_empty());
+        assert_eq!(stopped.window_count, 0);
+
+        assert!(parse_macos_check_app_json("{}").is_none());
+        assert!(parse_macos_terminate_app_json(r#"{"terminated":true}"#));
+        assert!(!parse_macos_terminate_app_json(r#"{"terminated":false}"#));
+        assert!(!parse_macos_terminate_app_json("{}"));
     }
 }

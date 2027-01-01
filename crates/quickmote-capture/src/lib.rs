@@ -31,9 +31,11 @@ pub use linux_isolated::{
     MAX_ENCODED_AUDIO_BYTES, MIN_ISOLATED_KIOSK_DIMENSION, X11_ENCODED_BRIDGE_SCRIPT,
 };
 pub use macos::{
-    encode_qmmc_frame, find_macos_app_window, find_macos_app_window_with_exclusions,
-    parse_macos_capture_control_line, parse_macos_encoded_ready_line, parse_macos_find_window_json,
-    read_next_qmmc_frame, resolve_macos_capture_binary, MacOsAppWindowTarget, MacOsCaptureConfig,
+    check_macos_app_state, encode_qmmc_frame, find_macos_app_window,
+    find_macos_app_window_with_exclusions, parse_macos_capture_control_line,
+    parse_macos_check_app_json, parse_macos_encoded_ready_line, parse_macos_find_window_json,
+    parse_macos_terminate_app_json, read_next_qmmc_frame, resolve_macos_capture_binary,
+    terminate_macos_app_gracefully, MacOsAppState, MacOsAppWindowTarget, MacOsCaptureConfig,
     MacOsCaptureReady, MacOsEncodedCaptureSource, MacOsEncodedConfig, MacOsEncodedReady,
     MacOsScreenCaptureSource, QMMC_HEADER_BYTES, QMMC_MAGIC, QMMC_MAX_PAYLOAD_BYTES,
 };

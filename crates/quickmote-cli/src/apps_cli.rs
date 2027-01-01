@@ -70,12 +70,28 @@ pub const TLV_APPS_REQ_LAUNCH: u16 = 0x0103;
 /// Session-local app viewport, two big-endian u16 dimensions in logical pixels.
 pub(crate) const TLV_APPS_REQ_RESIZE: u16 = 0x0104;
 
+/// Explicit Seamless App window close (`X` button) requesting graceful termination of a
+/// remotely launched host application when safe (empty value).
+pub(crate) const TLV_APPS_REQ_CLOSE: u16 = 0x0105;
+
 pub(crate) fn resize_request(width: u16, height: u16) -> TlvField {
     TlvField {
         tag: TLV_APPS_REQ_RESIZE,
         flags: 0,
         value: [width.to_be_bytes(), height.to_be_bytes()].concat(),
     }
+}
+
+pub(crate) fn close_app_request() -> TlvField {
+    TlvField {
+        tag: TLV_APPS_REQ_CLOSE,
+        flags: 0,
+        value: Vec::new(),
+    }
+}
+
+pub(crate) fn is_close_app_request(field: &TlvField) -> bool {
+    field.tag == TLV_APPS_REQ_CLOSE && field.flags == 0
 }
 
 pub(crate) fn parse_resize_request(field: &TlvField) -> Option<(u32, u32)> {

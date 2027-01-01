@@ -44,7 +44,11 @@ let semaphore = DispatchSemaphore(value: 0)
 var finalExitCode: Int32 = 1
 
 Task {
-    if let query = options.findWindow {
+    if let query = options.checkApp {
+        finalExitCode = runCheckAppJson(query: query)
+    } else if let pid = options.terminateAppPid {
+        finalExitCode = runTerminateAppPidJson(pid: pid)
+    } else if let query = options.findWindow {
         finalExitCode = await runFindWindowJson(
             query: query,
             excludedWindowIds: options.excludeWindowIds

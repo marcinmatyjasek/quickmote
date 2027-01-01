@@ -113,6 +113,8 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
     public var windowId: UInt32?
     public var findWindow: String?
     public var excludeWindowIds: Set<UInt32>
+    public var checkApp: String?
+    public var terminateAppPid: Int32?
     public var frames: UInt64
     public var hideCursor: Bool
     public var fitHeightUltrawide: Bool
@@ -136,6 +138,8 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         windowId: UInt32? = nil,
         findWindow: String? = nil,
         excludeWindowIds: Set<UInt32> = [],
+        checkApp: String? = nil,
+        terminateAppPid: Int32? = nil,
         frames: UInt64 = 0,
         hideCursor: Bool = false,
         fitHeightUltrawide: Bool = false,
@@ -158,6 +162,8 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
         self.windowId = windowId
         self.findWindow = findWindow
         self.excludeWindowIds = excludeWindowIds
+        self.checkApp = checkApp
+        self.terminateAppPid = terminateAppPid
         self.frames = frames
         self.hideCursor = hideCursor
         self.fitHeightUltrawide = fitHeightUltrawide
@@ -185,6 +191,8 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
       --window-id <u32>             CGWindowID for single-window Seamless Apps capture (macOS 14.2+)
       --find-window <query>         Locate an app window by bundle ID or app name (JSON)
       --exclude-window-id <u32,...> Exclude specific CGWindowID(s) during --find-window queries
+      --check-app <query>           Report whether an app is running and its window count (JSON)
+      --terminate-app-pid <i32>     Politely quit an app PID via NSRunningApplication.terminate (JSON)
       --frames <u64>                Stop after N frames (0 = continuous, default: 0)
       --hide-cursor                 Omit host cursor from captured frames (for 0ms local client cursor)
       --fit-height-ultrawide        Preserve vertical height (up to 3840w) on >=2.1:1 ultrawide displays
@@ -285,6 +293,21 @@ public struct MacCaptureCliOptions: Equatable, Sendable {
                     throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
                 }
                 options.findWindow = trimmed
+
+            case "--check-app":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.checkApp = trimmed
+
+            case "--terminate-app-pid":
+                let raw = try requireValue(flag: flag, inline: inlineValue)
+                guard let parsed = Int32(raw), parsed > 0 else {
+                    throw MacCaptureCliParseError.invalidValue(option: flag, value: raw)
+                }
+                options.terminateAppPid = parsed
 
             case "--exclude-window-id":
                 let raw = try requireValue(flag: flag, inline: inlineValue)
